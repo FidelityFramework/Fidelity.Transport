@@ -1,0 +1,2519 @@
+///{ Executable Pure-NTU test suite for Fidelity.Transport Phase 1 Quic/External adapter
+     (Fidelity.Transport #32, TR-003, TR-004, TR-013, TR-014, TR-015, TR-025).
+
+     Wired over a faithful stateful ExternalQuicOps harness backed by real Quic/Native
+     (RFC 9000/9001/9002/9221) + real Net/Tls/Native (X25519MLKEM768 + ML-DSA-65 PQ TLS 1.3)
+     with exact native handle allocation, free, and double-free tracking (OpenHandles, DoubleFreeCount).
+
+     Coverage:
+       1. Quarantine receipts (canonical backend-to-package & boundary validation), monotonic
+          ConnIncarnationId, single-representation 64-slot ExternalEventQueue ring wrap-around
+          + overflow protection, and ProofKernel gate / 3*PTO idle expiry helpers.
+       2. Positive control: real RFC 9001 TLS 1.3 CRYPTO frame bridging via PollCryptoOut /
+          FeedCryptoIn across QuicInitial & QuicHandshake levels (verified byte-for-byte with
+          real Net/Tls/Native handshake completion), full PQ TLS 1.3 QUIC handshake, bidi & uni
+          stream multiplexing, RFC 9221 datagrams, KeyUpdate + post-KeyUpdate verified stream
+          transfer, bounded event-queue polling, and clean CONNECTION_CLOSE + exact-once free.
+       3. Exact-reason negative controls:
+          - Classical X25519 (0x001D), RSA-PSS (0x0804), TLS 1.2 (0x0303), PeerVerified = false,
+            and unconfigured ALPN (http/1.1, moq-00) rejected fail-closed before ConnEstablished
+            with ZERO HandshakeComplete events emitted and native handle freed.
+          - Incomplete RawEventHandshakeReady (HandshakeDone = false) rejected fail-closed.
+          - Invalid peer transport parameters (makeDatagramGuard failure) rejected fail-closed.
+          - RFC 9221 send/receive datagram frame overhead enforcement: unsupported (cap = 0) or
+            oversized incoming DATAGRAM frames terminate connection with QuicProtocolViolation.
+          - RFC 9000 section 10.1 idle timeout: local stream/datagram writes and repeated outgoing
+            packets without peer progress cannot extend expiry; 3 * PTO > idleTimeout delays
+            expiry until 3 * PTO.
+          - CloseConn error propagation with exact-once FreeConn; full 63-slot non-terminal queue
+            protects HandshakeComplete and reserves slot 64 for terminal ConnectionClosed.
+          - Peer RESET_STREAM, double-free, and post-free controls on all adapter operations.
+       4. Fault-injection negative controls:
+          - 15% UDP drops + strict delivery-inversion reordering with checked timer/result handling.
+          - Mid-handshake close, TLS crypto alert, RecvPacket fault, PollCryptoOut fault & bad
+            length, FeedCryptoIn fault & bad lengths -> deterministic FreeConn (OpenHandles = 0).
+          - Corrupt bridged RFC 9001 CRYPTO bytes -> real Net/Tls/Native crypto alert + retire.
+}///
+module Fidelity.Transport.QuicExternalTests
+
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Contracts.Stream
+open Fidelity.Transport.Contracts.Lifecycle
+open Fidelity.Transport.Net.Tls.Contracts.TlsContracts
+open Fidelity.Transport.Net.Tls.Native.TlsHandshake
+open Fidelity.Transport.Quic.Contracts.QuicTypes
+open Fidelity.Transport.Quic.Native.QuicLossRecovery
+open Fidelity.Transport.Quic.Native.QuicNativeEngine
+open Fidelity.Transport.Quic.External.ExternalQuicTypes
+open Fidelity.Transport.Quic.External.ExternalQuicAdapter
+open Fidelity.Cryptography.Signature.MlDsa
+
+// =========================================================================
+// Deterministic Helpers & Fixtures
+// =========================================================================
+
+let fillPattern (arr: int array) (seed: int) : unit =
+    let mutable i = 0
+    while i < arr.Length do
+        arr.[i] <- (i * 37 + seed * 17 + 11) &&& 255
+        i <- i + 1
+
+let arraysEqualPrefix (a: int array) (b: int array) (len: int) : bool =
+    if a.Length < len || b.Length < len then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while i < len && ok do
+            if a.[i] <> b.[i] then ok <- false
+            i <- i + 1
+        ok
+
+let makeEndpoint (port: int) : EndpointAddr =
+    { Kind = EndpointKind.EndpointIpv4; PortOrChannel = port; CidOrNodeId = 0; AddrHi = 0; AddrLo = 0x7F000001 }
+
+let makeTestCid (seed: int) (len: int) : QuicConnectionId =
+    let raw : int array = Array.zeroCreate len
+    fillPattern raw seed
+    match QuicTypes.makeConnectionId (View.asReadOnly (View.ofArray raw)) 0 len with
+    | Ok c -> c
+    | Error _ -> QuicTypes.emptyConnectionId ()
+
+let makeConnectionCfg
+    (role: QuicRole)
+    (localCid: QuicConnectionId)
+    (origDcid: QuicConnectionId)
+    (idleTimeoutMs: int)
+    (maxDgramSize: int) : QuicConnectionConfig =
+    let baseTp = QuicTypes.defaultTransportParams ()
+    let tp : QuicTransportParams = {
+        InitialMaxData = 131072
+        InitialMaxStreamDataBidiLocal = 32768
+        InitialMaxStreamDataBidiRemote = 32768
+        InitialMaxStreamDataUni = 32768
+        InitialMaxStreamsBidi = 32
+        InitialMaxStreamsUni = 32
+        MaxIdleTimeoutMs = idleTimeoutMs
+        MaxUdpPayloadSize = 1200
+        AckDelayExponent = 3
+        MaxAckDelayMs = 25
+        ActiveConnectionIdLimit = 4
+        MaxDatagramFrameSize = maxDgramSize
+        DisableActiveMigration = false
+        HasOriginalDestinationCid = (role = QuicRole.QuicRoleServer)
+        OriginalDestinationCid = if role = QuicRole.QuicRoleServer then origDcid else baseTp.OriginalDestinationCid
+        HasStatelessResetToken = false
+        StatelessResetToken = baseTp.StatelessResetToken
+        HasPreferredAddress = false
+        PreferredAddress = baseTp.PreferredAddress
+        HasInitialSourceCid = true
+        InitialSourceCid = localCid
+        HasRetrySourceCid = false
+        RetrySourceCid = baseTp.RetrySourceCid
+    }
+    let tlsPol : TlsPolicyConfig = {
+        GroupPolicy = TlsContracts.defaultPqGroupPolicy ()
+        SigPolicy = TlsContracts.defaultPqSigPolicy ()
+        PreferredGroup = PqGroup.GroupX25519MlKem768
+        PreferredSigScheme = PqSigScheme.SigMlDsa65
+        CipherSuite = TlsCipherSuite.TlsAes256GcmSha384
+        VerifyMode = TlsVerifyMode.VerifyPinnedPqRoot
+        RequireClientAuth = false
+    }
+    {
+        Role = role
+        Version = QuicVersion.QuicV1
+        TransportParams = tp
+        Alpns = QuicTypes.singleAlpnList TlsAlpn.AlpnH3
+        TlsPolicy = tlsPol
+    }
+
+let drainAndInspectEvents (conn: ExternalQuicConn) : bool * bool * int =
+    let mutable sawHs = false
+    let mutable sawClosed = false
+    let mutable count = 0
+    let mutable i = 0
+    while i < EXTERNAL_EVENT_QUEUE_CAP do
+        match ExternalQuicAdapter.pollOutput conn with
+        | None -> i <- EXTERNAL_EVENT_QUEUE_CAP
+        | Some (HandshakeComplete _) ->
+            sawHs <- true
+            count <- count + 1
+        | Some (ConnectionClosed _) ->
+            sawClosed <- true
+            count <- count + 1
+        | Some _ ->
+            count <- count + 1
+        i <- i + 1
+    (sawHs, sawClosed, count)
+
+// =========================================================================
+// Faithful Stateful ExternalQuicOps Harness Backing Real Quic/Native + PQ TLS 1.3
+// =========================================================================
+
+let literal MOCK_MAX_SLOTS = 6
+let literal MOCK_INIT_CRYPTO_CAP = 8192
+let literal MOCK_HS_CRYPTO_CAP = 24576
+let literal MOCK_INJECT_EV_CAP = 80
+
+type MockExternalBackend = {
+    BackendKind: ExternalQuicBackendKind
+    SniBytes: int array
+    PeerVerify: TlsPeerVerifyConfig
+    ServerIdentity: TlsServerIdentity
+    Conns: Option<QuicConnection> array
+    SlotTls: Option<TlsSession> array
+    SlotTlsRand: int array array
+    SlotTlsEnt: int array array
+    SlotInitOutBuf: int array array
+    SlotInitOutLen: int array
+    SlotInitOutPos: int array
+    SlotHsOutBuf: int array array
+    SlotHsOutLen: int array
+    SlotHsOutPos: int array
+    SlotCryptoBridgeDone: bool array
+    SlotCryptoAlertCount: int array
+    SlotLive: bool array
+    SlotEverUsed: bool array
+    SlotPeerMaxDgram: int array
+    SlotPeerIdleMs: int array
+    InjectEvents: ExternalRawEvent array
+    mutable InjectEvHead: int
+    mutable InjectEvTail: int
+    mutable InjectEvCount: int
+    mutable NextSlot: int
+    mutable SeedCounter: int
+    mutable OpenHandles: int
+    mutable TotalAllocated: int
+    mutable TotalFreed: int
+    mutable DoubleFreeCount: int
+    mutable CloseConnCalls: int
+    mutable InjectClassicalGroupCode: int
+    mutable InjectClassicalSigCode: int
+    mutable InjectTlsVersionOverride: int
+    mutable InjectPeerVerified: bool
+    mutable InjectAlpnOverride: Option<TlsAlpn>
+    mutable InjectMidHandshakeAlert: Option<TlsAlert>
+    mutable InjectMidHandshakeRecvFault: bool
+    mutable InjectPeerMaxDgramOverride: int
+    mutable InjectPeerMaxUdpOverride: int
+    mutable InjectPeerIdleOverride: int
+    mutable InjectPtoNsOverride: int
+    mutable InjectCloseConnError: Option<ExternalQuicError>
+    mutable InjectPollCryptoOutError: Option<ExternalQuicError>
+    mutable InjectPollCryptoOutBadLen: int
+    mutable InjectFeedCryptoInError: Option<ExternalQuicError>
+    mutable InjectFeedCryptoInBadLen: int
+    mutable InjectRecvDatagramPending: bool
+    mutable InjectRecvDatagramPayloadLen: int
+    mutable InjectRecvDatagramFrameBytes: int
+}
+
+let createArray2D (rows: int) (cols: int) : int array array =
+    let empty : int array = Array.zeroCreate 0
+    let out : int array array = Array.create rows empty
+    let mutable i = 0
+    while i < rows do
+        out.[i] <- Array.zeroCreate cols
+        i <- i + 1
+    out
+
+let createMockBackend
+    (backendKind: ExternalQuicBackendKind)
+    (sniBytes: int array)
+    (peerVerify: TlsPeerVerifyConfig)
+    (serverIdentity: TlsServerIdentity) : MockExternalBackend =
+    {
+        BackendKind = backendKind
+        SniBytes = sniBytes
+        PeerVerify = peerVerify
+        ServerIdentity = serverIdentity
+        Conns = Array.create MOCK_MAX_SLOTS None
+        SlotTls = Array.create MOCK_MAX_SLOTS None
+        SlotTlsRand = createArray2D MOCK_MAX_SLOTS 32
+        SlotTlsEnt = createArray2D MOCK_MAX_SLOTS 96
+        SlotInitOutBuf = createArray2D MOCK_MAX_SLOTS MOCK_INIT_CRYPTO_CAP
+        SlotInitOutLen = Array.zeroCreate MOCK_MAX_SLOTS
+        SlotInitOutPos = Array.zeroCreate MOCK_MAX_SLOTS
+        SlotHsOutBuf = createArray2D MOCK_MAX_SLOTS MOCK_HS_CRYPTO_CAP
+        SlotHsOutLen = Array.zeroCreate MOCK_MAX_SLOTS
+        SlotHsOutPos = Array.zeroCreate MOCK_MAX_SLOTS
+        SlotCryptoBridgeDone = Array.create MOCK_MAX_SLOTS false
+        SlotCryptoAlertCount = Array.zeroCreate MOCK_MAX_SLOTS
+        SlotLive = Array.create MOCK_MAX_SLOTS false
+        SlotEverUsed = Array.create MOCK_MAX_SLOTS false
+        SlotPeerMaxDgram = Array.create MOCK_MAX_SLOTS 1024
+        SlotPeerIdleMs = Array.create MOCK_MAX_SLOTS 30000
+        InjectEvents = Array.create MOCK_INJECT_EV_CAP RawEventNone
+        InjectEvHead = 0
+        InjectEvTail = 0
+        InjectEvCount = 0
+        NextSlot = 0
+        SeedCounter = 10
+        OpenHandles = 0
+        TotalAllocated = 0
+        TotalFreed = 0
+        DoubleFreeCount = 0
+        CloseConnCalls = 0
+        InjectClassicalGroupCode = 0
+        InjectClassicalSigCode = 0
+        InjectTlsVersionOverride = 0
+        InjectPeerVerified = true
+        InjectAlpnOverride = None
+        InjectMidHandshakeAlert = None
+        InjectMidHandshakeRecvFault = false
+        InjectPeerMaxDgramOverride = -1
+        InjectPeerMaxUdpOverride = -1
+        InjectPeerIdleOverride = -1
+        InjectPtoNsOverride = -1
+        InjectCloseConnError = None
+        InjectPollCryptoOutError = None
+        InjectPollCryptoOutBadLen = -1
+        InjectFeedCryptoInError = None
+        InjectFeedCryptoInBadLen = -999
+        InjectRecvDatagramPending = false
+        InjectRecvDatagramPayloadLen = 0
+        InjectRecvDatagramFrameBytes = 0
+    }
+
+let enqueueInjectedRawEvent (b: MockExternalBackend) (ev: ExternalRawEvent) : bool =
+    if b.InjectEvCount >= MOCK_INJECT_EV_CAP then false
+    else
+        b.InjectEvents.[b.InjectEvTail] <- ev
+        b.InjectEvTail <- if b.InjectEvTail + 1 < MOCK_INJECT_EV_CAP then b.InjectEvTail + 1 else 0
+        b.InjectEvCount <- b.InjectEvCount + 1
+        true
+
+let dequeueInjectedRawEvent (b: MockExternalBackend) : Option<ExternalRawEvent> =
+    if b.InjectEvCount <= 0 then None
+    else
+        let ev = b.InjectEvents.[b.InjectEvHead]
+        b.InjectEvHead <- if b.InjectEvHead + 1 < MOCK_INJECT_EV_CAP then b.InjectEvHead + 1 else 0
+        b.InjectEvCount <- b.InjectEvCount - 1
+        Some ev
+
+let buildNegotiationSnapshot
+    (b: MockExternalBackend)
+    (h: int)
+    (alpn: TlsAlpn)
+    (grp: PqGroup)
+    (sigScheme: PqSigScheme)
+    (doneFlag: bool) : ExternalTlsNegotiation =
+    let ver = if b.InjectTlsVersionOverride <> 0 then b.InjectTlsVersionOverride else EXTERNAL_TLS13_VERSION
+    let grpCode = if b.InjectClassicalGroupCode <> 0 then b.InjectClassicalGroupCode else TlsContracts.pqGroupCode grp
+    let sigCode = if b.InjectClassicalSigCode <> 0 then b.InjectClassicalSigCode else TlsContracts.pqSigSchemeCode sigScheme
+    let effAlpn =
+        match b.InjectAlpnOverride with
+        | Some a -> a
+        | None -> alpn
+    let peerDgram = if b.InjectPeerMaxDgramOverride >= 0 then b.InjectPeerMaxDgramOverride else b.SlotPeerMaxDgram.[h]
+    let peerUdp = if b.InjectPeerMaxUdpOverride >= 0 then b.InjectPeerMaxUdpOverride else 1200
+    let peerIdle = if b.InjectPeerIdleOverride >= 0 then b.InjectPeerIdleOverride else b.SlotPeerIdleMs.[h]
+    {
+        HandshakeDone = doneFlag
+        TlsVersion = ver
+        GroupWireCode = grpCode
+        SigSchemeWireCode = sigCode
+        CipherSuiteWireCode = TlsContracts.cipherSuiteCode TlsCipherSuite.TlsAes256GcmSha384
+        Alpn = effAlpn
+        PeerVerified = b.InjectPeerVerified
+        PeerMaxDatagramFrameSize = peerDgram
+        PeerMaxUdpPayloadSize = peerUdp
+        PeerMaxIdleTimeoutMs = peerIdle
+    }
+
+let initRealTlsCryptoBridgeForSlot (b: MockExternalBackend) (slot: int) (cfg: QuicConnectionConfig) : Result<unit, ExternalQuicError> =
+    let tpBuf : int array = Array.zeroCreate 512
+    let tpCur = Faults.create 512
+    match QuicTypes.encodeTransportParamsInto cfg.Role false cfg.TransportParams (View.ofArray tpBuf) tpCur with
+    | (Error qe, _) -> Error (QuicContractError qe)
+    | (Ok cEnd, _) ->
+        let tpLen = cEnd.Offset
+        let tpExact : int array = Array.zeroCreate tpLen
+        let mutable ti = 0
+        while ti < tpLen do
+            tpExact.[ti] <- tpBuf.[ti]
+            ti <- ti + 1
+        let tpRo = View.asReadOnly (View.ofArray tpExact)
+        let alpn0 = QuicTypes.alpnListAt cfg.Alpns 0
+        fillPattern b.SlotTlsRand.[slot] (b.SeedCounter + 41)
+        fillPattern b.SlotTlsEnt.[slot] (b.SeedCounter + 42)
+        b.SlotInitOutLen.[slot] <- 0
+        b.SlotInitOutPos.[slot] <- 0
+        b.SlotHsOutLen.[slot] <- 0
+        b.SlotHsOutPos.[slot] <- 0
+        b.SlotCryptoBridgeDone.[slot] <- false
+        b.SlotCryptoAlertCount.[slot] <- 0
+        if cfg.Role = QuicRole.QuicRoleClient then
+            match TlsHandshake.createQuicClientSession
+                    cfg.TlsPolicy.GroupPolicy
+                    cfg.TlsPolicy.SigPolicy
+                    cfg.TlsPolicy.PreferredGroup
+                    cfg.TlsPolicy.CipherSuite
+                    alpn0
+                    (View.asReadOnly (View.ofArray b.SniBytes))
+                    b.PeerVerify
+                    tpRo with
+            | Error tlsErr -> Error (QuicCryptoError (TlsContracts.alertForError tlsErr))
+            | Ok tlsSess ->
+                let chEnt : int array = Array.zeroCreate 96
+                fillPattern chEnt (b.SeedCounter + 43)
+                match TlsHandshake.quicBuildClientHelloInto
+                        tlsSess
+                        (View.asReadOnly (View.ofArray b.SlotTlsRand.[slot]))
+                        (View.ofArray chEnt)
+                        (View.ofArray b.SlotInitOutBuf.[slot]) with
+                | Error tlsErr ->
+                    TlsHandshake.retireSession tlsSess
+                    Error (QuicCryptoError (TlsContracts.alertForError tlsErr))
+                | Ok step ->
+                    b.SlotInitOutLen.[slot] <- step.OutInitialBytes
+                    b.SlotTls.[slot] <- Some tlsSess
+                    Ok ()
+        else
+            match TlsHandshake.createQuicServerSession
+                    cfg.TlsPolicy.GroupPolicy
+                    cfg.TlsPolicy.SigPolicy
+                    cfg.TlsPolicy.CipherSuite
+                    alpn0
+                    b.ServerIdentity
+                    tpRo with
+            | Error tlsErr -> Error (QuicCryptoError (TlsContracts.alertForError tlsErr))
+            | Ok tlsSess ->
+                b.SlotTls.[slot] <- Some tlsSess
+                Ok ()
+
+let makeExternalQuicOps (b: MockExternalBackend) : ExternalQuicOps =
+    let getLiveConn (h: int) : Result<QuicConnection, ExternalQuicError> =
+        if h < 0 || h >= MOCK_MAX_SLOTS || not b.SlotLive.[h] then
+            Error ExternalHandleRetired
+        else
+            match b.Conns.[h] with
+            | Some c -> Ok c
+            | None -> Error ExternalHandleRetired
+    {
+        Backend = b.BackendKind
+        CreateConn = fun cfg localCid initialDestCid peerAddr nowNs ->
+            if b.NextSlot >= MOCK_MAX_SLOTS then
+                Error (ExternalBackendFailure 1)
+            else
+                let slot = b.NextSlot
+                b.NextSlot <- slot + 1
+                b.SeedCounter <- b.SeedCounter + 7
+                let rand32 : int array = Array.zeroCreate 32
+                fillPattern rand32 (b.SeedCounter + 1)
+                let created =
+                    if cfg.Role = QuicRole.QuicRoleClient then
+                        let cliEnt : int array = Array.zeroCreate 96
+                        fillPattern cliEnt (b.SeedCounter + 2)
+                        QuicNativeEngine.createClientConnection
+                            cfg
+                            localCid
+                            initialDestCid
+                            peerAddr
+                            (View.asReadOnly (View.ofArray b.SniBytes))
+                            b.PeerVerify
+                            (View.asReadOnly (View.ofArray rand32))
+                            (View.ofArray cliEnt)
+                            CongestionMode.CongestionNewReno
+                            nowNs
+                    else
+                        let srvEnt : int array = Array.zeroCreate 64
+                        fillPattern srvEnt (b.SeedCounter + 3)
+                        QuicNativeEngine.createServerConnection
+                            cfg
+                            localCid
+                            peerAddr
+                            b.ServerIdentity
+                            (View.asReadOnly (View.ofArray rand32))
+                            (View.asReadOnly (View.ofArray srvEnt))
+                            CongestionMode.CongestionNewReno
+                            nowNs
+                match created with
+                | Error qe -> Error (QuicContractError qe)
+                | Ok qConn ->
+                    match initRealTlsCryptoBridgeForSlot b slot cfg with
+                    | Error tlsBridgeErr ->
+                        QuicNativeEngine.retireConnection qConn
+                        Error tlsBridgeErr
+                    | Ok () ->
+                        b.Conns.[slot] <- Some qConn
+                        b.SlotLive.[slot] <- true
+                        b.SlotEverUsed.[slot] <- true
+                        b.SlotPeerMaxDgram.[slot] <- cfg.TransportParams.MaxDatagramFrameSize
+                        b.SlotPeerIdleMs.[slot] <- cfg.TransportParams.MaxIdleTimeoutMs
+                        b.OpenHandles <- b.OpenHandles + 1
+                        b.TotalAllocated <- b.TotalAllocated + 1
+                        Ok slot
+
+        RecvPacket = fun h peer src off len nowNs ->
+            match getLiveConn h with
+            | Error e -> Error e
+            | Ok qConn ->
+                if b.InjectMidHandshakeRecvFault && not (QuicNativeEngine.isHandshakeCompleted qConn) then
+                    Error (ExternalBackendFailure 42)
+                else
+                    let safeOff = if off >= 0 then off else 0
+                    let safeLen = if len >= 0 then len else 0
+                    let safeNow = if nowNs >= 0 then nowNs else 0
+                    let dg : QuicRecvDatagram = {
+                        Peer = peer
+                        BufOffset = safeOff
+                        Len = safeLen
+                        ReceivedAtNs = safeNow
+                        Ecn = QuicEcnCodepoint.EcnNotEct
+                    }
+                    match QuicNativeEngine.handleInput qConn (RecvUdpDatagram dg) src with
+                    | Error qe -> Error (QuicContractError qe)
+                    | Ok () -> Ok safeLen
+
+        WritePacket = fun h nowNs dst off maxLen ->
+            match getLiveConn h with
+            | Error e -> Error e
+            | Ok qConn ->
+                let lr = QuicNativeEngine.connLossRecovery qConn
+                let bifBefore = (QuicLossRecovery.lrCongestion lr).BytesInFlight
+                if off = 0 && maxLen = View.length dst then
+                    match QuicNativeEngine.pollTransmit qConn nowNs dst with
+                    | Error qe -> Error (QuicContractError qe)
+                    | Ok n ->
+                        let bifAfter = (QuicLossRecovery.lrCongestion lr).BytesInFlight
+                        let safeN = if n >= 0 then n else 0
+                        Ok { BytesWritten = safeN; AckEliciting = (safeN > 0 && bifAfter > bifBefore) }
+                else
+                    let tmp : int array = Array.zeroCreate maxLen
+                    match QuicNativeEngine.pollTransmit qConn nowNs (View.ofArray tmp) with
+                    | Error qe -> Error (QuicContractError qe)
+                    | Ok n ->
+                        let bifAfter = (QuicLossRecovery.lrCongestion lr).BytesInFlight
+                        let safeN = if n >= 0 then n else 0
+                        let mutable i = 0
+                        while i < safeN && i < maxLen do
+                            dst.[off + i] <- tmp.[i]
+                            i <- i + 1
+                        Ok { BytesWritten = safeN; AckEliciting = (safeN > 0 && bifAfter > bifBefore) }
+
+        OpenStream = fun h isUni ->
+            match getLiveConn h with
+            | Error e -> Error e
+            | Ok qConn ->
+                match QuicNativeEngine.openLocalStream qConn isUni with
+                | Error qe -> Error (QuicContractError qe)
+                | Ok sid -> Ok sid
+
+        WriteStream = fun h sid src off len fin ->
+            match getLiveConn h with
+            | Error e -> Error e
+            | Ok qConn ->
+                match QuicNativeEngine.writeStream qConn sid src off len fin with
+                | Error qe -> Error (QuicContractError qe)
+                | Ok n -> Ok n
+
+        ReadStream = fun h sid dst off maxLen ->
+            match getLiveConn h with
+            | Error e -> Error e
+            | Ok qConn ->
+                let tmp : int array = Array.zeroCreate maxLen
+                let (nRead, fin) = QuicNativeEngine.readStreamInto qConn sid (View.ofArray tmp) 0
+                let safeN = if nRead >= 0 && nRead <= maxLen then nRead else 0
+                let mutable i = 0
+                while i < safeN do
+                    dst.[off + i] <- tmp.[i]
+                    i <- i + 1
+                Ok { BytesRead = safeN; Fin = fin }
+
+        ResetStream = fun h sid appErr finalSize ->
+            match getLiveConn h with
+            | Error e -> Error e
+            | Ok qConn ->
+                let empty : int array = Array.zeroCreate 0
+                match QuicNativeEngine.handleInput qConn (ResetStream (sid, appErr, finalSize)) (View.asReadOnly (View.ofArray empty)) with
+                | Error qe -> Error (QuicContractError qe)
+                | Ok () -> Ok ()
+
+        SendDatagram = fun h src off len ->
+            match getLiveConn h with
+            | Error e -> Error e
+            | Ok qConn ->
+                match QuicNativeEngine.sendDatagram qConn src off len with
+                | Error qe -> Error (QuicContractError qe)
+                | Ok () -> Ok ()
+
+        RecvDatagram = fun h dst off maxLen ->
+            match getLiveConn h with
+            | Error e -> Error e
+            | Ok qConn ->
+                if b.InjectRecvDatagramPending then
+                    let payLen = b.InjectRecvDatagramPayloadLen
+                    let frameBytes = b.InjectRecvDatagramFrameBytes
+                    b.InjectRecvDatagramPending <- false
+                    b.InjectRecvDatagramPayloadLen <- 0
+                    b.InjectRecvDatagramFrameBytes <- 0
+                    let fillN = if payLen <= maxLen then payLen else maxLen
+                    let mutable i = 0
+                    while i < fillN do
+                        dst.[off + i] <- (i * 13 + 7) &&& 255
+                        i <- i + 1
+                    let safePay = if payLen >= 0 then payLen else 0
+                    let safeFrame = if frameBytes >= 0 then frameBytes else 0
+                    Ok { HasDatagram = true; PayloadLen = safePay; EncodedFrameBytes = safeFrame }
+                else
+                    let tmp : int array = Array.zeroCreate maxLen
+                    match QuicNativeEngine.popReceivedDatagramInto qConn (View.ofArray tmp) 0 with
+                    | None ->
+                        Ok { HasDatagram = false; PayloadLen = 0; EncodedFrameBytes = 0 }
+                    | Some n ->
+                        let take = if n <= maxLen then n else maxLen
+                        let safeTake = if take >= 0 then take else 0
+                        let mutable i = 0
+                        while i < safeTake do
+                            dst.[off + i] <- tmp.[i]
+                            i <- i + 1
+                        let encBytes = QuicTypes.checkedDatagramFrameBytes safeTake true QUIC_VARINT_MAX_8
+                        let safeEnc = if encBytes >= 0 then encBytes else 0
+                        Ok { HasDatagram = true; PayloadLen = safeTake; EncodedFrameBytes = safeEnc }
+
+        PollTimer = fun h nowNs ->
+            match getLiveConn h with
+            | Error e -> Error e
+            | Ok qConn ->
+                let empty : int array = Array.zeroCreate 0
+                let d0 = QuicNativeEngine.nextTimerDeadline qConn
+                if d0.Armed && nowNs >= d0.TargetNs then
+                    match QuicNativeEngine.handleInput qConn (TimeoutExpired nowNs) (View.asReadOnly (View.ofArray empty)) with
+                    | Error qe -> Error (QuicContractError qe)
+                    | Ok () -> Ok (QuicNativeEngine.nextTimerDeadline qConn)
+                else
+                    Ok d0
+
+        InitiateKeyUpdate = fun h ->
+            match getLiveConn h with
+            | Error e -> Error e
+            | Ok qConn ->
+                match QuicNativeEngine.initiateKeyUpdate qConn with
+                | Error qe -> Error (QuicContractError qe)
+                | Ok kp -> Ok kp
+
+        CloseConn = fun h err appCode ->
+            match getLiveConn h with
+            | Error e -> Error e
+            | Ok qConn ->
+                b.CloseConnCalls <- b.CloseConnCalls + 1
+                match b.InjectCloseConnError with
+                | Some closeErr ->
+                    b.InjectCloseConnError <- None
+                    Error closeErr
+                | None ->
+                    QuicNativeEngine.closeConnection qConn err appCode
+                    Ok ()
+
+        FreeConn = fun h ->
+            if h < 0 || h >= MOCK_MAX_SLOTS then
+                b.DoubleFreeCount <- b.DoubleFreeCount + 1
+            elif not b.SlotLive.[h] then
+                b.DoubleFreeCount <- b.DoubleFreeCount + 1
+            else
+                b.SlotLive.[h] <- false
+                match b.Conns.[h] with
+                | Some qConn ->
+                    QuicNativeEngine.retireConnection qConn
+                    b.Conns.[h] <- None
+                | None -> ()
+                match b.SlotTls.[h] with
+                | Some tlsSess ->
+                    TlsHandshake.retireSession tlsSess
+                    b.SlotTls.[h] <- None
+                | None -> ()
+                if b.OpenHandles > 0 then
+                    b.OpenHandles <- b.OpenHandles - 1
+                b.TotalFreed <- b.TotalFreed + 1
+
+        PollCryptoOut = fun h dst off maxLen ->
+            match getLiveConn h with
+            | Error e -> Error e
+            | Ok _ ->
+                match b.InjectPollCryptoOutError with
+                | Some err ->
+                    b.InjectPollCryptoOutError <- None
+                    Error err
+                | None ->
+                    if b.InjectPollCryptoOutBadLen >= 0 then
+                        let badLen = b.InjectPollCryptoOutBadLen
+                        b.InjectPollCryptoOutBadLen <- -1
+                        let clamped = if badLen <= EXTERNAL_MAX_CRYPTO_FRAME_LEN then badLen else EXTERNAL_MAX_CRYPTO_FRAME_LEN
+                        Ok { Level = TlsQuicCryptoLevel.QuicInitial; StreamOffset = 0; Len = clamped }
+                    else
+                        let initPos = b.SlotInitOutPos.[h]
+                        let safeInitPos = if initPos >= 0 then initPos else 0
+                        let initLen = b.SlotInitOutLen.[h]
+                        if safeInitPos < initLen then
+                            let avail = initLen - safeInitPos
+                            let cap1 = if maxLen < EXTERNAL_MAX_CRYPTO_FRAME_LEN then maxLen else EXTERNAL_MAX_CRYPTO_FRAME_LEN
+                            let take = if avail <= cap1 then avail else cap1
+                            let safeTake = if take >= 0 && take <= EXTERNAL_MAX_CRYPTO_FRAME_LEN then take else 0
+                            let srcBuf = b.SlotInitOutBuf.[h]
+                            let mutable i = 0
+                            while i < safeTake do
+                                dst.[off + i] <- srcBuf.[safeInitPos + i]
+                                i <- i + 1
+                            b.SlotInitOutPos.[h] <- safeInitPos + safeTake
+                            Ok { Level = TlsQuicCryptoLevel.QuicInitial; StreamOffset = safeInitPos; Len = safeTake }
+                        else
+                            let hsPos = b.SlotHsOutPos.[h]
+                            let safeHsPos = if hsPos >= 0 then hsPos else 0
+                            let hsLen = b.SlotHsOutLen.[h]
+                            if safeHsPos < hsLen then
+                                let avail = hsLen - safeHsPos
+                                let cap1 = if maxLen < EXTERNAL_MAX_CRYPTO_FRAME_LEN then maxLen else EXTERNAL_MAX_CRYPTO_FRAME_LEN
+                                let take = if avail <= cap1 then avail else cap1
+                                let safeTake = if take >= 0 && take <= EXTERNAL_MAX_CRYPTO_FRAME_LEN then take else 0
+                                let srcBuf = b.SlotHsOutBuf.[h]
+                                let mutable i = 0
+                                while i < safeTake do
+                                    dst.[off + i] <- srcBuf.[safeHsPos + i]
+                                    i <- i + 1
+                                b.SlotHsOutPos.[h] <- safeHsPos + safeTake
+                                Ok { Level = TlsQuicCryptoLevel.QuicHandshake; StreamOffset = safeHsPos; Len = safeTake }
+                            else
+                                Ok { Level = TlsQuicCryptoLevel.QuicHandshake; StreamOffset = safeHsPos; Len = 0 }
+
+        FeedCryptoIn = fun h level src off len ->
+            match getLiveConn h with
+            | Error e -> Error e
+            | Ok _ ->
+                match b.InjectFeedCryptoInError with
+                | Some err ->
+                    b.InjectFeedCryptoInError <- None
+                    Error err
+                | None ->
+                    if b.InjectFeedCryptoInBadLen <> -999 then
+                        let badLen = b.InjectFeedCryptoInBadLen
+                        b.InjectFeedCryptoInBadLen <- -999
+                        Ok badLen
+                    else
+                        match b.SlotTls.[h] with
+                        | None -> Error ExternalHandleRetired
+                        | Some tlsSess ->
+                            let feedSlice : int array = Array.zeroCreate len
+                            let mutable fi = 0
+                            while fi < len do
+                                feedSlice.[fi] <- src.[off + fi]
+                                fi <- fi + 1
+                            let outInit : int array = Array.zeroCreate MOCK_INIT_CRYPTO_CAP
+                            let outHs : int array = Array.zeroCreate MOCK_HS_CRYPTO_CAP
+                            let entTmp : int array = Array.zeroCreate 64
+                            let mutable ei = 0
+                            while ei < 64 do
+                                entTmp.[ei] <- b.SlotTlsEnt.[h].[ei]
+                                ei <- ei + 1
+                            match TlsHandshake.quicProcessCryptoInto
+                                    tlsSess
+                                    level
+                                    (View.asReadOnly (View.ofArray feedSlice))
+                                    (View.asReadOnly (View.ofArray b.SlotTlsRand.[h]))
+                                    (View.ofArray entTmp)
+                                    (View.ofArray outInit)
+                                    (View.ofArray outHs) with
+                            | Error tlsErr ->
+                                b.SlotCryptoAlertCount.[h] <- b.SlotCryptoAlertCount.[h] + 1
+                                Error (QuicCryptoError (TlsContracts.alertForError tlsErr))
+                            | Ok step ->
+                                if step.OutInitialBytes > 0 then
+                                    let curLen = b.SlotInitOutLen.[h]
+                                    if curLen + step.OutInitialBytes > MOCK_INIT_CRYPTO_CAP then
+                                        Error (QuicContractError QuicCryptoBufferExceeded)
+                                    else
+                                        let dstInit = b.SlotInitOutBuf.[h]
+                                        let mutable ii = 0
+                                        while ii < step.OutInitialBytes do
+                                            dstInit.[curLen + ii] <- outInit.[ii]
+                                            ii <- ii + 1
+                                        b.SlotInitOutLen.[h] <- curLen + step.OutInitialBytes
+                                        if step.OutHandshakeBytes > 0 then
+                                            let curHs = b.SlotHsOutLen.[h]
+                                            if curHs + step.OutHandshakeBytes > MOCK_HS_CRYPTO_CAP then
+                                                Error (QuicContractError QuicCryptoBufferExceeded)
+                                            else
+                                                let dstHs = b.SlotHsOutBuf.[h]
+                                                let mutable hi = 0
+                                                while hi < step.OutHandshakeBytes do
+                                                    dstHs.[curHs + hi] <- outHs.[hi]
+                                                    hi <- hi + 1
+                                                b.SlotHsOutLen.[h] <- curHs + step.OutHandshakeBytes
+                                                if step.HandshakeCompleted then
+                                                    b.SlotCryptoBridgeDone.[h] <- true
+                                                Ok len
+                                        else
+                                            if step.HandshakeCompleted then
+                                                b.SlotCryptoBridgeDone.[h] <- true
+                                            Ok len
+                                elif step.OutHandshakeBytes > 0 then
+                                    let curHs = b.SlotHsOutLen.[h]
+                                    if curHs + step.OutHandshakeBytes > MOCK_HS_CRYPTO_CAP then
+                                        Error (QuicContractError QuicCryptoBufferExceeded)
+                                    else
+                                        let dstHs = b.SlotHsOutBuf.[h]
+                                        let mutable hi = 0
+                                        while hi < step.OutHandshakeBytes do
+                                            dstHs.[curHs + hi] <- outHs.[hi]
+                                            hi <- hi + 1
+                                        b.SlotHsOutLen.[h] <- curHs + step.OutHandshakeBytes
+                                        if step.HandshakeCompleted then
+                                            b.SlotCryptoBridgeDone.[h] <- true
+                                        Ok len
+                                else
+                                    if step.HandshakeCompleted then
+                                        b.SlotCryptoBridgeDone.[h] <- true
+                                    Ok len
+
+        PollEvent = fun h ->
+            match getLiveConn h with
+            | Error e -> Error e
+            | Ok qConn ->
+                match dequeueInjectedRawEvent b with
+                | Some injEv -> Ok injEv
+                | None ->
+                    match b.InjectMidHandshakeAlert with
+                    | Some alert when not (QuicNativeEngine.isHandshakeCompleted qConn) ->
+                        b.InjectMidHandshakeAlert <- None
+                        Ok (RawEventCryptoError alert)
+                    | _ ->
+                        let mutable res : ExternalRawEvent = RawEventNone
+                        let mutable searching = true
+                        let mutable steps = 0
+                        while searching && steps < 32 do
+                            steps <- steps + 1
+                            match QuicNativeEngine.pollOutput qConn with
+                            | None -> searching <- false
+                            | Some (TransmitUdpDatagram _) -> ()
+                            | Some (ArmTimer _) -> ()
+                            | Some (HandshakeComplete (alpn, grp, sigScheme)) ->
+                                res <- RawEventHandshakeReady (buildNegotiationSnapshot b h alpn grp sigScheme true)
+                                searching <- false
+                            | Some (StreamReadable (sid, off, len, fin)) ->
+                                res <- RawEventStreamReadable (sid, off, len, fin)
+                                searching <- false
+                            | Some (StreamWritable (sid, avail)) ->
+                                res <- RawEventStreamWritable (sid, avail)
+                                searching <- false
+                            | Some (StreamReset (sid, appErr, finalSize)) ->
+                                res <- RawEventStreamReset (sid, appErr, finalSize)
+                                searching <- false
+                            | Some (StreamStopSending (sid, appErr)) ->
+                                res <- RawEventStreamStopSending (sid, appErr)
+                                searching <- false
+                            | Some (DatagramReceived (off, len)) ->
+                                let encBytes = QuicTypes.checkedDatagramFrameBytes len true QUIC_VARINT_MAX_8
+                                res <- RawEventDatagramReceived (off, len, if encBytes >= 0 then encBytes else 0)
+                                searching <- false
+                            | Some (ConnectionDraining d) ->
+                                res <- RawEventConnectionDraining d.TargetNs
+                                searching <- false
+                            | Some (ConnectionClosed (err, code)) ->
+                                res <- RawEventConnectionClosed (err, code)
+                                searching <- false
+                            | Some (ProtocolError qe) ->
+                                res <- RawEventProtocolError qe
+                                searching <- false
+                        Ok res
+
+        QueryTlsNegotiation = fun h ->
+            match getLiveConn h with
+            | Error e -> Error e
+            | Ok qConn ->
+                let hsDone = QuicNativeEngine.isHandshakeCompleted qConn
+                let alpn = QuicNativeEngine.negotiatedAlpn qConn
+                let grp = QuicNativeEngine.negotiatedGroup qConn
+                Ok (buildNegotiationSnapshot b h alpn grp PqSigScheme.SigMlDsa65 hsDone)
+
+        QueryPtoNs = fun h ->
+            match getLiveConn h with
+            | Error e -> Error e
+            | Ok qConn ->
+                if b.InjectPtoNsOverride >= 0 then
+                    Ok b.InjectPtoNsOverride
+                else
+                    let lr = QuicNativeEngine.connLossRecovery qConn
+                    let rtt = QuicLossRecovery.lrRtt lr
+                    let ptoNs = QuicLossRecovery.computePtoDurationNs rtt 0 true
+                    Ok ptoNs
+    }
+
+// =========================================================================
+// Direct & Lossy/Reordering UDP Pumps over ExternalQuicAdapter
+// =========================================================================
+
+let pumpExternalPair
+    (cli: ExternalQuicConn)
+    (srv: ExternalQuicConn)
+    (cliAddr: EndpointAddr)
+    (srvAddr: EndpointAddr)
+    (startNs: int)
+    (maxRounds: int) : int * int * int * int =
+    let pkt : int array = Array.zeroCreate 2048
+    let mutable t = startNs
+    let mutable cliSent = 0
+    let mutable srvSent = 0
+    let mutable errs = 0
+    let mutable round = 0
+    let mutable active = true
+    while round < maxRounds && active && errs = 0 do
+        let mutable progressed = false
+        let mutable cb = 0
+        let mutable cm = true
+        while cm && cb < 16 && errs = 0 do
+            match ExternalQuicAdapter.writePacket cli t (View.ofArray pkt) 0 2048 with
+            | Error _ -> errs <- errs + 1; cm <- false
+            | Ok wr ->
+                if wr.BytesWritten = 0 then
+                    cm <- false
+                else
+                    cliSent <- cliSent + 1
+                    progressed <- true
+                    t <- t + 1000000
+                    match ExternalQuicAdapter.recvPacket srv cliAddr (View.asReadOnly (View.ofArray pkt)) 0 wr.BytesWritten t with
+                    | Ok _ -> ()
+                    | Error _ -> errs <- errs + 1
+                    cb <- cb + 1
+        let mutable sb = 0
+        let mutable sm = true
+        while sm && sb < 16 && errs = 0 do
+            match ExternalQuicAdapter.writePacket srv t (View.ofArray pkt) 0 2048 with
+            | Error _ -> errs <- errs + 1; sm <- false
+            | Ok wr ->
+                if wr.BytesWritten = 0 then
+                    sm <- false
+                else
+                    srvSent <- srvSent + 1
+                    progressed <- true
+                    t <- t + 1000000
+                    match ExternalQuicAdapter.recvPacket cli srvAddr (View.asReadOnly (View.ofArray pkt)) 0 wr.BytesWritten t with
+                    | Ok _ -> ()
+                    | Error _ -> errs <- errs + 1
+                    sb <- sb + 1
+        if not progressed then active <- false
+        round <- round + 1
+    (cliSent, srvSent, errs, t)
+
+// Lossy + reordering UDP pump: deterministically drops 3 out of every 20 packets (15% loss)
+// and creates genuine delivery inversions (reordered increments ONLY when an earlier-sequence
+// packet is delivered strictly after a higher-sequence packet was already delivered).
+let pumpLossyReorderingPair
+    (cli: ExternalQuicConn)
+    (srv: ExternalQuicConn)
+    (cliAddr: EndpointAddr)
+    (srvAddr: EndpointAddr)
+    (startNs: int)
+    (maxRounds: int)
+    (enableFaults: bool) : int * int * int * int =
+    let pkt : int array = Array.zeroCreate 2048
+    let holdBufC : int array = Array.zeroCreate 2048
+    let holdBufS : int array = Array.zeroCreate 2048
+    let mutable holdLenC = 0
+    let mutable holdSeqC = 0
+    let mutable maxDeliveredSeqC = 0
+    let mutable holdLenS = 0
+    let mutable holdSeqS = 0
+    let mutable maxDeliveredSeqS = 0
+    let mutable t = startNs
+    let mutable seqC = 0
+    let mutable seqS = 0
+    let mutable totalSent = 0
+    let mutable dropped = 0
+    let mutable reordered = 0
+    let mutable errs = 0
+    let mutable idleRounds = 0
+    let mutable round = 0
+
+    let shouldDrop (k: int) : bool =
+        if not enableFaults then false
+        else
+            let m = k % 20
+            m = 3 || m = 10 || m = 17
+
+    let shouldHoldReorder (k: int) : bool =
+        if not enableFaults then false
+        else (k % 4) = 1
+
+    let drainEventsQuiet (c: ExternalQuicConn) : unit =
+        let mutable di = 0
+        while di < EXTERNAL_EVENT_QUEUE_CAP do
+            match ExternalQuicAdapter.pollOutput c with
+            | Some _ -> di <- di + 1
+            | None -> di <- EXTERNAL_EVENT_QUEUE_CAP
+
+    while round < maxRounds && errs = 0 && idleRounds < 8 do
+        let mutable progressed = false
+
+        // Client -> Server
+        let mutable cb = 0
+        let mutable cm = true
+        while cm && cb < 16 && errs = 0 do
+            match ExternalQuicAdapter.writePacket cli t (View.ofArray pkt) 0 2048 with
+            | Error _ -> errs <- errs + 1; cm <- false
+            | Ok wr ->
+                let n = wr.BytesWritten
+                if n = 0 then
+                    cm <- false
+                else
+                    progressed <- true
+                    totalSent <- totalSent + 1
+                    seqC <- seqC + 1
+                    t <- t + 1000000
+                    if shouldDrop totalSent then
+                        dropped <- dropped + 1
+                    elif holdLenC = 0 && shouldHoldReorder seqC then
+                        let mutable i = 0
+                        while i < n do
+                            holdBufC.[i] <- pkt.[i]
+                            i <- i + 1
+                        holdLenC <- n
+                        holdSeqC <- seqC
+                    else
+                        match ExternalQuicAdapter.recvPacket srv cliAddr (View.asReadOnly (View.ofArray pkt)) 0 n t with
+                        | Ok _ ->
+                            if seqC < maxDeliveredSeqC then
+                                reordered <- reordered + 1
+                            else
+                                maxDeliveredSeqC <- seqC
+                        | Error _ -> errs <- errs + 1
+                        if holdLenC > 0 && errs = 0 then
+                            t <- t + 500000
+                            let hl = holdLenC
+                            let hs = holdSeqC
+                            holdLenC <- 0
+                            holdSeqC <- 0
+                            match ExternalQuicAdapter.recvPacket srv cliAddr (View.asReadOnly (View.ofArray holdBufC)) 0 hl t with
+                            | Ok _ ->
+                                if hs < maxDeliveredSeqC then
+                                    reordered <- reordered + 1
+                                else
+                                    maxDeliveredSeqC <- hs
+                            | Error _ -> errs <- errs + 1
+                    cb <- cb + 1
+
+        // Flush any remaining held client packet (ONLY increments reordered if strictly overtaken!)
+        if holdLenC > 0 && errs = 0 then
+            t <- t + 1000000
+            let hl = holdLenC
+            let hs = holdSeqC
+            holdLenC <- 0
+            holdSeqC <- 0
+            match ExternalQuicAdapter.recvPacket srv cliAddr (View.asReadOnly (View.ofArray holdBufC)) 0 hl t with
+            | Ok _ ->
+                progressed <- true
+                if hs < maxDeliveredSeqC then
+                    reordered <- reordered + 1
+                else
+                    maxDeliveredSeqC <- hs
+            | Error _ -> errs <- errs + 1
+
+        // Server -> Client
+        let mutable sb = 0
+        let mutable sm = true
+        while sm && sb < 16 && errs = 0 do
+            match ExternalQuicAdapter.writePacket srv t (View.ofArray pkt) 0 2048 with
+            | Error _ -> errs <- errs + 1; sm <- false
+            | Ok wr ->
+                let n = wr.BytesWritten
+                if n = 0 then
+                    sm <- false
+                else
+                    progressed <- true
+                    totalSent <- totalSent + 1
+                    seqS <- seqS + 1
+                    t <- t + 1000000
+                    if shouldDrop totalSent then
+                        dropped <- dropped + 1
+                    elif holdLenS = 0 && shouldHoldReorder seqS then
+                        let mutable i = 0
+                        while i < n do
+                            holdBufS.[i] <- pkt.[i]
+                            i <- i + 1
+                        holdLenS <- n
+                        holdSeqS <- seqS
+                    else
+                        match ExternalQuicAdapter.recvPacket cli srvAddr (View.asReadOnly (View.ofArray pkt)) 0 n t with
+                        | Ok _ ->
+                            if seqS < maxDeliveredSeqS then
+                                reordered <- reordered + 1
+                            else
+                                maxDeliveredSeqS <- seqS
+                        | Error _ -> errs <- errs + 1
+                        if holdLenS > 0 && errs = 0 then
+                            t <- t + 500000
+                            let hl = holdLenS
+                            let hs = holdSeqS
+                            holdLenS <- 0
+                            holdSeqS <- 0
+                            match ExternalQuicAdapter.recvPacket cli srvAddr (View.asReadOnly (View.ofArray holdBufS)) 0 hl t with
+                            | Ok _ ->
+                                if hs < maxDeliveredSeqS then
+                                    reordered <- reordered + 1
+                                else
+                                    maxDeliveredSeqS <- hs
+                            | Error _ -> errs <- errs + 1
+                    sb <- sb + 1
+
+        // Flush any remaining held server packet (ONLY increments reordered if strictly overtaken!)
+        if holdLenS > 0 && errs = 0 then
+            t <- t + 1000000
+            let hl = holdLenS
+            let hs = holdSeqS
+            holdLenS <- 0
+            holdSeqS <- 0
+            match ExternalQuicAdapter.recvPacket cli srvAddr (View.asReadOnly (View.ofArray holdBufS)) 0 hl t with
+            | Ok _ ->
+                progressed <- true
+                if hs < maxDeliveredSeqS then
+                    reordered <- reordered + 1
+                else
+                    maxDeliveredSeqS <- hs
+            | Error _ -> errs <- errs + 1
+
+        drainEventsQuiet cli
+        drainEventsQuiet srv
+
+        if not progressed then
+            // Advance clock by 250ms to fire RFC 9002 PTO recovery timers on dropped packets
+            t <- t + 250000000
+            match ExternalQuicAdapter.pollTimer cli t with
+            | Ok _ -> ()
+            | Error _ -> errs <- errs + 1
+            match ExternalQuicAdapter.pollTimer srv t with
+            | Ok _ -> ()
+            | Error _ -> errs <- errs + 1
+            drainEventsQuiet cli
+            drainEventsQuiet srv
+            idleRounds <- idleRounds + 1
+        else
+            idleRounds <- 0
+        round <- round + 1
+
+    (dropped, reordered, errs, t)
+
+// =========================================================================
+// Test 1: Quarantine Receipts (M1), Monotonic Incarnation, Single-Ring Queue (M2),
+//         & ProofKernel Gate / 3*PTO Idle Expiry Helpers
+// =========================================================================
+
+let testQuarantineIncarnationAndEventQueue () : int =
+    let mutable fails = 0
+
+    // Verify both BackendNgtcp2 and BackendPicoquic canonical quarantine receipts
+    let rNg = ExternalQuicTypes.defaultQuarantineReceipt ExternalQuicBackendKind.BackendNgtcp2
+    let rPico = ExternalQuicTypes.defaultQuarantineReceipt ExternalQuicBackendKind.BackendPicoquic
+    if not (ExternalQuicTypes.isQuarantineReceiptValid rNg) then fails <- fails + 1
+    if not (ExternalQuicTypes.isQuarantineReceiptValid rPico) then fails <- fails + 1
+    if rNg.Phase <> 1 || not rNg.IsTransitional || rNg.SupersededBy <> "Quic/Native" then fails <- fails + 1
+    if not rNg.RequiresExternalExecutionHypothesis || not rNg.ZeroCCallbacksExposed || not rNg.StrictPqTlsMandatory then fails <- fails + 1
+    if rNg.ExternalPackageName <> "Fidelity.ngtcp2" then fails <- fails + 1
+    if rPico.ExternalPackageName <> "Fidelity.picoquic" then fails <- fails + 1
+
+    // M1 negative controls: tampered or mismatched backend-to-package / boundary identities MUST fail
+    if ExternalQuicTypes.isQuarantineReceiptValid { rNg with RequiresExternalExecutionHypothesis = false } then fails <- fails + 1
+    if ExternalQuicTypes.isQuarantineReceiptValid { rNg with StrictPqTlsMandatory = false } then fails <- fails + 1
+    if ExternalQuicTypes.isQuarantineReceiptValid { rNg with ZeroCCallbacksExposed = false } then fails <- fails + 1
+    if ExternalQuicTypes.isQuarantineReceiptValid { rNg with Phase = 2 } then fails <- fails + 1
+    if ExternalQuicTypes.isQuarantineReceiptValid { rNg with SupersededBy = "Invalid" } then fails <- fails + 1
+    if ExternalQuicTypes.isQuarantineReceiptValid { rNg with ExternalPackageName = "Fidelity.picoquic" } then fails <- fails + 1
+    if ExternalQuicTypes.isQuarantineReceiptValid { rPico with ExternalPackageName = "Fidelity.ngtcp2" } then fails <- fails + 1
+    if ExternalQuicTypes.isQuarantineReceiptValid { rNg with BoundaryId = "TR-015:Quic.External:Fidelity.picoquic" } then fails <- fails + 1
+    if ExternalQuicTypes.isQuarantineReceiptValid { rPico with BoundaryId = "TR-015:Quic.External:Fidelity.ngtcp2" } then fails <- fails + 1
+    if ExternalQuicTypes.isQuarantineReceiptValid { rNg with ExternalPackageName = "Arbitrary.Pkg" } then fails <- fails + 1
+    if ExternalQuicTypes.isQuarantineReceiptValid { rNg with BoundaryId = "Arbitrary.Boundary" } then fails <- fails + 1
+
+    // B1, B4 & B5 ProofKernel gate / inbound DATAGRAM frame / 3*PTO idle expiry unit checks
+    if ExternalQuicAdapter.pqHandshakeGateCode 1 true 0x0304 0x11EC true 0x0905 true true true true <> 0 then fails <- fails + 1
+    if ExternalQuicAdapter.pqHandshakeGateCode 2 true 0x0304 0x11EC true 0x0905 true true true true <> 9 then fails <- fails + 1
+    if ExternalQuicAdapter.pqHandshakeGateCode 1 false 0x0304 0x11EC true 0x0905 true true true true <> 10 then fails <- fails + 1
+    if ExternalQuicAdapter.computeIdleExpiryDurationNs 0 400000000 <> 0 then fails <- fails + 1
+    if ExternalQuicAdapter.computeIdleExpiryDurationNs 500000000 100000000 <> 500000000 then fails <- fails + 1
+    if ExternalQuicAdapter.computeIdleExpiryDurationNs 500000000 400000000 <> 1200000000 then fails <- fails + 1
+    if not (ExternalQuicAdapter.shouldRestartIdleOnWrite 128 true false) then fails <- fails + 1
+    if ExternalQuicAdapter.shouldRestartIdleOnWrite 128 false false then fails <- fails + 1
+    if ExternalQuicAdapter.shouldRestartIdleOnWrite 128 true true then fails <- fails + 1
+    if ExternalQuicAdapter.shouldRestartIdleOnWrite 0 true false then fails <- fails + 1
+    if ExternalQuicAdapter.validateInboundDatagramFrame 510 511 512 <> 511 then fails <- fails + 1
+    if ExternalQuicAdapter.validateInboundDatagramFrame 510 513 512 <> -1 then fails <- fails + 1
+    if ExternalQuicAdapter.validateInboundDatagramFrame 510 512 512 <> -1 then fails <- fails + 1
+    if ExternalQuicAdapter.validateInboundDatagramFrame 510 510 512 <> -1 then fails <- fails + 1
+    if ExternalQuicAdapter.validateInboundDatagramFrame 0 1 512 <> 1 then fails <- fails + 1
+    if ExternalQuicAdapter.validateInboundDatagramFrame 0 2 512 <> 2 then fails <- fails + 1
+    if ExternalQuicAdapter.validateInboundDatagramFrame 0 1 0 <> -1 then fails <- fails + 1
+
+    // Monotonic non-wrapping ConnIncarnationId checks
+    match ExternalQuicTypes.advanceIncarnationId 0 with
+    | Ok i1 ->
+        if i1.Value <> 1 then fails <- fails + 1
+        match ExternalQuicTypes.advanceIncarnationId i1.Value with
+        | Ok i2 -> if i2.Value <> 2 then fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+    match ExternalQuicTypes.advanceIncarnationId 4611686018427387903 with
+    | Error ExternalInvalidState -> ()
+    | _ -> fails <- fails + 1
+    match ExternalQuicTypes.advanceIncarnationId (-1) with
+    | Error ExternalInvalidState -> ()
+    | _ -> fails <- fails + 1
+
+    // Bounded 64-slot ExternalEventQueue FIFO + wrap-around + overflow + 63-slot non-terminal cap (M2, B3)
+    let q = ExternalQuicTypes.createEventQueue ()
+    if ExternalQuicTypes.eventQueueCapacity q <> 64 || not (ExternalQuicTypes.eventQueueIsEmpty q) then fails <- fails + 1
+    let mutable k = 0
+    while k < 63 do
+        match ExternalQuicTypes.eventQueuePushBounded q EXTERNAL_EVENT_NON_TERMINAL_CAP (DatagramReceived (k, k + 10)) with
+        | Ok c -> if c <> k + 1 then fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+        k <- k + 1
+    // 64th non-terminal push MUST fail closed to reserve slot 64 for terminal ConnectionClosed
+    match ExternalQuicTypes.eventQueuePushBounded q EXTERNAL_EVENT_NON_TERMINAL_CAP (DatagramReceived (998, 1)) with
+    | Error ExternalEventQueueOverflow -> ()
+    | _ -> fails <- fails + 1
+    // Terminal push into slot 64 MUST succeed
+    match ExternalQuicTypes.eventQueuePush q (DatagramReceived (63, 73)) with
+    | Ok 64 -> ()
+    | _ -> fails <- fails + 1
+    if not (ExternalQuicTypes.eventQueueIsFull q) || ExternalQuicTypes.eventQueueCount q <> 64 then fails <- fails + 1
+    // 65th push MUST fail closed with ExternalEventQueueOverflow
+    match ExternalQuicTypes.eventQueuePush q (DatagramReceived (999, 1)) with
+    | Error ExternalEventQueueOverflow ->
+        if ExternalQuicTypes.eventQueueOverflowCount q <> 2 then fails <- fails + 1
+    | _ -> fails <- fails + 1
+    // Pop 32 in exact FIFO order
+    let mutable p = 0
+    while p < 32 do
+        match ExternalQuicTypes.eventQueuePop q with
+        | Some (DatagramReceived (off, len)) ->
+            if off <> p || len <> p + 10 then fails <- fails + 1
+        | _ -> fails <- fails + 1
+        p <- p + 1
+    if ExternalQuicTypes.eventQueueCount q <> 32 then fails <- fails + 1
+    // Push 32 more (wrapping tail across slot 63 -> 0..31)
+    let mutable w = 0
+    while w < 32 do
+        match ExternalQuicTypes.eventQueuePush q (DatagramReceived (100 + w, 200 + w)) with
+        | Ok c -> if c <> 33 + w then fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+        w <- w + 1
+    if not (ExternalQuicTypes.eventQueueIsFull q) then fails <- fails + 1
+    // Drain remaining 64 in exact FIFO order (32..63 then 100..131)
+    let mutable d = 0
+    while d < 64 do
+        match ExternalQuicTypes.eventQueuePop q with
+        | Some (DatagramReceived (off, len)) ->
+            if d < 32 then
+                if off <> (32 + d) || len <> (42 + d) then fails <- fails + 1
+            else
+                if off <> (100 + (d - 32)) || len <> (200 + (d - 32)) then fails <- fails + 1
+        | _ -> fails <- fails + 1
+        d <- d + 1
+    if not (ExternalQuicTypes.eventQueueIsEmpty q) then fails <- fails + 1
+    match ExternalQuicTypes.eventQueuePop q with
+    | None -> ()
+    | Some _ -> fails <- fails + 1
+
+    fails
+
+// =========================================================================
+// Test 2: Positive Control — Real RFC 9001 TLS 1.3 CRYPTO Bridging (B6),
+//         Full PQ TLS 1.3 Handshake, Bidi/Uni Streams, RFC 9221 Datagrams,
+//         KeyUpdate, Clean Close & Exact-Once Free
+// =========================================================================
+
+let bridgeRealCryptoOnce
+    (srcConn: ExternalQuicConn)
+    (dstConn: ExternalQuicConn)
+    (nowNs: int)
+    (corruptByteIdx: int) : Result<int * TlsQuicCryptoLevel, ExternalQuicError> =
+    let buf : int array = Array.zeroCreate EXTERNAL_MAX_CRYPTO_FRAME_LEN
+    let copyBuf : int array = Array.zeroCreate EXTERNAL_MAX_CRYPTO_FRAME_LEN
+    match ExternalQuicAdapter.pollCryptoOut srcConn (View.ofArray buf) 0 EXTERNAL_MAX_CRYPTO_FRAME_LEN with
+    | Error e -> Error e
+    | Ok chunk ->
+        if chunk.Len = 0 then
+            Ok (0, chunk.Level)
+        else
+            let mutable i = 0
+            while i < chunk.Len do
+                copyBuf.[i] <- buf.[i]
+                i <- i + 1
+            if corruptByteIdx >= 0 && corruptByteIdx < chunk.Len then
+                copyBuf.[corruptByteIdx] <- copyBuf.[corruptByteIdx] ^^^ 0xFF
+            elif not (arraysEqualPrefix buf copyBuf chunk.Len) then
+                copyBuf.[0] <- copyBuf.[0] ^^^ 0xFF
+            match ExternalQuicAdapter.feedCryptoIn dstConn chunk.Level (View.asReadOnly (View.ofArray copyBuf)) 0 chunk.Len nowNs with
+            | Error e -> Error e
+            | Ok fed ->
+                if fed <> chunk.Len then Error ExternalInvalidState
+                else Ok (fed, chunk.Level)
+
+let testPositiveFullLifecycle (sniBytes: int array) (peerVerify: TlsPeerVerifyConfig) (srvId: TlsServerIdentity) : int =
+    let mutable fails = 0
+    let cliBackend = createMockBackend ExternalQuicBackendKind.BackendNgtcp2 sniBytes peerVerify srvId
+    let srvBackend = createMockBackend ExternalQuicBackendKind.BackendPicoquic sniBytes peerVerify srvId
+
+    match ExternalQuicAdapter.createRuntime (makeExternalQuicOps cliBackend),
+          ExternalQuicAdapter.createRuntime (makeExternalQuicOps srvBackend) with
+    | Ok cliRt, Ok srvRt ->
+        let cliCid = makeTestCid 11 8
+        let origDcid = makeTestCid 12 8
+        let srvCid = makeTestCid 13 8
+        let cliAddr = makeEndpoint 45001
+        let srvAddr = makeEndpoint 443
+        let cliCfg = makeConnectionCfg QuicRole.QuicRoleClient cliCid origDcid 30000 1024
+        let srvCfg = makeConnectionCfg QuicRole.QuicRoleServer srvCid origDcid 30000 1024
+
+        match ExternalQuicAdapter.createConnection cliRt cliCfg cliCid origDcid srvAddr 1000000,
+              ExternalQuicAdapter.createConnection srvRt srvCfg srvCid origDcid cliAddr 1000000 with
+        | Ok cli, Ok srv ->
+            // Quarantine receipts & monotonic incarnation IDs stamped
+            let qCli = ExternalQuicAdapter.connQuarantineReceipt cli
+            let qSrv = ExternalQuicAdapter.connQuarantineReceipt srv
+            if not (ExternalQuicTypes.isQuarantineReceiptValid qCli) || qCli.Backend <> ExternalQuicBackendKind.BackendNgtcp2 then fails <- fails + 1
+            if not (ExternalQuicTypes.isQuarantineReceiptValid qSrv) || qSrv.Backend <> ExternalQuicBackendKind.BackendPicoquic then fails <- fails + 1
+            if (ExternalQuicAdapter.connIncarnationId cli).Value <> 1 || (ExternalQuicAdapter.connIncarnationId srv).Value <> 1 then fails <- fails + 1
+            if cliBackend.OpenHandles <> 1 || srvBackend.OpenHandles <> 1 then fails <- fails + 1
+
+            // Pre-handshake application I/O barrier MUST fail closed before PQ audit passes
+            match ExternalQuicAdapter.openStream cli false with
+            | Error ExternalInvalidState -> ()
+            | _ -> fails <- fails + 1
+            let probeMsg = String.toBytes "EARLY-BLOCKED"
+            match ExternalQuicAdapter.sendDatagram cli (View.asReadOnly (View.ofArray probeMsg)) 0 probeMsg.Length 1500000 with
+            | Error ExternalInvalidState -> ()
+            | _ -> fails <- fails + 1
+            match ExternalQuicAdapter.initiateKeyUpdate cli with
+            | Error ExternalInvalidState -> ()
+            | _ -> fails <- fails + 1
+
+            // B6 Positive Control: Real RFC 9001 TLS 1.3 CRYPTO frame bridging (PollCryptoOut / FeedCryptoIn)
+            // Drives the full X25519MLKEM768 + ML-DSA-65 Net/Tls/Native handshake across QuicInitial & QuicHandshake!
+            let mutable bridgedInitBytes = 0
+            let mutable bridgedHsBytes = 0
+            let mutable bridgeStep = 0
+            let mutable bridgeActive = true
+            let mutable bridgeT = 1100000
+            while bridgeStep < 12 && bridgeActive do
+                let mutable moved = false
+                match bridgeRealCryptoOnce cli srv bridgeT (-1) with
+                | Error _ -> fails <- fails + 1; bridgeActive <- false
+                | Ok (nC, lvlC) ->
+                    if nC > 0 then
+                        moved <- true
+                        bridgeT <- bridgeT + 10000
+                        if lvlC = TlsQuicCryptoLevel.QuicInitial then bridgedInitBytes <- bridgedInitBytes + nC
+                        elif lvlC = TlsQuicCryptoLevel.QuicHandshake then bridgedHsBytes <- bridgedHsBytes + nC
+                match bridgeRealCryptoOnce srv cli bridgeT (-1) with
+                | Error _ -> fails <- fails + 1; bridgeActive <- false
+                | Ok (nS, lvlS) ->
+                    if nS > 0 then
+                        moved <- true
+                        bridgeT <- bridgeT + 10000
+                        if lvlS = TlsQuicCryptoLevel.QuicInitial then bridgedInitBytes <- bridgedInitBytes + nS
+                        elif lvlS = TlsQuicCryptoLevel.QuicHandshake then bridgedHsBytes <- bridgedHsBytes + nS
+                if not moved then bridgeActive <- false
+                bridgeStep <- bridgeStep + 1
+
+            // Verify real TLS 1.3 handshake completed byte-for-byte on BOTH real TlsSession instances!
+            if bridgedInitBytes < 1000 || bridgedHsBytes < 1000 then fails <- fails + 1
+            if not cliBackend.SlotCryptoBridgeDone.[0] || not srvBackend.SlotCryptoBridgeDone.[0] then fails <- fails + 1
+            match cliBackend.SlotTls.[0], srvBackend.SlotTls.[0] with
+            | Some cliTls, Some srvTls ->
+                if TlsHandshake.sessionPhase cliTls <> TlsHandshakePhase.PhaseConnected then fails <- fails + 1
+                if TlsHandshake.sessionPhase srvTls <> TlsHandshakePhase.PhaseConnected then fails <- fails + 1
+                if TlsHandshake.sessionNegotiatedGroup cliTls <> PqGroup.GroupX25519MlKem768 then fails <- fails + 1
+                if TlsHandshake.sessionNegotiatedAlpn cliTls <> TlsAlpn.AlpnH3 then fails <- fails + 1
+                match TlsHandshake.sessionPeerIdentity cliTls with
+                | Some _ -> ()
+                | None -> fails <- fails + 1
+            | _, _ -> fails <- fails + 1
+
+            // Negative control: 0-RTT (QuicEarlyData) CRYPTO frame MUST be rejected per RFC 9001 section 4.1.3
+            let earlyBuf : int array = Array.zeroCreate 16
+            fillPattern earlyBuf 29
+            match ExternalQuicAdapter.feedCryptoIn srv TlsQuicCryptoLevel.QuicEarlyData (View.asReadOnly (View.ofArray earlyBuf)) 0 16 1600000 with
+            | Error (QuicContractError QuicProtocolViolation) -> ()
+            | _ -> fails <- fails + 1
+            if ExternalQuicAdapter.connCryptoOutCount cli < 2 || ExternalQuicAdapter.connCryptoInCount srv < 2 then fails <- fails + 1
+
+            // Complete full PQ TLS 1.3 QUIC packet handshake (X25519MLKEM768 + ML-DSA-65)
+            let (cSent, sSent, hsErrs, t1) = pumpExternalPair cli srv cliAddr srvAddr 2000000 32
+            if hsErrs <> 0 || cSent < 2 || sSent < 3 then fails <- fails + 1
+            if ExternalQuicAdapter.connState cli <> ExternalConnState.ConnEstablished then fails <- fails + 1
+            if ExternalQuicAdapter.connState srv <> ExternalConnState.ConnEstablished then fails <- fails + 1
+            if not (ExternalQuicAdapter.connIsPqAuditVerified cli) || not (ExternalQuicAdapter.connIsPqAuditVerified srv) then fails <- fails + 1
+
+            // Verify PQ audit receipts on both endpoints
+            match ExternalQuicAdapter.connPqAuditReceipt cli with
+            | Some aud ->
+                if not aud.Verified || not aud.PeerVerified || aud.TlsVersion <> 0x0304 then fails <- fails + 1
+                if aud.NegotiatedGroup <> PqGroup.GroupX25519MlKem768 || aud.PeerSigScheme <> PqSigScheme.SigMlDsa65 then fails <- fails + 1
+                if aud.NegotiatedAlpn <> TlsAlpn.AlpnH3 then fails <- fails + 1
+            | None -> fails <- fails + 1
+
+            // Verify HandshakeComplete event polled deterministically from bounded ring queue (TR-004)
+            let mutable sawCliHsEvent = false
+            let mutable sawSrvHsEvent = false
+            let mutable drainI = 0
+            while drainI < 64 do
+                match ExternalQuicAdapter.pollOutput cli with
+                | Some (HandshakeComplete (TlsAlpn.AlpnH3, PqGroup.GroupX25519MlKem768, PqSigScheme.SigMlDsa65)) -> sawCliHsEvent <- true
+                | Some _ -> ()
+                | None -> drainI <- 64
+                drainI <- drainI + 1
+            drainI <- 0
+            while drainI < 64 do
+                match ExternalQuicAdapter.pollOutput srv with
+                | Some (HandshakeComplete (TlsAlpn.AlpnH3, PqGroup.GroupX25519MlKem768, PqSigScheme.SigMlDsa65)) -> sawSrvHsEvent <- true
+                | Some _ -> ()
+                | None -> drainI <- 64
+                drainI <- drainI + 1
+            if not sawCliHsEvent || not sawSrvHsEvent then fails <- fails + 1
+
+            // Bidirectional stream multiplexing (2 concurrent streams)
+            match ExternalQuicAdapter.openStream cli false, ExternalQuicAdapter.openStream cli false with
+            | Ok bidi0, Ok bidi1 ->
+                if bidi0.Value <> 0 || bidi1.Value <> 4 then fails <- fails + 1
+                let req0 = String.toBytes "BIDI-STREAM-0-PQ-QUIC-EXTERNAL"
+                let req1 = String.toBytes "BIDI-STREAM-4-MULTIPLEXED-PAYLOAD"
+                let resp0 = String.toBytes "SERVER-REPLY-0-OK"
+                let resp1 = String.toBytes "SERVER-REPLY-4-OK"
+                match ExternalQuicAdapter.writeStream cli bidi0 (View.asReadOnly (View.ofArray req0)) 0 req0.Length true (t1 + 1000000),
+                      ExternalQuicAdapter.writeStream cli bidi1 (View.asReadOnly (View.ofArray req1)) 0 req1.Length true (t1 + 2000000) with
+                | Ok w0, Ok w1 ->
+                    if w0 <> req0.Length || w1 <> req1.Length then fails <- fails + 1
+                    let (_, _, e2, t2) = pumpExternalPair cli srv cliAddr srvAddr (t1 + 3000000) 16
+                    if e2 <> 0 then fails <- fails + 1
+                    let rx0 : int array = Array.zeroCreate 128
+                    let rx1 : int array = Array.zeroCreate 128
+                    match ExternalQuicAdapter.readStream srv bidi0 (View.ofArray rx0) 0 128,
+                          ExternalQuicAdapter.readStream srv bidi1 (View.ofArray rx1) 0 128 with
+                    | Ok r0, Ok r1 ->
+                        if r0.BytesRead <> req0.Length || not r0.Fin || not (arraysEqualPrefix rx0 req0 req0.Length) then fails <- fails + 1
+                        if r1.BytesRead <> req1.Length || not r1.Fin || not (arraysEqualPrefix rx1 req1 req1.Length) then fails <- fails + 1
+                    | _, _ -> fails <- fails + 1
+                    match ExternalQuicAdapter.writeStream srv bidi0 (View.asReadOnly (View.ofArray resp0)) 0 resp0.Length true (t2 + 1000000),
+                          ExternalQuicAdapter.writeStream srv bidi1 (View.asReadOnly (View.ofArray resp1)) 0 resp1.Length true (t2 + 2000000) with
+                    | Ok sw0, Ok sw1 ->
+                        if sw0 <> resp0.Length || sw1 <> resp1.Length then fails <- fails + 1
+                        let (_, _, e3, t3) = pumpExternalPair cli srv cliAddr srvAddr (t2 + 3000000) 16
+                        if e3 <> 0 then fails <- fails + 1
+                        let crx0 : int array = Array.zeroCreate 128
+                        let crx1 : int array = Array.zeroCreate 128
+                        match ExternalQuicAdapter.readStream cli bidi0 (View.ofArray crx0) 0 128,
+                              ExternalQuicAdapter.readStream cli bidi1 (View.ofArray crx1) 0 128 with
+                        | Ok cr0, Ok cr1 ->
+                            if cr0.BytesRead <> resp0.Length || not cr0.Fin || not (arraysEqualPrefix crx0 resp0 resp0.Length) then fails <- fails + 1
+                            if cr1.BytesRead <> resp1.Length || not cr1.Fin || not (arraysEqualPrefix crx1 resp1 resp1.Length) then fails <- fails + 1
+                        | _, _ -> fails <- fails + 1
+
+                        // Unidirectional stream multiplexing (client -> server uni 2, server -> client uni 3)
+                        match ExternalQuicAdapter.openStream cli true, ExternalQuicAdapter.openStream srv true with
+                        | Ok cliUni, Ok srvUni ->
+                            if cliUni.Value <> 2 || srvUni.Value <> 3 then fails <- fails + 1
+                            let uMsgC = String.toBytes "CLIENT-UNI-STREAM-2"
+                            let uMsgS = String.toBytes "SERVER-UNI-STREAM-3"
+                            // Directionality guard negative control: client cannot read its own uni stream; server cannot write client uni stream
+                            let dummyU : int array = Array.zeroCreate 32
+                            match ExternalQuicAdapter.readStream cli cliUni (View.ofArray dummyU) 0 32 with
+                            | Error (QuicContractError QuicStreamStateError) -> ()
+                            | _ -> fails <- fails + 1
+                            match ExternalQuicAdapter.writeStream srv cliUni (View.asReadOnly (View.ofArray uMsgS)) 0 uMsgS.Length true (t3 + 500000) with
+                            | Error (QuicContractError QuicStreamStateError) -> ()
+                            | _ -> fails <- fails + 1
+
+                            match ExternalQuicAdapter.writeStream cli cliUni (View.asReadOnly (View.ofArray uMsgC)) 0 uMsgC.Length true (t3 + 1000000),
+                                  ExternalQuicAdapter.writeStream srv srvUni (View.asReadOnly (View.ofArray uMsgS)) 0 uMsgS.Length true (t3 + 1500000) with
+                            | Ok wcU, Ok wsU ->
+                                if wcU <> uMsgC.Length || wsU <> uMsgS.Length then fails <- fails + 1
+                                let (_, _, e4, t4) = pumpExternalPair cli srv cliAddr srvAddr (t3 + 2000000) 16
+                                if e4 <> 0 then fails <- fails + 1
+                                let urxS : int array = Array.zeroCreate 64
+                                let urxC : int array = Array.zeroCreate 64
+                                match ExternalQuicAdapter.readStream srv cliUni (View.ofArray urxS) 0 64,
+                                      ExternalQuicAdapter.readStream cli srvUni (View.ofArray urxC) 0 64 with
+                                | Ok ruS, Ok ruC ->
+                                    if ruS.BytesRead <> uMsgC.Length || not ruS.Fin || not (arraysEqualPrefix urxS uMsgC uMsgC.Length) then fails <- fails + 1
+                                    if ruC.BytesRead <> uMsgS.Length || not ruC.Fin || not (arraysEqualPrefix urxC uMsgS uMsgS.Length) then fails <- fails + 1
+                                | _, _ -> fails <- fails + 1
+
+                                // RFC 9221 unreliable datagram exchange both directions
+                                let dgCli = String.toBytes "RFC9221-DGRAM-CLI-TO-SRV"
+                                let dgSrv = String.toBytes "RFC9221-DGRAM-SRV-TO-CLI"
+                                match ExternalQuicAdapter.sendDatagram cli (View.asReadOnly (View.ofArray dgCli)) 0 dgCli.Length (t4 + 1000000),
+                                      ExternalQuicAdapter.sendDatagram srv (View.asReadOnly (View.ofArray dgSrv)) 0 dgSrv.Length (t4 + 1500000) with
+                                | Ok (), Ok () ->
+                                    let (_, _, e5, t5) = pumpExternalPair cli srv cliAddr srvAddr (t4 + 2000000) 12
+                                    if e5 <> 0 then fails <- fails + 1
+                                    let dRxS : int array = Array.zeroCreate 128
+                                    let dRxC : int array = Array.zeroCreate 128
+                                    match ExternalQuicAdapter.recvDatagram srv (View.ofArray dRxS) 0 128,
+                                          ExternalQuicAdapter.recvDatagram cli (View.ofArray dRxC) 0 128 with
+                                    | Ok rdS, Ok rdC ->
+                                        if not rdS.HasDatagram || rdS.PayloadLen <> dgCli.Length || rdS.EncodedFrameBytes <> dgCli.Length + 2 || not (arraysEqualPrefix dRxS dgCli dgCli.Length) then fails <- fails + 1
+                                        if not rdC.HasDatagram || rdC.PayloadLen <> dgSrv.Length || rdC.EncodedFrameBytes <> dgSrv.Length + 2 || not (arraysEqualPrefix dRxC dgSrv dgSrv.Length) then fails <- fails + 1
+                                        // Empty queue MUST return HasDatagram = false (distinct from 0-byte datagram!)
+                                        match ExternalQuicAdapter.recvDatagram srv (View.ofArray dRxS) 0 128 with
+                                        | Ok emptyRd ->
+                                            if emptyRd.HasDatagram || emptyRd.PayloadLen <> 0 || emptyRd.EncodedFrameBytes <> 0 then fails <- fails + 1
+                                        | Error _ -> fails <- fails + 1
+                                    | _, _ -> fails <- fails + 1
+
+                                    // RFC 9001 KeyUpdate + post-KeyUpdate verified stream transfer
+                                    match ExternalQuicAdapter.initiateKeyUpdate cli with
+                                    | Ok newPhase ->
+                                        if newPhase <> 1 || ExternalQuicAdapter.connKeyPhase cli <> 1 || ExternalQuicAdapter.connKeyUpdateCount cli <> 1 then
+                                            fails <- fails + 1
+                                        match ExternalQuicAdapter.openStream cli false with
+                                        | Ok kuSid ->
+                                            let kuMsg = String.toBytes "POST-KEYUPDATE-VERIFIED"
+                                            match ExternalQuicAdapter.writeStream cli kuSid (View.asReadOnly (View.ofArray kuMsg)) 0 kuMsg.Length true (t5 + 1000000) with
+                                            | Ok kuWritten ->
+                                                if kuWritten <> kuMsg.Length then fails <- fails + 1
+                                            | Error _ -> fails <- fails + 1
+                                            let (_, _, e6, _) = pumpExternalPair cli srv cliAddr srvAddr (t5 + 2000000) 16
+                                            if e6 <> 0 then fails <- fails + 1
+                                            let kuRx : int array = Array.zeroCreate 64
+                                            match ExternalQuicAdapter.readStream srv kuSid (View.ofArray kuRx) 0 64 with
+                                            | Ok rku ->
+                                                if rku.BytesRead <> kuMsg.Length || not rku.Fin || not (arraysEqualPrefix kuRx kuMsg kuMsg.Length) then fails <- fails + 1
+                                            | Error _ -> fails <- fails + 1
+                                        | Error _ -> fails <- fails + 1
+                                    | Error _ -> fails <- fails + 1
+                                | _, _ -> fails <- fails + 1
+                            | _, _ -> fails <- fails + 1
+                        | _, _ -> fails <- fails + 1
+                    | _, _ -> fails <- fails + 1
+                | _, _ -> fails <- fails + 1
+            | _, _ -> fails <- fails + 1
+
+            // Clean CONNECTION_CLOSE + exact-once handle retirement
+            match ExternalQuicAdapter.closeAndFree cli QuicNoError 0,
+                  ExternalQuicAdapter.closeAndFree srv QuicNoError 0 with
+            | Ok retC, Ok retS ->
+                if not retC.IsFreed || retC.ExternalHandle <> -1 || not retC.ShouldFree then fails <- fails + 1
+                if not retS.IsFreed || retS.ExternalHandle <> -1 || not retS.ShouldFree then fails <- fails + 1
+                if not (ExternalQuicAdapter.connIsFreed cli) || ExternalQuicAdapter.connRawHandleOrNeg cli <> -1 then fails <- fails + 1
+                if not (ExternalQuicAdapter.connIsFreed srv) || ExternalQuicAdapter.connRawHandleOrNeg srv <> -1 then fails <- fails + 1
+                if ExternalQuicAdapter.connState cli <> ExternalConnState.ConnClosed || ExternalQuicAdapter.connState srv <> ExternalConnState.ConnClosed then fails <- fails + 1
+            | _, _ -> fails <- fails + 1
+
+            if cliBackend.OpenHandles <> 0 || cliBackend.DoubleFreeCount <> 0 || cliBackend.CloseConnCalls <> 1 then fails <- fails + 1
+            if srvBackend.OpenHandles <> 0 || srvBackend.DoubleFreeCount <> 0 || srvBackend.CloseConnCalls <> 1 then fails <- fails + 1
+            if ExternalQuicAdapter.runtimeLiveConnections cliRt <> 0 || ExternalQuicAdapter.runtimeLiveConnections srvRt <> 0 then fails <- fails + 1
+        | _, _ -> fails <- fails + 1
+    | _, _ -> fails <- fails + 1
+
+    fails
+
+// =========================================================================
+// Test 3: Exact-Reason Negative Controls (B1, B3, B4, B5, B8)
+// =========================================================================
+
+let runHandshakeAuditRejectionCase
+    (sniBytes: int array)
+    (peerVerify: TlsPeerVerifyConfig)
+    (srvId: TlsServerIdentity)
+    (injectGroup: int)
+    (injectSig: int)
+    (injectVer: int)
+    (injectPeerVerified: bool)
+    (injectAlpn: Option<TlsAlpn>)
+    (injectPeerMaxUdp: int)
+    (expectedErr: ExternalQuicError) : int =
+    let mutable fails = 0
+    let cliBackend = createMockBackend ExternalQuicBackendKind.BackendNgtcp2 sniBytes peerVerify srvId
+    let srvBackend = createMockBackend ExternalQuicBackendKind.BackendNgtcp2 sniBytes peerVerify srvId
+    cliBackend.InjectClassicalGroupCode <- injectGroup
+    cliBackend.InjectClassicalSigCode <- injectSig
+    cliBackend.InjectTlsVersionOverride <- injectVer
+    cliBackend.InjectPeerVerified <- injectPeerVerified
+    cliBackend.InjectAlpnOverride <- injectAlpn
+    cliBackend.InjectPeerMaxUdpOverride <- injectPeerMaxUdp
+
+    match ExternalQuicAdapter.createRuntime (makeExternalQuicOps cliBackend),
+          ExternalQuicAdapter.createRuntime (makeExternalQuicOps srvBackend) with
+    | Ok cliRt, Ok srvRt ->
+        let cliCid = makeTestCid 31 8
+        let origDcid = makeTestCid 32 8
+        let srvCid = makeTestCid 33 8
+        let cliAddr = makeEndpoint 46001
+        let srvAddr = makeEndpoint 443
+        let cliCfg = makeConnectionCfg QuicRole.QuicRoleClient cliCid origDcid 30000 1024
+        let srvCfg = makeConnectionCfg QuicRole.QuicRoleServer srvCid origDcid 30000 1024
+        match ExternalQuicAdapter.createConnection cliRt cliCfg cliCid origDcid srvAddr 1000000,
+              ExternalQuicAdapter.createConnection srvRt srvCfg srvCid origDcid cliAddr 1000000 with
+        | Ok cli, Ok srv ->
+            let pkt : int array = Array.zeroCreate 2048
+            let mutable t = 2000000
+            let mutable sawExpectedReject = false
+            let mutable r = 0
+            while r < 24 && not sawExpectedReject do
+                let mutable cb = 0
+                let mutable cm = true
+                while cm && cb < 12 && not sawExpectedReject do
+                    match ExternalQuicAdapter.writePacket cli t (View.ofArray pkt) 0 2048 with
+                    | Error e ->
+                        if e = expectedErr then sawExpectedReject <- true
+                        else fails <- fails + 1
+                        cm <- false
+                    | Ok wr ->
+                        if wr.BytesWritten = 0 then
+                            cm <- false
+                        else
+                            t <- t + 1000000
+                            match ExternalQuicAdapter.recvPacket srv cliAddr (View.asReadOnly (View.ofArray pkt)) 0 wr.BytesWritten t with
+                            | Ok _ -> ()
+                            | Error _ -> fails <- fails + 1; cm <- false
+                            cb <- cb + 1
+                let mutable sb = 0
+                let mutable sm = true
+                while sm && sb < 12 && not sawExpectedReject do
+                    match ExternalQuicAdapter.writePacket srv t (View.ofArray pkt) 0 2048 with
+                    | Error _ -> fails <- fails + 1; sm <- false
+                    | Ok wr ->
+                        if wr.BytesWritten = 0 then
+                            sm <- false
+                        else
+                            t <- t + 1000000
+                            match ExternalQuicAdapter.recvPacket cli srvAddr (View.asReadOnly (View.ofArray pkt)) 0 wr.BytesWritten t with
+                            | Error e ->
+                                if e = expectedErr then sawExpectedReject <- true
+                                else fails <- fails + 1
+                                sm <- false
+                            | Ok _ -> ()
+                            sb <- sb + 1
+                r <- r + 1
+
+            if not sawExpectedReject then fails <- fails + 1
+            // MUST NEVER enter ConnEstablished, MUST emit ZERO HandshakeComplete events, and MUST free handle
+            if ExternalQuicAdapter.connState cli = ExternalConnState.ConnEstablished then fails <- fails + 1
+            if ExternalQuicAdapter.connIsPqAuditVerified cli then fails <- fails + 1
+            if not (ExternalQuicAdapter.connIsFreed cli) || ExternalQuicAdapter.connRawHandleOrNeg cli <> -1 then fails <- fails + 1
+            if cliBackend.OpenHandles <> 0 || cliBackend.DoubleFreeCount <> 0 then fails <- fails + 1
+            match ExternalQuicAdapter.connStickyError cli with
+            | Some e -> if e <> expectedErr then fails <- fails + 1
+            | None -> fails <- fails + 1
+            let (sawHs, sawClosed, _) = drainAndInspectEvents cli
+            if sawHs || not sawClosed then fails <- fails + 1
+            // Clean up server peer handle and verify result
+            match ExternalQuicAdapter.closeAndFree srv QuicNoError 0 with
+            | Ok retS ->
+                if not retS.IsFreed || retS.ExternalHandle <> -1 then fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+            if srvBackend.OpenHandles <> 0 || srvBackend.DoubleFreeCount <> 0 then fails <- fails + 1
+        | _, _ -> fails <- fails + 1
+    | _, _ -> fails <- fails + 1
+    fails
+
+let testExactReasonNegatives (sniBytes: int array) (peerVerify: TlsPeerVerifyConfig) (srvId: TlsServerIdentity) : int =
+    let mutable fails = 0
+
+    // 3a. Classical X25519 (0x001D) -> ClassicalFallbackRejected + ZERO HandshakeComplete + handle freed
+    fails <- fails + runHandshakeAuditRejectionCase sniBytes peerVerify srvId 0x001D 0 0 true None (-1) ClassicalFallbackRejected
+    // 3b. Classical RSA-PSS (0x0804) -> ClassicalFallbackRejected + ZERO HandshakeComplete + handle freed
+    fails <- fails + runHandshakeAuditRejectionCase sniBytes peerVerify srvId 0 0x0804 0 true None (-1) ClassicalFallbackRejected
+    // 3c. TLS 1.2 downgrade (0x0303) -> ClassicalFallbackRejected + ZERO HandshakeComplete + handle freed
+    fails <- fails + runHandshakeAuditRejectionCase sniBytes peerVerify srvId 0 0 0x0303 true None (-1) ClassicalFallbackRejected
+    // 3d (B8). PeerVerified = false -> AlertBadCertificate + ZERO HandshakeComplete + handle freed
+    fails <- fails + runHandshakeAuditRejectionCase sniBytes peerVerify srvId 0 0 0 false None (-1) (QuicCryptoError TlsAlert.AlertBadCertificate)
+    // 3e (B8). Unconfigured ALPN (http/1.1 & moq-00 when only h3 is configured) -> AlertNoApplicationProtocol + ZERO HandshakeComplete + handle freed
+    fails <- fails + runHandshakeAuditRejectionCase sniBytes peerVerify srvId 0 0 0 true (Some TlsAlpn.AlpnHttp11) (-1) (QuicCryptoError TlsAlert.AlertNoApplicationProtocol)
+    fails <- fails + runHandshakeAuditRejectionCase sniBytes peerVerify srvId 0 0 0 true (Some TlsAlpn.AlpnMoq00) (-1) (QuicCryptoError TlsAlert.AlertNoApplicationProtocol)
+    // 3f (B4). Invalid peer transport parameter (PeerMaxUdpPayloadSize = 500 < 1200 -> makeDatagramGuard fails closed!)
+    fails <- fails + runHandshakeAuditRejectionCase sniBytes peerVerify srvId 0 0 0 true None 500 (QuicContractError QuicTransportParameterError)
+
+    // 3g (B1). Inject RawEventHandshakeReady with HandshakeDone = false -> MUST NOT enter ConnEstablished!
+    let b1Backend = createMockBackend ExternalQuicBackendKind.BackendNgtcp2 sniBytes peerVerify srvId
+    match ExternalQuicAdapter.createRuntime (makeExternalQuicOps b1Backend) with
+    | Ok rt ->
+        let cCid = makeTestCid 35 8
+        let dCid = makeTestCid 36 8
+        let cfg = makeConnectionCfg QuicRole.QuicRoleClient cCid dCid 30000 1024
+        match ExternalQuicAdapter.createConnection rt cfg cCid dCid (makeEndpoint 443) 1000000 with
+        | Ok conn ->
+            let incompleteSnap : ExternalTlsNegotiation = {
+                HandshakeDone = false
+                TlsVersion = EXTERNAL_TLS13_VERSION
+                GroupWireCode = TlsContracts.pqGroupCode PqGroup.GroupX25519MlKem768
+                SigSchemeWireCode = TlsContracts.pqSigSchemeCode PqSigScheme.SigMlDsa65
+                CipherSuiteWireCode = TlsContracts.cipherSuiteCode TlsCipherSuite.TlsAes256GcmSha384
+                Alpn = TlsAlpn.AlpnH3
+                PeerVerified = true
+                PeerMaxDatagramFrameSize = 1024
+                PeerMaxUdpPayloadSize = 1200
+                PeerMaxIdleTimeoutMs = 30000
+            }
+            if not (enqueueInjectedRawEvent b1Backend (RawEventHandshakeReady incompleteSnap)) then fails <- fails + 1
+            match ExternalQuicAdapter.drainBackendEvents conn with
+            | Error (QuicContractError QuicProtocolViolation) ->
+                if ExternalQuicAdapter.connState conn = ExternalConnState.ConnEstablished then fails <- fails + 1
+                if ExternalQuicAdapter.connIsPqAuditVerified conn then fails <- fails + 1
+                if not (ExternalQuicAdapter.connIsFreed conn) || ExternalQuicAdapter.connRawHandleOrNeg conn <> -1 then fails <- fails + 1
+                if b1Backend.OpenHandles <> 0 || b1Backend.DoubleFreeCount <> 0 then fails <- fails + 1
+                let (sawHs, sawClosed, _) = drainAndInspectEvents conn
+                if sawHs || not sawClosed then fails <- fails + 1
+            | _ -> fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    // 3g-dup (B1). Duplicate RawEventHandshakeReady on an already-established connection:
+    // (1) Exact matching complete audit receipt (including CipherSuiteWireCode) -> ACCEPTED cleanly!
+    // (2) Mismatching CipherSuiteWireCode ONLY (identical group/sig/ALPN/version/PeerVerified) ->
+    //     MUST REJECT with QuicProtocolViolation and deterministically retire handle!
+    let b1DupCliB = createMockBackend ExternalQuicBackendKind.BackendNgtcp2 sniBytes peerVerify srvId
+    let b1DupSrvB = createMockBackend ExternalQuicBackendKind.BackendPicoquic sniBytes peerVerify srvId
+    match ExternalQuicAdapter.createRuntime (makeExternalQuicOps b1DupCliB),
+          ExternalQuicAdapter.createRuntime (makeExternalQuicOps b1DupSrvB) with
+    | Ok cRt, Ok sRt ->
+        let cCid = makeTestCid 35 8
+        let oCid = makeTestCid 36 8
+        let sCid = makeTestCid 135 8
+        let cAddr = makeEndpoint 46101
+        let sAddr = makeEndpoint 443
+        let cCfg = makeConnectionCfg QuicRole.QuicRoleClient cCid oCid 30000 1024
+        let sCfg = makeConnectionCfg QuicRole.QuicRoleServer sCid oCid 30000 1024
+        match ExternalQuicAdapter.createConnection cRt cCfg cCid oCid sAddr 1000000,
+              ExternalQuicAdapter.createConnection sRt sCfg sCid oCid cAddr 1000000 with
+        | Ok cli, Ok srv ->
+            let (_, _, hsE, _) = pumpExternalPair cli srv cAddr sAddr 2000000 32
+            if hsE <> 0 || ExternalQuicAdapter.connState cli <> ExternalConnState.ConnEstablished then fails <- fails + 1
+            let (sawHsInit, sawClosedInit, _) = drainAndInspectEvents cli
+            if not sawHsInit || sawClosedInit then fails <- fails + 1
+            // (1) Matching duplicate RawEventHandshakeReady (complete receipt matches including CipherSuite 0x1302)
+            let matchingDupSnap : ExternalTlsNegotiation = {
+                HandshakeDone = true
+                TlsVersion = EXTERNAL_TLS13_VERSION
+                GroupWireCode = TlsContracts.pqGroupCode PqGroup.GroupX25519MlKem768
+                SigSchemeWireCode = TlsContracts.pqSigSchemeCode PqSigScheme.SigMlDsa65
+                CipherSuiteWireCode = TlsContracts.cipherSuiteCode TlsCipherSuite.TlsAes256GcmSha384
+                Alpn = TlsAlpn.AlpnH3
+                PeerVerified = true
+                PeerMaxDatagramFrameSize = 1024
+                PeerMaxUdpPayloadSize = 1200
+                PeerMaxIdleTimeoutMs = 30000
+            }
+            if not (enqueueInjectedRawEvent b1DupCliB (RawEventHandshakeReady matchingDupSnap)) then fails <- fails + 1
+            match ExternalQuicAdapter.drainBackendEvents cli with
+            | Ok 1 ->
+                if ExternalQuicAdapter.connState cli <> ExternalConnState.ConnEstablished then fails <- fails + 1
+                if not (ExternalQuicAdapter.connIsPqAuditVerified cli) || ExternalQuicAdapter.connIsFreed cli then fails <- fails + 1
+                if b1DupCliB.OpenHandles <> 1 then fails <- fails + 1
+                let (sawExtraHs, sawClosedMatch, evCountMatch) = drainAndInspectEvents cli
+                if sawExtraHs || sawClosedMatch || evCountMatch <> 0 then fails <- fails + 1
+            | _ -> fails <- fails + 1
+            // (2) Mismatching duplicate RawEventHandshakeReady: ONLY CipherSuiteWireCode differs (0x1303 vs 0x1302)!
+            let mismatchSuiteSnap : ExternalTlsNegotiation = {
+                matchingDupSnap with
+                    CipherSuiteWireCode = TlsContracts.cipherSuiteCode TlsCipherSuite.TlsChaCha20Poly1305Sha256
+            }
+            if not (enqueueInjectedRawEvent b1DupCliB (RawEventHandshakeReady mismatchSuiteSnap)) then fails <- fails + 1
+            match ExternalQuicAdapter.drainBackendEvents cli with
+            | Error (QuicContractError QuicProtocolViolation) ->
+                if ExternalQuicAdapter.connState cli <> ExternalConnState.ConnFaulted then fails <- fails + 1
+                if ExternalQuicAdapter.connIsPqAuditVerified cli then fails <- fails + 1
+                if not (ExternalQuicAdapter.connIsFreed cli) || ExternalQuicAdapter.connRawHandleOrNeg cli <> -1 then fails <- fails + 1
+                if b1DupCliB.OpenHandles <> 0 || b1DupCliB.DoubleFreeCount <> 0 then fails <- fails + 1
+                match ExternalQuicAdapter.connStickyError cli with
+                | Some (QuicContractError QuicProtocolViolation) -> ()
+                | _ -> fails <- fails + 1
+                let (sawHsBad, sawClosedBad, _) = drainAndInspectEvents cli
+                if sawHsBad || not sawClosedBad then fails <- fails + 1
+            | _ -> fails <- fails + 1
+            match ExternalQuicAdapter.closeAndFree srv QuicNoError 0 with
+            | Ok retS -> if not retS.IsFreed || retS.ExternalHandle <> -1 then fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+            if b1DupSrvB.OpenHandles <> 0 || b1DupSrvB.DoubleFreeCount <> 0 then fails <- fails + 1
+        | _, _ -> fails <- fails + 1
+    | _, _ -> fails <- fails + 1
+
+    // 3h (B3). CloseConn error propagation + guaranteed exact-once FreeConn!
+    let b3CloseBackend = createMockBackend ExternalQuicBackendKind.BackendPicoquic sniBytes peerVerify srvId
+    b3CloseBackend.InjectCloseConnError <- Some (ExternalBackendFailure 77)
+    match ExternalQuicAdapter.createRuntime (makeExternalQuicOps b3CloseBackend) with
+    | Ok rt ->
+        let cCid = makeTestCid 37 8
+        let dCid = makeTestCid 38 8
+        let cfg = makeConnectionCfg QuicRole.QuicRoleClient cCid dCid 30000 1024
+        match ExternalQuicAdapter.createConnection rt cfg cCid dCid (makeEndpoint 443) 1000000 with
+        | Ok conn ->
+            match ExternalQuicAdapter.closeAndFree conn QuicNoError 0 with
+            | Error (ExternalBackendFailure 77) ->
+                if not (ExternalQuicAdapter.connIsFreed conn) || ExternalQuicAdapter.connRawHandleOrNeg conn <> -1 then fails <- fails + 1
+                if ExternalQuicAdapter.connState conn <> ExternalConnState.ConnClosed then fails <- fails + 1
+                if b3CloseBackend.OpenHandles <> 0 || b3CloseBackend.DoubleFreeCount <> 0 || b3CloseBackend.CloseConnCalls <> 1 then fails <- fails + 1
+                let (_, sawClosed, _) = drainAndInspectEvents conn
+                if not sawClosed then fails <- fails + 1
+                // Second closeAndFree MUST still reject double-free
+                match ExternalQuicAdapter.closeAndFree conn QuicNoError 0 with
+                | Error ExternalHandleDoubleFreeBlocked ->
+                    if b3CloseBackend.DoubleFreeCount <> 0 then fails <- fails + 1
+                | _ -> fails <- fails + 1
+            | _ -> fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    // 3i (B3). Full 63-slot non-terminal event queue protection:
+    // HandshakeComplete MUST NOT be silently dropped (refuses ConnEstablished with ExternalEventQueueOverflow),
+    // and slot 64 MUST stay reserved so terminal ConnectionClosed is NEVER silently lost!
+    let b3QueueBackend = createMockBackend ExternalQuicBackendKind.BackendNgtcp2 sniBytes peerVerify srvId
+    match ExternalQuicAdapter.createRuntime (makeExternalQuicOps b3QueueBackend) with
+    | Ok rt ->
+        let cCid = makeTestCid 39 8
+        let dCid = makeTestCid 40 8
+        let cfg = makeConnectionCfg QuicRole.QuicRoleClient cCid dCid 30000 1024
+        match ExternalQuicAdapter.createConnection rt cfg cCid dCid (makeEndpoint 443) 1000000 with
+        | Ok conn ->
+            let sid0 : QuicStreamId = { Value = 0 }
+            let mutable qi = 0
+            while qi < EXTERNAL_EVENT_NON_TERMINAL_CAP do
+                if not (enqueueInjectedRawEvent b3QueueBackend (RawEventStreamWritable (sid0, 1024))) then fails <- fails + 1
+                qi <- qi + 1
+            match ExternalQuicAdapter.drainBackendEvents conn with
+            | Ok drained -> if drained <> EXTERNAL_EVENT_NON_TERMINAL_CAP then fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+            if ExternalQuicAdapter.connPendingEventCount conn <> EXTERNAL_EVENT_NON_TERMINAL_CAP then fails <- fails + 1
+            // Inject valid HandshakeReady while all 63 non-terminal slots are full -> MUST refuse establishment!
+            let validSnap : ExternalTlsNegotiation = {
+                HandshakeDone = true
+                TlsVersion = EXTERNAL_TLS13_VERSION
+                GroupWireCode = TlsContracts.pqGroupCode PqGroup.GroupX25519MlKem768
+                SigSchemeWireCode = TlsContracts.pqSigSchemeCode PqSigScheme.SigMlDsa65
+                CipherSuiteWireCode = TlsContracts.cipherSuiteCode TlsCipherSuite.TlsAes256GcmSha384
+                Alpn = TlsAlpn.AlpnH3
+                PeerVerified = true
+                PeerMaxDatagramFrameSize = 1024
+                PeerMaxUdpPayloadSize = 1200
+                PeerMaxIdleTimeoutMs = 30000
+            }
+            if not (enqueueInjectedRawEvent b3QueueBackend (RawEventHandshakeReady validSnap)) then fails <- fails + 1
+            match ExternalQuicAdapter.drainBackendEvents conn with
+            | Error ExternalEventQueueOverflow ->
+                if ExternalQuicAdapter.connState conn = ExternalConnState.ConnEstablished then fails <- fails + 1
+                if ExternalQuicAdapter.connIsPqAuditVerified conn then fails <- fails + 1
+            | _ -> fails <- fails + 1
+            // Now call closeAndFree while 63 non-terminal events sit in the ring -> slot 64 MUST accept ConnectionClosed!
+            match ExternalQuicAdapter.closeAndFree conn QuicNoError 9 with
+            | Ok ret ->
+                if not ret.IsFreed || ret.ExternalHandle <> -1 then fails <- fails + 1
+                if ExternalQuicAdapter.connPendingEventCount conn <> EXTERNAL_EVENT_QUEUE_CAP then fails <- fails + 1
+                let (sawHs, sawClosed, totalEv) = drainAndInspectEvents conn
+                if sawHs || not sawClosed || totalEv <> EXTERNAL_EVENT_QUEUE_CAP then fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+            if b3QueueBackend.OpenHandles <> 0 || b3QueueBackend.DoubleFreeCount <> 0 then fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    // 3j (B4). Inbound RFC 9221 DATAGRAM frame encoding & empty-datagram controls across BOTH receive paths:
+    // At exact 512-byte local cap (LocalMaxDatagramFrameSize = 512):
+    //   - 0x30 (LEN absent, 510B payload => 511 encoded bytes <= 512) -> ACCEPTED on BOTH RawEventDatagramReceived & recvDatagram!
+    //   - 0x31 (LEN present, 510B payload => 513 encoded bytes > 512) -> REJECTED with QuicProtocolViolation + handle retired on BOTH paths!
+    //   - Empty 0-byte datagram (0x30: 1B frame, 0x31: 2B frame) -> ACCEPTED & distinguished from no-datagram (HasDatagram = false)!
+    //   - Malformed / inconsistent EncodedFrameBytes (e.g. 510B payload claiming 510 or 512 bytes) -> REJECTED!
+    //   - LocalMaxDatagramFrameSize = 0 (unsupported) -> REJECTS both non-empty & empty datagrams with QuicProtocolViolation,
+    //     while HasDatagram = false (no datagram) returns cleanly without faulting!
+    let b4PosCliB = createMockBackend ExternalQuicBackendKind.BackendNgtcp2 sniBytes peerVerify srvId
+    let b4PosSrvB = createMockBackend ExternalQuicBackendKind.BackendPicoquic sniBytes peerVerify srvId
+    match ExternalQuicAdapter.createRuntime (makeExternalQuicOps b4PosCliB),
+          ExternalQuicAdapter.createRuntime (makeExternalQuicOps b4PosSrvB) with
+    | Ok cRt, Ok sRt ->
+        let cCid = makeTestCid 145 8
+        let oCid = makeTestCid 146 8
+        let sCid = makeTestCid 147 8
+        let cAddr = makeEndpoint 47111
+        let sAddr = makeEndpoint 443
+        let cCfg = makeConnectionCfg QuicRole.QuicRoleClient cCid oCid 30000 512
+        let sCfg = makeConnectionCfg QuicRole.QuicRoleServer sCid oCid 30000 1024
+        match ExternalQuicAdapter.createConnection cRt cCfg cCid oCid sAddr 1000000,
+              ExternalQuicAdapter.createConnection sRt sCfg sCid oCid cAddr 1000000 with
+        | Ok cli, Ok srv ->
+            let (_, _, hsE, _) = pumpExternalPair cli srv cAddr sAddr 2000000 32
+            if hsE <> 0 || ExternalQuicAdapter.connState cli <> ExternalConnState.ConnEstablished then fails <- fails + 1
+            let (sawHsD, sawClosedD, _) = drainAndInspectEvents cli
+            if not sawHsD || sawClosedD then fails <- fails + 1
+            let rxBuf : int array = Array.zeroCreate 1024
+
+            // (a) No datagram available -> HasDatagram = false
+            match ExternalQuicAdapter.recvDatagram cli (View.ofArray rxBuf) 0 1024 with
+            | Ok rNone ->
+                if rNone.HasDatagram || rNone.PayloadLen <> 0 || rNone.EncodedFrameBytes <> 0 then fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+
+            // (b) Empty 0-byte datagram (0x30, 1B frame) via recvDatagram -> HasDatagram = true, PayloadLen = 0, EncodedFrameBytes = 1!
+            b4PosCliB.InjectRecvDatagramPending <- true
+            b4PosCliB.InjectRecvDatagramPayloadLen <- 0
+            b4PosCliB.InjectRecvDatagramFrameBytes <- 1
+            match ExternalQuicAdapter.recvDatagram cli (View.ofArray rxBuf) 0 1024 with
+            | Ok rEmpty0 ->
+                if not rEmpty0.HasDatagram || rEmpty0.PayloadLen <> 0 || rEmpty0.EncodedFrameBytes <> 1 then fails <- fails + 1
+                if ExternalQuicAdapter.connState cli <> ExternalConnState.ConnEstablished then fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+
+            // (c) Empty 0-byte datagram (0x31, 2B frame) via recvDatagram -> HasDatagram = true, PayloadLen = 0, EncodedFrameBytes = 2!
+            b4PosCliB.InjectRecvDatagramPending <- true
+            b4PosCliB.InjectRecvDatagramPayloadLen <- 0
+            b4PosCliB.InjectRecvDatagramFrameBytes <- 2
+            match ExternalQuicAdapter.recvDatagram cli (View.ofArray rxBuf) 0 1024 with
+            | Ok rEmpty1 ->
+                if not rEmpty1.HasDatagram || rEmpty1.PayloadLen <> 0 || rEmpty1.EncodedFrameBytes <> 2 then fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+
+            // (d) Empty 0-byte datagram (0x30, 1B frame) via RawEventDatagramReceived -> ACCEPTED!
+            if not (enqueueInjectedRawEvent b4PosCliB (RawEventDatagramReceived (0, 0, 1))) then fails <- fails + 1
+            match ExternalQuicAdapter.drainBackendEvents cli with
+            | Ok 1 ->
+                match ExternalQuicAdapter.pollOutput cli with
+                | Some (DatagramReceived (0, 0)) -> ()
+                | _ -> fails <- fails + 1
+            | _ -> fails <- fails + 1
+
+            // (e) 0x30 (LEN absent) with 510B payload => 511 encoded bytes <= 512 cap -> ACCEPTED via recvDatagram!
+            b4PosCliB.InjectRecvDatagramPending <- true
+            b4PosCliB.InjectRecvDatagramPayloadLen <- 510
+            b4PosCliB.InjectRecvDatagramFrameBytes <- 511
+            match ExternalQuicAdapter.recvDatagram cli (View.ofArray rxBuf) 0 1024 with
+            | Ok r510 ->
+                if not r510.HasDatagram || r510.PayloadLen <> 510 || r510.EncodedFrameBytes <> 511 then fails <- fails + 1
+                if ExternalQuicAdapter.connState cli <> ExternalConnState.ConnEstablished || ExternalQuicAdapter.connIsFreed cli then fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+
+            // (f) 0x30 (LEN absent) with 510B payload => 511 encoded bytes <= 512 cap -> ACCEPTED via RawEventDatagramReceived!
+            if not (enqueueInjectedRawEvent b4PosCliB (RawEventDatagramReceived (0, 510, 511))) then fails <- fails + 1
+            match ExternalQuicAdapter.drainBackendEvents cli with
+            | Ok 1 ->
+                match ExternalQuicAdapter.pollOutput cli with
+                | Some (DatagramReceived (0, 510)) -> ()
+                | _ -> fails <- fails + 1
+                if ExternalQuicAdapter.connState cli <> ExternalConnState.ConnEstablished || ExternalQuicAdapter.connIsFreed cli then fails <- fails + 1
+            | _ -> fails <- fails + 1
+
+            match ExternalQuicAdapter.closeAndFree cli QuicNoError 0,
+                  ExternalQuicAdapter.closeAndFree srv QuicNoError 0 with
+            | Ok retC, Ok retS ->
+                if not retC.IsFreed || not retS.IsFreed then fails <- fails + 1
+            | _, _ -> fails <- fails + 1
+            if b4PosCliB.OpenHandles <> 0 || b4PosCliB.DoubleFreeCount <> 0 then fails <- fails + 1
+            if b4PosSrvB.OpenHandles <> 0 || b4PosSrvB.DoubleFreeCount <> 0 then fails <- fails + 1
+        | _, _ -> fails <- fails + 1
+    | _, _ -> fails <- fails + 1
+
+    let runIncomingDatagramViolationCase (localMaxDgram: int) (useRecvApi: bool) (payloadLen: int) (encodedFrameBytes: int) : int =
+        let mutable subFails = 0
+        let cB = createMockBackend ExternalQuicBackendKind.BackendNgtcp2 sniBytes peerVerify srvId
+        let sB = createMockBackend ExternalQuicBackendKind.BackendPicoquic sniBytes peerVerify srvId
+        match ExternalQuicAdapter.createRuntime (makeExternalQuicOps cB),
+              ExternalQuicAdapter.createRuntime (makeExternalQuicOps sB) with
+        | Ok cRt, Ok sRt ->
+            let cCid = makeTestCid 45 8
+            let oCid = makeTestCid 46 8
+            let sCid = makeTestCid 47 8
+            let cAddr = makeEndpoint 47101
+            let sAddr = makeEndpoint 443
+            let cCfg = makeConnectionCfg QuicRole.QuicRoleClient cCid oCid 30000 localMaxDgram
+            let sCfg = makeConnectionCfg QuicRole.QuicRoleServer sCid oCid 30000 1024
+            match ExternalQuicAdapter.createConnection cRt cCfg cCid oCid sAddr 1000000,
+                  ExternalQuicAdapter.createConnection sRt sCfg sCid oCid cAddr 1000000 with
+            | Ok cli, Ok srv ->
+                let (_, _, hsE, _) = pumpExternalPair cli srv cAddr sAddr 2000000 32
+                if hsE <> 0 || ExternalQuicAdapter.connState cli <> ExternalConnState.ConnEstablished then subFails <- subFails + 1
+                let (sawHsD, sawClosedD, _) = drainAndInspectEvents cli
+                if not sawHsD || sawClosedD then subFails <- subFails + 1
+                if useRecvApi then
+                    // When localMaxDgram = 0 and no datagram is available, recvDatagram MUST succeed with HasDatagram = false!
+                    let rxBuf : int array = Array.zeroCreate 1024
+                    if localMaxDgram = 0 then
+                        match ExternalQuicAdapter.recvDatagram cli (View.ofArray rxBuf) 0 1024 with
+                        | Ok rNone -> if rNone.HasDatagram then subFails <- subFails + 1
+                        | Error _ -> subFails <- subFails + 1
+                    cB.InjectRecvDatagramPending <- true
+                    cB.InjectRecvDatagramPayloadLen <- payloadLen
+                    cB.InjectRecvDatagramFrameBytes <- encodedFrameBytes
+                    match ExternalQuicAdapter.recvDatagram cli (View.ofArray rxBuf) 0 1024 with
+                    | Error (QuicContractError QuicProtocolViolation) ->
+                        if not (ExternalQuicAdapter.connIsFreed cli) || ExternalQuicAdapter.connState cli <> ExternalConnState.ConnFaulted then subFails <- subFails + 1
+                        if cB.OpenHandles <> 0 || cB.DoubleFreeCount <> 0 then subFails <- subFails + 1
+                    | _ -> subFails <- subFails + 1
+                else
+                    if not (enqueueInjectedRawEvent cB (RawEventDatagramReceived (0, payloadLen, encodedFrameBytes))) then subFails <- subFails + 1
+                    match ExternalQuicAdapter.drainBackendEvents cli with
+                    | Error (QuicContractError QuicProtocolViolation) ->
+                        if not (ExternalQuicAdapter.connIsFreed cli) || ExternalQuicAdapter.connState cli <> ExternalConnState.ConnFaulted then subFails <- subFails + 1
+                        if cB.OpenHandles <> 0 || cB.DoubleFreeCount <> 0 then subFails <- subFails + 1
+                    | _ -> subFails <- subFails + 1
+                match ExternalQuicAdapter.closeAndFree srv QuicNoError 0 with
+                | Ok _ -> ()
+                | Error _ -> subFails <- subFails + 1
+                if sB.OpenHandles <> 0 || sB.DoubleFreeCount <> 0 then subFails <- subFails + 1
+            | _, _ -> subFails <- subFails + 1
+        | _, _ -> subFails <- subFails + 1
+        subFails
+
+    // 0x31 (LEN present, 510B payload => 513B > 512B cap) REJECTED on BOTH paths
+    fails <- fails + runIncomingDatagramViolationCase 512 false 510 513
+    fails <- fails + runIncomingDatagramViolationCase 512 true 510 513
+    // Inconsistent RFC 9221 EncodedFrameBytes (510B payload claiming 512B invalid 1-byte varint or 510B missing type) REJECTED
+    fails <- fails + runIncomingDatagramViolationCase 512 false 510 512
+    fails <- fails + runIncomingDatagramViolationCase 512 true 510 510
+    // LocalMaxDatagramFrameSize = 0 REJECTS both non-empty and empty (0x30 1B) DATAGRAM frames on BOTH paths
+    fails <- fails + runIncomingDatagramViolationCase 0 false 16 18
+    fails <- fails + runIncomingDatagramViolationCase 0 true 0 1
+
+    // 3k (B5). RFC 9000 section 10.1 idle timeout controls:
+    // (1) Local stream writes, local datagram submissions, and repeated outgoing packets without peer
+    //     progress MUST NOT extend the idle timer past max(idleTimeout, 3 * PTO).
+    // (2) When 3 * PTO > negotiated idleTimeout, expiry MUST be delayed until 3 * PTO!
+    let cliBackend = createMockBackend ExternalQuicBackendKind.BackendNgtcp2 sniBytes peerVerify srvId
+    let srvBackend = createMockBackend ExternalQuicBackendKind.BackendPicoquic sniBytes peerVerify srvId
+    match ExternalQuicAdapter.createRuntime (makeExternalQuicOps cliBackend),
+          ExternalQuicAdapter.createRuntime (makeExternalQuicOps srvBackend) with
+    | Ok cliRt, Ok srvRt ->
+        let cliCid = makeTestCid 41 8
+        let origDcid = makeTestCid 42 8
+        let srvCid = makeTestCid 43 8
+        let cliAddr = makeEndpoint 47001
+        let srvAddr = makeEndpoint 443
+        // Use 500ms idle timeout and 512B max_datagram_frame_size to exercise exact caps
+        let cliCfg = makeConnectionCfg QuicRole.QuicRoleClient cliCid origDcid 500 512
+        let srvCfg = makeConnectionCfg QuicRole.QuicRoleServer srvCid origDcid 500 512
+
+        match ExternalQuicAdapter.createConnection cliRt cliCfg cliCid origDcid srvAddr 1000000,
+              ExternalQuicAdapter.createConnection srvRt srvCfg srvCid origDcid cliAddr 1000000 with
+        | Ok cli, Ok srv ->
+            let (_, _, hsErrs, t1) = pumpExternalPair cli srv cliAddr srvAddr 2000000 32
+            if hsErrs <> 0 || ExternalQuicAdapter.connState cli <> ExternalConnState.ConnEstablished then fails <- fails + 1
+
+            // Oversized RFC 9221 send datagram (510B payload -> 513B frame > 512B cap) -> QuicDatagramTooLarge
+            let hugeDgram : int array = Array.zeroCreate 510
+            fillPattern hugeDgram 91
+            match ExternalQuicAdapter.sendDatagram cli (View.asReadOnly (View.ofArray hugeDgram)) 0 510 (t1 + 1000000) with
+            | Error (QuicContractError QuicDatagramTooLarge) -> ()
+            | _ -> fails <- fails + 1
+
+            // Peer RESET_STREAM -> exact StreamReset event without leaking native handles
+            match ExternalQuicAdapter.openStream cli false with
+            | Error _ -> fails <- fails + 1
+            | Ok resetSid ->
+                let initMsg = String.toBytes "HELLO"
+                match ExternalQuicAdapter.writeStream cli resetSid (View.asReadOnly (View.ofArray initMsg)) 0 initMsg.Length false (t1 + 2000000) with
+                | Ok wInit -> if wInit <> initMsg.Length then fails <- fails + 1
+                | Error _ -> fails <- fails + 1
+                let (_, _, eA, t2) = pumpExternalPair cli srv cliAddr srvAddr (t1 + 3000000) 12
+                if eA <> 0 then fails <- fails + 1
+                let srvPart = String.toBytes "REPLY"
+                match ExternalQuicAdapter.writeStream srv resetSid (View.asReadOnly (View.ofArray srvPart)) 0 srvPart.Length false (t2 + 500000) with
+                | Ok wSrv -> if wSrv <> srvPart.Length then fails <- fails + 1
+                | Error _ -> fails <- fails + 1
+                let (_, _, eA2, t2b) = pumpExternalPair cli srv cliAddr srvAddr (t2 + 1000000) 12
+                if eA2 <> 0 then fails <- fails + 1
+                match ExternalQuicAdapter.resetStream srv resetSid 0x42 5 with
+                | Ok () ->
+                    let (_, _, eB, t3) = pumpExternalPair cli srv cliAddr srvAddr (t2b + 1000000) 12
+                    if eB <> 0 then fails <- fails + 1
+                    let mutable sawReset = false
+                    let mutable di = 0
+                    while di < 64 do
+                        match ExternalQuicAdapter.pollOutput cli with
+                        | Some (StreamReset (sid, appErr, finalSize)) ->
+                            if sid.Value = resetSid.Value && appErr = 0x42 && finalSize = 5 then
+                                sawReset <- true
+                        | Some _ -> ()
+                        | None -> di <- 64
+                        di <- di + 1
+                    if not sawReset then fails <- fails + 1
+
+                    // B5(b): Set PTO = 400ms (3 * PTO = 1200ms > 500ms negotiated idle timeout).
+                    // At t3 + 600ms (past 500ms idle timeout, BEFORE 1200ms 3*PTO), connection MUST stay alive!
+                    cliBackend.InjectPtoNsOverride <- 400000000
+                    match ExternalQuicAdapter.pollTimer cli (t3 + 600000000) with
+                    | Ok _ ->
+                        if ExternalQuicAdapter.connIsFreed cli || ExternalQuicAdapter.connState cli <> ExternalConnState.ConnEstablished then
+                            fails <- fails + 1
+                        if ExternalQuicAdapter.connEffectiveIdleExpiryNs cli <> 1200000000 then
+                            fails <- fails + 1
+                    | Error _ -> fails <- fails + 1
+
+                    // B5(a): Restore small PTO = 50ms (3 * PTO = 150ms < 500ms idle timeout).
+                    // Now test that local writeStream, local sendDatagram, AND repeated outgoing writePacket
+                    // calls WITHOUT any incoming peer packet CANNOT postpone idle expiry!
+                    cliBackend.InjectPtoNsOverride <- 50000000
+                    match ExternalQuicAdapter.openStream cli false with
+                    | Error _ -> fails <- fails + 1
+                    | Ok idleSid ->
+                        // First outgoing packet at t3 + 700ms resets idle timer ONCE (since last peer packet was at t3).
+                        // Local stream write at t3 + 700ms and sendDatagram at t3 + 900ms, plus second outgoing packet
+                        // at t3 + 1000ms and third at t3 + 1100ms MUST NOT extend idle expiry past (t3 + 700ms) + 500ms = t3 + 1200ms!
+                        let spam1 = String.toBytes "LOCAL-STREAM-WRITE-1"
+                        let spam2 = String.toBytes "LOCAL-STREAM-WRITE-2"
+                        let spamDg = String.toBytes "LOCAL-DGRAM"
+                        let txBuf : int array = Array.zeroCreate 2048
+                        match ExternalQuicAdapter.writeStream cli idleSid (View.asReadOnly (View.ofArray spam1)) 0 spam1.Length false (t3 + 700000000) with
+                        | Ok w1 -> if w1 <> spam1.Length then fails <- fails + 1
+                        | Error _ -> fails <- fails + 1
+                        match ExternalQuicAdapter.writePacket cli (t3 + 700000000) (View.ofArray txBuf) 0 2048 with
+                        | Ok wr1 -> if wr1.BytesWritten <= 0 || not wr1.AckEliciting then fails <- fails + 1
+                        | Error _ -> fails <- fails + 1
+                        // Second local write + local datagram + repeated outgoing packet at t3 + 1000ms (SentSinceLastRecv = true!)
+                        match ExternalQuicAdapter.writeStream cli idleSid (View.asReadOnly (View.ofArray spam2)) 0 spam2.Length false (t3 + 1000000000) with
+                        | Ok w2 -> if w2 <> spam2.Length then fails <- fails + 1
+                        | Error _ -> fails <- fails + 1
+                        match ExternalQuicAdapter.sendDatagram cli (View.asReadOnly (View.ofArray spamDg)) 0 spamDg.Length (t3 + 1000000000) with
+                        | Ok () -> ()
+                        | Error _ -> fails <- fails + 1
+                        match ExternalQuicAdapter.writePacket cli (t3 + 1000000000) (View.ofArray txBuf) 0 2048 with
+                        | Ok wr2 -> if wr2.BytesWritten <= 0 || not wr2.AckEliciting then fails <- fails + 1
+                        | Error _ -> fails <- fails + 1
+                        // At t3 + 1250ms: only 250ms after the second outgoing packet & local writes,
+                        // yet 550ms (> 500ms idle timeout) after the FIRST outgoing packet since last peer recv!
+                        // MUST expire with QuicIdleTimeout and deterministically free the handle!
+                        let idleExpiredNow = t3 + 1250000000
+                        match ExternalQuicAdapter.pollTimer cli idleExpiredNow with
+                        | Error QuicIdleTimeout ->
+                            if not (ExternalQuicAdapter.connIsFreed cli) || ExternalQuicAdapter.connRawHandleOrNeg cli <> -1 then fails <- fails + 1
+                            if ExternalQuicAdapter.connState cli <> ExternalConnState.ConnClosed then fails <- fails + 1
+                            if cliBackend.OpenHandles <> 0 || cliBackend.DoubleFreeCount <> 0 then fails <- fails + 1
+                        | _ -> fails <- fails + 1
+
+                        // Double-free on retired handle -> ExternalHandleDoubleFreeBlocked (DoubleFreeCount = 0!)
+                        match ExternalQuicAdapter.closeAndFree cli QuicNoError 0 with
+                        | Error ExternalHandleDoubleFreeBlocked ->
+                            if cliBackend.DoubleFreeCount <> 0 then fails <- fails + 1
+                        | _ -> fails <- fails + 1
+
+                        // Post-free operations on retired handle MUST all fail closed with ExternalHandleRetired
+                        let tmpBuf : int array = Array.zeroCreate 64
+                        let tmpRo = View.asReadOnly (View.ofArray tmpBuf)
+                        match ExternalQuicAdapter.recvPacket cli srvAddr tmpRo 0 16 idleExpiredNow with
+                        | Error ExternalHandleRetired -> ()
+                        | _ -> fails <- fails + 1
+                        match ExternalQuicAdapter.writePacket cli idleExpiredNow (View.ofArray tmpBuf) 0 64 with
+                        | Error ExternalHandleRetired -> ()
+                        | _ -> fails <- fails + 1
+                        match ExternalQuicAdapter.openStream cli false with
+                        | Error ExternalHandleRetired -> ()
+                        | _ -> fails <- fails + 1
+                        match ExternalQuicAdapter.writeStream cli resetSid tmpRo 0 8 false idleExpiredNow with
+                        | Error ExternalHandleRetired -> ()
+                        | _ -> fails <- fails + 1
+                        match ExternalQuicAdapter.readStream cli resetSid (View.ofArray tmpBuf) 0 64 with
+                        | Error ExternalHandleRetired -> ()
+                        | _ -> fails <- fails + 1
+                        match ExternalQuicAdapter.resetStream cli resetSid 1 0 with
+                        | Error ExternalHandleRetired -> ()
+                        | _ -> fails <- fails + 1
+                        match ExternalQuicAdapter.sendDatagram cli tmpRo 0 8 idleExpiredNow with
+                        | Error ExternalHandleRetired -> ()
+                        | _ -> fails <- fails + 1
+                        match ExternalQuicAdapter.recvDatagram cli (View.ofArray tmpBuf) 0 64 with
+                        | Error ExternalHandleRetired -> ()
+                        | _ -> fails <- fails + 1
+                        match ExternalQuicAdapter.pollTimer cli idleExpiredNow with
+                        | Error ExternalHandleRetired -> ()
+                        | _ -> fails <- fails + 1
+                        match ExternalQuicAdapter.initiateKeyUpdate cli with
+                        | Error ExternalHandleRetired -> ()
+                        | _ -> fails <- fails + 1
+                        match ExternalQuicAdapter.pollCryptoOut cli (View.ofArray tmpBuf) 0 64 with
+                        | Error ExternalHandleRetired -> ()
+                        | _ -> fails <- fails + 1
+                        match ExternalQuicAdapter.feedCryptoIn cli TlsQuicCryptoLevel.QuicInitial tmpRo 0 16 idleExpiredNow with
+                        | Error ExternalHandleRetired -> ()
+                        | _ -> fails <- fails + 1
+                        if cliBackend.DoubleFreeCount <> 0 || cliBackend.OpenHandles <> 0 then fails <- fails + 1
+                | Error _ -> fails <- fails + 1
+
+            // Also verify 3*PTO expiry triggers cleanly on server once elapsed >= 3*PTO (1200ms)
+            srvBackend.InjectPtoNsOverride <- 400000000
+            match ExternalQuicAdapter.pollTimer srv (t1 + 600000000) with
+            | Ok _ ->
+                if ExternalQuicAdapter.connIsFreed srv then fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+            match ExternalQuicAdapter.pollTimer srv (t1 + 2500000000) with
+            | Error QuicIdleTimeout ->
+                if not (ExternalQuicAdapter.connIsFreed srv) then fails <- fails + 1
+            | _ -> fails <- fails + 1
+            match ExternalQuicAdapter.closeAndFree srv QuicNoError 0 with
+            | Error ExternalHandleDoubleFreeBlocked -> ()
+            | _ -> fails <- fails + 1
+            if srvBackend.OpenHandles <> 0 || srvBackend.DoubleFreeCount <> 0 then fails <- fails + 1
+        | _, _ -> fails <- fails + 1
+    | _, _ -> fails <- fails + 1
+
+    // 3k-ack (B5). RFC 9000 section 10.1 ACK-only packet controls:
+    // (a) Peer packet received at tBase; ACK-only packet (AckEliciting = false) sent at tBase + 400ms
+    //     MUST NOT postpone idle expiry at tBase + 500ms!
+    // (b) Peer packet received at tBase; ACK-only packet sent at tBase + 200ms MUST NOT consume the
+    //     first-send allowance, so a subsequent genuinely ack-eliciting packet at tBase + 400ms
+    //     DOES refresh LastActivityNs to tBase + 400ms (alive at tBase + 600ms, expires at tBase + 901ms)!
+    let runAckOnlyIdleControl (sendAckElicitingAfter: bool) : int =
+        let mutable subFails = 0
+        let cB = createMockBackend ExternalQuicBackendKind.BackendNgtcp2 sniBytes peerVerify srvId
+        let sB = createMockBackend ExternalQuicBackendKind.BackendPicoquic sniBytes peerVerify srvId
+        match ExternalQuicAdapter.createRuntime (makeExternalQuicOps cB),
+              ExternalQuicAdapter.createRuntime (makeExternalQuicOps sB) with
+        | Ok cRt, Ok sRt ->
+            let cCid = makeTestCid 151 8
+            let oCid = makeTestCid 152 8
+            let sCid = makeTestCid 153 8
+            let cAddr = makeEndpoint 47201
+            let sAddr = makeEndpoint 443
+            let cCfg = makeConnectionCfg QuicRole.QuicRoleClient cCid oCid 500 512
+            let sCfg = makeConnectionCfg QuicRole.QuicRoleServer sCid oCid 500 512
+            match ExternalQuicAdapter.createConnection cRt cCfg cCid oCid sAddr 1000000,
+                  ExternalQuicAdapter.createConnection sRt sCfg sCid oCid cAddr 1000000 with
+            | Ok cli, Ok srv ->
+                let (_, _, hsE, tHs) = pumpExternalPair cli srv cAddr sAddr 2000000 32
+                if hsE <> 0 || ExternalQuicAdapter.connState cli <> ExternalConnState.ConnEstablished then subFails <- subFails + 1
+                // Use small PTO = 50ms so 3 * PTO = 150ms < 500ms negotiated idle timeout
+                cB.InjectPtoNsOverride <- 50000000
+                // Server sends a stream packet to client so client receives at tBase and schedules a real ACK-only reply
+                match ExternalQuicAdapter.openStream srv true with
+                | Error _ -> subFails <- subFails + 1
+                | Ok srvUni ->
+                    let srvMsg = String.toBytes "TRIGGER-PEER-ACK-ONLY"
+                    let wireBuf : int array = Array.zeroCreate 2048
+                    match ExternalQuicAdapter.writeStream srv srvUni (View.asReadOnly (View.ofArray srvMsg)) 0 srvMsg.Length false (tHs + 1000000) with
+                    | Ok wSrv -> if wSrv <> srvMsg.Length then subFails <- subFails + 1
+                    | Error _ -> subFails <- subFails + 1
+                    match ExternalQuicAdapter.writePacket srv (tHs + 1000000) (View.ofArray wireBuf) 0 2048 with
+                    | Error _ -> subFails <- subFails + 1
+                    | Ok srvWr ->
+                        if srvWr.BytesWritten <= 0 || not srvWr.AckEliciting then subFails <- subFails + 1
+                        let tBase = tHs + 10000000
+                        match ExternalQuicAdapter.recvPacket cli sAddr (View.asReadOnly (View.ofArray wireBuf)) 0 srvWr.BytesWritten tBase with
+                        | Error _ -> subFails <- subFails + 1
+                        | Ok rxN ->
+                            if rxN <> srvWr.BytesWritten then subFails <- subFails + 1
+                            if not sendAckElicitingAfter then
+                                // Case (a): Send real ACK-only packet at tBase + 400ms -> MUST NOT postpone expiry at tBase + 500ms!
+                                match ExternalQuicAdapter.writePacket cli (tBase + 400000000) (View.ofArray wireBuf) 0 2048 with
+                                | Ok ackWr ->
+                                    if ackWr.BytesWritten <= 0 || ackWr.AckEliciting then subFails <- subFails + 1
+                                | Error _ -> subFails <- subFails + 1
+                                match ExternalQuicAdapter.pollTimer cli (tBase + 500000000) with
+                                | Error QuicIdleTimeout ->
+                                    if not (ExternalQuicAdapter.connIsFreed cli) || ExternalQuicAdapter.connState cli <> ExternalConnState.ConnClosed then subFails <- subFails + 1
+                                    if cB.OpenHandles <> 0 || cB.DoubleFreeCount <> 0 then subFails <- subFails + 1
+                                | _ -> subFails <- subFails + 1
+                            else
+                                // Case (b): Send real ACK-only packet at tBase + 200ms (does NOT refresh and does NOT consume first-send!)
+                                match ExternalQuicAdapter.writePacket cli (tBase + 200000000) (View.ofArray wireBuf) 0 2048 with
+                                | Ok ackWr ->
+                                    if ackWr.BytesWritten <= 0 || ackWr.AckEliciting then subFails <- subFails + 1
+                                | Error _ -> subFails <- subFails + 1
+                                // Now send genuinely ack-eliciting packet at tBase + 400ms -> MUST refresh LastActivityNs to tBase + 400ms!
+                                match ExternalQuicAdapter.openStream cli false with
+                                | Error _ -> subFails <- subFails + 1
+                                | Ok cliSid ->
+                                    let aeMsg = String.toBytes "ACK-ELICITING-AFTER-ACK-ONLY"
+                                    match ExternalQuicAdapter.writeStream cli cliSid (View.asReadOnly (View.ofArray aeMsg)) 0 aeMsg.Length false (tBase + 400000000) with
+                                    | Ok wAe -> if wAe <> aeMsg.Length then subFails <- subFails + 1
+                                    | Error _ -> subFails <- subFails + 1
+                                    match ExternalQuicAdapter.writePacket cli (tBase + 400000000) (View.ofArray wireBuf) 0 2048 with
+                                    | Ok aeWr ->
+                                        if aeWr.BytesWritten <= 0 || not aeWr.AckEliciting then subFails <- subFails + 1
+                                    | Error _ -> subFails <- subFails + 1
+                                    // Alive at tBase + 600ms (past tBase + 500ms, only 200ms after ack-eliciting send at tBase + 400ms!)
+                                    match ExternalQuicAdapter.pollTimer cli (tBase + 600000000) with
+                                    | Ok _ ->
+                                        if ExternalQuicAdapter.connIsFreed cli || ExternalQuicAdapter.connState cli <> ExternalConnState.ConnEstablished then subFails <- subFails + 1
+                                    | Error _ -> subFails <- subFails + 1
+                                    // Expires at tBase + 901ms (501ms after ack-eliciting send at tBase + 400ms!)
+                                    match ExternalQuicAdapter.pollTimer cli (tBase + 901000000) with
+                                    | Error QuicIdleTimeout ->
+                                        if not (ExternalQuicAdapter.connIsFreed cli) || ExternalQuicAdapter.connState cli <> ExternalConnState.ConnClosed then subFails <- subFails + 1
+                                        if cB.OpenHandles <> 0 || cB.DoubleFreeCount <> 0 then subFails <- subFails + 1
+                                    | _ -> subFails <- subFails + 1
+                match ExternalQuicAdapter.closeAndFree srv QuicNoError 0 with
+                | Ok retS -> if not retS.IsFreed || retS.ExternalHandle <> -1 then subFails <- subFails + 1
+                | Error _ -> subFails <- subFails + 1
+                if sB.OpenHandles <> 0 || sB.DoubleFreeCount <> 0 then subFails <- subFails + 1
+            | _, _ -> subFails <- subFails + 1
+        | _, _ -> subFails <- subFails + 1
+        subFails
+
+    fails <- fails + runAckOnlyIdleControl false
+    fails <- fails + runAckOnlyIdleControl true
+
+    fails
+
+// =========================================================================
+// Test 4: Fault-Injection Negative Controls (B2, B6, B7)
+// =========================================================================
+
+let testFaultInjectionControls (sniBytes: int array) (peerVerify: TlsPeerVerifyConfig) (srvId: TlsServerIdentity) : int =
+    let mutable fails = 0
+
+    // 4a (B7). 15% UDP packet drops + genuine delivery-inversion reordering across handshake + 2048B bidi + 512B uni stream!
+    let cliBackend = createMockBackend ExternalQuicBackendKind.BackendNgtcp2 sniBytes peerVerify srvId
+    let srvBackend = createMockBackend ExternalQuicBackendKind.BackendPicoquic sniBytes peerVerify srvId
+    match ExternalQuicAdapter.createRuntime (makeExternalQuicOps cliBackend),
+          ExternalQuicAdapter.createRuntime (makeExternalQuicOps srvBackend) with
+    | Ok cliRt, Ok srvRt ->
+        let cliCid = makeTestCid 61 8
+        let origDcid = makeTestCid 62 8
+        let srvCid = makeTestCid 63 8
+        let cliAddr = makeEndpoint 48001
+        let srvAddr = makeEndpoint 443
+        let cliCfg = makeConnectionCfg QuicRole.QuicRoleClient cliCid origDcid 60000 1024
+        let srvCfg = makeConnectionCfg QuicRole.QuicRoleServer srvCid origDcid 60000 1024
+
+        match ExternalQuicAdapter.createConnection cliRt cliCfg cliCid origDcid srvAddr 1000000,
+              ExternalQuicAdapter.createConnection srvRt srvCfg srvCid origDcid cliAddr 1000000 with
+        | Ok cli, Ok srv ->
+            let (dropHs, reordHs, errHs, t1) = pumpLossyReorderingPair cli srv cliAddr srvAddr 2000000 64 true
+            if errHs <> 0 || dropHs < 2 || reordHs < 1 then fails <- fails + 1
+            if ExternalQuicAdapter.connState cli <> ExternalConnState.ConnEstablished then fails <- fails + 1
+            if ExternalQuicAdapter.connState srv <> ExternalConnState.ConnEstablished then fails <- fails + 1
+            if not (ExternalQuicAdapter.connIsPqAuditVerified cli) || not (ExternalQuicAdapter.connIsPqAuditVerified srv) then fails <- fails + 1
+
+            // Full 2048B bidi + 512B uni stream transfer under active 15% drops & genuine delivery inversions
+            match ExternalQuicAdapter.openStream cli false, ExternalQuicAdapter.openStream cli true with
+            | Ok bidiSid, Ok uniSid ->
+                let bidiPay : int array = Array.zeroCreate 2048
+                let uniPay : int array = Array.zeroCreate 512
+                fillPattern bidiPay 131
+                fillPattern uniPay 137
+                match ExternalQuicAdapter.writeStream cli bidiSid (View.asReadOnly (View.ofArray bidiPay)) 0 2048 true (t1 + 1000000),
+                      ExternalQuicAdapter.writeStream cli uniSid (View.asReadOnly (View.ofArray uniPay)) 0 512 true (t1 + 2000000) with
+                | Ok 2048, Ok 512 ->
+                    let (dropSt, reordSt, errSt, t2) = pumpLossyReorderingPair cli srv cliAddr srvAddr (t1 + 3000000) 64 true
+                    if errSt <> 0 || (dropHs + dropSt) < 4 || (reordHs + reordSt) < 2 then fails <- fails + 1
+                    let rxBidi : int array = Array.zeroCreate 2048
+                    let rxUni : int array = Array.zeroCreate 512
+                    match ExternalQuicAdapter.readStream srv bidiSid (View.ofArray rxBidi) 0 2048,
+                          ExternalQuicAdapter.readStream srv uniSid (View.ofArray rxUni) 0 512 with
+                    | Ok rb, Ok ru ->
+                        if rb.BytesRead <> 2048 || not rb.Fin || not (arraysEqualPrefix rxBidi bidiPay 2048) then fails <- fails + 1
+                        if ru.BytesRead <> 512 || not ru.Fin || not (arraysEqualPrefix rxUni uniPay 512) then fails <- fails + 1
+                    | _, _ -> fails <- fails + 1
+                    // Server echo on bidi stream under 15% drops (checked result!)
+                    let echoPay : int array = Array.zeroCreate 1024
+                    fillPattern echoPay 149
+                    match ExternalQuicAdapter.writeStream srv bidiSid (View.asReadOnly (View.ofArray echoPay)) 0 1024 true (t2 + 1000000) with
+                    | Ok 1024 -> ()
+                    | _ -> fails <- fails + 1
+                    let (_, _, errEc, _) = pumpLossyReorderingPair cli srv cliAddr srvAddr (t2 + 2000000) 64 true
+                    if errEc <> 0 then fails <- fails + 1
+                    let rxEcho : int array = Array.zeroCreate 1024
+                    match ExternalQuicAdapter.readStream cli bidiSid (View.ofArray rxEcho) 0 1024 with
+                    | Ok re ->
+                        if re.BytesRead <> 1024 || not re.Fin || not (arraysEqualPrefix rxEcho echoPay 1024) then fails <- fails + 1
+                    | Error _ -> fails <- fails + 1
+                | _, _ -> fails <- fails + 1
+            | _, _ -> fails <- fails + 1
+
+            match ExternalQuicAdapter.closeAndFree cli QuicNoError 0,
+                  ExternalQuicAdapter.closeAndFree srv QuicNoError 0 with
+            | Ok retC, Ok retS ->
+                if not retC.IsFreed || retC.ExternalHandle <> -1 then fails <- fails + 1
+                if not retS.IsFreed || retS.ExternalHandle <> -1 then fails <- fails + 1
+            | _, _ -> fails <- fails + 1
+            if cliBackend.OpenHandles <> 0 || cliBackend.DoubleFreeCount <> 0 then fails <- fails + 1
+            if srvBackend.OpenHandles <> 0 || srvBackend.DoubleFreeCount <> 0 then fails <- fails + 1
+        | _, _ -> fails <- fails + 1
+    | _, _ -> fails <- fails + 1
+
+    // 4b. Mid-handshake close -> deterministic FreeConn (OpenHandles = 0, DoubleFreeCount = 0)
+    let midCloseB = createMockBackend ExternalQuicBackendKind.BackendNgtcp2 sniBytes peerVerify srvId
+    match ExternalQuicAdapter.createRuntime (makeExternalQuicOps midCloseB) with
+    | Ok rt ->
+        let cCid = makeTestCid 71 8
+        let dCid = makeTestCid 72 8
+        let cfg = makeConnectionCfg QuicRole.QuicRoleClient cCid dCid 30000 1024
+        match ExternalQuicAdapter.createConnection rt cfg cCid dCid (makeEndpoint 443) 1000000 with
+        | Ok conn ->
+            let initPkt : int array = Array.zeroCreate 2048
+            match ExternalQuicAdapter.writePacket conn 2000000 (View.ofArray initPkt) 0 2048 with
+            | Ok wr -> if wr.BytesWritten <= 0 then fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+            if ExternalQuicAdapter.connState conn <> ExternalConnState.ConnHandshaking then fails <- fails + 1
+            if midCloseB.OpenHandles <> 1 then fails <- fails + 1
+            match ExternalQuicAdapter.closeAndFree conn QuicApplicationError 7 with
+            | Ok ret ->
+                if not ret.IsFreed || ret.ExternalHandle <> -1 then fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+            if midCloseB.OpenHandles <> 0 || midCloseB.DoubleFreeCount <> 0 then fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    // 4c. Mid-handshake TLS crypto alert fault -> exact QuicCryptoError + deterministic FreeConn
+    let midAlertB = createMockBackend ExternalQuicBackendKind.BackendPicoquic sniBytes peerVerify srvId
+    midAlertB.InjectMidHandshakeAlert <- Some TlsAlert.AlertHandshakeFailure
+    match ExternalQuicAdapter.createRuntime (makeExternalQuicOps midAlertB) with
+    | Ok rt ->
+        let cCid = makeTestCid 81 8
+        let dCid = makeTestCid 82 8
+        let cfg = makeConnectionCfg QuicRole.QuicRoleClient cCid dCid 30000 1024
+        match ExternalQuicAdapter.createConnection rt cfg cCid dCid (makeEndpoint 443) 1000000 with
+        | Ok conn ->
+            let initPkt : int array = Array.zeroCreate 2048
+            match ExternalQuicAdapter.writePacket conn 2000000 (View.ofArray initPkt) 0 2048 with
+            | Error (QuicCryptoError TlsAlert.AlertHandshakeFailure) ->
+                if not (ExternalQuicAdapter.connIsFreed conn) || ExternalQuicAdapter.connRawHandleOrNeg conn <> -1 then fails <- fails + 1
+                if midAlertB.OpenHandles <> 0 || midAlertB.DoubleFreeCount <> 0 then fails <- fails + 1
+            | _ -> fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    // 4d. Mid-handshake backend RecvPacket fault -> deterministic FreeConn (OpenHandles = 0, DoubleFreeCount = 0)
+    let midFaultB = createMockBackend ExternalQuicBackendKind.BackendNgtcp2 sniBytes peerVerify srvId
+    midFaultB.InjectMidHandshakeRecvFault <- true
+    match ExternalQuicAdapter.createRuntime (makeExternalQuicOps midFaultB) with
+    | Ok rt ->
+        let cCid = makeTestCid 91 8
+        let dCid = makeTestCid 92 8
+        let cfg = makeConnectionCfg QuicRole.QuicRoleClient cCid dCid 30000 1024
+        match ExternalQuicAdapter.createConnection rt cfg cCid dCid (makeEndpoint 443) 1000000 with
+        | Ok conn ->
+            let bogusPkt : int array = Array.zeroCreate 64
+            fillPattern bogusPkt 55
+            match ExternalQuicAdapter.recvPacket conn (makeEndpoint 443) (View.asReadOnly (View.ofArray bogusPkt)) 0 64 2000000 with
+            | Error (ExternalBackendFailure 42) ->
+                if not (ExternalQuicAdapter.connIsFreed conn) || ExternalQuicAdapter.connRawHandleOrNeg conn <> -1 then fails <- fails + 1
+                if midFaultB.OpenHandles <> 0 || midFaultB.DoubleFreeCount <> 0 then fails <- fails + 1
+            | _ -> fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    // 4e (B2). Mid-handshake PollCryptoOut backend error & invalid reported length -> deterministic FreeConn!
+    let b2PollErrB = createMockBackend ExternalQuicBackendKind.BackendNgtcp2 sniBytes peerVerify srvId
+    b2PollErrB.InjectPollCryptoOutError <- Some (ExternalBackendFailure 88)
+    match ExternalQuicAdapter.createRuntime (makeExternalQuicOps b2PollErrB) with
+    | Ok rt ->
+        let cCid = makeTestCid 93 8
+        let dCid = makeTestCid 94 8
+        let cfg = makeConnectionCfg QuicRole.QuicRoleClient cCid dCid 30000 1024
+        match ExternalQuicAdapter.createConnection rt cfg cCid dCid (makeEndpoint 443) 1000000 with
+        | Ok conn ->
+            let tmp : int array = Array.zeroCreate 64
+            match ExternalQuicAdapter.pollCryptoOut conn (View.ofArray tmp) 0 64 with
+            | Error (ExternalBackendFailure 88) ->
+                if not (ExternalQuicAdapter.connIsFreed conn) || ExternalQuicAdapter.connRawHandleOrNeg conn <> -1 then fails <- fails + 1
+                if b2PollErrB.OpenHandles <> 0 || b2PollErrB.DoubleFreeCount <> 0 then fails <- fails + 1
+            | _ -> fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    let b2PollLenB = createMockBackend ExternalQuicBackendKind.BackendPicoquic sniBytes peerVerify srvId
+    b2PollLenB.InjectPollCryptoOutBadLen <- 128
+    match ExternalQuicAdapter.createRuntime (makeExternalQuicOps b2PollLenB) with
+    | Ok rt ->
+        let cCid = makeTestCid 95 8
+        let dCid = makeTestCid 96 8
+        let cfg = makeConnectionCfg QuicRole.QuicRoleClient cCid dCid 30000 1024
+        match ExternalQuicAdapter.createConnection rt cfg cCid dCid (makeEndpoint 443) 1000000 with
+        | Ok conn ->
+            let tmp : int array = Array.zeroCreate 64
+            match ExternalQuicAdapter.pollCryptoOut conn (View.ofArray tmp) 0 64 with
+            | Error ExternalInvalidState ->
+                if not (ExternalQuicAdapter.connIsFreed conn) || ExternalQuicAdapter.connRawHandleOrNeg conn <> -1 then fails <- fails + 1
+                if b2PollLenB.OpenHandles <> 0 || b2PollLenB.DoubleFreeCount <> 0 then fails <- fails + 1
+            | _ -> fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    // 4f (B2). Mid-handshake FeedCryptoIn invalid reported lengths (< 0 and > len) -> deterministic FreeConn!
+    let runFeedBadLenCase (badLen: int) : int =
+        let mutable subFails = 0
+        let b2FeedB = createMockBackend ExternalQuicBackendKind.BackendNgtcp2 sniBytes peerVerify srvId
+        b2FeedB.InjectFeedCryptoInBadLen <- badLen
+        match ExternalQuicAdapter.createRuntime (makeExternalQuicOps b2FeedB) with
+        | Ok rt ->
+            let cCid = makeTestCid 97 8
+            let dCid = makeTestCid 98 8
+            let cfg = makeConnectionCfg QuicRole.QuicRoleClient cCid dCid 30000 1024
+            match ExternalQuicAdapter.createConnection rt cfg cCid dCid (makeEndpoint 443) 1000000 with
+            | Ok conn ->
+                let inp : int array = Array.zeroCreate 32
+                fillPattern inp 61
+                match ExternalQuicAdapter.feedCryptoIn conn TlsQuicCryptoLevel.QuicInitial (View.asReadOnly (View.ofArray inp)) 0 32 2000000 with
+                | Error ExternalInvalidState ->
+                    if not (ExternalQuicAdapter.connIsFreed conn) || ExternalQuicAdapter.connRawHandleOrNeg conn <> -1 then subFails <- subFails + 1
+                    if b2FeedB.OpenHandles <> 0 || b2FeedB.DoubleFreeCount <> 0 then subFails <- subFails + 1
+                | _ -> subFails <- subFails + 1
+            | Error _ -> subFails <- subFails + 1
+        | Error _ -> subFails <- subFails + 1
+        subFails
+
+    fails <- fails + runFeedBadLenCase (-1)
+    fails <- fails + runFeedBadLenCase 64
+
+    // 4g (B6 Negative Control). Corrupt 1 byte in REAL bridged RFC 9001 TLS 1.3 CRYPTO bytes
+    // -> real Net/Tls/Native TlsHandshake MUST fail with a real crypto alert & retire handle!
+    let corCliB = createMockBackend ExternalQuicBackendKind.BackendNgtcp2 sniBytes peerVerify srvId
+    let corSrvB = createMockBackend ExternalQuicBackendKind.BackendPicoquic sniBytes peerVerify srvId
+    match ExternalQuicAdapter.createRuntime (makeExternalQuicOps corCliB),
+          ExternalQuicAdapter.createRuntime (makeExternalQuicOps corSrvB) with
+    | Ok cRt, Ok sRt ->
+        let cCid = makeTestCid 99 8
+        let oCid = makeTestCid 100 8
+        let sCid = makeTestCid 101 8
+        let cCfg = makeConnectionCfg QuicRole.QuicRoleClient cCid oCid 30000 1024
+        let sCfg = makeConnectionCfg QuicRole.QuicRoleServer sCid oCid 30000 1024
+        match ExternalQuicAdapter.createConnection cRt cCfg cCid oCid (makeEndpoint 443) 1000000,
+              ExternalQuicAdapter.createConnection sRt sCfg sCid oCid (makeEndpoint 49001) 1000000 with
+        | Ok cli, Ok srv ->
+            // Bridge ClientHello cleanly to server first
+            match bridgeRealCryptoOnce cli srv 1100000 (-1) with
+            | Ok (chLen, TlsQuicCryptoLevel.QuicInitial) ->
+                if chLen <= 0 then fails <- fails + 1
+                // Bridge ServerHello (QuicInitial) cleanly to client
+                match bridgeRealCryptoOnce srv cli 1200000 (-1) with
+                | Ok (shLen, TlsQuicCryptoLevel.QuicInitial) ->
+                    if shLen <= 0 then fails <- fails + 1
+                    // Now CORRUPT a byte inside the Server's QuicHandshake CRYPTO bytes (EE + Cert + CertVerify + Finished)!
+                    match bridgeRealCryptoOnce srv cli 1300000 40 with
+                    | Error (QuicCryptoError _) ->
+                        if corCliB.SlotCryptoAlertCount.[0] < 1 then fails <- fails + 1
+                        if ExternalQuicAdapter.connState cli = ExternalConnState.ConnEstablished then fails <- fails + 1
+                        if not (ExternalQuicAdapter.connIsFreed cli) || ExternalQuicAdapter.connRawHandleOrNeg cli <> -1 then fails <- fails + 1
+                        if corCliB.OpenHandles <> 0 || corCliB.DoubleFreeCount <> 0 then fails <- fails + 1
+                    | _ -> fails <- fails + 1
+                | _ -> fails <- fails + 1
+            | _ -> fails <- fails + 1
+            match ExternalQuicAdapter.closeAndFree srv QuicNoError 0 with
+            | Ok retS -> if not retS.IsFreed || retS.ExternalHandle <> -1 then fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+            if corSrvB.OpenHandles <> 0 || corSrvB.DoubleFreeCount <> 0 then fails <- fails + 1
+        | _, _ -> fails <- fails + 1
+    | _, _ -> fails <- fails + 1
+
+    fails
+
+// =========================================================================
+// Main Entry Point
+// =========================================================================
+
+[<EntryPoint>]
+let main (_args: string array) : int =
+    let seed : int array = Array.zeroCreate 32
+    let rndSign : int array = Array.zeroCreate 32
+    fillPattern seed 101
+    fillPattern rndSign 102
+    let pk : int array = Array.zeroCreate 1952
+    let sk : int array = Array.zeroCreate 4032
+    match MlDsa.keygenInternal MlDsa65Param (View.asReadOnly (View.ofArray seed)) (View.ofArray pk) (View.ofArray sk) with
+    | Error _ ->
+        Console.writeln "QuicExternalTests: FAILED (ML-DSA-65 keygen failed)"
+        1
+    | Ok () ->
+        let pkRo = View.asReadOnly (View.ofArray pk)
+        let sniBytes = String.toBytes "quic-external.fidelity.dev"
+        let srvId = ServerMlDsaIdentity (PqSigScheme.SigMlDsa65, TlsCredentialFormat.CredentialRawPublicKeyOnly, pkRo, pkRo, View.asReadOnly (View.ofArray sk), View.asReadOnly (View.ofArray rndSign))
+        let peerVerify = PeerVerifyPinnedRawPq (PqSigScheme.SigMlDsa65, pkRo, 1798000000)
+
+        let f1 = testQuarantineIncarnationAndEventQueue ()
+        let f2 = testPositiveFullLifecycle sniBytes peerVerify srvId
+        let f3 = testExactReasonNegatives sniBytes peerVerify srvId
+        let f4 = testFaultInjectionControls sniBytes peerVerify srvId
+        let total = f1 + f2 + f3 + f4
+        if total = 0 then
+            Console.writeln "QuicExternalTests: ALL PASSED"
+            0
+        else
+            Console.writeln "QuicExternalTests: FAILED"
+            if f1 <> 0 then Console.writeln "  FAIL: testQuarantineIncarnationAndEventQueue"
+            if f2 <> 0 then Console.writeln "  FAIL: testPositiveFullLifecycle"
+            if f3 <> 0 then Console.writeln "  FAIL: testExactReasonNegatives"
+            if f4 <> 0 then Console.writeln "  FAIL: testFaultInjectionControls"
+            1
