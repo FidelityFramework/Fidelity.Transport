@@ -1,0 +1,1812 @@
+///{ Executable Pure-NTU end-to-end verification suite for Stratum 7 Profiles/Unikernel_Edge
+     (Fidelity.Transport #39 Item 3, TR-001, TR-002, TR-003, TR-012, TR-013, TR-024, TR-025).
+     Positive controls:
+       1. Profile capabilities, static invariants, and bounded MTU/ring/PQ config construction
+       2. End-to-end Unikernel_Edge guest <-> gateway PQ TLS 1.3 (X25519MLKEM768 + ML-DSA-65)
+          Quic/Native + Http/Http3 (h3 ALPN) request/response carried inside real Net/UnikernelIp
+          Ethernet II / IPv4 / UDP frames over Virtio 1.2 split virtqueues
+       3. End-to-end Net/UnikernelIp optional TCP (3-way handshake + streaming over Virtio-net
+          Ethernet II / IPv4) + Net/Tls/Native PQ TLS 1.3 (X25519MLKEM768 + FN-DSA-512, h2 ALPN)
+          + Http/Http2 multiplexed RPC frame exchange across two concurrent streams
+       4. End-to-end Local/Vsock bidirectional guest <-> host Virtio 1.2 control channel carrying
+          BAREWire envelopes with replay-window protection and clean bidirectional teardown
+       5. Clef.Core Arena accounting (pre-reset allocation consumption verified during active
+          sweep and exact post-reset capacity restoration, ArenaBytesLeaked = 0 across all suites)
+     Exact-reason negative controls:
+       - Sub-1280B MTU, >1500B MTU, non-power-of-two Virtio/Vsock/TCP rings, bad Virtio slot
+         rejected fail-closed (FaultBoundsExceeded)
+       - Classical-only TLS peers (X25519 / secp256r1 / RSA / ECDSA) rejected fail-closed both at
+         profile policy validation and on the live Net/Tls/Native wire
+       - Unauthorized ALPNs (moq-00, http/1.1, none, disabled h2/h3) rejected fail-closed both at
+         profile policy validation and on the live Quic/Native + UnikernelIp Virtio-net wire
+         (exact TLS alert 120 / QuicCryptoAlertError 120)
+       - Oversized UDP datagram exceeding configured MTU rejected fail-closed (IpPayloadTooLarge)
+       - Replayed BAREWire sequence number over live Local/Vsock rejected fail-closed
+         (BareRejected FaultReplayRejected)
+}///
+module Fidelity.Transport.UnikernelEdgeProfileTests
+
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Contracts.Stream
+open Fidelity.Transport.Contracts.Lifecycle
+open Fidelity.Transport.Framing.BareEnvelopeFramer
+open Fidelity.Transport.Local.Vsock.VsockCodec
+open Fidelity.Transport.Local.Vsock.GuestVirtioVsock
+open Fidelity.Transport.Net.UnikernelIp.EthArp
+open Fidelity.Transport.Net.UnikernelIp.IpUdpCodec
+open Fidelity.Transport.Net.UnikernelIp.DhcpDns
+open Fidelity.Transport.Net.UnikernelIp.Tcp.TcpCodec
+open Fidelity.Transport.Net.UnikernelIp.Tcp.TcpStateMachine
+open Fidelity.Transport.Net.Tls.Contracts.TlsContracts
+open Fidelity.Transport.Net.Tls.Native.TlsRecordLayer
+open Fidelity.Transport.Net.Tls.Native.TlsHandshake
+open Fidelity.Transport.Quic.Contracts.QuicVarInt
+open Fidelity.Transport.Quic.Contracts.QuicTypes
+open Fidelity.Transport.Quic.Native.QuicLossRecovery
+open Fidelity.Transport.Quic.Native.QuicNativeEngine
+open Fidelity.Transport.Http.Core.HttpTypes
+open Fidelity.Transport.Http.Http2.HpackCodec
+open Fidelity.Transport.Http.Http2.H2FrameCodec
+open Fidelity.Transport.Http.Http2.H2Connection
+open Fidelity.Transport.Http.Http3.H3Types
+open Fidelity.Transport.Http.Http3.QpackCodec
+open Fidelity.Transport.Http.Http3.H3Connection
+open Fidelity.Transport.Profile.UnikernelEdge.Profile
+open Fidelity.Cryptography.Random.Drbg
+open Fidelity.Cryptography.Signature.VerifyContracts
+open Fidelity.Cryptography.Signature.MlDsa
+open Fidelity.Cryptography.Signature.FnDsaFixedPoint
+
+// =========================================================================
+// Shared Helpers & Deterministic Fixtures
+// =========================================================================
+
+let checkCond (cond: bool) (label: string) (fails: int) : int =
+    if cond then fails
+    else
+        Console.writeln ("FAIL: " + label)
+        fails + 1
+
+let fillPattern (arr: int array) (seed: int) : unit =
+    let mutable i = 0
+    while i < arr.Length do
+        arr.[i] <- (i * 37 + seed * 17 + 11) &&& 255
+        i <- i + 1
+
+let fillViewPattern (v: View<int>) (len: int) (seed: int) : unit =
+    let mutable i = 0
+    while i < len && i < View.length v do
+        v.[i] <- (i * 31 + seed * 19 + 7) &&& 255
+        i <- i + 1
+
+let arraysEqualSlice (a: int array) (aOff: int) (b: int array) (bOff: int) (len: int) : bool =
+    if aOff < 0 || bOff < 0 || len < 0 || aOff + len > a.Length || bOff + len > b.Length then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while i < len && ok do
+            if a.[aOff + i] <> b.[bOff + i] then ok <- false
+            i <- i + 1
+        ok
+
+let concatTwo (a: int array) (b: int array) : int array =
+    let out : int array = Array.zeroCreate (a.Length + b.Length)
+    let mutable i = 0
+    while i < a.Length do
+        out.[i] <- a.[i]
+        i <- i + 1
+    let mutable j = 0
+    while j < b.Length do
+        out.[a.Length + j] <- b.[j]
+        j <- j + 1
+    out
+
+let hexNibble (b: int) : int =
+    if b >= 48 && b <= 57 then b - 48
+    elif b >= 97 && b <= 102 then b - 87
+    elif b >= 65 && b <= 70 then b - 55
+    else 0
+
+let decodeSignedByteHex512 (hex: string) : int array =
+    let bs = String.toBytes hex
+    let out : int array = Array.zeroCreate 512
+    let mutable i = 0
+    while i < 512 && i * 2 + 1 < bs.Length do
+        let hi = hexNibble bs.[i * 2]
+        let lo = hexNibble bs.[i * 2 + 1]
+        out.[i] <- ((hi <<< 4) ||| lo) - 128
+        i <- i + 1
+    out
+
+let makeTestCid (seed: int) (len: int) : Result<QuicConnectionId, QuicError> =
+    let raw : int array = Array.zeroCreate len
+    fillPattern raw seed
+    QuicTypes.makeConnectionId (View.asReadOnly (View.ofArray raw)) 0 len
+
+let octetsEqStr (buf: int array) (off: int) (len: int) (expected: string) : bool =
+    let eb = String.toBytes expected
+    if off < 0 || len <> eb.Length || off + len > buf.Length then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while i < len && ok do
+            if buf.[off + i] <> eb.[i] then ok <- false
+            i <- i + 1
+        ok
+
+let makeFnDsa512Fixture () : Option<FnDsaExpandedKey * int array * CtrDrbgState * FnDsaSignScratch> =
+    let f = decodeSignedByteHex512 "817d818481837f80867f82817e807e8282847f847b817e817c817d847a7e7f847f8a7f7d897c828581817d8585788a83828681888782867f817f87837e7c857f7f808380838d807f8785867b7f8083838081807c7c857d8384807e8386788082857d7e7d84808786857d7a7d877e7a8180807d88827e7c7e7f80897f87858580817d837d78817e877c837d7a80807e7b848180847e827e7d7f7d7f7b847e7a7c7e7f8180857d7e827f7f807e8086827b817a7f83827f7c8b7c8486817d827f7c82817c887a7f8382867f857d848187837d857e82868081827f807a7f80847682827c7c867b87808382887e837d807f827f7a77827e80867f817d817e7d7f808582847d7e858882827b7c867d8481827d817e80827f828381837f7f7d817d82867c7f7f837d8279777e7582837d7a87817d7d7d8581827f8083817f82858182817e857f807b7e807c8184847e837e807d7d80808188817c76807d787f817e7f7c7d847a818083837f7b89797e7d848081837c7f7b867779808881857b887d817d817e84797f8178838085817880817b80857f7b868379837a8085808081848681847783807a7c807f84847e7e7f7d87867a7c8a7d7e8384817d7c847f838a8d84897d83828788807e837b7a7f80827a8685837e7c7d847e81877a7c828280807d85817b7c7b7f7b808079838181767a767f7f797e7a82848079817d7a8280877f"
+    let g = decodeSignedByteHex512 "8185848281897a837c8485867b8087807f858981787b787f80857c7e7f847e828288847c8b8680827d807e7885797c7b7d7f7d85817f7f7e8977827c867d7b87847e847c7f77857f7e7e82797e8384818287817d7c7f827c817b858983818079837f867e7f847a7d7e7987877f82827d81847f847d7f867d807e7c7f828a86777d847b7d7683817f8082837f827e7e7783807f7f7d847c8384817a81847c7d8080807d8188867d7f807f758481807d7f7d7e7a7c80818582847c8088837e85757a7880807f7e8083877a85867f83847a7d827c8984827c827d7f807c837e7b82817a7c7f7e7f80787b7f80808182827a807f7580878380817e7c7b7c847d8283847e807d817b817b7e7f7a81827c867c7d7c82817e827c807d8280818182877f837b7e7a7f807d817d837f8282857e7b807d8281827e7c80807d81788181858185857a81807d85817b7e84817c867a7e7c838380857d81877f838177828380817d82877e7e868884827b8186828287817d827c7e8285837d7f828680807b7c7e7f85747d7d7e7e8180827a837c807d84777f797c827d87847b7f877d7d85857f8a7e8385808483817d7f807a8083817784857f7c8780877a7b7f7d84807b8481757d7d84848181837a7c82838289817f7e8285857f81837f8382848183847f82807f81807d83867d8282817e79817f7c82808283807e7e7c7d867e827c838082"
+    let bigF = decodeSignedByteHex512 "a58e8176827a925b838d6387a4597e98926489719b6c62a255627ab9835380a99a72748e9d90788f835a9345778376a389999f906c7a756484878c8f60926b67646385558ca8ac6d6d468492768ba15b877a82bf5c95b07b855c996b6b8e97987e8f76877a7e98818681b06884886b767a988a828d977e8354768b9dad7c91818880576a747e908b977e67748b759b8456b2798879ad7b549992827d7c9b768d9d79919069836ba4857e504f6c7d818b757a6fb26aa5678b54456b77a26f819c7960838d454376544e72658a5689598b4e5e856c8e8e975c50829b60656d8e789c93748e7f9867675c988276847072ac8f696755a971a8ae798f70bd8b875f848b4d73908680687f867b879f63809cc66c616d826a5773677a618b917d76736e4ba77564898245704c986a8aa8b07e6d728b8e64a39b8c909398b07d899f53697eac86ad97a198a48a6085756373909ea5782e8e8a7985d07d6d82828b668d8394798a7cad587b9073819169932d8882906b9c7a9399837989c38f7e93ab6f716c95697c48727672a2948b584f5f8da183527b7374928a5b948b5f80947e70637e346d527c678d6c738b77955677909c8780656575627885897887a28a9185808b726d6c987f7b36a097955e76826c76955e806ac48c7f7f7163679c6faa888e959750898e6f80aaac714f8f8d5a58997972799ca9678791887a7ea4757483ac"
+    let bigG = decodeSignedByteHex512 "64517b848b987d6a4e6694ac968e8c82556a5d9c72637aa496956a649784a57a8a50987a847388b17d94ac6d6d747b726db48297686373b0adaab0839e8648505d646d6691ab7c93687557aea07f878b554d8295627c908d8458768c8c71949a557c67906963907c52a08f9c88517d6f579d92846d8b7c59939a676090856d6146829096c99687786976698a6c9f66899f789094a6659a7e9e6b606da188bd75897f69717d8d868d595f57835d84a88da06b8fb9b74d4f7e4f687592959d82836b5c74a473877a6085697f8ca482725c7f8d967c6e8786787f91976ba067582c66705f7970a28c7ab176827a888d669c4f906b5cad69759c8d8c706680b68e969279626a85a4858f96668b79a9976e906f5e6f979ca99f98b7634676a9a35286b86a7b9f8f797a72636fa2a56e7759837a6e997a839583aa7f8f66624e677ca77680b5714da38a986f546e865d8389918477a34577848d80a065a452606b8f52aa91a77299afc065937b487bb8ac88866ba35b7aa0818c8b9091a12994ab6d84a37d5e5a85718e64628f93807b7a5aa088798f96896970adbf5b7ab48e877577857975b387707fb04b85647a8873a8996c857e616365925d79638b79626ea97e7695743d8c77916f8ac56c81957c8a5da690aa998968a45966b86996828c75619a806e9174ad8fbb5b5f6c858174894f5957537b967b937289657e6a6c584a95"
+    match FnDsaFixedPoint.expandAdmittedSecretKey
+            FnDsa512Param
+            (View.asReadOnly (View.ofArray f))
+            (View.asReadOnly (View.ofArray g))
+            (View.asReadOnly (View.ofArray bigF))
+            (View.asReadOnly (View.ofArray bigG)) with
+    | Error _ -> None
+    | Ok ek ->
+        let pk : int array = Array.zeroCreate 897
+        match FnDsaFixedPoint.exportPublicKeyInto ek FnDsaIpdV1 (View.ofArray pk) with
+        | Error _ -> None
+        | Ok () ->
+            let ent32 : int array = Array.zeroCreate 32
+            let nonce16 : int array = Array.zeroCreate 16
+            fillPattern ent32 31
+            fillPattern nonce16 47
+            let pers = String.toBytes "Fidelity.Transport.UnikernelEdgeProfileTests.FnDsa512"
+            match Drbg.ctrDrbgInstantiate true (View.asReadOnly (View.ofArray ent32)) (View.asReadOnly (View.ofArray nonce16)) (View.asReadOnly (View.ofArray pers)) 1024 1024 with
+            | Error _ -> None
+            | Ok drbg ->
+                let sc = FnDsaFixedPoint.createSignScratch FnDsa512Param
+                Some (ek, pk, drbg, sc)
+
+let buildSyntheticClientHelloRecord (supportedVer: int) (groupCode: int) (sigCode: int) (shareLen: int) : int array =
+    let extSv : int array = [ 0x00; 0x2B; 0x00; 0x03; 0x02; (supportedVer >>> 8) &&& 255; supportedVer &&& 255 ]
+    let extGrp : int array = [ 0x00; 0x0A; 0x00; 0x04; 0x00; 0x02; (groupCode >>> 8) &&& 255; groupCode &&& 255 ]
+    let extSig : int array = [ 0x00; 0x0D; 0x00; 0x04; 0x00; 0x02; (sigCode >>> 8) &&& 255; sigCode &&& 255 ]
+    let ksExtLen = 6 + shareLen
+    let extKs : int array = Array.zeroCreate (4 + ksExtLen)
+    extKs.[0] <- 0x00
+    extKs.[1] <- 0x33
+    extKs.[2] <- (ksExtLen >>> 8) &&& 255
+    extKs.[3] <- ksExtLen &&& 255
+    extKs.[4] <- ((ksExtLen - 2) >>> 8) &&& 255
+    extKs.[5] <- (ksExtLen - 2) &&& 255
+    extKs.[6] <- (groupCode >>> 8) &&& 255
+    extKs.[7] <- groupCode &&& 255
+    extKs.[8] <- (shareLen >>> 8) &&& 255
+    extKs.[9] <- shareLen &&& 255
+    let exts = concatTwo (concatTwo extSv extGrp) (concatTwo extSig extKs)
+    let bodyLen = 2 + 32 + 1 + 4 + 2 + 2 + exts.Length
+    let hs : int array = Array.zeroCreate (4 + bodyLen)
+    hs.[0] <- 1
+    hs.[1] <- (bodyLen >>> 16) &&& 255
+    hs.[2] <- (bodyLen >>> 8) &&& 255
+    hs.[3] <- bodyLen &&& 255
+    hs.[4] <- 0x03
+    hs.[5] <- 0x03
+    hs.[38] <- 0
+    hs.[39] <- 0
+    hs.[40] <- 2
+    hs.[41] <- 0x13
+    hs.[42] <- 0x02
+    hs.[43] <- 1
+    hs.[44] <- 0
+    hs.[45] <- (exts.Length >>> 8) &&& 255
+    hs.[46] <- exts.Length &&& 255
+    let mutable i = 0
+    while i < exts.Length do
+        hs.[47 + i] <- exts.[i]
+        i <- i + 1
+    let recBuf : int array = Array.zeroCreate (5 + hs.Length)
+    match TlsRecordLayer.encodePlaintextRecordInto TlsContentType.ContentHandshake TlsContracts.tlsLegacyVersion10 (View.asReadOnly (View.ofArray hs)) (View.ofArray recBuf) with
+    | Ok n when n = recBuf.Length -> recBuf
+    | _ -> Array.zeroCreate 0
+
+let encodeH2Headers (st0: HpackDynamicTableState) (storage: HpackDynamicStorage) (names: string array) (vals: string array) (dst: int array) : Result<HpackDynamicTableState * int, HpackError> =
+    let mutable st = st0
+    let mutable blk = HpackCodec.beginEncodeBlock ()
+    let mutable cur = Faults.create dst.Length
+    let mutable err = HpackError.HpackErrNone
+    let dstV = View.ofArray dst
+    let mutable i = 0
+    while i < names.Length && err = HpackError.HpackErrNone do
+        let nb = String.toBytes names.[i]
+        let vb = String.toBytes vals.[i]
+        let (e, blk1, st1, c1) =
+            HpackCodec.encodeBlockHeaderInto
+                blk st storage dstV cur
+                (View.asReadOnly (View.ofArray nb)) 0 nb.Length
+                (View.asReadOnly (View.ofArray vb)) 0 vb.Length
+                HpackIndexMode.HpackWithoutIndexing true
+        err <- e
+        blk <- blk1
+        st <- st1
+        cur <- c1
+        i <- i + 1
+    if err <> HpackError.HpackErrNone then
+        Error err
+    elif Faults.isFaulted cur || cur.Offset <= 0 then
+        Error HpackError.HpackErrOutputBufferTooSmall
+    else
+        Ok (st, cur.Offset)
+
+// =========================================================================
+// 1. Positive Control 1: Profile Capabilities, Static Invariants & Config
+// =========================================================================
+
+let testProfileCapabilitiesAndConfig () : int =
+    let mutable fails = 0
+    let caps = UnikernelEdgeProfile.capabilities ()
+    fails <- checkCond (caps.ProfileId = 703 && caps.StratumLayer = 7) "caps: ProfileId=703, StratumLayer=7" fails
+    fails <- checkCond (caps.StrictPqOnly && not caps.AllowsHostSockets && not caps.AllowsHostTls && not caps.AllowsExternalQuic) "caps: strict PQ & zero host sockets/TLS/external QUIC" fails
+    fails <- checkCond (caps.SupportsVirtioNet && caps.SupportsVirtioVsock && caps.SupportsUnikernelTcp && caps.SupportsQuicNative && caps.SupportsHttp2 && caps.SupportsHttp3) "caps: supports virtio-net, vsock, tcp, quic, h2, h3" fails
+    fails <- checkCond (caps.MinMtuBytes = 1280 && caps.MaxMtuBytes = 1500) "caps: MTU bounds 1280..1500" fails
+    fails <- checkCond (UnikernelEdgeProfile.verifyProfileInvariants ()) "verifyProfileInvariants" fails
+
+    let defCfg = UnikernelEdgeProfile.defaultConfig ()
+    fails <- checkCond (defCfg.MtuBytes = 1500 && defCfg.MaxUdpPayloadBytes = 1200 && defCfg.PreferredGroup = PqGroup.GroupX25519MlKem768 && defCfg.PreferredSigScheme = PqSigScheme.SigMlDsa65) "defaultConfig bounds" fails
+
+    // Boundary MTU 1280 with pure ML-KEM-768 + FN-DSA-512
+    match UnikernelEdgeProfile.createConfig 1280 PqGroup.GroupMlKem768 PqSigScheme.SigFnDsa512 TlsCipherSuite.TlsAes256GcmSha384 TlsVerifyMode.VerifyPinnedPqRoot true true 16 2048 16 32768 4096 true 16384 8 with
+    | Ok cMin ->
+        fails <- checkCond (cMin.MtuBytes = 1280 && cMin.MaxUdpPayloadBytes = 1252 && cMin.PreferredGroup = PqGroup.GroupMlKem768 && cMin.PreferredSigScheme = PqSigScheme.SigFnDsa512) "createConfig boundary MTU=1280" fails
+    | Error _ -> fails <- checkCond false "createConfig boundary MTU=1280 failed" fails
+
+    // Boundary MTU 1500 with X25519MLKEM768 + ML-DSA-65
+    match UnikernelEdgeProfile.createConfig 1500 PqGroup.GroupX25519MlKem768 PqSigScheme.SigMlDsa65 TlsCipherSuite.TlsAes256GcmSha384 TlsVerifyMode.VerifyPinnedPqRoot true true 32 2048 32 65536 16384 true 32768 16 with
+    | Ok cMax ->
+        fails <- checkCond (cMax.MtuBytes = 1500 && cMax.MaxUdpPayloadBytes = 1472) "createConfig boundary MTU=1500" fails
+    | Error _ -> fails <- checkCond false "createConfig boundary MTU=1500 failed" fails
+
+    match UnikernelEdgeProfile.validateNegotiatedAlpn defCfg TlsAlpn.AlpnH3,
+          UnikernelEdgeProfile.validateNegotiatedAlpn defCfg TlsAlpn.AlpnH2,
+          UnikernelEdgeProfile.validatePeerPqHandshake defCfg (TlsContracts.pqGroupCode PqGroup.GroupX25519MlKem768) (TlsContracts.pqSigSchemeCode PqSigScheme.SigMlDsa65) TlsAlpn.AlpnH3,
+          UnikernelEdgeProfile.validatePeerPqHandshake defCfg (TlsContracts.pqGroupCode PqGroup.GroupMlKem768) (TlsContracts.pqSigSchemeCode PqSigScheme.SigFnDsa512) TlsAlpn.AlpnH2 with
+    | Ok TlsAlpn.AlpnH3,
+      Ok TlsAlpn.AlpnH2,
+      Ok (PqGroup.GroupX25519MlKem768, PqSigScheme.SigMlDsa65, TlsAlpn.AlpnH3),
+      Ok (PqGroup.GroupMlKem768, PqSigScheme.SigFnDsa512, TlsAlpn.AlpnH2) -> ()
+    | _ -> fails <- checkCond false "validateNegotiatedAlpn / validatePeerPqHandshake positives" fails
+
+    fails
+
+// =========================================================================
+// 2. Positive Control 2: Guest <-> Gateway PQ TLS 1.3 (X25519MLKEM768 + ML-DSA-65)
+//    Quic/Native + Http/Http3 (h3 ALPN) carried over real Net/UnikernelIp
+//    Ethernet II / IPv4 / UDP frames via Virtio 1.2 Split Virtqueues
+// =========================================================================
+
+let pumpQuicOverVirtioNet
+    (cfg: UnikernelEdgeConfig)
+    (cli: QuicConnection)
+    (srv: QuicConnection)
+    (guestMac: MacAddr)
+    (gwMac: MacAddr)
+    (guestIp: int)
+    (gwIp: int)
+    (guestPort: int)
+    (gwPort: int)
+    (cliAddr: EndpointAddr)
+    (srvAddr: EndpointAddr)
+    (guestTx0: VirtqSplitRing)
+    (guestRx0: VirtqSplitRing)
+    (gwTx0: VirtqSplitRing)
+    (gwRx0: VirtqSplitRing)
+    (arenaPkt: View<int>)
+    (arenaIp: View<int>)
+    (arenaEthTx: View<int>)
+    (arenaWireEth: View<int>)
+    (arenaEthRx: View<int>)
+    (nowNs: int)
+    (ipIdStart: int)
+    (maxRounds: int) : VirtqSplitRing * VirtqSplitRing * VirtqSplitRing * VirtqSplitRing * int * int * int * int * int =
+    require (View.disjoint arenaIp arenaEthTx)
+    let mutable gTx = guestTx0
+    let mutable gRx = guestRx0
+    let mutable wTx = gwTx0
+    let mutable wRx = gwRx0
+    let mutable t = nowNs
+    let mutable ipId = ipIdStart
+    let mutable guestFrames = 0
+    let mutable gwFrames = 0
+    let mutable errs = 0
+    let mutable round = 0
+    let mutable active = true
+    let rxHdrOk = DhcpDns.defaultVirtioRxHdr ()
+    let mutable gRxDesc = 0
+    let mutable wRxDesc = 0
+
+    while round < maxRounds && active && errs = 0 do
+        let mutable progressed = false
+
+        // Guest -> Gateway over Virtio-net TX -> virtual wire -> Gateway Virtio-net RX
+        let mutable gBurst = 0
+        let mutable gMore = true
+        while gMore && gBurst < 16 && errs = 0 do
+            match QuicNativeEngine.pollTransmit cli t arenaPkt with
+            | Error _ -> errs <- errs + 1; gMore <- false
+            | Ok 0 -> gMore <- false
+            | Ok n ->
+                progressed <- true
+                ipId <- (ipId + 1) &&& 65535
+                match UnikernelEdgeProfile.transmitUdpOverVirtioNet cfg gTx guestMac gwMac guestIp gwIp guestPort gwPort ipId (View.asReadOnly arenaPkt) 0 n arenaIp arenaEthTx with
+                | Error _ -> errs <- errs + 1
+                | Ok (gTx1, txDescId, txEthLen) ->
+                    match DhcpDns.virtqDeviceConsumeTx gTx1 arenaWireEth 0 with
+                    | Error _ -> errs <- errs + 1
+                    | Ok (gTx2, gotHdr, gotLen, gotId) ->
+                        if gotHdr.NumBuffers <> 0 || gotLen <> txEthLen || gotId <> txDescId then
+                            errs <- errs + 1
+                        else
+                            match DhcpDns.virtqGuestReclaimTx gTx2 with
+                            | Error _ -> errs <- errs + 1
+                            | Ok (gTx3, recId) ->
+                                if recId <> txDescId then errs <- errs + 1
+                                gTx <- gTx3
+                                let postIdx = wRxDesc % wRx.QueueSize
+                                wRxDesc <- wRxDesc + 1
+                                match DhcpDns.virtqGuestPostRx wRx postIdx cfg.VirtioNetSlotSize with
+                                | Error _ -> errs <- errs + 1
+                                | Ok wRx1 ->
+                                    match DhcpDns.virtqDeviceDeliverRx wRx1 rxHdrOk (View.asReadOnly arenaWireEth) 0 gotLen with
+                                    | Error _ -> errs <- errs + 1
+                                    | Ok (wRx2, _) ->
+                                        match UnikernelEdgeProfile.receiveUdpFromVirtioNet wRx2 arenaEthRx with
+                                        | Error _ -> errs <- errs + 1
+                                        | Ok (wRx3, info, _) ->
+                                            wRx <- wRx3
+                                            if info.SrcIp <> guestIp || info.DstIp <> gwIp || info.SrcPort <> guestPort || info.DstPort <> gwPort || info.PayloadLen <> n then
+                                                errs <- errs + 1
+                                            else
+                                                guestFrames <- guestFrames + 1
+                                                t <- t + 2000000
+                                                let safeT = if t >= 0 then t else 0
+                                                let safeOff = if info.PayloadOff >= 0 then info.PayloadOff else 0
+                                                let safeLen = if info.PayloadLen >= 0 then info.PayloadLen else 0
+                                                let dg : QuicRecvDatagram = { Peer = cliAddr; BufOffset = safeOff; Len = safeLen; ReceivedAtNs = safeT; Ecn = QuicEcnCodepoint.EcnNotEct }
+                                                match QuicNativeEngine.handleInput srv (RecvUdpDatagram dg) (View.asReadOnly arenaEthRx) with
+                                                | Ok () -> ()
+                                                | Error _ -> errs <- errs + 1
+                gBurst <- gBurst + 1
+
+        // Gateway -> Guest over Virtio-net TX -> virtual wire -> Guest Virtio-net RX
+        let mutable wBurst = 0
+        let mutable wMore = true
+        while wMore && wBurst < 16 && errs = 0 do
+            match QuicNativeEngine.pollTransmit srv t arenaPkt with
+            | Error _ -> errs <- errs + 1; wMore <- false
+            | Ok 0 -> wMore <- false
+            | Ok n ->
+                progressed <- true
+                ipId <- (ipId + 1) &&& 65535
+                match UnikernelEdgeProfile.transmitUdpOverVirtioNet cfg wTx gwMac guestMac gwIp guestIp gwPort guestPort ipId (View.asReadOnly arenaPkt) 0 n arenaIp arenaEthTx with
+                | Error _ -> errs <- errs + 1
+                | Ok (wTx1, txDescId, txEthLen) ->
+                    match DhcpDns.virtqDeviceConsumeTx wTx1 arenaWireEth 0 with
+                    | Error _ -> errs <- errs + 1
+                    | Ok (wTx2, gotHdr, gotLen, gotId) ->
+                        if gotHdr.NumBuffers <> 0 || gotLen <> txEthLen || gotId <> txDescId then
+                            errs <- errs + 1
+                        else
+                            match DhcpDns.virtqGuestReclaimTx wTx2 with
+                            | Error _ -> errs <- errs + 1
+                            | Ok (wTx3, recId) ->
+                                if recId <> txDescId then errs <- errs + 1
+                                wTx <- wTx3
+                                let postIdx = gRxDesc % gRx.QueueSize
+                                gRxDesc <- gRxDesc + 1
+                                match DhcpDns.virtqGuestPostRx gRx postIdx cfg.VirtioNetSlotSize with
+                                | Error _ -> errs <- errs + 1
+                                | Ok gRx1 ->
+                                    match DhcpDns.virtqDeviceDeliverRx gRx1 rxHdrOk (View.asReadOnly arenaWireEth) 0 gotLen with
+                                    | Error _ -> errs <- errs + 1
+                                    | Ok (gRx2, _) ->
+                                        match UnikernelEdgeProfile.receiveUdpFromVirtioNet gRx2 arenaEthRx with
+                                        | Error _ -> errs <- errs + 1
+                                        | Ok (gRx3, info, _) ->
+                                            gRx <- gRx3
+                                            if info.SrcIp <> gwIp || info.DstIp <> guestIp || info.SrcPort <> gwPort || info.DstPort <> guestPort || info.PayloadLen <> n then
+                                                errs <- errs + 1
+                                            else
+                                                gwFrames <- gwFrames + 1
+                                                t <- t + 2000000
+                                                let safeT = if t >= 0 then t else 0
+                                                let safeOff = if info.PayloadOff >= 0 then info.PayloadOff else 0
+                                                let safeLen = if info.PayloadLen >= 0 then info.PayloadLen else 0
+                                                let dg : QuicRecvDatagram = { Peer = srvAddr; BufOffset = safeOff; Len = safeLen; ReceivedAtNs = safeT; Ecn = QuicEcnCodepoint.EcnNotEct }
+                                                match QuicNativeEngine.handleInput cli (RecvUdpDatagram dg) (View.asReadOnly arenaEthRx) with
+                                                | Ok () -> ()
+                                                | Error _ -> errs <- errs + 1
+                wBurst <- wBurst + 1
+
+        if not progressed then active <- false
+        round <- round + 1
+
+    (gTx, gRx, wTx, wRx, guestFrames, gwFrames, errs, t, ipId)
+
+let testVirtioNetQuicHttp3EndToEnd () : int =
+    let mutable fails = 0
+    let cfg = UnikernelEdgeProfile.defaultConfig ()
+
+    // Arena accounting for all packet, IP, Ethernet, and HTTP/3 QPACK header buffers
+    let totalCap = 32768
+    let arena = Arena.create totalCap
+    let remInit = Arena.remaining arena
+    fails <- checkCond (remInit = totalCap) "h3-virtio: arena initial remaining equals totalCap" fails
+    let arenaPkt : View<int> = Arena.alloc arena 2048
+    let arenaIp : View<int> = Arena.alloc arena 1600
+    let arenaEthTx : View<int> = Arena.alloc arena 1600
+    let arenaWireEth : View<int> = Arena.alloc arena 1600
+    let arenaEthRx : View<int> = Arena.alloc arena 1600
+    let h3Arena : View<int> = Arena.alloc arena 8192
+    let h3ArenaRo = View.asReadOnly h3Arena
+
+    match EthArp.makeMac 0x02 0xFC 0x00 0x00 0x01 0x02,
+          EthArp.makeMac 0x02 0xFC 0x00 0x00 0x01 0x01,
+          EthArp.makeIpv4 172 16 0 2,
+          EthArp.makeIpv4 172 16 0 1,
+          makeTestCid 60 8,
+          makeTestCid 61 8,
+          makeTestCid 62 8 with
+    | Ok guestMac, Ok gwMac, Ok guestIp, Ok gwIp, Ok cliCid, Ok origDcid, Ok srvCid ->
+        let guestPort = 51443
+        let gwPort = 443
+        let cliAddr = IpUdpCodec.makeIpv4EndpointAddr guestIp guestPort
+        let srvAddr = IpUdpCodec.makeIpv4EndpointAddr gwIp gwPort
+
+        let seed : int array = Array.zeroCreate 32
+        let rndSign : int array = Array.zeroCreate 32
+        fillPattern seed 51
+        fillPattern rndSign 52
+        let pk : int array = Array.zeroCreate 1952
+        let sk : int array = Array.zeroCreate 4032
+
+        match MlDsa.keygenInternal MlDsa65Param (View.asReadOnly (View.ofArray seed)) (View.ofArray pk) (View.ofArray sk),
+              UnikernelEdgeProfile.createVirtioNetPair cfg 0 (DhcpDns.virtioFeatMrgRxbuf ()),
+              UnikernelEdgeProfile.createVirtioNetPair cfg 0 (DhcpDns.virtioFeatMrgRxbuf ()) with
+        | Ok (), Ok (guestTx0, guestRx0), Ok (gwTx0, gwRx0) ->
+            let pkRo = View.asReadOnly (View.ofArray pk)
+            let srvId = ServerMlDsaIdentity (PqSigScheme.SigMlDsa65, TlsCredentialFormat.CredentialRawPublicKeyOnly, pkRo, pkRo, View.asReadOnly (View.ofArray sk), View.asReadOnly (View.ofArray rndSign))
+            let cliVerify = PeerVerifyPinnedRawPq (PqSigScheme.SigMlDsa65, pkRo, 1798000000)
+
+            let sni = String.toBytes "edge.unikernel.dev"
+            let cliRand : int array = Array.zeroCreate 32
+            let srvRand : int array = Array.zeroCreate 32
+            let cliEnt : int array = Array.zeroCreate 96
+            let srvEnt : int array = Array.zeroCreate 64
+            fillPattern cliRand 63
+            fillPattern srvRand 64
+            fillPattern cliEnt 65
+            fillPattern srvEnt 66
+
+            match UnikernelEdgeProfile.buildQuicH3Config cfg QuicRole.QuicRoleClient cliCid origDcid,
+                  UnikernelEdgeProfile.buildQuicH3Config cfg QuicRole.QuicRoleServer srvCid origDcid with
+            | Ok cliCfg, Ok srvCfg ->
+                match QuicNativeEngine.createClientConnection cliCfg cliCid origDcid srvAddr (View.asReadOnly (View.ofArray sni)) cliVerify (View.asReadOnly (View.ofArray cliRand)) (View.ofArray cliEnt) CongestionMode.CongestionNewReno 1000000,
+                      QuicNativeEngine.createServerConnection srvCfg srvCid cliAddr srvId (View.asReadOnly (View.ofArray srvRand)) (View.asReadOnly (View.ofArray srvEnt)) CongestionMode.CongestionNewReno 1000000,
+                      UnikernelEdgeProfile.createHttp3Connection cliCfg cfg,
+                      UnikernelEdgeProfile.createHttp3Connection srvCfg cfg with
+                | Ok cli, Ok srv, Ok h3Cli0, Ok h3Srv0 ->
+                    let (gTx1, gRx1, wTx1, wRx1, gHsF, wHsF, eHs, t1, ip1) =
+                        pumpQuicOverVirtioNet cfg cli srv guestMac gwMac guestIp gwIp guestPort gwPort cliAddr srvAddr guestTx0 guestRx0 gwTx0 gwRx0 arenaPkt arenaIp arenaEthTx arenaWireEth arenaEthRx 2000000 100 32
+                    let mutable gTx = gTx1
+                    let mutable gRx = gRx1
+                    let mutable wTx = wTx1
+                    let mutable wRx = wRx1
+                    let mutable tNow = t1
+                    let mutable ipSeq = ip1
+
+                    fails <- checkCond (eHs = 0 && gHsF > 0 && wHsF > 0) "h3-virtio: PQ QUIC handshake carried over Virtio-net Eth/IPv4/UDP" fails
+                    fails <- checkCond (QuicNativeEngine.isHandshakeConfirmed cli && QuicNativeEngine.isHandshakeConfirmed srv) "h3-virtio: both peers handshake confirmed" fails
+                    fails <- checkCond (QuicNativeEngine.negotiatedAlpn cli = TlsAlpn.AlpnH3 && QuicNativeEngine.negotiatedAlpn srv = TlsAlpn.AlpnH3) "h3-virtio: negotiated ALPN is h3" fails
+                    fails <- checkCond (QuicNativeEngine.negotiatedGroup cli = PqGroup.GroupX25519MlKem768 && QuicNativeEngine.negotiatedGroup srv = PqGroup.GroupX25519MlKem768) "h3-virtio: negotiated KEM is X25519MLKEM768" fails
+
+                    let mutable sawHsComplete = false
+                    let mutable evAlpn = TlsAlpn.AlpnNone
+                    let mutable evGrp = PqGroup.GroupMlKem768
+                    let mutable evSig = PqSigScheme.SigFnDsa1024
+                    let mutable lim = 64
+                    while lim > 0 do
+                        lim <- lim - 1
+                        match QuicNativeEngine.pollOutput cli with
+                        | None -> lim <- 0
+                        | Some (HandshakeComplete (a, g, s)) ->
+                            sawHsComplete <- true
+                            evAlpn <- a
+                            evGrp <- g
+                            evSig <- s
+                        | Some _ -> ()
+                    fails <- checkCond (sawHsComplete && evAlpn = TlsAlpn.AlpnH3 && evGrp = PqGroup.GroupX25519MlKem768 && evSig = PqSigScheme.SigMlDsa65) "h3-virtio: HandshakeComplete verified (h3, X25519MLKEM768, ML-DSA-65)" fails
+                    match UnikernelEdgeProfile.validatePeerPqHandshake cfg (TlsContracts.pqGroupCode evGrp) (TlsContracts.pqSigSchemeCode evSig) evAlpn with
+                    | Ok _ -> ()
+                    | Error _ -> fails <- checkCond false "h3-virtio: validatePeerPqHandshake accepted live peer" fails
+
+                    // HTTP/3 critical unidirectional streams (control 0x00, QPACK enc 0x02, QPACK dec 0x03)
+                    let mutable h3Cli = h3Cli0
+                    let mutable h3Srv = h3Srv0
+                    let cCtrlBuf : int array = Array.zeroCreate 512
+                    let sCtrlBuf : int array = Array.zeroCreate 512
+                    let cEncInit : int array = Array.zeroCreate 64
+                    let cDecInit : int array = Array.zeroCreate 64
+                    let sEncInit : int array = Array.zeroCreate 64
+                    let sDecInit : int array = Array.zeroCreate 64
+                    let rxTmp : int array = Array.zeroCreate 4096
+
+                    match QuicNativeEngine.openLocalStream cli true,
+                          QuicNativeEngine.openLocalStream cli true,
+                          QuicNativeEngine.openLocalStream cli true,
+                          QuicNativeEngine.openLocalStream srv true,
+                          QuicNativeEngine.openLocalStream srv true,
+                          QuicNativeEngine.openLocalStream srv true,
+                          H3Connection.emitInitialControlStream h3Cli (View.ofArray cCtrlBuf) (Faults.create 512),
+                          H3Connection.emitInitialControlStream h3Srv (View.ofArray sCtrlBuf) (Faults.create 512) with
+                    | Ok qCliCtrl, Ok qCliEnc, Ok qCliDec, Ok qSrvCtrl, Ok qSrvEnc, Ok qSrvDec,
+                      Ok (hc1, _, cCtrlCur), Ok (hs1, _, sCtrlCur) ->
+                        h3Cli <- hc1
+                        h3Srv <- hs1
+                        match H3Connection.emitInitialQpackStreams h3Cli (View.ofArray cEncInit) (Faults.create 64) (View.ofArray cDecInit) (Faults.create 64),
+                              H3Connection.emitInitialQpackStreams h3Srv (View.ofArray sEncInit) (Faults.create 64) (View.ofArray sDecInit) (Faults.create 64) with
+                        | Ok (hc2, _, cEncCur, _, cDecCur), Ok (hs2, _, sEncCur, _, sDecCur) ->
+                            h3Cli <- hc2
+                            h3Srv <- hs2
+                            match QuicNativeEngine.writeStream cli qCliCtrl (View.asReadOnly (View.ofArray cCtrlBuf)) 0 cCtrlCur.Offset false,
+                                  QuicNativeEngine.writeStream cli qCliEnc (View.asReadOnly (View.ofArray cEncInit)) 0 cEncCur.Offset false,
+                                  QuicNativeEngine.writeStream cli qCliDec (View.asReadOnly (View.ofArray cDecInit)) 0 cDecCur.Offset false,
+                                  QuicNativeEngine.writeStream srv qSrvCtrl (View.asReadOnly (View.ofArray sCtrlBuf)) 0 sCtrlCur.Offset false,
+                                  QuicNativeEngine.writeStream srv qSrvEnc (View.asReadOnly (View.ofArray sEncInit)) 0 sEncCur.Offset false,
+                                  QuicNativeEngine.writeStream srv qSrvDec (View.asReadOnly (View.ofArray sDecInit)) 0 sDecCur.Offset false with
+                            | Ok _, Ok _, Ok _, Ok _, Ok _, Ok _ ->
+                                let (gTx2, gRx2, wTx2, wRx2, _, _, eCtrl, t2, ip2) =
+                                    pumpQuicOverVirtioNet cfg cli srv guestMac gwMac guestIp gwIp guestPort gwPort cliAddr srvAddr gTx gRx wTx wRx arenaPkt arenaIp arenaEthTx arenaWireEth arenaEthRx tNow ipSeq 16
+                                gTx <- gTx2; gRx <- gRx2; wTx <- wTx2; wRx <- wRx2; tNow <- t2; ipSeq <- ip2
+                                fails <- checkCond (eCtrl = 0) "h3-virtio: SETTINGS critical streams over Virtio-net" fails
+
+                                let (nCCtrl, _) = QuicNativeEngine.readStreamInto srv qCliCtrl (View.ofArray rxTmp) 0
+                                match H3Connection.onUniStreamOpen h3Srv qCliCtrl (View.asReadOnly (View.ofArray rxTmp)) (Faults.create nCCtrl) with
+                                | Ok (H3UniControl, hs3, cAfter) ->
+                                    match H3Connection.onControlFrame hs3 (View.asReadOnly (View.ofArray rxTmp)) cAfter with
+                                    | Ok (H3EventSettingsReceived _, hs4, _) -> h3Srv <- hs4
+                                    | _ -> fails <- checkCond false "h3-virtio: srv SETTINGS decode" fails
+                                | _ -> fails <- checkCond false "h3-virtio: srv uni control" fails
+
+                                let (nCEnc, _) = QuicNativeEngine.readStreamInto srv qCliEnc (View.ofArray rxTmp) 0
+                                match H3Connection.onUniStreamOpen h3Srv qCliEnc (View.asReadOnly (View.ofArray rxTmp)) (Faults.create nCEnc) with
+                                | Ok (H3UniQpackEncoder, hs5, _) -> h3Srv <- hs5
+                                | _ -> fails <- checkCond false "h3-virtio: srv qpack enc" fails
+
+                                let (nCDec, _) = QuicNativeEngine.readStreamInto srv qCliDec (View.ofArray rxTmp) 0
+                                match H3Connection.onUniStreamOpen h3Srv qCliDec (View.asReadOnly (View.ofArray rxTmp)) (Faults.create nCDec) with
+                                | Ok (H3UniQpackDecoder, hs6, _) -> h3Srv <- hs6
+                                | _ -> fails <- checkCond false "h3-virtio: srv qpack dec" fails
+
+                                let (nSCtrl, _) = QuicNativeEngine.readStreamInto cli qSrvCtrl (View.ofArray rxTmp) 0
+                                match H3Connection.onUniStreamOpen h3Cli qSrvCtrl (View.asReadOnly (View.ofArray rxTmp)) (Faults.create nSCtrl) with
+                                | Ok (H3UniControl, hc3, cAfter) ->
+                                    match H3Connection.onControlFrame hc3 (View.asReadOnly (View.ofArray rxTmp)) cAfter with
+                                    | Ok (H3EventSettingsReceived _, hc4, _) -> h3Cli <- hc4
+                                    | _ -> fails <- checkCond false "h3-virtio: cli SETTINGS decode" fails
+                                | _ -> fails <- checkCond false "h3-virtio: cli uni control" fails
+
+                                let (nSEnc, _) = QuicNativeEngine.readStreamInto cli qSrvEnc (View.ofArray rxTmp) 0
+                                match H3Connection.onUniStreamOpen h3Cli qSrvEnc (View.asReadOnly (View.ofArray rxTmp)) (Faults.create nSEnc) with
+                                | Ok (H3UniQpackEncoder, hc5, _) -> h3Cli <- hc5
+                                | _ -> fails <- checkCond false "h3-virtio: cli qpack enc" fails
+
+                                let (nSDec, _) = QuicNativeEngine.readStreamInto cli qSrvDec (View.ofArray rxTmp) 0
+                                match H3Connection.onUniStreamOpen h3Cli qSrvDec (View.asReadOnly (View.ofArray rxTmp)) (Faults.create nSDec) with
+                                | Ok (H3UniQpackDecoder, hc6, _) -> h3Cli <- hc6
+                                | _ -> fails <- checkCond false "h3-virtio: cli qpack dec" fails
+
+                                // Open bidirectional HTTP/3 request stream (stream 0) and exchange request + response!
+                                match QuicNativeEngine.openLocalStream cli false, H3Connection.openRequestStream h3Cli with
+                                | Ok qSid, Ok (hSid, hc7) ->
+                                    h3Cli <- hc7
+                                    fails <- checkCond (qSid.Value = 0 && hSid.Value = 0) "h3-virtio: request stream id 0" fails
+                                    let reqHdrs : HttpHeader array =
+                                        [ { Name = ":method"; Value = "POST" }
+                                          { Name = ":scheme"; Value = "https" }
+                                          { Name = ":authority"; Value = "edge.unikernel.dev" }
+                                          { Name = ":path"; Value = "/v1/edge-infer" }
+                                          { Name = "x-unikernel-profile"; Value = "703" } ]
+                                    let reqBody = String.toBytes "UNIKERNEL-EDGE-H3-PQ-PAYLOAD-001"
+                                    let reqEncBuf : int array = Array.zeroCreate 512
+                                    let reqStreamBuf : int array = Array.zeroCreate 1024
+                                    let srvDecBuf : int array = Array.zeroCreate 256
+                                    match H3Connection.encodeRequestHeaders h3Cli hSid reqHdrs true false (View.ofArray reqEncBuf) (Faults.create 512) (View.ofArray reqStreamBuf) (Faults.create 1024) with
+                                    | Ok (hc8, _, rHdrCur) ->
+                                        h3Cli <- hc8
+                                        match H3Connection.encodeData hSid (View.asReadOnly (View.ofArray reqBody)) 0 reqBody.Length (View.ofArray reqStreamBuf) rHdrCur with
+                                        | (Ok rEndCur, _) ->
+                                            match QuicNativeEngine.writeStream cli qSid (View.asReadOnly (View.ofArray reqStreamBuf)) 0 rEndCur.Offset true with
+                                            | Ok wLen when wLen = rEndCur.Offset ->
+                                                let (gTx3, gRx3, wTx3, wRx3, _, _, eReq, t3, ip3) =
+                                                    pumpQuicOverVirtioNet cfg cli srv guestMac gwMac guestIp gwIp guestPort gwPort cliAddr srvAddr gTx gRx wTx wRx arenaPkt arenaIp arenaEthTx arenaWireEth arenaEthRx tNow ipSeq 16
+                                                gTx <- gTx3; gRx <- gRx3; wTx <- wTx3; wRx <- wRx3; tNow <- t3; ipSeq <- ip3
+                                                fails <- checkCond (eReq = 0) "h3-virtio: request transfer over Virtio-net" fails
+
+                                                let (nReqRx, reqFin) = QuicNativeEngine.readStreamInto srv qSid (View.ofArray rxTmp) 0
+                                                fails <- checkCond (nReqRx = rEndCur.Offset && reqFin) "h3-virtio: server received full request + FIN" fails
+                                                match H3Connection.onRequestStreamFrame h3Srv qSid (View.asReadOnly (View.ofArray rxTmp)) (Faults.create nReqRx) false h3Arena (View.ofArray srvDecBuf) (Faults.create 256) with
+                                                | Ok (H3EventHeadersReceived (rsid, ph, false), hs7, cAfterHdr, dNext) ->
+                                                    h3Srv <- hs7
+                                                    let reg0 = H3Connection.getRegularHeaderSpan h3Srv 0
+                                                    fails <- checkCond (
+                                                        rsid.Value = 0
+                                                        && ph.Method = Post
+                                                        && H3Connection.sliceEqualsString h3ArenaRo ph.AuthorityOff ph.AuthorityLen "edge.unikernel.dev"
+                                                        && H3Connection.sliceEqualsString h3ArenaRo ph.PathOff ph.PathLen "/v1/edge-infer"
+                                                        && H3Connection.sliceEqualsString h3ArenaRo reg0.ValOff reg0.ValLen "703") "h3-virtio: server decoded request HEADERS" fails
+                                                    match H3Connection.onRequestStreamFrame h3Srv qSid (View.asReadOnly (View.ofArray rxTmp)) cAfterHdr true h3Arena (View.ofArray srvDecBuf) dNext with
+                                                    | Ok (H3EventDataReceived (dsid, pOff, pLen, true), hs8, _, _) ->
+                                                        h3Srv <- hs8
+                                                        fails <- checkCond (dsid.Value = 0 && pLen = reqBody.Length && arraysEqualSlice rxTmp pOff reqBody 0 reqBody.Length) "h3-virtio: server decoded request DATA" fails
+
+                                                        // Gateway sends 200 OK HTTP/3 response HEADERS + DATA back over Virtio-net/IPv4/UDP/QUIC
+                                                        let respHdrs : HttpHeader array =
+                                                            [ { Name = ":status"; Value = "200" }
+                                                              { Name = "content-type"; Value = "application/octet-stream" } ]
+                                                        let respBody = String.toBytes "GATEWAY-H3-ACK-PQ-OK"
+                                                        let respEncBuf : int array = Array.zeroCreate 512
+                                                        let respStreamBuf : int array = Array.zeroCreate 1024
+                                                        let cliDecBuf : int array = Array.zeroCreate 256
+                                                        match H3Connection.encodeResponseHeaders h3Srv qSid respHdrs true false (View.ofArray respEncBuf) (Faults.create 512) (View.ofArray respStreamBuf) (Faults.create 1024) with
+                                                        | Ok (hs9, _, respHdrCur) ->
+                                                            h3Srv <- hs9
+                                                            match H3Connection.encodeData qSid (View.asReadOnly (View.ofArray respBody)) 0 respBody.Length (View.ofArray respStreamBuf) respHdrCur with
+                                                            | (Ok respEndCur, _) ->
+                                                                match QuicNativeEngine.writeStream srv qSid (View.asReadOnly (View.ofArray respStreamBuf)) 0 respEndCur.Offset true with
+                                                                | Ok rwLen when rwLen = respEndCur.Offset ->
+                                                                    let (_, _, _, _, _, _, eResp, _, _) =
+                                                                        pumpQuicOverVirtioNet cfg cli srv guestMac gwMac guestIp gwIp guestPort gwPort cliAddr srvAddr gTx gRx wTx wRx arenaPkt arenaIp arenaEthTx arenaWireEth arenaEthRx tNow ipSeq 16
+                                                                    fails <- checkCond (eResp = 0) "h3-virtio: response transfer over Virtio-net" fails
+                                                                    let (nRespRx, respFin) = QuicNativeEngine.readStreamInto cli qSid (View.ofArray rxTmp) 0
+                                                                    fails <- checkCond (nRespRx = respEndCur.Offset && respFin) "h3-virtio: guest received full response + FIN" fails
+                                                                    match H3Connection.onRequestStreamFrame h3Cli qSid (View.asReadOnly (View.ofArray rxTmp)) (Faults.create nRespRx) false h3Arena (View.ofArray cliDecBuf) (Faults.create 256) with
+                                                                    | Ok (H3EventHeadersReceived (csid, rph, false), hc9, cRespAfter, dCliNext) ->
+                                                                        h3Cli <- hc9
+                                                                        fails <- checkCond (csid.Value = 0 && rph.StatusCode = 200) "h3-virtio: guest decoded 200 OK response HEADERS" fails
+                                                                        match H3Connection.onRequestStreamFrame h3Cli qSid (View.asReadOnly (View.ofArray rxTmp)) cRespAfter true h3Arena (View.ofArray cliDecBuf) dCliNext with
+                                                                        | Ok (H3EventDataReceived (cdsid, rpOff, rpLen, true), _, _, _) ->
+                                                                            fails <- checkCond (cdsid.Value = 0 && rpLen = respBody.Length && arraysEqualSlice rxTmp rpOff respBody 0 respBody.Length) "h3-virtio: guest decoded exact response DATA" fails
+                                                                        | _ -> fails <- checkCond false "h3-virtio: guest response DATA decode" fails
+                                                                    | _ -> fails <- checkCond false "h3-virtio: guest response HEADERS decode" fails
+                                                                | _ -> fails <- checkCond false "h3-virtio: srv writeStream response" fails
+                                                            | _ -> fails <- checkCond false "h3-virtio: encodeData response" fails
+                                                        | Error _ -> fails <- checkCond false "h3-virtio: encodeResponseHeaders" fails
+                                                    | _ -> fails <- checkCond false "h3-virtio: srv request DATA decode" fails
+                                                | _ -> fails <- checkCond false "h3-virtio: srv request HEADERS decode" fails
+                                            | _ -> fails <- checkCond false "h3-virtio: cli writeStream request" fails
+                                        | _ -> fails <- checkCond false "h3-virtio: encodeData request" fails
+                                    | Error _ -> fails <- checkCond false "h3-virtio: encodeRequestHeaders" fails
+                                | _ -> fails <- checkCond false "h3-virtio: open request stream" fails
+                            | _ -> fails <- checkCond false "h3-virtio: write critical streams" fails
+                        | _ -> fails <- checkCond false "h3-virtio: emitInitialQpackStreams" fails
+                    | _ -> fails <- checkCond false "h3-virtio: open critical uni streams" fails
+
+                    QuicNativeEngine.retireConnection cli
+                    QuicNativeEngine.retireConnection srv
+                | _ -> fails <- checkCond false "h3-virtio: create QUIC/H3 connections" fails
+            | _ -> fails <- checkCond false "h3-virtio: buildQuicH3Config" fails
+        | _ -> fails <- checkCond false "h3-virtio: MlDsa65 keygen / virtio-net setup" fails
+    | _ -> fails <- checkCond false "h3-virtio: MAC/IP/CID fixture construction" fails
+
+    let remPreReset = Arena.remaining arena
+    let consumedSlots = remInit - remPreReset
+    fails <- checkCond (remPreReset < remInit && consumedSlots >= 16640) "h3-virtio: pre-reset arena consumption verified during active sweep" fails
+    Arena.reset arena
+    let remPostReset = Arena.remaining arena
+    let leaked = (remInit - remPostReset) * 8
+    fails <- checkCond (remPostReset = totalCap && leaked = 0) "h3-virtio: post-reset arena capacity restored (ArenaBytesLeaked = 0)" fails
+    fails
+
+// =========================================================================
+// 3. Positive Control 3: Net/UnikernelIp Optional TCP (over Virtio-net Eth/IPv4)
+//    + Net/Tls/Native PQ TLS 1.3 (X25519MLKEM768 + FN-DSA-512, h2 ALPN)
+//    + Http/Http2 Multiplexed RPC Frame Exchange (2 concurrent streams)
+// =========================================================================
+
+let transferTcpSegmentOverVirtioNet
+    (cfg: UnikernelEdgeConfig)
+    (txRing: VirtqSplitRing)
+    (rxRing: VirtqSplitRing)
+    (srcMac: MacAddr)
+    (dstMac: MacAddr)
+    (srcIp: int)
+    (dstIp: int)
+    (ipId: int)
+    (rxDescIdx: int)
+    (tcpSeg: ReadOnlyView<int>)
+    (segLen: int)
+    (ipScratch: View<int>)
+    (ethTxScratch: View<int>)
+    (wireEthScratch: View<int>)
+    (ethRxScratch: View<int>) : Result<VirtqSplitRing * VirtqSplitRing * UnikernelTcpFrameInfo, IpStackError> =
+    require (View.disjoint ipScratch ethTxScratch)
+    match UnikernelEdgeProfile.encapsulateTcpIntoEthFrame cfg srcMac dstMac srcIp dstIp ipId tcpSeg 0 segLen ipScratch ethTxScratch with
+    | Error e -> Error e
+    | Ok ethLen ->
+        match DhcpDns.virtqTxSubmitFrame txRing (DhcpDns.defaultVirtioTxHdr ()) (View.asReadOnly ethTxScratch) 0 ethLen with
+        | Error e -> Error e
+        | Ok (tx1, txId) ->
+            match DhcpDns.virtqDeviceConsumeTx tx1 wireEthScratch 0 with
+            | Error e -> Error e
+            | Ok (tx2, _, gotLen, _) ->
+                match DhcpDns.virtqGuestReclaimTx tx2 with
+                | Error e -> Error e
+                | Ok (tx3, _) ->
+                    let slot = rxDescIdx % rxRing.QueueSize
+                    match DhcpDns.virtqGuestPostRx rxRing slot cfg.VirtioNetSlotSize with
+                    | Error e -> Error e
+                    | Ok rx1 ->
+                        match DhcpDns.virtqDeviceDeliverRx rx1 (DhcpDns.defaultVirtioRxHdr ()) (View.asReadOnly wireEthScratch) 0 gotLen with
+                        | Error e -> Error e
+                        | Ok (rx2, _) ->
+                            match DhcpDns.virtqRxPollFrame rx2 ethRxScratch 0 with
+                            | Error e -> Error e
+                            | Ok (rx3, _, polledLen, _) ->
+                                match UnikernelEdgeProfile.extractTcpFromEthFrame (View.asReadOnly ethRxScratch) polledLen with
+                                | Error e -> Error e
+                                | Ok info -> Ok (tx3, rx3, info)
+
+let streamBytesOverUnikernelTcp
+    (cfg: UnikernelEdgeConfig)
+    (sender0: TcpStreamConn)
+    (receiver0: TcpStreamConn)
+    (txRing0: VirtqSplitRing)
+    (rxRing0: VirtqSplitRing)
+    (srcMac: MacAddr)
+    (dstMac: MacAddr)
+    (srcIp: int)
+    (dstIp: int)
+    (payload: ReadOnlyView<int>)
+    (payloadLen: int)
+    (outBuf: View<int>)
+    (nowMs0: int)
+    (ipId0: int)
+    (descIdx0: int)
+    (ipScratch: View<int>)
+    (ethTxScratch: View<int>)
+    (wireEthScratch: View<int>)
+    (ethRxScratch: View<int>) : Result<TcpStreamConn * TcpStreamConn * VirtqSplitRing * VirtqSplitRing * int * int * int, int> =
+    require (View.disjoint ipScratch ethTxScratch)
+    let mutable sConn = sender0
+    let mutable rConn = receiver0
+    let mutable txR = txRing0
+    let mutable rxR = rxRing0
+    let mutable nowMs = nowMs0
+    let mutable ipId = ipId0
+    let mutable descIdx = descIdx0
+    let mutable written = 0
+    let mutable readTotal = 0
+    let mutable failed = false
+    let scratchS : int array = Array.zeroCreate 1500
+    let scratchR : int array = Array.zeroCreate 1500
+    let wireOut : int array = Array.zeroCreate 1600
+    let ackOut : int array = Array.zeroCreate 1600
+    let tmpAck : int array = Array.zeroCreate 1600
+    let scratchSV = View.ofArray scratchS
+    let scratchRV = View.ofArray scratchR
+    let wireOutV = View.ofArray wireOut
+    let ackOutV = View.ofArray ackOut
+    let tmpAckV = View.ofArray tmpAck
+
+    let mutable iter = 0
+    while (written < payloadLen || readTotal < payloadLen) && iter < 128 && not failed do
+        iter <- iter + 1
+        if written < payloadLen then
+            let (wo, sc1) = TcpStateMachine.tcpStreamWrite sConn payload written (payloadLen - written)
+            sConn <- sc1
+            match wo with
+            | WroteBytes n when n > 0 -> written <- written + n
+            | WriteWouldBlock -> ()
+            | _ -> failed <- true
+
+        let mutable sentSeg = true
+        let mutable burst = 0
+        while sentSeg && burst < 16 && not failed do
+            burst <- burst + 1
+            nowMs <- nowMs + 5
+            let (stepRes, _) = TcpStateMachine.tcpStepSend sConn nowMs scratchSV wireOutV (Faults.create 1600)
+            match stepRes with
+            | Error _ -> failed <- true; sentSeg <- false
+            | Ok (sc2, segLen) ->
+                sConn <- sc2
+                if segLen <= 0 then
+                    sentSeg <- false
+                else
+                    ipId <- (ipId + 1) &&& 65535
+                    descIdx <- descIdx + 1
+                    match transferTcpSegmentOverVirtioNet cfg txR rxR srcMac dstMac srcIp dstIp ipId descIdx (View.asReadOnly wireOutV) segLen ipScratch ethTxScratch wireEthScratch ethRxScratch with
+                    | Error _ -> failed <- true
+                    | Ok (txNext, rxNext, tcpInfo) ->
+                        txR <- txNext
+                        rxR <- rxNext
+                        nowMs <- nowMs + 5
+                        let inCur = Faults.createAt tcpInfo.TcpSegmentOff (tcpInfo.TcpSegmentOff + tcpInfo.TcpSegmentLen)
+                        let (rxRes, _, _) = TcpStateMachine.tcpStepSegment rConn (View.asReadOnly ethRxScratch) inCur nowMs scratchRV ackOutV (Faults.create 1600)
+                        match rxRes with
+                        | Error _ -> failed <- true
+                        | Ok (rc1, ackLen, _) ->
+                            rConn <- rc1
+                            if ackLen > 0 then
+                                nowMs <- nowMs + 5
+                                let (ackRes, _, _) = TcpStateMachine.tcpStepSegment sConn (View.asReadOnly ackOutV) (Faults.create ackLen) nowMs scratchSV tmpAckV (Faults.create 1600)
+                                match ackRes with
+                                | Error _ -> failed <- true
+                                | Ok (sc3, _, _) -> sConn <- sc3
+
+        let (ro, rc2) = TcpStateMachine.tcpStreamRead rConn outBuf readTotal (View.length outBuf - readTotal)
+        rConn <- rc2
+        match ro with
+        | ReadBytes n when n > 0 -> readTotal <- readTotal + n
+        | ReadWouldBlock -> ()
+        | _ -> failed <- true
+
+    if failed || readTotal <> payloadLen then Error 1
+    else Ok (sConn, rConn, txR, rxR, nowMs, ipId, descIdx)
+
+let testUnikernelTcpTlsHttp2MultiplexedRpc () : int =
+    let mutable fails = 0
+    let baseCfg = UnikernelEdgeProfile.defaultConfig ()
+    let totalCap = 131072
+    let arena = Arena.create totalCap
+    let remInit = Arena.remaining arena
+    fails <- checkCond (remInit = totalCap) "tcp-h2: arena initial remaining equals totalCap" fails
+    let ipScratch : View<int> = Arena.alloc arena 1600
+    let ethTxScratch : View<int> = Arena.alloc arena 1600
+    let wireEthScratch : View<int> = Arena.alloc arena 1600
+    let ethRxScratch : View<int> = Arena.alloc arena 1600
+    let tcpRxBuf : View<int> = Arena.alloc arena 32768
+    let tlsWireBuf : View<int> = Arena.alloc arena 32768
+    let tlsAppBuf : View<int> = Arena.alloc arena 16384
+
+    match EthArp.makeMac 0x02 0xFC 0x00 0x00 0x02 0x02,
+          EthArp.makeMac 0x02 0xFC 0x00 0x00 0x02 0x01,
+          EthArp.makeIpv4 172 16 1 2,
+          EthArp.makeIpv4 172 16 1 1 with
+    | Ok guestMac, Ok gwMac, Ok guestIp, Ok gwIp ->
+        let guestPort = 52443
+        let gwPort = 443
+
+        match UnikernelEdgeProfile.createConfig 1500 PqGroup.GroupX25519MlKem768 PqSigScheme.SigFnDsa512 TlsCipherSuite.TlsAes256GcmSha384 TlsVerifyMode.VerifyPinnedPqRoot true true 32 2048 32 65536 16384 true 32768 16,
+              makeFnDsa512Fixture (),
+              UnikernelEdgeProfile.createVirtioNetPair baseCfg 0 (DhcpDns.virtioFeatMrgRxbuf ()),
+              UnikernelEdgeProfile.createVirtioNetPair baseCfg 0 (DhcpDns.virtioFeatMrgRxbuf ()) with
+        | Ok cfg, Some (ek, fnPk, drbg, signSc), Ok (guestTx0, guestRx0), Ok (gwTx0, gwRx0) ->
+            let ent : int array = Array.zeroCreate 32
+            let nonce : int array = Array.zeroCreate 16
+            fillPattern ent 71
+            fillPattern nonce 72
+            let pers = String.toBytes "UnikernelEdge.TcpIsn"
+            match TcpStateMachine.createIsnGenerator (View.asReadOnly (View.ofArray ent)) (View.asReadOnly (View.ofArray nonce)) (View.asReadOnly (View.ofArray pers)),
+                  UnikernelEdgeProfile.createTcpConnTable cfg 8 4,
+                  UnikernelEdgeProfile.createTcpConnTable cfg 8 4 with
+            | Ok isnGen, Ok tblG, Ok tblW ->
+                let emptyPay : int array = Array.zeroCreate 0
+                let emptyRo = View.asReadOnly (View.ofArray emptyPay)
+                let segWire : int array = Array.zeroCreate 1600
+                let segWireV = View.ofArray segWire
+                let mutable gTx = guestTx0
+                let mutable gRx = guestRx0
+                let mutable wTx = gwTx0
+                let mutable wRx = gwRx0
+                let mutable nowMs = 1000
+                let mutable ipId = 500
+                let mutable descIdx = 0
+
+                // Real RFC 9293 3-way handshake over Virtio-net Ethernet II / IPv4!
+                match TcpStateMachine.tcpListen tblW gwIp gwPort,
+                      TcpStateMachine.tcpConnect tblG isnGen guestIp guestPort gwIp gwPort nowMs with
+                | Ok lSlot, Ok (slotG, TcpActSendSegment (gIss, _, gFlags, gWin, gOpts)) ->
+                    let (s1, _) = TcpCodec.serializeTcpSegmentIpv4 guestIp gwIp guestPort gwPort gIss 0 gFlags gWin gOpts emptyRo 0 0 segWireV (Faults.create 1600)
+                    match s1 with
+                    | Ok n1 ->
+                        match transferTcpSegmentOverVirtioNet cfg gTx wRx guestMac gwMac guestIp gwIp ipId descIdx (View.asReadOnly segWireV) n1 ipScratch ethTxScratch wireEthScratch ethRxScratch with
+                        | Ok (gTx1, wRx1, info1) ->
+                            gTx <- gTx1; wRx <- wRx1; ipId <- ipId + 1; descIdx <- descIdx + 1
+                            let (p1, _) = TcpCodec.parseTcpSegmentIpv4 guestIp gwIp (View.asReadOnly ethRxScratch) (Faults.createAt info1.TcpSegmentOff (info1.TcpSegmentOff + info1.TcpSegmentLen))
+                            match p1 with
+                            | Ok hSyn ->
+                                match TcpStateMachine.tcpAcceptSyn tblW isnGen lSlot guestIp hSyn (nowMs + 5) with
+                                | Ok (slotW, TcpActSendSegment (wIss, wAck, wFlags, wWin, wOpts)) ->
+                                    let (s2, _) = TcpCodec.serializeTcpSegmentIpv4 gwIp guestIp gwPort guestPort wIss wAck wFlags wWin wOpts emptyRo 0 0 segWireV (Faults.create 1600)
+                                    match s2 with
+                                    | Ok n2 ->
+                                        match transferTcpSegmentOverVirtioNet cfg wTx gRx gwMac guestMac gwIp guestIp ipId descIdx (View.asReadOnly segWireV) n2 ipScratch ethTxScratch wireEthScratch ethRxScratch with
+                                        | Ok (wTx1, gRx1, info2) ->
+                                            wTx <- wTx1; gRx <- gRx1; ipId <- ipId + 1; descIdx <- descIdx + 1
+                                            let (p2, _) = TcpCodec.parseTcpSegmentIpv4 gwIp guestIp (View.asReadOnly ethRxScratch) (Faults.createAt info2.TcpSegmentOff (info2.TcpSegmentOff + info2.TcpSegmentLen))
+                                            match p2 with
+                                            | Ok hSa ->
+                                                match TcpStateMachine.tcpProcessSegment tblG slotG hSa (nowMs + 10) with
+                                                | Ok (TcpActSendSegment (kSeq, kAck, kFlags, kWin, kOpts)) ->
+                                                    let (s3, _) = TcpCodec.serializeTcpSegmentIpv4 guestIp gwIp guestPort gwPort kSeq kAck kFlags kWin kOpts emptyRo 0 0 segWireV (Faults.create 1600)
+                                                    match s3 with
+                                                    | Ok n3 ->
+                                                        match transferTcpSegmentOverVirtioNet cfg gTx wRx guestMac gwMac guestIp gwIp ipId descIdx (View.asReadOnly segWireV) n3 ipScratch ethTxScratch wireEthScratch ethRxScratch with
+                                                        | Ok (gTx2, wRx2, info3) ->
+                                                            gTx <- gTx2; wRx <- wRx2; ipId <- ipId + 1; descIdx <- descIdx + 1
+                                                            let (p3, _) = TcpCodec.parseTcpSegmentIpv4 guestIp gwIp (View.asReadOnly ethRxScratch) (Faults.createAt info3.TcpSegmentOff (info3.TcpSegmentOff + info3.TcpSegmentLen))
+                                                            match p3 with
+                                                            | Ok hAck ->
+                                                                match TcpStateMachine.tcpProcessSegment tblW slotW hAck (nowMs + 15) with
+                                                                | Ok TcpActNone ->
+                                                                    nowMs <- nowMs + 20
+                                                                    fails <- checkCond (TcpStateMachine.connState tblG slotG = TcpState.TcpEstablished && TcpStateMachine.connState tblW slotW = TcpState.TcpEstablished) "tcp-h2: RFC 9293 3-way handshake Established over Virtio-net" fails
+                                                                    match TcpStateMachine.createStreamConn tblG slotG cfg.TcpRingCapBytes 1000 60000,
+                                                                          TcpStateMachine.createStreamConn tblW slotW cfg.TcpRingCapBytes 1000 60000 with
+                                                                    | Ok gTcp0, Ok wTcp0 ->
+                                                                        let mutable gTcp = gTcp0
+                                                                        let mutable wTcp = wTcp0
+
+                                                                        // Strict PQ TLS 1.3 (X25519MLKEM768 + FN-DSA-512, h2 ALPN) over live UnikernelIp TCP!
+                                                                        let fnPkRo = View.asReadOnly (View.ofArray fnPk)
+                                                                        let srvId = ServerFnDsaIdentity (PqSigScheme.SigFnDsa512, TlsCredentialFormat.CredentialRawPublicKeyOnly, fnPkRo, fnPkRo, ek, drbg, signSc)
+                                                                        let cliVerify = PeerVerifyPinnedRawPq (PqSigScheme.SigFnDsa512, fnPkRo, 1798000000)
+                                                                        let sni = String.toBytes "rpc.unikernel.dev"
+                                                                        let cliRand : int array = Array.zeroCreate 32
+                                                                        let srvRand : int array = Array.zeroCreate 32
+                                                                        let cliEnt : int array = Array.zeroCreate 96
+                                                                        let srvEnt : int array = Array.zeroCreate 64
+                                                                        let dummyEnt : int array = Array.zeroCreate 4
+                                                                        fillPattern cliRand 81
+                                                                        fillPattern srvRand 82
+                                                                        fillPattern cliEnt 83
+                                                                        fillPattern srvEnt 84
+
+                                                                        match UnikernelEdgeProfile.createTlsH2ClientSession cfg (View.asReadOnly (View.ofArray sni)) cliVerify,
+                                                                              UnikernelEdgeProfile.createTlsH2ServerSession cfg srvId with
+                                                                        | Ok tlsCli, Ok tlsSrv ->
+                                                                            let shFlight : int array = Array.zeroCreate 24576
+                                                                            let cfWire : int array = Array.zeroCreate 1024
+                                                                            match TlsHandshake.clientBuildHelloInto tlsCli (View.asReadOnly (View.ofArray cliRand)) (View.ofArray cliEnt) tlsWireBuf with
+                                                                            | Ok stCh ->
+                                                                                // Send ClientHello over UnikernelIp TCP -> Virtio-net -> Gateway
+                                                                                match streamBytesOverUnikernelTcp cfg gTcp wTcp gTx wRx guestMac gwMac guestIp gwIp (View.asReadOnly tlsWireBuf) stCh.OutWireBytes tcpRxBuf nowMs ipId descIdx ipScratch ethTxScratch wireEthScratch ethRxScratch with
+                                                                                | Ok (gTcp1, wTcp1, gTx3, wRx3, nm1, ip1, di1) ->
+                                                                                    gTcp <- gTcp1; wTcp <- wTcp1; gTx <- gTx3; wRx <- wRx3; nowMs <- nm1; ipId <- ip1; descIdx <- di1
+                                                                                    let chSlice = View.slice 0 (stCh.OutWireBytes - 1) (View.asReadOnly tcpRxBuf)
+                                                                                    match TlsHandshake.processIncomingInto tlsSrv chSlice (View.asReadOnly (View.ofArray srvRand)) (View.ofArray srvEnt) (View.ofArray shFlight) tlsAppBuf with
+                                                                                    | Ok stSh ->
+                                                                                        // Send ServerHello..ServerFinished flight over UnikernelIp TCP -> Virtio-net -> Guest
+                                                                                        match streamBytesOverUnikernelTcp cfg wTcp gTcp wTx gRx gwMac guestMac gwIp guestIp (View.asReadOnly (View.ofArray shFlight)) stSh.OutWireBytes tcpRxBuf nowMs ipId descIdx ipScratch ethTxScratch wireEthScratch ethRxScratch with
+                                                                                        | Ok (wTcp2, gTcp2, wTx2, gRx2, nm2, ip2, di2) ->
+                                                                                            wTcp <- wTcp2; gTcp <- gTcp2; wTx <- wTx2; gRx <- gRx2; nowMs <- nm2; ipId <- ip2; descIdx <- di2
+                                                                                            let mutable recPos = 0
+                                                                                            let mutable cfLen = 0
+                                                                                            while recPos < stSh.OutWireBytes && fails = 0 do
+                                                                                                let fl = ((tcpRxBuf.[recPos + 3] &&& 255) <<< 8) ||| (tcpRxBuf.[recPos + 4] &&& 255)
+                                                                                                let rLen = 5 + fl
+                                                                                                let rSlice = View.slice recPos (recPos + rLen - 1) (View.asReadOnly tcpRxBuf)
+                                                                                                match TlsHandshake.processIncomingInto tlsCli rSlice (View.asReadOnly (View.ofArray srvRand)) (View.ofArray dummyEnt) (View.ofArray cfWire) tlsAppBuf with
+                                                                                                | Ok st ->
+                                                                                                    if st.HandshakeCompleted then cfLen <- st.OutWireBytes
+                                                                                                | Error _ -> fails <- checkCond false "tcp-h2: cli process ServerHello flight" fails
+                                                                                                recPos <- recPos + rLen
+
+                                                                                            // Send ClientFinished over UnikernelIp TCP -> Virtio-net -> Gateway
+                                                                                            match streamBytesOverUnikernelTcp cfg gTcp wTcp gTx wRx guestMac gwMac guestIp gwIp (View.asReadOnly (View.ofArray cfWire)) cfLen tcpRxBuf nowMs ipId descIdx ipScratch ethTxScratch wireEthScratch ethRxScratch with
+                                                                                            | Ok (gTcp3, wTcp3, gTx4, wRx4, nm3, ip3, di3) ->
+                                                                                                gTcp <- gTcp3; wTcp <- wTcp3; gTx <- gTx4; wRx <- wRx4; nowMs <- nm3; ipId <- ip3; descIdx <- di3
+                                                                                                let cfSlice = View.slice 0 (cfLen - 1) (View.asReadOnly tcpRxBuf)
+                                                                                                match TlsHandshake.processIncomingInto tlsSrv cfSlice (View.asReadOnly (View.ofArray srvRand)) (View.ofArray dummyEnt) tlsWireBuf tlsAppBuf with
+                                                                                                | Ok stDone ->
+                                                                                                    fails <- checkCond (stDone.HandshakeCompleted && TlsHandshake.sessionPhase tlsCli = TlsHandshakePhase.PhaseConnected && TlsHandshake.sessionPhase tlsSrv = TlsHandshakePhase.PhaseConnected) "tcp-h2: PQ TLS 1.3 (X25519MLKEM768 + FN-DSA-512) connected over UnikernelIp TCP" fails
+                                                                                                    fails <- checkCond (TlsHandshake.sessionNegotiatedAlpn tlsCli = TlsAlpn.AlpnH2 && TlsHandshake.sessionNegotiatedAlpn tlsSrv = TlsAlpn.AlpnH2 && TlsHandshake.isSessionHandshakeSecretsZeroed tlsCli && TlsHandshake.isSessionHandshakeSecretsZeroed tlsSrv) "tcp-h2: h2 ALPN negotiated & handshake secrets zeroed" fails
+
+                                                                                                    // HTTP/2 multiplexed RPC exchange over PQ TLS 1.3 encrypted records over UnikernelIp TCP!
+                                                                                                    match UnikernelEdgeProfile.createHttp2Endpoint cfg H2Role.H2RoleClient,
+                                                                                                          UnikernelEdgeProfile.createHttp2Endpoint cfg H2Role.H2RoleServer with
+                                                                                                    | Ok (h2Cli0, cliStreams), Ok (h2Srv0, srvStreams) ->
+                                                                                                        let mutable h2Cli = h2Cli0
+                                                                                                        let mutable h2Srv = h2Srv0
+                                                                                                        let dosLim = H2Connection.defaultDosLimits ()
+                                                                                                        let hLim = HpackCodec.defaultDecodeLimits ()
+                                                                                                        let cEncStg = HpackCodec.createDynamicStorage 128 4096
+                                                                                                        let cDecStg = HpackCodec.createDynamicStorage 128 4096
+                                                                                                        let sEncStg = HpackCodec.createDynamicStorage 128 4096
+                                                                                                        let sDecStg = HpackCodec.createDynamicStorage 128 4096
+                                                                                                        match HpackCodec.createDynamicTable 4096 4096 cEncStg,
+                                                                                                              HpackCodec.createDynamicTable 4096 4096 cDecStg,
+                                                                                                              HpackCodec.createDynamicTable 4096 4096 sEncStg,
+                                                                                                              HpackCodec.createDynamicTable 4096 4096 sDecStg with
+                                                                                                        | Ok cEnc0, Ok cDec0, Ok sEnc0, Ok sDec0 ->
+                                                                                                            let mutable cEnc = cEnc0
+                                                                                                            let mutable cDec = cDec0
+                                                                                                            let mutable sEnc = sEnc0
+                                                                                                            let mutable sDec = sDec0
+                                                                                                            let c2sPlain : int array = Array.zeroCreate 4096
+                                                                                                            let s2cPlain : int array = Array.zeroCreate 4096
+                                                                                                            let hdrBlk : int array = Array.zeroCreate 2048
+                                                                                                            let decBuf : int array = Array.zeroCreate 2048
+                                                                                                            let decHdrs = HpackCodec.createHeaderTable 32
+                                                                                                            let hpackTmp : int array = Array.zeroCreate 1024
+
+                                                                                                            // Helper: send plaintext H2 bytes over TLS 1.3 -> UnikernelIp TCP -> Virtio-net -> peer TLS decrypt
+                                                                                                            let sendTlsOverTcp (isClientToServer: bool) (plainArr: int array) (plainLen: int) : int =
+                                                                                                                let txSess = if isClientToServer then tlsCli else tlsSrv
+                                                                                                                let rxSess = if isClientToServer then tlsSrv else tlsCli
+                                                                                                                let plainRo = View.slice 0 (plainLen - 1) (View.asReadOnly (View.ofArray plainArr))
+                                                                                                                match TlsHandshake.sendApplicationDataInto txSess plainRo tlsWireBuf with
+                                                                                                                | Error _ -> -1
+                                                                                                                | Ok recLen ->
+                                                                                                                    let txRes =
+                                                                                                                        if isClientToServer then
+                                                                                                                            streamBytesOverUnikernelTcp cfg gTcp wTcp gTx wRx guestMac gwMac guestIp gwIp (View.asReadOnly tlsWireBuf) recLen tcpRxBuf nowMs ipId descIdx ipScratch ethTxScratch wireEthScratch ethRxScratch
+                                                                                                                        else
+                                                                                                                            streamBytesOverUnikernelTcp cfg wTcp gTcp wTx gRx gwMac guestMac gwIp guestIp (View.asReadOnly tlsWireBuf) recLen tcpRxBuf nowMs ipId descIdx ipScratch ethTxScratch wireEthScratch ethRxScratch
+                                                                                                                    match txRes with
+                                                                                                                    | Error _ -> -1
+                                                                                                                    | Ok (sN, rN, txN, rxN, nmN, ipN, diN) ->
+                                                                                                                        if isClientToServer then
+                                                                                                                            gTcp <- sN; wTcp <- rN; gTx <- txN; wRx <- rxN
+                                                                                                                        else
+                                                                                                                            wTcp <- sN; gTcp <- rN; wTx <- txN; gRx <- rxN
+                                                                                                                        nowMs <- nmN; ipId <- ipN; descIdx <- diN
+                                                                                                                        let wireSlice = View.slice 0 (recLen - 1) (View.asReadOnly tcpRxBuf)
+                                                                                                                        match TlsHandshake.processIncomingInto rxSess wireSlice (View.asReadOnly (View.ofArray srvRand)) (View.ofArray dummyEnt) (View.ofArray cfWire) tlsAppBuf with
+                                                                                                                        | Ok stApp -> stApp.OutAppBytes
+                                                                                                                        | Error _ -> -1
+
+                                                                                                            // H2 Preface + SETTINGS exchange over TLS 1.3 / UnikernelIp TCP
+                                                                                                            let (eCi, hc1, c2sCur0) = H2Connection.writeClientInitInto h2Cli (View.ofArray c2sPlain) (Faults.create 4096)
+                                                                                                            let (eSi, hs1, s2cCur0) = H2Connection.writeServerInitInto h2Srv (View.ofArray s2cPlain) (Faults.create 4096)
+                                                                                                            h2Cli <- hc1; h2Srv <- hs1
+                                                                                                            fails <- checkCond (eCi = H2ErrorCode.H2NoError && eSi = H2ErrorCode.H2NoError) "tcp-h2: client/server init frames" fails
+
+                                                                                                            let gotInit = sendTlsOverTcp true c2sPlain c2sCur0.Offset
+                                                                                                            fails <- checkCond (gotInit = c2sCur0.Offset) "tcp-h2: client preface+SETTINGS decrypted at gateway" fails
+                                                                                                            let (evP, sc1, sd1, rx1, tx1) = H2Connection.stepRecv h2Srv srvStreams dosLim hLim sDec sDecStg (View.ofArray hdrBlk) (View.ofArray decBuf) decHdrs (View.asReadOnly tlsAppBuf) (Faults.create gotInit) (View.ofArray s2cPlain) s2cCur0 nowMs
+                                                                                                            let (evS, sc2, sd2, _, tx2) = H2Connection.stepRecv sc1 srvStreams dosLim hLim sd1 sDecStg (View.ofArray hdrBlk) (View.ofArray decBuf) decHdrs (View.asReadOnly tlsAppBuf) rx1 (View.ofArray s2cPlain) tx1 nowMs
+                                                                                                            h2Srv <- sc2; sDec <- sd2
+                                                                                                            match evP, evS with | H2EventPrefaceOk, H2EventSettingsReceived -> () | _ -> fails <- checkCond false "tcp-h2: server received preface + SETTINGS" fails
+
+                                                                                                            let gotSrvInit = sendTlsOverTcp false s2cPlain tx2.Offset
+                                                                                                            fails <- checkCond (gotSrvInit = tx2.Offset) "tcp-h2: server SETTINGS+ACK decrypted at guest" fails
+                                                                                                            let (evCS, cc1, cd1, crx1, ctx1) = H2Connection.stepRecv h2Cli cliStreams dosLim hLim cDec cDecStg (View.ofArray hdrBlk) (View.ofArray decBuf) decHdrs (View.asReadOnly tlsAppBuf) (Faults.create gotSrvInit) (View.ofArray c2sPlain) (Faults.create 4096) nowMs
+                                                                                                            let (evCA, cc2, cd2, _, ctx2) = H2Connection.stepRecv cc1 cliStreams dosLim hLim cd1 cDecStg (View.ofArray hdrBlk) (View.ofArray decBuf) decHdrs (View.asReadOnly tlsAppBuf) crx1 (View.ofArray c2sPlain) ctx1 nowMs
+                                                                                                            h2Cli <- cc2; cDec <- cd2
+                                                                                                            match evCS, evCA with | H2EventSettingsReceived, H2EventSettingsAcked -> () | _ -> fails <- checkCond false "tcp-h2: client received server SETTINGS + ACK" fails
+
+                                                                                                            // Open TWO concurrent multiplexed RPC streams (stream 1 and stream 3) in one encrypted batch!
+                                                                                                            match H2Connection.openLocalStream h2Cli cliStreams with
+                                                                                                            | Ok (sid1, hc2) ->
+                                                                                                                match H2Connection.openLocalStream hc2 cliStreams with
+                                                                                                                | Ok (sid3, hc3) ->
+                                                                                                                    h2Cli <- hc3
+                                                                                                                    fails <- checkCond (sid1 = 1 && sid3 = 3) "tcp-h2: multiplexed RPC stream IDs 1 and 3" fails
+                                                                                                                    let rpc1Body = String.toBytes "RPC-HEARTBEAT-REQ-01"
+                                                                                                                    let rpc3Body = String.toBytes "RPC-SYNCSTATE-REQ-03"
+                                                                                                                    match encodeH2Headers cEnc cEncStg [ ":method"; ":scheme"; ":authority"; ":path"; "content-type" ] [ "POST"; "https"; "rpc.unikernel.dev"; "/rpc.EdgeControl/Heartbeat"; "application/grpc+bare" ] hpackTmp with
+                                                                                                                    | Error _ -> fails <- checkCond false "tcp-h2: HPACK encode request stream 1" fails
+                                                                                                                    | Ok (ce1, h1Len) ->
+                                                                                                                        cEnc <- ce1
+                                                                                                                        let (eh1, hc4, cur1) = H2Connection.sendRequestHeadersInto h2Cli cliStreams cEnc cEncStg sid1 false false false false (View.asReadOnly (View.ofArray hpackTmp)) 0 h1Len (View.ofArray c2sPlain) ctx2
+                                                                                                                        let (ed1, hc5, cur2) = H2Connection.sendDataFrameInto hc4 cliStreams sid1 true (View.asReadOnly (View.ofArray rpc1Body)) 0 rpc1Body.Length (View.ofArray c2sPlain) cur1
+                                                                                                                        match encodeH2Headers cEnc cEncStg [ ":method"; ":scheme"; ":authority"; ":path"; "content-type" ] [ "POST"; "https"; "rpc.unikernel.dev"; "/rpc.EdgeControl/SyncState"; "application/grpc+bare" ] hpackTmp with
+                                                                                                                        | Error _ -> fails <- checkCond false "tcp-h2: HPACK encode request stream 3" fails
+                                                                                                                        | Ok (ce2, h3Len) ->
+                                                                                                                            cEnc <- ce2
+                                                                                                                            let (eh3, hc6, cur3) = H2Connection.sendRequestHeadersInto hc5 cliStreams cEnc cEncStg sid3 false false false false (View.asReadOnly (View.ofArray hpackTmp)) 0 h3Len (View.ofArray c2sPlain) cur2
+                                                                                                                            let (ed3, hc7, cur4) = H2Connection.sendDataFrameInto hc6 cliStreams sid3 true (View.asReadOnly (View.ofArray rpc3Body)) 0 rpc3Body.Length (View.ofArray c2sPlain) cur3
+                                                                                                                            h2Cli <- hc7
+                                                                                                                            fails <- checkCond (eh1 = H2ErrorCode.H2NoError && ed1 = H2ErrorCode.H2NoError && eh3 = H2ErrorCode.H2NoError && ed3 = H2ErrorCode.H2NoError) "tcp-h2: encoded multiplexed RPC streams 1 & 3" fails
+
+                                                                                                                            let gotBatch = sendTlsOverTcp true c2sPlain cur4.Offset
+                                                                                                                            fails <- checkCond (gotBatch = cur4.Offset) "tcp-h2: multiplexed RPC batch decrypted at gateway" fails
+
+                                                                                                                            // Gateway decodes SETTINGS ACK + stream 1 HEADERS + DATA + stream 3 HEADERS + DATA
+                                                                                                                            let mutable rCur = Faults.create gotBatch
+                                                                                                                            let mutable sTxCur = Faults.create 4096
+                                                                                                                            let mutable sawS1Hdr = false
+                                                                                                                            let mutable sawS1Data = false
+                                                                                                                            let mutable sawS3Hdr = false
+                                                                                                                            let mutable sawS3Data = false
+                                                                                                                            let mutable steps = 0
+                                                                                                                            while Faults.remaining rCur > 0 && steps < 12 do
+                                                                                                                                steps <- steps + 1
+                                                                                                                                let (ev, scN, sdN, nextR, nextT) =
+                                                                                                                                    H2Connection.stepRecv h2Srv srvStreams dosLim hLim sDec sDecStg (View.ofArray hdrBlk) (View.ofArray decBuf) decHdrs (View.asReadOnly tlsAppBuf) rCur (View.ofArray s2cPlain) sTxCur nowMs
+                                                                                                                                h2Srv <- scN; sDec <- sdN; rCur <- nextR; sTxCur <- nextT
+                                                                                                                                match ev with
+                                                                                                                                | H2EventSettingsAcked -> ()
+                                                                                                                                | H2EventHeaders (stId, hdrCount, false) ->
+                                                                                                                                    if stId = 1 && hdrCount >= 4 && octetsEqStr decBuf decHdrs.ValOff.[3] decHdrs.ValLen.[3] "/rpc.EdgeControl/Heartbeat" then
+                                                                                                                                        sawS1Hdr <- true
+                                                                                                                                    elif stId = 3 && hdrCount >= 4 && octetsEqStr decBuf decHdrs.ValOff.[3] decHdrs.ValLen.[3] "/rpc.EdgeControl/SyncState" then
+                                                                                                                                        sawS3Hdr <- true
+                                                                                                                                | H2EventData (stId, dOff, dLen, true) ->
+                                                                                                                                    let copyOut : int array = Array.zeroCreate dLen
+                                                                                                                                    let mutable k = 0
+                                                                                                                                    while k < dLen do
+                                                                                                                                        copyOut.[k] <- tlsAppBuf.[dOff + k]
+                                                                                                                                        k <- k + 1
+                                                                                                                                    if stId = 1 && dLen = rpc1Body.Length && arraysEqualSlice copyOut 0 rpc1Body 0 rpc1Body.Length then
+                                                                                                                                        sawS1Data <- true
+                                                                                                                                    elif stId = 3 && dLen = rpc3Body.Length && arraysEqualSlice copyOut 0 rpc3Body 0 rpc3Body.Length then
+                                                                                                                                        sawS3Data <- true
+                                                                                                                                | _ -> fails <- checkCond false "tcp-h2: unexpected server H2 event" fails
+                                                                                                                            fails <- checkCond (sawS1Hdr && sawS1Data && sawS3Hdr && sawS3Data) "tcp-h2: gateway decoded BOTH multiplexed RPC streams 1 & 3" fails
+
+                                                                                                                            // Gateway sends multiplexed 200 OK responses for both stream 1 and stream 3!
+                                                                                                                            let resp1Body = String.toBytes "RPC-HEARTBEAT-OK-01"
+                                                                                                                            let resp3Body = String.toBytes "RPC-SYNCSTATE-OK-03"
+                                                                                                                            match encodeH2Headers sEnc sEncStg [ ":status"; "content-type" ] [ "200"; "application/grpc+bare" ] hpackTmp with
+                                                                                                                            | Error _ -> fails <- checkCond false "tcp-h2: HPACK encode 200 OK response stream 1" fails
+                                                                                                                            | Ok (se1, rh1Len) ->
+                                                                                                                                sEnc <- se1
+                                                                                                                                let (erh1, hs2, rtx1) = H2Connection.sendResponseHeadersInto h2Srv srvStreams sEnc sEncStg sid1 200 false (View.asReadOnly (View.ofArray hpackTmp)) 0 rh1Len (View.ofArray s2cPlain) sTxCur
+                                                                                                                                let (erd1, hs3, rtx2) = H2Connection.sendDataFrameInto hs2 srvStreams sid1 true (View.asReadOnly (View.ofArray resp1Body)) 0 resp1Body.Length (View.ofArray s2cPlain) rtx1
+                                                                                                                                match encodeH2Headers sEnc sEncStg [ ":status"; "content-type" ] [ "200"; "application/grpc+bare" ] hpackTmp with
+                                                                                                                                | Error _ -> fails <- checkCond false "tcp-h2: HPACK encode 200 OK response stream 3" fails
+                                                                                                                                | Ok (se2, rh3Len) ->
+                                                                                                                                    sEnc <- se2
+                                                                                                                                    let (erh3, hs4, rtx3) = H2Connection.sendResponseHeadersInto hs3 srvStreams sEnc sEncStg sid3 200 false (View.asReadOnly (View.ofArray hpackTmp)) 0 rh3Len (View.ofArray s2cPlain) rtx2
+                                                                                                                                    let (erd3, hs5, rtx4) = H2Connection.sendDataFrameInto hs4 srvStreams sid3 true (View.asReadOnly (View.ofArray resp3Body)) 0 resp3Body.Length (View.ofArray s2cPlain) rtx3
+                                                                                                                                    h2Srv <- hs5
+                                                                                                                                    fails <- checkCond (erh1 = H2ErrorCode.H2NoError && erd1 = H2ErrorCode.H2NoError && erh3 = H2ErrorCode.H2NoError && erd3 = H2ErrorCode.H2NoError) "tcp-h2: encoded multiplexed 200 OK responses" fails
+
+                                                                                                                                    let gotRespBatch = sendTlsOverTcp false s2cPlain rtx4.Offset
+                                                                                                                                    fails <- checkCond (gotRespBatch = rtx4.Offset) "tcp-h2: multiplexed responses decrypted at guest" fails
+
+                                                                                                                                    let mutable crCur = Faults.create gotRespBatch
+                                                                                                                                    let mutable cTxDummy = Faults.create 4096
+                                                                                                                                    let mutable cliSawR1Hdr = false
+                                                                                                                                    let mutable cliSawR1Data = false
+                                                                                                                                    let mutable cliSawR3Hdr = false
+                                                                                                                                    let mutable cliSawR3Data = false
+                                                                                                                                    let mutable cSteps = 0
+                                                                                                                                    while Faults.remaining crCur > 0 && cSteps < 12 do
+                                                                                                                                        cSteps <- cSteps + 1
+                                                                                                                                        let (ev, ccN, cdN, nextR, nextT) =
+                                                                                                                                            H2Connection.stepRecv h2Cli cliStreams dosLim hLim cDec cDecStg (View.ofArray hdrBlk) (View.ofArray decBuf) decHdrs (View.asReadOnly tlsAppBuf) crCur (View.ofArray c2sPlain) cTxDummy nowMs
+                                                                                                                                        h2Cli <- ccN; cDec <- cdN; crCur <- nextR; cTxDummy <- nextT
+                                                                                                                                        match ev with
+                                                                                                                                        | H2EventHeaders (stId, hdrCount, false) ->
+                                                                                                                                            let mutable sawStatus200 = false
+                                                                                                                                            let mutable sawCt = false
+                                                                                                                                            let mutable hi = 0
+                                                                                                                                            while hi < hdrCount && hi < decHdrs.Cap do
+                                                                                                                                                if octetsEqStr decBuf decHdrs.NameOff.[hi] decHdrs.NameLen.[hi] ":status"
+                                                                                                                                                   && octetsEqStr decBuf decHdrs.ValOff.[hi] decHdrs.ValLen.[hi] "200" then
+                                                                                                                                                    sawStatus200 <- true
+                                                                                                                                                elif octetsEqStr decBuf decHdrs.NameOff.[hi] decHdrs.NameLen.[hi] "content-type"
+                                                                                                                                                     && octetsEqStr decBuf decHdrs.ValOff.[hi] decHdrs.ValLen.[hi] "application/grpc+bare" then
+                                                                                                                                                    sawCt <- true
+                                                                                                                                                hi <- hi + 1
+                                                                                                                                            if stId = 1 && sawStatus200 && sawCt then
+                                                                                                                                                cliSawR1Hdr <- true
+                                                                                                                                            elif stId = 3 && sawStatus200 && sawCt then
+                                                                                                                                                cliSawR3Hdr <- true
+                                                                                                                                            else
+                                                                                                                                                fails <- checkCond false "tcp-h2: response HEADERS missing :status=200 or content-type" fails
+                                                                                                                                        | H2EventData (stId, dOff, dLen, true) ->
+                                                                                                                                            let copyOut : int array = Array.zeroCreate dLen
+                                                                                                                                            let mutable k = 0
+                                                                                                                                            while k < dLen do
+                                                                                                                                                copyOut.[k] <- tlsAppBuf.[dOff + k]
+                                                                                                                                                k <- k + 1
+                                                                                                                                            if stId = 1 && dLen = resp1Body.Length && arraysEqualSlice copyOut 0 resp1Body 0 resp1Body.Length then
+                                                                                                                                                cliSawR1Data <- true
+                                                                                                                                            elif stId = 3 && dLen = resp3Body.Length && arraysEqualSlice copyOut 0 resp3Body 0 resp3Body.Length then
+                                                                                                                                                cliSawR3Data <- true
+                                                                                                                                        | _ -> fails <- checkCond false "tcp-h2: unexpected client H2 event" fails
+                                                                                                                                    fails <- checkCond (cliSawR1Hdr && cliSawR1Data && cliSawR3Hdr && cliSawR3Data) "tcp-h2: guest verified BOTH multiplexed RPC 200 OK HEADERS and DATA" fails
+                                                                                                                | Error _ -> fails <- checkCond false "tcp-h2: open stream 3" fails
+                                                                                                            | Error _ -> fails <- checkCond false "tcp-h2: open stream 1" fails
+                                                                                                        | _ -> fails <- checkCond false "tcp-h2: HPACK table init" fails
+                                                                                                    | _ -> fails <- checkCond false "tcp-h2: createHttp2Endpoint" fails
+                                                                                                | Error _ -> fails <- checkCond false "tcp-h2: srv process ClientFinished" fails
+                                                                                            | Error _ -> fails <- checkCond false "tcp-h2: stream ClientFinished over TCP" fails
+                                                                                        | Error _ -> fails <- checkCond false "tcp-h2: stream ServerHello over TCP" fails
+                                                                                    | Error _ -> fails <- checkCond false "tcp-h2: srv process ClientHello" fails
+                                                                                | Error _ -> fails <- checkCond false "tcp-h2: stream ClientHello over TCP" fails
+                                                                            | Error _ -> fails <- checkCond false "tcp-h2: clientBuildHelloInto" fails
+
+                                                                            TlsHandshake.retireSession tlsCli
+                                                                            TlsHandshake.retireSession tlsSrv
+                                                                            fails <- checkCond (TlsHandshake.isSessionRetired tlsCli && TlsHandshake.isSessionZeroed tlsCli && TlsHandshake.isSessionRetired tlsSrv && TlsHandshake.isSessionZeroed tlsSrv) "tcp-h2: TLS sessions retired and zeroed" fails
+                                                                        | _ -> fails <- checkCond false "tcp-h2: createTlsH2 sessions" fails
+                                                                    | _ -> fails <- checkCond false "tcp-h2: createStreamConn" fails
+                                                                | _ -> fails <- checkCond false "tcp-h2: srv process final ACK" fails
+                                                            | Error _ -> fails <- checkCond false "tcp-h2: parse ACK" fails
+                                                        | Error _ -> fails <- checkCond false "tcp-h2: transfer ACK" fails
+                                                    | Error _ -> fails <- checkCond false "tcp-h2: serialize ACK" fails
+                                                | _ -> fails <- checkCond false "tcp-h2: cli process SYN+ACK" fails
+                                            | Error _ -> fails <- checkCond false "tcp-h2: parse SYN+ACK" fails
+                                        | Error _ -> fails <- checkCond false "tcp-h2: transfer SYN+ACK" fails
+                                    | Error _ -> fails <- checkCond false "tcp-h2: serialize SYN+ACK" fails
+                                | _ -> fails <- checkCond false "tcp-h2: tcpAcceptSyn" fails
+                            | Error _ -> fails <- checkCond false "tcp-h2: parse SYN" fails
+                        | Error _ -> fails <- checkCond false "tcp-h2: transfer SYN" fails
+                    | Error _ -> fails <- checkCond false "tcp-h2: serialize SYN" fails
+                | _ -> fails <- checkCond false "tcp-h2: tcpListen / tcpConnect" fails
+            | _ -> fails <- checkCond false "tcp-h2: ISN generator / conn tables" fails
+        | _ -> fails <- checkCond false "tcp-h2: config / FN-DSA-512 fixture / virtio-net pair" fails
+    | _ -> fails <- checkCond false "tcp-h2: MAC/IP fixture construction" fails
+
+    let remPreReset = Arena.remaining arena
+    let consumedSlots = remInit - remPreReset
+    fails <- checkCond (remPreReset < remInit && consumedSlots >= 88320) "tcp-h2: pre-reset arena consumption verified during active sweep" fails
+    Arena.reset arena
+    let remPostReset = Arena.remaining arena
+    let leaked = (remInit - remPostReset) * 8
+    fails <- checkCond (remPostReset = totalCap && leaked = 0) "tcp-h2: post-reset arena capacity restored (ArenaBytesLeaked = 0)" fails
+    fails
+
+// =========================================================================
+// 4. Positive Control 4: Local/Vsock Bidirectional Guest <-> Host Control
+//    Channel carrying BAREWire Envelopes + Arena Accounting
+// =========================================================================
+
+let testVsockBareWireControlChannel () : int =
+    let mutable fails = 0
+    let cfg = UnikernelEdgeProfile.defaultConfig ()
+    let stgLen = 4 + cfg.MaxBareFrameBytes
+    let txWireLen = VIRTIO_VSOCK_HDR_LEN + stgLen
+    let rxBackLen = 65536
+    let totalCap = txWireLen + 64 + stgLen * 2 + rxBackLen * 2 + 4096 + 1024
+    let arena = Arena.create totalCap
+    let remInit = Arena.remaining arena
+    fails <- checkCond (remInit = totalCap) "vsock-bare: arena initial remaining equals totalCap" fails
+
+    match UnikernelEdgeProfile.createVsockBareEnvelopeConfig cfg PqAuthAlgorithm.PqAuthNone true,
+          UnikernelEdgeProfile.createControlVsockPair 3 7001 2 7002 cfg,
+          GuestVirtioVsock.createBareRxBuffer rxBackLen,
+          GuestVirtioVsock.createBareRxBuffer rxBackLen with
+    | Ok bareCfg, Ok (guest0, host0), Ok hostBareRx0, Ok guestBareRx0 ->
+        let txWireV : View<int> = Arena.alloc arena txWireLen
+        let rxDummyV : View<int> = Arena.alloc arena 64
+        let stagingV : View<int> = Arena.alloc arena stgLen
+        let frameBufV : View<int> = Arena.alloc arena stgLen
+        let hostRxBackV : View<int> = Arena.alloc arena rxBackLen
+        let guestRxBackV : View<int> = Arena.alloc arena rxBackLen
+        let payV : View<int> = Arena.alloc arena 2048
+        let replyPayV : View<int> = Arena.alloc arena 2048
+
+        let txWireRo = View.asReadOnly txWireV
+        let hostRxBackRo = View.asReadOnly hostRxBackV
+        let guestRxBackRo = View.asReadOnly guestRxBackV
+        let payRo = View.asReadOnly payV
+        let replyPayRo = View.asReadOnly replyPayV
+        let emptyPk : int array = Array.zeroCreate 0
+        let emptyPkRo = View.asReadOnly (View.ofArray emptyPk)
+
+        let (reqRes, reqC) = GuestVirtioVsock.emitConnectRequest guest0 txWireV (Faults.create txWireLen)
+        match reqRes with
+        | Ok (reqSlot, g1) ->
+            match GuestVirtioVsock.completeTxSlot g1 reqSlot with
+            | Ok g2 ->
+                let (evReq, h1, _) = GuestVirtioVsock.onRxPacket host0 txWireRo (Faults.create reqC.Offset) rxDummyV 0
+                match evReq with
+                | Ok (VsockEvRequest _) ->
+                    let (respRes, respC) = GuestVirtioVsock.emitResponse h1 txWireV (Faults.create txWireLen)
+                    match respRes with
+                    | Ok (respSlot, h2) ->
+                        match GuestVirtioVsock.completeTxSlot h2 respSlot with
+                        | Ok h3 ->
+                            let (evConn, g3, _) = GuestVirtioVsock.onRxPacket g2 txWireRo (Faults.create respC.Offset) rxDummyV 0
+                            match evConn with
+                            | Ok VsockEvConnected ->
+                                let mutable gCur = g3
+                                let mutable hCur = h3
+                                let mutable hBareRx = hostBareRx0
+                                let mutable gBareRx = guestBareRx0
+                                let mutable hWin = BareEnvelopeFramer.createReplayWindow ()
+                                let mutable gWin = BareEnvelopeFramer.createReplayWindow ()
+                                let mutable guestToHostDelivered = 0
+                                let mutable hostToGuestDelivered = 0
+                                let mutable seqNo = 1
+                                while seqNo <= 16 do
+                                    // Direction 1: Guest -> Host BAREWire control envelope
+                                    let pLen = if (seqNo % 2) = 0 then 1024 else 64
+                                    let seed = seqNo * 13 + pLen
+                                    fillViewPattern payV pLen seed
+                                    let (sendRes, sendC) =
+                                        GuestVirtioVsock.sendBareEnvelopePacket gCur bareCfg 4 (7000 + seqNo) seqNo payRo 0 pLen stagingV txWireV (Faults.create txWireLen)
+                                    match sendRes with
+                                    | Ok (txSlot, gNext1) ->
+                                        match GuestVirtioVsock.completeTxSlot gNext1 txSlot with
+                                        | Ok gNext2 ->
+                                            gCur <- gNext2
+                                            match GuestVirtioVsock.stageRxSlot hCur sendC.Offset with
+                                            | Ok (rxSlot, hStaged) ->
+                                                let (feedRes, hNext1, _) =
+                                                    GuestVirtioVsock.feedBareEnvelopePacket hStaged hBareRx hostRxBackV txWireRo (Faults.create sendC.Offset)
+                                                match feedRes, GuestVirtioVsock.completeRxSlot hNext1 rxSlot with
+                                                | Ok rxBuf1, Ok hNext2 ->
+                                                    let (decRes, hNext3, rxBuf2, decSt2, w2, _) =
+                                                        GuestVirtioVsock.stepDecodeBareRxBuffer hNext2 rxBuf1 hostRxBackRo bareCfg (BareEnvelopeFramer.createDecodeState ()) hWin emptyPkRo frameBufV (Faults.create stgLen)
+                                                    hBareRx <- rxBuf2
+                                                    hWin <- w2
+                                                    if BareEnvelopeFramer.isFaulted decSt2 then
+                                                        fails <- checkCond false "vsock-bare: host decode state faulted" fails
+                                                    match decRes with
+                                                    | Ok (BareDecoded hdr) ->
+                                                        let mutable payloadMatch = (hdr.Kind = 4 && hdr.Correlation = 7000 + seqNo && hdr.SeqNo = seqNo && hdr.PayloadLen = pLen)
+                                                        let mutable j = 0
+                                                        while j < pLen && payloadMatch do
+                                                            if frameBufV.[hdr.PayloadOffset + j] <> payV.[j] then payloadMatch <- false
+                                                            j <- j + 1
+                                                        if payloadMatch then guestToHostDelivered <- guestToHostDelivered + 1
+                                                        else fails <- checkCond false "vsock-bare: guest->host envelope payload mismatch" fails
+                                                    | _ -> fails <- checkCond false "vsock-bare: expected host BareDecoded" fails
+                                                    let (cuRes, cuC) = GuestVirtioVsock.emitCreditUpdate hNext3 txWireV (Faults.create txWireLen)
+                                                    match cuRes with
+                                                    | Ok (cuSlot, hNext4) ->
+                                                        match GuestVirtioVsock.completeTxSlot hNext4 cuSlot with
+                                                        | Ok hNext5 ->
+                                                            hCur <- hNext5
+                                                            let (evCu, gNext3, _) = GuestVirtioVsock.onRxPacket gCur txWireRo (Faults.create cuC.Offset) rxDummyV 0
+                                                            match evCu with
+                                                            | Ok (VsockEvCreditUpdated _) -> gCur <- gNext3
+                                                            | _ -> fails <- checkCond false "vsock-bare: guest credit update rx" fails
+                                                        | Error _ -> fails <- checkCond false "vsock-bare: complete host credit tx" fails
+                                                    | Error _ -> fails <- checkCond false "vsock-bare: host emitCreditUpdate" fails
+                                                | _ -> fails <- checkCond false "vsock-bare: host feed/complete rx" fails
+                                            | Error _ -> fails <- checkCond false "vsock-bare: host stageRxSlot" fails
+                                        | Error _ -> fails <- checkCond false "vsock-bare: guest completeTxSlot" fails
+                                    | Error _ -> fails <- checkCond false "vsock-bare: guest sendBareEnvelopePacket" fails
+
+                                    // Direction 2: Host -> Guest BAREWire reply envelope
+                                    let rLen = if (seqNo % 2) = 0 then 96 else 512
+                                    let rSeed = seqNo * 29 + rLen + 101
+                                    fillViewPattern replyPayV rLen rSeed
+                                    let (hSendRes, hSendC) =
+                                        GuestVirtioVsock.sendBareEnvelopePacket hCur bareCfg 2 (7000 + seqNo) seqNo replyPayRo 0 rLen stagingV txWireV (Faults.create txWireLen)
+                                    match hSendRes with
+                                    | Ok (hTxSlot, hNext6) ->
+                                        match GuestVirtioVsock.completeTxSlot hNext6 hTxSlot with
+                                        | Ok hNext7 ->
+                                            hCur <- hNext7
+                                            match GuestVirtioVsock.stageRxSlot gCur hSendC.Offset with
+                                            | Ok (gRxSlot, gStaged) ->
+                                                let (gFeedRes, gNext4, _) =
+                                                    GuestVirtioVsock.feedBareEnvelopePacket gStaged gBareRx guestRxBackV txWireRo (Faults.create hSendC.Offset)
+                                                match gFeedRes, GuestVirtioVsock.completeRxSlot gNext4 gRxSlot with
+                                                | Ok gRxBuf1, Ok gNext5 ->
+                                                    let (gDecRes, gNext6, gRxBuf2, gDecSt2, gw2, _) =
+                                                        GuestVirtioVsock.stepDecodeBareRxBuffer gNext5 gRxBuf1 guestRxBackRo bareCfg (BareEnvelopeFramer.createDecodeState ()) gWin emptyPkRo frameBufV (Faults.create stgLen)
+                                                    gBareRx <- gRxBuf2
+                                                    gWin <- gw2
+                                                    if BareEnvelopeFramer.isFaulted gDecSt2 then
+                                                        fails <- checkCond false "vsock-bare: guest decode state faulted" fails
+                                                    match gDecRes with
+                                                    | Ok (BareDecoded ghdr) ->
+                                                        let mutable rMatch = (ghdr.Kind = 2 && ghdr.Correlation = 7000 + seqNo && ghdr.SeqNo = seqNo && ghdr.PayloadLen = rLen)
+                                                        let mutable k = 0
+                                                        while k < rLen && rMatch do
+                                                            if frameBufV.[ghdr.PayloadOffset + k] <> replyPayV.[k] then rMatch <- false
+                                                            k <- k + 1
+                                                        if rMatch then hostToGuestDelivered <- hostToGuestDelivered + 1
+                                                        else fails <- checkCond false "vsock-bare: host->guest envelope payload mismatch" fails
+                                                    | _ -> fails <- checkCond false "vsock-bare: expected guest BareDecoded" fails
+                                                    let (gCuRes, gCuC) = GuestVirtioVsock.emitCreditUpdate gNext6 txWireV (Faults.create txWireLen)
+                                                    match gCuRes with
+                                                    | Ok (gCuSlot, gNext7) ->
+                                                        match GuestVirtioVsock.completeTxSlot gNext7 gCuSlot with
+                                                        | Ok gNext8 ->
+                                                            gCur <- gNext8
+                                                            let (evHCu, hNext8, _) = GuestVirtioVsock.onRxPacket hCur txWireRo (Faults.create gCuC.Offset) rxDummyV 0
+                                                            match evHCu with
+                                                            | Ok (VsockEvCreditUpdated _) -> hCur <- hNext8
+                                                            | _ -> fails <- checkCond false "vsock-bare: host credit update rx" fails
+                                                        | Error _ -> fails <- checkCond false "vsock-bare: complete guest credit tx" fails
+                                                    | Error _ -> fails <- checkCond false "vsock-bare: guest emitCreditUpdate" fails
+                                                | _ -> fails <- checkCond false "vsock-bare: guest feed/complete rx" fails
+                                            | Error _ -> fails <- checkCond false "vsock-bare: guest stageRxSlot" fails
+                                        | Error _ -> fails <- checkCond false "vsock-bare: host completeTxSlot" fails
+                                    | Error _ -> fails <- checkCond false "vsock-bare: host sendBareEnvelopePacket" fails
+                                    seqNo <- seqNo + 1
+
+                                fails <- checkCond (guestToHostDelivered = 16 && hostToGuestDelivered = 16) "vsock-bare: delivered 16 guest->host AND 16 host->guest BAREWire envelopes" fails
+
+                                // Graceful bidirectional teardown (explicitly verify peer shutdown on BOTH sides)
+                                let (sh1Res, sh1C) = GuestVirtioVsock.emitShutdown gCur VIRTIO_VSOCK_SHUTDOWN_MASK txWireV (Faults.create txWireLen)
+                                match sh1Res with
+                                | Ok (sh1Slot, gEnd1) ->
+                                    match GuestVirtioVsock.completeTxSlot gEnd1 sh1Slot with
+                                    | Ok gEnd2 ->
+                                        let (evSh, hEnd1, _) = GuestVirtioVsock.onRxPacket hCur txWireRo (Faults.create sh1C.Offset) rxDummyV 0
+                                        match evSh with
+                                        | Ok (VsockEvPeerShutdown _) ->
+                                            let (sh2Res, sh2C) = GuestVirtioVsock.emitShutdown hEnd1 VIRTIO_VSOCK_SHUTDOWN_MASK txWireV (Faults.create txWireLen)
+                                            match sh2Res with
+                                            | Ok (sh2Slot, hEnd2) ->
+                                                match GuestVirtioVsock.completeTxSlot hEnd2 sh2Slot with
+                                                | Ok hEnd3 ->
+                                                    let (evSh2, gEnd3, _) = GuestVirtioVsock.onRxPacket gEnd2 txWireRo (Faults.create sh2C.Offset) rxDummyV 0
+                                                    match evSh2 with
+                                                    | Ok (VsockEvPeerShutdown _) ->
+                                                        fails <- checkCond (UnikernelEdgeProfile.isControlVsockCleanTeardown gEnd3 hEnd3) "vsock-bare: clean bidirectional teardown" fails
+                                                    | _ -> fails <- checkCond false "vsock-bare: guest recv peer shutdown" fails
+                                                | Error _ -> fails <- checkCond false "vsock-bare: host shutdown complete" fails
+                                            | Error _ -> fails <- checkCond false "vsock-bare: host emitShutdown" fails
+                                        | _ -> fails <- checkCond false "vsock-bare: host recv shutdown" fails
+                                    | Error _ -> fails <- checkCond false "vsock-bare: guest shutdown complete" fails
+                                | Error _ -> fails <- checkCond false "vsock-bare: guest emitShutdown" fails
+                            | _ -> fails <- checkCond false "vsock-bare: guest connect event" fails
+                        | Error _ -> fails <- checkCond false "vsock-bare: complete response slot" fails
+                    | Error _ -> fails <- checkCond false "vsock-bare: emitResponse" fails
+                | _ -> fails <- checkCond false "vsock-bare: host recv connect request" fails
+            | Error _ -> fails <- checkCond false "vsock-bare: complete connect slot" fails
+        | Error _ -> fails <- checkCond false "vsock-bare: emitConnectRequest" fails
+    | _ -> fails <- checkCond false "vsock-bare: setup" fails
+
+    let remPreReset = Arena.remaining arena
+    let consumedSlots = remInit - remPreReset
+    fails <- checkCond (remPreReset < remInit && consumedSlots >= txWireLen + 64 + stgLen * 2 + rxBackLen * 2 + 4096) "vsock-bare: pre-reset arena consumption verified during active sweep" fails
+    Arena.reset arena
+    let remPostReset = Arena.remaining arena
+    let leaked = (remInit - remPostReset) * 8
+    fails <- checkCond (remPostReset = totalCap && leaked = 0) "vsock-bare: post-reset arena capacity restored (ArenaBytesLeaked = 0)" fails
+    fails
+
+// =========================================================================
+// 5. Exact-Reason Negative Controls (Fail-Closed Enforcement)
+// =========================================================================
+
+let testExactReasonNegativeControls () : int =
+    let mutable fails = 0
+    let cfg = UnikernelEdgeProfile.defaultConfig ()
+
+    // 5a. Sub-1280B MTU, >1500B MTU, non-power-of-two Virtio/Vsock/TCP rings, and bad slot rejected with FaultBoundsExceeded
+    match UnikernelEdgeProfile.createConfig 1279 PqGroup.GroupX25519MlKem768 PqSigScheme.SigMlDsa65 TlsCipherSuite.TlsAes256GcmSha384 TlsVerifyMode.VerifyPinnedPqRoot true true 32 2048 32 65536 16384 true 32768 16,
+          UnikernelEdgeProfile.createConfig 576 PqGroup.GroupX25519MlKem768 PqSigScheme.SigMlDsa65 TlsCipherSuite.TlsAes256GcmSha384 TlsVerifyMode.VerifyPinnedPqRoot true true 32 2048 32 65536 16384 true 32768 16,
+          UnikernelEdgeProfile.createConfig 1501 PqGroup.GroupX25519MlKem768 PqSigScheme.SigMlDsa65 TlsCipherSuite.TlsAes256GcmSha384 TlsVerifyMode.VerifyPinnedPqRoot true true 32 2048 32 65536 16384 true 32768 16,
+          UnikernelEdgeProfile.createConfig 1500 PqGroup.GroupX25519MlKem768 PqSigScheme.SigMlDsa65 TlsCipherSuite.TlsAes256GcmSha384 TlsVerifyMode.VerifyPinnedPqRoot true true 6 2048 32 65536 16384 true 32768 16,
+          UnikernelEdgeProfile.createConfig 1500 PqGroup.GroupX25519MlKem768 PqSigScheme.SigMlDsa65 TlsCipherSuite.TlsAes256GcmSha384 TlsVerifyMode.VerifyPinnedPqRoot true true 32 1500 32 65536 16384 true 32768 16,
+          UnikernelEdgeProfile.createConfig 1500 PqGroup.GroupX25519MlKem768 PqSigScheme.SigMlDsa65 TlsCipherSuite.TlsAes256GcmSha384 TlsVerifyMode.VerifyPinnedPqRoot true true 32 2048 6 65536 16384 true 32768 16,
+          UnikernelEdgeProfile.createConfig 1500 PqGroup.GroupX25519MlKem768 PqSigScheme.SigMlDsa65 TlsCipherSuite.TlsAes256GcmSha384 TlsVerifyMode.VerifyPinnedPqRoot true true 32 2048 32 65536 16384 true 6000 16 with
+    | Error FaultKind.FaultBoundsExceeded,
+      Error FaultKind.FaultBoundsExceeded,
+      Error FaultKind.FaultBoundsExceeded,
+      Error FaultKind.FaultBoundsExceeded,
+      Error FaultKind.FaultBoundsExceeded,
+      Error FaultKind.FaultBoundsExceeded,
+      Error FaultKind.FaultBoundsExceeded -> ()
+    | _ -> fails <- checkCond false "neg-mtu: sub-1280B, >1500B, non-pow2 virtio/vsock/tcp rings, bad slot -> FaultBoundsExceeded" fails
+
+    // Both HTTP/2 and HTTP/3 ALPN disabled -> FaultProtocolViolation, and contradictory ALPN flag/mask pairs rejected
+    match UnikernelEdgeProfile.createConfig 1500 PqGroup.GroupX25519MlKem768 PqSigScheme.SigMlDsa65 TlsCipherSuite.TlsAes256GcmSha384 TlsVerifyMode.VerifyPinnedPqRoot false false 32 2048 32 65536 16384 true 32768 16,
+          UnikernelEdgeProfile.validateAlpnMaskConsistency false false 3,
+          UnikernelEdgeProfile.validateAlpnMaskConsistency true false 2,
+          UnikernelEdgeProfile.validateAlpnMaskConsistency false true 1,
+          UnikernelEdgeProfile.validateAlpnMaskConsistency true true 1,
+          UnikernelEdgeProfile.validateAlpnMaskConsistency false false 0,
+          UnikernelEdgeProfile.validateAlpnMaskConsistency true false 1,
+          UnikernelEdgeProfile.validateAlpnMaskConsistency false true 2,
+          UnikernelEdgeProfile.validateAlpnMaskConsistency true true 3 with
+    | Error FaultKind.FaultProtocolViolation,
+      Error FaultKind.FaultProtocolViolation,
+      Error FaultKind.FaultProtocolViolation,
+      Error FaultKind.FaultProtocolViolation,
+      Error FaultKind.FaultProtocolViolation,
+      Error FaultKind.FaultProtocolViolation,
+      Ok 1,
+      Ok 2,
+      Ok 3 -> ()
+    | _ -> fails <- checkCond false "neg-alpn: disabled/contradictory ALPN flags & masks -> FaultProtocolViolation" fails
+
+    // 5b. Classical-only TLS peer rejected fail-closed at profile policy layer
+    match UnikernelEdgeProfile.validatePeerPqHandshake cfg 0x001D (TlsContracts.pqSigSchemeCode PqSigScheme.SigMlDsa65) TlsAlpn.AlpnH3,
+          UnikernelEdgeProfile.validatePeerPqHandshake cfg 0x0017 (TlsContracts.pqSigSchemeCode PqSigScheme.SigMlDsa65) TlsAlpn.AlpnH2,
+          UnikernelEdgeProfile.validatePeerPqHandshake cfg (TlsContracts.pqGroupCode PqGroup.GroupX25519MlKem768) 0x0804 TlsAlpn.AlpnH3,
+          UnikernelEdgeProfile.validatePeerPqHandshake cfg (TlsContracts.pqGroupCode PqGroup.GroupX25519MlKem768) 0x0403 TlsAlpn.AlpnH2 with
+    | Error TlsError.ClassicalGroupRejected,
+      Error TlsError.ClassicalGroupRejected,
+      Error TlsError.ClassicalSignatureRejected,
+      Error TlsError.ClassicalSignatureRejected -> ()
+    | _ -> fails <- checkCond false "neg-pq: classical X25519/P256/RSA/ECDSA rejected fail-closed" fails
+
+    // 5c. Unauthorized ALPNs rejected fail-closed at profile policy layer
+    match UnikernelEdgeProfile.validateNegotiatedAlpn cfg TlsAlpn.AlpnMoq00,
+          UnikernelEdgeProfile.validateNegotiatedAlpn cfg TlsAlpn.AlpnHttp11,
+          UnikernelEdgeProfile.validateNegotiatedAlpn cfg TlsAlpn.AlpnNone,
+          UnikernelEdgeProfile.validatePeerPqHandshake cfg (TlsContracts.pqGroupCode PqGroup.GroupX25519MlKem768) (TlsContracts.pqSigSchemeCode PqSigScheme.SigMlDsa65) TlsAlpn.AlpnMoq00 with
+    | Error FaultKind.FaultProtocolViolation,
+      Error FaultKind.FaultProtocolViolation,
+      Error FaultKind.FaultProtocolViolation,
+      Error TlsError.NoApplicationProtocol -> ()
+    | _ -> fails <- checkCond false "neg-alpn: moq-00 / http/1.1 / none rejected fail-closed" fails
+
+    // H3-only config (EnabledAlpnMask = 2) rejects H2; H2-only config (EnabledAlpnMask = 1) rejects H3
+    match UnikernelEdgeProfile.createConfig 1500 PqGroup.GroupX25519MlKem768 PqSigScheme.SigMlDsa65 TlsCipherSuite.TlsAes256GcmSha384 TlsVerifyMode.VerifyPinnedPqRoot false true 32 2048 32 65536 16384 true 32768 16,
+          UnikernelEdgeProfile.createConfig 1500 PqGroup.GroupX25519MlKem768 PqSigScheme.SigMlDsa65 TlsCipherSuite.TlsAes256GcmSha384 TlsVerifyMode.VerifyPinnedPqRoot true false 32 2048 32 65536 16384 true 32768 16 with
+    | Ok h3OnlyCfg, Ok h2OnlyCfg ->
+        fails <- checkCond (UnikernelEdgeProfile.allowsHttp2Alpn cfg && UnikernelEdgeProfile.allowsHttp3Alpn cfg
+                            && not (UnikernelEdgeProfile.allowsHttp2Alpn h3OnlyCfg) && UnikernelEdgeProfile.allowsHttp3Alpn h3OnlyCfg
+                            && UnikernelEdgeProfile.allowsHttp2Alpn h2OnlyCfg && not (UnikernelEdgeProfile.allowsHttp3Alpn h2OnlyCfg))
+                    "neg-alpn: single-authority EnabledAlpnMask accessors match exact H2/H3 bits" fails
+        match UnikernelEdgeProfile.validateNegotiatedAlpn h3OnlyCfg TlsAlpn.AlpnH2,
+              UnikernelEdgeProfile.validateNegotiatedAlpn h3OnlyCfg TlsAlpn.AlpnH3,
+              UnikernelEdgeProfile.validatePeerPqHandshake h3OnlyCfg (TlsContracts.pqGroupCode PqGroup.GroupX25519MlKem768) (TlsContracts.pqSigSchemeCode PqSigScheme.SigMlDsa65) TlsAlpn.AlpnH2,
+              UnikernelEdgeProfile.createHttp2Endpoint h3OnlyCfg H2Role.H2RoleClient,
+              UnikernelEdgeProfile.validateNegotiatedAlpn h2OnlyCfg TlsAlpn.AlpnH3,
+              UnikernelEdgeProfile.validateNegotiatedAlpn h2OnlyCfg TlsAlpn.AlpnH2,
+              UnikernelEdgeProfile.validatePeerPqHandshake h2OnlyCfg (TlsContracts.pqGroupCode PqGroup.GroupX25519MlKem768) (TlsContracts.pqSigSchemeCode PqSigScheme.SigMlDsa65) TlsAlpn.AlpnH3 with
+        | Error FaultKind.FaultProtocolViolation,
+          Ok TlsAlpn.AlpnH3,
+          Error TlsError.NoApplicationProtocol,
+          Error H2ErrorCode.H2ProtocolError,
+          Error FaultKind.FaultProtocolViolation,
+          Ok TlsAlpn.AlpnH2,
+          Error TlsError.NoApplicationProtocol -> ()
+        | _ -> fails <- checkCond false "neg-alpn: disabled H2/H3 ALPN rejected fail-closed" fails
+    | _ -> fails <- checkCond false "neg-alpn: create H3-only / H2-only configs" fails
+
+    // 5d. Oversized UDP payload exceeding configured MTU rejected with IpPayloadTooLarge
+    match EthArp.makeMac 0x02 0xAA 0x00 0x00 0x00 0x01,
+          EthArp.makeMac 0x02 0xAA 0x00 0x00 0x00 0x02,
+          EthArp.makeIpv4 10 0 0 1,
+          EthArp.makeIpv4 10 0 0 2,
+          makeTestCid 201 8,
+          makeTestCid 202 8,
+          makeTestCid 203 8 with
+    | Ok macA, Ok macB, Ok ipA, Ok ipB, Ok cliCid, Ok origDcid, Ok srvCid ->
+        let bigUdp : int array = Array.zeroCreate 1473
+        let ipScr : int array = Array.zeroCreate 1600
+        let ethScr : int array = Array.zeroCreate 1600
+        match UnikernelEdgeProfile.encapsulateUdpIntoEthFrame cfg macA macB ipA ipB 1000 443 1 (View.asReadOnly (View.ofArray bigUdp)) 0 1473 (View.ofArray ipScr) (View.ofArray ethScr) with
+        | Error (IpStackError.IpPayloadTooLarge _) -> ()
+        | _ -> fails <- checkCond false "neg-mtu: UDP payload > MTU-28 rejected with IpPayloadTooLarge" fails
+
+        // 5e. Live wire-level classical-only TLS peer rejection AND live unauthorized ALPN rejection
+        //     over Quic/Native carried through Net/UnikernelIp Eth/IPv4/UDP + Virtio 1.2 split virtqueue
+        let seed : int array = Array.zeroCreate 32
+        let rndSign : int array = Array.zeroCreate 32
+        fillPattern seed 191
+        fillPattern rndSign 192
+        let pk : int array = Array.zeroCreate 1952
+        let sk : int array = Array.zeroCreate 4032
+        match MlDsa.keygenInternal MlDsa65Param (View.asReadOnly (View.ofArray seed)) (View.ofArray pk) (View.ofArray sk) with
+        | Error _ -> fails <- checkCond false "neg-wire: MlDsa65 keygen" fails
+        | Ok () ->
+            let pkRo = View.asReadOnly (View.ofArray pk)
+            let srvId = ServerMlDsaIdentity (PqSigScheme.SigMlDsa65, TlsCredentialFormat.CredentialRawPublicKeyOnly, pkRo, pkRo, View.asReadOnly (View.ofArray sk), View.asReadOnly (View.ofArray rndSign))
+            let cliVerify = PeerVerifyPinnedRawPq (PqSigScheme.SigMlDsa65, pkRo, 1798000000)
+
+            // Classical-only X25519 ClientHello rejected by Unikernel_Edge TLS server with ClassicalGroupRejected + zeroed!
+            let chX25519 = buildSyntheticClientHelloRecord 0x0304 0x001D 0x0905 32
+            let chRsa = buildSyntheticClientHelloRecord 0x0304 0x0201 0x0401 1184
+            let srvRand : int array = Array.zeroCreate 32
+            let srvEnt : int array = Array.zeroCreate 64
+            let outW : int array = Array.zeroCreate 4096
+            let outA : int array = Array.zeroCreate 256
+            match UnikernelEdgeProfile.createTlsH2ServerSession cfg srvId with
+            | Ok tlsSrv1 ->
+                match TlsHandshake.processIncomingInto tlsSrv1 (View.asReadOnly (View.ofArray chX25519)) (View.asReadOnly (View.ofArray srvRand)) (View.ofArray srvEnt) (View.ofArray outW) (View.ofArray outA) with
+                | Error TlsError.ClassicalGroupRejected ->
+                    fails <- checkCond (TlsHandshake.isSessionZeroed tlsSrv1) "neg-wire: classical X25519 ClientHello rejected & zeroed" fails
+                | _ -> fails <- checkCond false "neg-wire: expected ClassicalGroupRejected on X25519 ClientHello" fails
+            | Error _ -> fails <- checkCond false "neg-wire: createTlsH2ServerSession 1" fails
+
+            match UnikernelEdgeProfile.createTlsH2ServerSession cfg srvId with
+            | Ok tlsSrv2 ->
+                match TlsHandshake.processIncomingInto tlsSrv2 (View.asReadOnly (View.ofArray chRsa)) (View.asReadOnly (View.ofArray srvRand)) (View.ofArray srvEnt) (View.ofArray outW) (View.ofArray outA) with
+                | Error TlsError.ClassicalSignatureRejected ->
+                    fails <- checkCond (TlsHandshake.isSessionZeroed tlsSrv2) "neg-wire: classical RSA ClientHello rejected & zeroed" fails
+                | _ -> fails <- checkCond false "neg-wire: expected ClassicalSignatureRejected on RSA ClientHello" fails
+            | Error _ -> fails <- checkCond false "neg-wire: createTlsH2ServerSession 2" fails
+
+            // Live unauthorized ALPN (moq-00 client vs Unikernel_Edge h3 server) routed over real
+            // Net/UnikernelIp Eth/IPv4/UDP + Virtio 1.2 split virtqueue -> QuicCryptoAlertError 120!
+            let negArenaCap = 16384
+            let negArena = Arena.create negArenaCap
+            let negRemInit = Arena.remaining negArena
+            let negPkt : View<int> = Arena.alloc negArena 2048
+            let negIp : View<int> = Arena.alloc negArena 1600
+            let negEthTx : View<int> = Arena.alloc negArena 1600
+            let negWireEth : View<int> = Arena.alloc negArena 1600
+            let negEthRx : View<int> = Arena.alloc negArena 1600
+            match UnikernelEdgeProfile.buildQuicH3Config cfg QuicRole.QuicRoleServer srvCid origDcid,
+                  UnikernelEdgeProfile.buildQuicH3Config cfg QuicRole.QuicRoleClient cliCid origDcid,
+                  UnikernelEdgeProfile.createVirtioNetPair cfg 0 (DhcpDns.virtioFeatMrgRxbuf ()),
+                  UnikernelEdgeProfile.createVirtioNetPair cfg 0 (DhcpDns.virtioFeatMrgRxbuf ()) with
+            | Ok srvQuicCfg, Ok cliBaseCfg, Ok (cliTx0, _), Ok (_, srvRx0) ->
+                let cliMoqCfg : QuicConnectionConfig = { cliBaseCfg with Alpns = QuicTypes.singleAlpnList TlsAlpn.AlpnMoq00 }
+                let cliAddr = IpUdpCodec.makeIpv4EndpointAddr ipA 56001
+                let srvAddr = IpUdpCodec.makeIpv4EndpointAddr ipB 443
+                let sni = String.toBytes "unauth-alpn.unikernel.dev"
+                let cRand : int array = Array.zeroCreate 32
+                let sRand : int array = Array.zeroCreate 32
+                let cEnt : int array = Array.zeroCreate 96
+                let sEnt : int array = Array.zeroCreate 64
+                fillPattern cRand 204; fillPattern sRand 205; fillPattern cEnt 206; fillPattern sEnt 207
+                match QuicNativeEngine.createClientConnection cliMoqCfg cliCid origDcid srvAddr (View.asReadOnly (View.ofArray sni)) cliVerify (View.asReadOnly (View.ofArray cRand)) (View.ofArray cEnt) CongestionMode.CongestionNewReno 1000000,
+                      QuicNativeEngine.createServerConnection srvQuicCfg srvCid cliAddr srvId (View.asReadOnly (View.ofArray sRand)) (View.asReadOnly (View.ofArray sEnt)) CongestionMode.CongestionNewReno 1000000 with
+                | Ok cliMis, Ok srvMis ->
+                    let mutable cTx = cliTx0
+                    let mutable sRx = srvRx0
+                    let mutable sawAlert120 = false
+                    let mutable virtioFrames = 0
+                    let mutable t = 2000000
+                    let mutable ipId = 900
+                    let mutable rxDesc = 0
+                    let mutable step = 0
+                    let rxHdrOk = DhcpDns.defaultVirtioRxHdr ()
+                    while step < 8 && not sawAlert120 do
+                        match QuicNativeEngine.pollTransmit cliMis t negPkt with
+                        | Ok n when n > 0 ->
+                            ipId <- (ipId + 1) &&& 65535
+                            match UnikernelEdgeProfile.transmitUdpOverVirtioNet cfg cTx macA macB ipA ipB 56001 443 ipId (View.asReadOnly negPkt) 0 n negIp negEthTx with
+                            | Error _ -> fails <- checkCond false "neg-wire-alpn: transmitUdpOverVirtioNet" fails; step <- 8
+                            | Ok (cTx1, txDescId, txEthLen) ->
+                                match DhcpDns.virtqDeviceConsumeTx cTx1 negWireEth 0 with
+                                | Error _ -> fails <- checkCond false "neg-wire-alpn: virtqDeviceConsumeTx" fails; step <- 8
+                                | Ok (cTx2, _, gotLen, gotId) ->
+                                    if gotLen <> txEthLen || gotId <> txDescId then
+                                        fails <- checkCond false "neg-wire-alpn: virtq TX descriptor mismatch" fails; step <- 8
+                                    else
+                                        match DhcpDns.virtqGuestReclaimTx cTx2 with
+                                        | Error _ -> fails <- checkCond false "neg-wire-alpn: virtqGuestReclaimTx" fails; step <- 8
+                                        | Ok (cTx3, _) ->
+                                            cTx <- cTx3
+                                            let slot = rxDesc % sRx.QueueSize
+                                            rxDesc <- rxDesc + 1
+                                            match DhcpDns.virtqGuestPostRx sRx slot cfg.VirtioNetSlotSize with
+                                            | Error _ -> fails <- checkCond false "neg-wire-alpn: virtqGuestPostRx" fails; step <- 8
+                                            | Ok sRx1 ->
+                                                match DhcpDns.virtqDeviceDeliverRx sRx1 rxHdrOk (View.asReadOnly negWireEth) 0 gotLen with
+                                                | Error _ -> fails <- checkCond false "neg-wire-alpn: virtqDeviceDeliverRx" fails; step <- 8
+                                                | Ok (sRx2, _) ->
+                                                    match UnikernelEdgeProfile.receiveUdpFromVirtioNet sRx2 negEthRx with
+                                                    | Error _ -> fails <- checkCond false "neg-wire-alpn: receiveUdpFromVirtioNet" fails; step <- 8
+                                                    | Ok (sRx3, info, _) ->
+                                                        sRx <- sRx3
+                                                        if info.SrcIp <> ipA || info.DstIp <> ipB || info.SrcPort <> 56001 || info.DstPort <> 443 || info.PayloadLen <> n then
+                                                            fails <- checkCond false "neg-wire-alpn: Virtio/IP UDP frame metadata mismatch" fails; step <- 8
+                                                        else
+                                                            virtioFrames <- virtioFrames + 1
+                                                            t <- t + 1000000
+                                                            let safeT = if t >= 0 then t else 0
+                                                            let safeOff = if info.PayloadOff >= 0 then info.PayloadOff else 0
+                                                            let safeLen = if info.PayloadLen >= 0 then info.PayloadLen else 0
+                                                            let dg : QuicRecvDatagram = { Peer = cliAddr; BufOffset = safeOff; Len = safeLen; ReceivedAtNs = safeT; Ecn = QuicEcnCodepoint.EcnNotEct }
+                                                            match QuicNativeEngine.handleInput srvMis (RecvUdpDatagram dg) (View.asReadOnly negEthRx) with
+                                                            | Ok () -> ()
+                                                            | Error (QuicCryptoAlertError 120) -> sawAlert120 <- true
+                                                            | Error _ -> fails <- checkCond false "neg-wire-alpn: unexpected error code" fails
+                        | _ -> step <- 8
+                        step <- step + 1
+                    fails <- checkCond (virtioFrames > 0 && sawAlert120 && QuicNativeEngine.connState srvMis <> QuicConnState.ConnEstablished && QuicNativeEngine.connState cliMis <> QuicConnState.ConnEstablished) "neg-wire-alpn: moq-00 over UnikernelIp Virtio-net rejected by h3 server with alert 120" fails
+                    QuicNativeEngine.retireConnection cliMis
+                    QuicNativeEngine.retireConnection srvMis
+                | _ -> fails <- checkCond false "neg-wire-alpn: create QUIC connections" fails
+            | _ -> fails <- checkCond false "neg-wire-alpn: buildQuicH3Config / Virtio-net pair" fails
+            let negPreReset = Arena.remaining negArena
+            fails <- checkCond (negPreReset < negRemInit && negRemInit - negPreReset >= 8448) "neg-wire-alpn: pre-reset arena consumption verified" fails
+            Arena.reset negArena
+            fails <- checkCond (Arena.remaining negArena = negArenaCap) "neg-wire-alpn: post-reset arena capacity restored" fails
+    | _ -> fails <- checkCond false "neg-wire: MAC/IP/CID fixture construction" fails
+
+    // 5f. Live Local/Vsock BAREWire replay-rejection negative control (re-sending accepted seqNo -> FaultReplayRejected)
+    let repStgLen = 4 + cfg.MaxBareFrameBytes
+    let repWireLen = VIRTIO_VSOCK_HDR_LEN + repStgLen
+    let repRxBackLen = 65536
+    let repArenaCap = repWireLen + 64 + repStgLen * 2 + repRxBackLen + 1024 + 512
+    let repArena = Arena.create repArenaCap
+    let repRemInit = Arena.remaining repArena
+    match UnikernelEdgeProfile.createVsockBareEnvelopeConfig cfg PqAuthAlgorithm.PqAuthNone true,
+          UnikernelEdgeProfile.createControlVsockPair 3 7101 2 7102 cfg,
+          GuestVirtioVsock.createBareRxBuffer repRxBackLen with
+    | Ok repBareCfg, Ok (rg0, rh0), Ok rHostRx0 ->
+        let rTxWire : View<int> = Arena.alloc repArena repWireLen
+        let rDummy : View<int> = Arena.alloc repArena 64
+        let rStg : View<int> = Arena.alloc repArena repStgLen
+        let rFrame : View<int> = Arena.alloc repArena repStgLen
+        let rBack : View<int> = Arena.alloc repArena repRxBackLen
+        let rPay : View<int> = Arena.alloc repArena 256
+        let rTxWireRo = View.asReadOnly rTxWire
+        let rBackRo = View.asReadOnly rBack
+        let rPayRo = View.asReadOnly rPay
+        let emptyPk : int array = Array.zeroCreate 0
+        let emptyPkRo = View.asReadOnly (View.ofArray emptyPk)
+        fillViewPattern rPay 64 91
+
+        let (rqRes, rqC) = GuestVirtioVsock.emitConnectRequest rg0 rTxWire (Faults.create repWireLen)
+        match rqRes with
+        | Ok (rqSlot, rg1) ->
+            match GuestVirtioVsock.completeTxSlot rg1 rqSlot with
+            | Ok rg2 ->
+                let (evRq, rh1, _) = GuestVirtioVsock.onRxPacket rh0 rTxWireRo (Faults.create rqC.Offset) rDummy 0
+                match evRq with
+                | Ok (VsockEvRequest _) ->
+                    let (rsRes, rsC) = GuestVirtioVsock.emitResponse rh1 rTxWire (Faults.create repWireLen)
+                    match rsRes with
+                    | Ok (rsSlot, rh2) ->
+                        match GuestVirtioVsock.completeTxSlot rh2 rsSlot with
+                        | Ok rh3 ->
+                            let (evCn, rg3, _) = GuestVirtioVsock.onRxPacket rg2 rTxWireRo (Faults.create rsC.Offset) rDummy 0
+                            match evCn with
+                            | Ok VsockEvConnected ->
+                                let mutable rgCur = rg3
+                                let mutable rhCur = rh3
+                                let mutable rRxBuf = rHostRx0
+                                let mutable rWin = BareEnvelopeFramer.createReplayWindow ()
+                                let mutable acceptedOk = 0
+                                let mutable s = 1
+                                while s <= 2 do
+                                    let (sRes, sC) = GuestVirtioVsock.sendBareEnvelopePacket rgCur repBareCfg 4 (8100 + s) s rPayRo 0 64 rStg rTxWire (Faults.create repWireLen)
+                                    match sRes with
+                                    | Ok (tSlot, rgN1) ->
+                                        match GuestVirtioVsock.completeTxSlot rgN1 tSlot with
+                                        | Ok rgN2 ->
+                                            rgCur <- rgN2
+                                            match GuestVirtioVsock.stageRxSlot rhCur sC.Offset with
+                                            | Ok (xSlot, rhS) ->
+                                                let (fRes, rhN1, _) = GuestVirtioVsock.feedBareEnvelopePacket rhS rRxBuf rBack rTxWireRo (Faults.create sC.Offset)
+                                                match fRes, GuestVirtioVsock.completeRxSlot rhN1 xSlot with
+                                                | Ok rBuf1, Ok rhN2 ->
+                                                    let (dRes, rhN3, rBuf2, dSt, wNext, _) =
+                                                        GuestVirtioVsock.stepDecodeBareRxBuffer rhN2 rBuf1 rBackRo repBareCfg (BareEnvelopeFramer.createDecodeState ()) rWin emptyPkRo rFrame (Faults.create repStgLen)
+                                                    rhCur <- rhN3; rRxBuf <- rBuf2; rWin <- wNext
+                                                    match dRes with
+                                                    | Ok (BareDecoded hdr) when hdr.SeqNo = s && not (BareEnvelopeFramer.isFaulted dSt) ->
+                                                        acceptedOk <- acceptedOk + 1
+                                                    | _ -> fails <- checkCond false "neg-vsock-replay: initial seqNo 1/2 accept" fails
+                                                | _ -> fails <- checkCond false "neg-vsock-replay: feed/complete initial seq" fails
+                                            | Error _ -> fails <- checkCond false "neg-vsock-replay: stageRxSlot initial seq" fails
+                                        | Error _ -> fails <- checkCond false "neg-vsock-replay: completeTxSlot initial seq" fails
+                                    | Error _ -> fails <- checkCond false "neg-vsock-replay: sendBareEnvelopePacket initial seq" fails
+                                    s <- s + 1
+                                fails <- checkCond (acceptedOk = 2) "neg-vsock-replay: accepted initial seqNo 1 and 2" fails
+
+                                // Now replay previously accepted seqNo = 1 over the live Vsock control channel!
+                                let (repSendRes, repSendC) = GuestVirtioVsock.sendBareEnvelopePacket rgCur repBareCfg 4 8101 1 rPayRo 0 64 rStg rTxWire (Faults.create repWireLen)
+                                match repSendRes with
+                                | Ok (repTxSlot, rgRep1) ->
+                                    match GuestVirtioVsock.completeTxSlot rgRep1 repTxSlot with
+                                    | Ok _ ->
+                                        match GuestVirtioVsock.stageRxSlot rhCur repSendC.Offset with
+                                        | Ok (repRxSlot, rhRepS) ->
+                                            let (repFeedRes, rhRep1, _) = GuestVirtioVsock.feedBareEnvelopePacket rhRepS rRxBuf rBack rTxWireRo (Faults.create repSendC.Offset)
+                                            match repFeedRes, GuestVirtioVsock.completeRxSlot rhRep1 repRxSlot with
+                                            | Ok repBuf1, Ok rhRep2 ->
+                                                let (repDecRes, rhRep3, _, repDecSt, _, repCur) =
+                                                    GuestVirtioVsock.stepDecodeBareRxBuffer rhRep2 repBuf1 rBackRo repBareCfg (BareEnvelopeFramer.createDecodeState ()) rWin emptyPkRo rFrame (Faults.create repStgLen)
+                                                match repDecRes with
+                                                | Ok (BareRejected FaultKind.FaultReplayRejected) ->
+                                                    fails <- checkCond (
+                                                        BareEnvelopeFramer.isFaulted repDecSt
+                                                        && repDecSt.Fault = FaultKind.FaultReplayRejected
+                                                        && Faults.isFaulted repCur
+                                                        && repCur.Fault = FaultKind.FaultReplayRejected
+                                                        && rhRep3.Fault = FaultKind.FaultReplayRejected) "neg-vsock-replay: replayed seqNo=1 rejected with exact FaultReplayRejected" fails
+                                                | _ -> fails <- checkCond false "neg-vsock-replay: expected BareRejected FaultReplayRejected" fails
+                                            | _ -> fails <- checkCond false "neg-vsock-replay: replay feed/complete rx" fails
+                                        | Error _ -> fails <- checkCond false "neg-vsock-replay: replay stageRxSlot" fails
+                                    | Error _ -> fails <- checkCond false "neg-vsock-replay: replay completeTxSlot" fails
+                                | Error _ -> fails <- checkCond false "neg-vsock-replay: replay sendBareEnvelopePacket" fails
+                            | _ -> fails <- checkCond false "neg-vsock-replay: guest connect event" fails
+                        | Error _ -> fails <- checkCond false "neg-vsock-replay: complete response slot" fails
+                    | Error _ -> fails <- checkCond false "neg-vsock-replay: emitResponse" fails
+                | _ -> fails <- checkCond false "neg-vsock-replay: host recv request" fails
+            | Error _ -> fails <- checkCond false "neg-vsock-replay: complete connect slot" fails
+        | Error _ -> fails <- checkCond false "neg-vsock-replay: emitConnectRequest" fails
+    | _ -> fails <- checkCond false "neg-vsock-replay: setup" fails
+
+    let repPreReset = Arena.remaining repArena
+    fails <- checkCond (repPreReset < repRemInit && repRemInit - repPreReset >= repWireLen + 64 + repStgLen * 2 + repRxBackLen + 256) "neg-vsock-replay: pre-reset arena consumption verified" fails
+    Arena.reset repArena
+    fails <- checkCond (Arena.remaining repArena = repArenaCap) "neg-vsock-replay: post-reset arena capacity restored" fails
+
+    fails
+
+[<EntryPoint>]
+let main (_args: string array) : int =
+    let mutable totalFails = 0
+    totalFails <- totalFails + testProfileCapabilitiesAndConfig ()
+    totalFails <- totalFails + testVirtioNetQuicHttp3EndToEnd ()
+    totalFails <- totalFails + testUnikernelTcpTlsHttp2MultiplexedRpc ()
+    totalFails <- totalFails + testVsockBareWireControlChannel ()
+    totalFails <- totalFails + testExactReasonNegativeControls ()
+    if totalFails = 0 then
+        Console.writeln "UnikernelEdgeProfileTests: ALL PASSED"
+        0
+    else
+        Console.writeln $"UnikernelEdgeProfileTests: FAILED ({totalFails} failures)"
+        1
