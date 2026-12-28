@@ -1,0 +1,2553 @@
+// SPDX-License-Identifier: Apache-2.0
+///{ Executable Pure-NTU integration and closure verification suite for Stratum 7 Profiles/Host_Moq_Relay
+     (Fidelity.Transport #39 slice 4/6, TR-002, TR-003, TR-013, TR-017, TR-025).
+     Positive controls:
+       1. Profile capabilities, static invariants, single-authority EnabledAlpnMask (dual + single-ALPN
+          moq-00-only and h3-only configs + consistency checks), and explicit reactor mode switching.
+       2. Full end-to-end Publisher -> Protocols/Moq/Relay (zero-copy SharedObjectArena + BoylandShare +
+          TrackRouterActor + SubscriberEgressActor) -> BOTH:
+          - Subscriber A: native Quic/Native PQ TLS 1.3 (X25519MLKEM768 + ML-DSA-65, ALPN moq-00)
+            over Net/Sockets IoUringReactor UDP sockets (PBUF_RING + bound TX slabs + recvmsg_out,
+            verified received UDP peer address)
+          - Subscriber B: browser Http/WebTransport over HTTP/3 (ALPN h3, real wire Extended CONNECT
+            over QUIC + real wire MOQT SETUP/ANNOUNCE/SUBSCRIBE/SUBSCRIBE_OK control exchanges +
+            WtMoqBridge subgroup uni-stream 0x54 + RFC 9297 Quarter Stream ID datagram) over PQ
+            Quic/Native + Net/Sockets IoUringReactor UDP
+          Verifies TRUE zero-copy fan-out (0 per-subscriber payload bytes copied across both Track 10
+          video uni-streams and Track 20 audio datagrams), EgressSendAction-bound track/group/object
+          metadata, exact Boyland share conservation (ownerRemaining + activeShareSum = FRAC_FULL),
+          and live-in-flight SIGTERM graceful drain via SignalFdDrain with 100% Arena, WebTransport
+          share, IoUring PBUF/TX-slab/fd, and independent mock-kernel ownership restoration.
+     Exact-reason negative controls:
+       3. Unauthorized ALPN (http/1.1, h2, barewire/1, none) & disabled-ALPN configs rejected at profile
+          policy AND live Quic/Native wire (exact QuicProtocolViolation for http/1.1, exact TLS alert 120
+          / QuicCryptoAlertError 120 for barewire/1).
+       4. Classical-only TLS peer rejection (X25519 / secp256r1 / RSA / ECDSA) at profile validation
+          AND live Net/Tls/Native wire (ClassicalGroupRejected, TR-013).
+       5. EPERM on io_uring_setup surfacing exact IoUringUnavailable (zero silent fallback to PollReactor),
+          followed by explicit withReactorMode ReactorPoll switch and verified PollReactor UDP exchange.
+       6. Stale Arena token rejection (StaleArena) across independent Arena incarnations with a populated
+          live matching slot 0 / generation 1 in the target arena proving incarnation rejection.
+       7. Disallowed WebTransport Origin routed directly through HostMoqRelayProfile.openServerWebTransportMoqBridge
+          rejected with exact WtForbiddenOrigin (HTTP 403) and zero opened sessions.
+       8. Pre-allocation congestion GOP shedding inside a tight 2-slab Arena (freeSlabCount = 0 before
+          GOP 1) proving GOP 1 allocation succeeds only via pre-allocation shedding of stalled subscriber
+          shares, while healthy native QUIC and browser WebTransport subscribers receive exact payloads
+          over live PQ QUIC + IoUring UDP with zero drops and 100% reclamation.
+}///
+module Fidelity.Transport.HostMoqRelayProfileTests
+
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Contracts.Stream
+open Fidelity.Transport.Contracts.Lifecycle
+open Fidelity.Transport.Net.Sockets.SocketTypes
+open Fidelity.Transport.Net.Sockets.IoUringReactor
+open Fidelity.Transport.Net.Sockets.PollReactor
+open Fidelity.Transport.Net.Sockets.SignalFdDrain
+open Fidelity.Transport.Net.Tls.Contracts.TlsContracts
+open Fidelity.Transport.Net.Tls.Native.TlsRecordLayer
+open Fidelity.Transport.Net.Tls.Native.TlsHandshake
+open Fidelity.Transport.Quic.Contracts.QuicVarInt
+open Fidelity.Transport.Quic.Contracts.QuicTypes
+open Fidelity.Transport.Quic.Native.QuicLossRecovery
+open Fidelity.Transport.Quic.Native.QuicNativeEngine
+open Fidelity.Transport.Protocols.Moq.MoqTypes
+open Fidelity.Transport.Protocols.Moq.MoqWireCodec
+open Fidelity.Transport.Protocols.Moq.MoqControlStateMachine
+open Fidelity.Transport.Protocols.Moq.MoqDataMapper
+open Fidelity.Transport.Protocols.Moq.Relay.SharedObjectArena
+open Fidelity.Transport.Protocols.Moq.Relay.SubscriberEgressActor
+open Fidelity.Transport.Protocols.Moq.Relay.TrackRouterActor
+open Fidelity.Transport.Http.Core.HttpTypes
+open Fidelity.Transport.Http.Http3.H3Types
+open Fidelity.Transport.Http.Http3.H3Connection
+open Fidelity.Transport.Http.WebTransport.WtTypes
+open Fidelity.Transport.Http.WebTransport.WtSessionCodec
+open Fidelity.Transport.Http.WebTransport.WtStreamAndDatagramMux
+open Fidelity.Transport.Http.WebTransport.WtMoqBridge
+open Fidelity.Transport.Profile.HostMoqRelay.Profile
+open Fidelity.Cryptography.Signature.VerifyContracts
+open Fidelity.Cryptography.Signature.MlDsa
+
+// =========================================================================
+// Shared Helpers (Zero Silent Fallbacks, Zero Discarded Results)
+// =========================================================================
+
+let checkCond (cond: bool) (label: string) (fails: int) : int =
+    if cond then fails
+    else
+        Console.writeln ("FAIL: " + label)
+        fails + 1
+
+let fillPatternRange (arr: int array) (startOff: int) (len: int) (seed: int) : unit =
+    let mutable i = 0
+    while i < len && startOff + i < arr.Length do
+        arr.[startOff + i] <- (i * 37 + seed * 17 + 11) &&& 255
+        i <- i + 1
+
+let fillPattern (arr: int array) (seed: int) : unit =
+    fillPatternRange arr 0 arr.Length seed
+
+let makeView (arr: int array) : ReadOnlyView<int> =
+    View.asReadOnly (View.ofArray arr)
+
+let sliceMatchesArrayRange (src: ReadOnlyView<int>) (off: int) (len: int) (expected: int array) (expOff: int) (expLen: int) : bool =
+    if off < 0 || expOff < 0 || len < 0 || len <> expLen || off + len > View.length src || expOff + expLen > expected.Length then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while i < len && ok do
+            if src.[off + i] <> expected.[expOff + i] then ok <- false
+            i <- i + 1
+        ok
+
+let sliceMatchesArray (src: ReadOnlyView<int>) (off: int) (len: int) (expected: int array) : bool =
+    sliceMatchesArrayRange src off len expected 0 expected.Length
+
+let concatTwo (a: int array) (b: int array) : int array =
+    let out : int array = Array.zeroCreate (a.Length + b.Length)
+    let mutable i = 0
+    while i < a.Length do
+        out.[i] <- a.[i]
+        i <- i + 1
+    let mutable j = 0
+    while j < b.Length do
+        out.[a.Length + j] <- b.[j]
+        j <- j + 1
+    out
+
+let makeTestCid (seed: int) (len: int) : Result<QuicConnectionId, QuicError> =
+    let raw : int array = Array.zeroCreate len
+    fillPattern raw seed
+    QuicTypes.makeConnectionId (makeView raw) 0 len
+
+let makeDefaultDgramGuard (peerMax: int) (localMax: int) : Result<QuicDatagramGuard, QuicError> =
+    let basePeer = QuicTypes.defaultTransportParams ()
+    let peerTp : QuicTransportParams = { basePeer with MaxDatagramFrameSize = peerMax }
+    let baseLocal = QuicTypes.defaultTransportParams ()
+    let localTp : QuicTransportParams = { baseLocal with MaxDatagramFrameSize = localMax }
+    QuicTypes.makeDatagramGuard peerTp localTp 1280 48
+
+let writeU32LeArr (arr: int array) (off: int) (v: int) : unit =
+    arr.[off] <- v &&& 255
+    arr.[off + 1] <- (v >>> 8) &&& 255
+    arr.[off + 2] <- (v >>> 16) &&& 255
+    arr.[off + 3] <- (v >>> 24) &&& 255
+
+let buildTwoPartWireNs (dst: View<int>) (partA: int array) (partB: int array) : Result<MoqNamespaceSpan * int, MoqError> =
+    let c0 = Faults.create (View.length dst)
+    let vA = makeView partA
+    let vB = makeView partB
+    let spA : MoqByteSpan = { Offset = 0; Len = partA.Length }
+    let spB : MoqByteSpan = { Offset = 0; Len = partB.Length }
+    match MoqWireCodec.encodeNamespaceTuple dst c0 vA spA with
+    | (Error e, _) -> Error e
+    | (Ok c1, _) ->
+        match MoqWireCodec.encodeNamespaceTuple dst c1 vB spB with
+        | (Error e, _) -> Error e
+        | (Ok c2, _) ->
+            match MoqWireCodec.buildNamespaceSpan (View.asReadOnly dst) 2 0 c2.Offset with
+            | Error e -> Error e
+            | Ok ns -> Ok (ns, c2.Offset)
+
+let writeSliceBytes (dst: View<int>) (off: int) (bytes: int array) : Result<MoqByteSpan, FaultKind> =
+    let n = bytes.Length
+    if off < 0 || n < 0 || off + n > View.length dst then
+        Error FaultKind.FaultBoundsExceeded
+    else
+        let mutable i = 0
+        while i < n do
+            dst.[off + i] <- bytes.[i]
+            i <- i + 1
+        Ok { Offset = off; Len = n }
+
+let buildSyntheticClientHelloRecord (supportedVer: int) (groupCode: int) (sigCode: int) (shareLen: int) : Result<int array, TlsError> =
+    let extSv : int array = [ 0x00; 0x2B; 0x00; 0x03; 0x02; (supportedVer >>> 8) &&& 255; supportedVer &&& 255 ]
+    let extGrp : int array = [ 0x00; 0x0A; 0x00; 0x04; 0x00; 0x02; (groupCode >>> 8) &&& 255; groupCode &&& 255 ]
+    let extSig : int array = [ 0x00; 0x0D; 0x00; 0x04; 0x00; 0x02; (sigCode >>> 8) &&& 255; sigCode &&& 255 ]
+    let ksExtLen = 6 + shareLen
+    let extKs : int array = Array.zeroCreate (4 + ksExtLen)
+    extKs.[0] <- 0x00
+    extKs.[1] <- 0x33
+    extKs.[2] <- (ksExtLen >>> 8) &&& 255
+    extKs.[3] <- ksExtLen &&& 255
+    extKs.[4] <- ((ksExtLen - 2) >>> 8) &&& 255
+    extKs.[5] <- (ksExtLen - 2) &&& 255
+    extKs.[6] <- (groupCode >>> 8) &&& 255
+    extKs.[7] <- groupCode &&& 255
+    extKs.[8] <- (shareLen >>> 8) &&& 255
+    extKs.[9] <- shareLen &&& 255
+    let exts = concatTwo (concatTwo extSv extGrp) (concatTwo extSig extKs)
+    let bodyLen = 2 + 32 + 1 + 4 + 2 + 2 + exts.Length
+    let hs : int array = Array.zeroCreate (4 + bodyLen)
+    hs.[0] <- 1
+    hs.[1] <- (bodyLen >>> 16) &&& 255
+    hs.[2] <- (bodyLen >>> 8) &&& 255
+    hs.[3] <- bodyLen &&& 255
+    hs.[4] <- 0x03
+    hs.[5] <- 0x03
+    hs.[40] <- 2
+    hs.[41] <- 0x13
+    hs.[42] <- 0x02
+    hs.[43] <- 1
+    hs.[44] <- 0
+    hs.[45] <- (exts.Length >>> 8) &&& 255
+    hs.[46] <- exts.Length &&& 255
+    let mutable i = 0
+    while i < exts.Length do
+        hs.[47 + i] <- exts.[i]
+        i <- i + 1
+    let recBuf : int array = Array.zeroCreate (5 + hs.Length)
+    match TlsRecordLayer.encodePlaintextRecordInto TlsContentType.ContentHandshake TlsContracts.tlsLegacyVersion10 (makeView hs) (View.ofArray recBuf) with
+    | Ok n when n = recBuf.Length -> Ok recBuf
+    | Ok _ -> Error TlsError.BufferTooSmall
+    | Error e -> Error e
+
+// =========================================================================
+// Faithful Stateful In-Memory Linux io_uring, poll(2), and signalfd Harnesses
+// =========================================================================
+
+let literal MOCK_MAX_RINGS = 8
+let literal MOCK_RING_CQE_CAP = 64
+let literal MOCK_PBUF_MAX = 64
+let literal MOCK_PBUF_STRIDE = 2048
+let literal MOCK_MAX_FDS = 128
+let literal MOCK_PENDING_SEND_CAP = 32
+
+type MockUringKernel = {
+    NextReactorId: int array
+    NextRingFd: int array
+    NextSockFd: int array
+    OpenRingCount: int array
+    OpenFdCount: int array
+    DoubleCloseCount: int array
+    RingDoubleReturnCount: int array
+    ForceSetupEperm: int array
+    RingOpen: int array
+    RingPbufSize: int array
+    RingBufOwner: int array
+    RingBufData: int array
+    RingBufLen: int array
+    CqeHead: int array
+    CqeCount: int array
+    CqeUd: int array
+    CqeRes: int array
+    CqeFlags: int array
+    CqeOp: int array
+    CqeFd: int array
+    CqePeerPort: int array
+    PendingSendCount: int array
+    PendingSendRing: int array
+    PendingSendFd: int array
+    PendingSendOp: int array
+    PendingSendUd: int array
+    PendingSendOff: int array
+    PendingSendLen: int array
+    PendingSendPort: int array
+    FdOpen: int array
+    FdMultishotArmed: int array
+    FdMultishotOp: int array
+    FdMultishotUd: int array
+    FdRecvMsgNameCap: int array
+    FdRecvMsgCtrlCap: int array
+    LastSentBytes: int array
+    LastSentLen: int array
+    TotalUdpSent: int array
+    TotalUdpRecvd: int array
+}
+
+let createMockUringKernel () : MockUringKernel =
+    let nextR : int array = Array.zeroCreate 1
+    nextR.[0] <- 1
+    let nextS : int array = Array.zeroCreate 1
+    nextS.[0] <- 10
+    {
+        NextReactorId = nextR
+        NextRingFd = Array.zeroCreate 1
+        NextSockFd = nextS
+        OpenRingCount = Array.zeroCreate 1
+        OpenFdCount = Array.zeroCreate 1
+        DoubleCloseCount = Array.zeroCreate 1
+        RingDoubleReturnCount = Array.zeroCreate 1
+        ForceSetupEperm = Array.zeroCreate 1
+        RingOpen = Array.zeroCreate MOCK_MAX_RINGS
+        RingPbufSize = Array.zeroCreate MOCK_MAX_RINGS
+        RingBufOwner = Array.zeroCreate (MOCK_MAX_RINGS * MOCK_PBUF_MAX)
+        RingBufData = Array.zeroCreate (MOCK_MAX_RINGS * MOCK_PBUF_MAX * MOCK_PBUF_STRIDE)
+        RingBufLen = Array.zeroCreate (MOCK_MAX_RINGS * MOCK_PBUF_MAX)
+        CqeHead = Array.zeroCreate MOCK_MAX_RINGS
+        CqeCount = Array.zeroCreate MOCK_MAX_RINGS
+        CqeUd = Array.zeroCreate (MOCK_MAX_RINGS * MOCK_RING_CQE_CAP)
+        CqeRes = Array.zeroCreate (MOCK_MAX_RINGS * MOCK_RING_CQE_CAP)
+        CqeFlags = Array.zeroCreate (MOCK_MAX_RINGS * MOCK_RING_CQE_CAP)
+        CqeOp = Array.zeroCreate (MOCK_MAX_RINGS * MOCK_RING_CQE_CAP)
+        CqeFd = Array.zeroCreate (MOCK_MAX_RINGS * MOCK_RING_CQE_CAP)
+        CqePeerPort = Array.zeroCreate (MOCK_MAX_RINGS * MOCK_RING_CQE_CAP)
+        PendingSendCount = Array.zeroCreate 1
+        PendingSendRing = Array.zeroCreate MOCK_PENDING_SEND_CAP
+        PendingSendFd = Array.zeroCreate MOCK_PENDING_SEND_CAP
+        PendingSendOp = Array.zeroCreate MOCK_PENDING_SEND_CAP
+        PendingSendUd = Array.zeroCreate MOCK_PENDING_SEND_CAP
+        PendingSendOff = Array.zeroCreate MOCK_PENDING_SEND_CAP
+        PendingSendLen = Array.zeroCreate MOCK_PENDING_SEND_CAP
+        PendingSendPort = Array.zeroCreate MOCK_PENDING_SEND_CAP
+        FdOpen = Array.zeroCreate MOCK_MAX_FDS
+        FdMultishotArmed = Array.zeroCreate MOCK_MAX_FDS
+        FdMultishotOp = Array.zeroCreate MOCK_MAX_FDS
+        FdMultishotUd = Array.zeroCreate MOCK_MAX_FDS
+        FdRecvMsgNameCap = Array.zeroCreate MOCK_MAX_FDS
+        FdRecvMsgCtrlCap = Array.zeroCreate MOCK_MAX_FDS
+        LastSentBytes = Array.zeroCreate MOCK_PBUF_STRIDE
+        LastSentLen = Array.zeroCreate 1
+        TotalUdpSent = Array.zeroCreate 1
+        TotalUdpRecvd = Array.zeroCreate 1
+    }
+
+let countMockKernelAppOwnedBufs (k: MockUringKernel) (ringIdx: int) : int =
+    if ringIdx < 0 || ringIdx >= MOCK_MAX_RINGS then -1
+    else
+        let sz = k.RingPbufSize.[ringIdx]
+        let baseIdx = ringIdx * MOCK_PBUF_MAX
+        let mutable cnt = 0
+        let mutable i = 0
+        while i < sz do
+            if k.RingBufOwner.[baseIdx + i] = 1 then cnt <- cnt + 1
+            i <- i + 1
+        cnt
+
+let countMockKernelKernelOwnedBufs (k: MockUringKernel) (ringIdx: int) : int =
+    if ringIdx < 0 || ringIdx >= MOCK_MAX_RINGS then -1
+    else
+        let sz = k.RingPbufSize.[ringIdx]
+        let baseIdx = ringIdx * MOCK_PBUF_MAX
+        let mutable cnt = 0
+        let mutable i = 0
+        while i < sz do
+            if k.RingBufOwner.[baseIdx + i] = 0 then cnt <- cnt + 1
+            i <- i + 1
+        cnt
+
+let mockUringEnqueueCqe (k: MockUringKernel) (ringIdx: int) (ud: int) (res: int) (flags: int) (op: int) (fd: int) (peerPort: int) : bool =
+    if ringIdx < 0 || ringIdx >= MOCK_MAX_RINGS || k.CqeCount.[ringIdx] >= MOCK_RING_CQE_CAP then false
+    else
+        let pos = (k.CqeHead.[ringIdx] + k.CqeCount.[ringIdx]) % MOCK_RING_CQE_CAP
+        let idx = ringIdx * MOCK_RING_CQE_CAP + pos
+        k.CqeUd.[idx] <- ud
+        k.CqeRes.[idx] <- res
+        k.CqeFlags.[idx] <- flags
+        k.CqeOp.[idx] <- op
+        k.CqeFd.[idx] <- fd
+        k.CqePeerPort.[idx] <- peerPort
+        k.CqeCount.[ringIdx] <- k.CqeCount.[ringIdx] + 1
+        true
+
+let mockUringPickKernelBuf (k: MockUringKernel) (ringIdx: int) : int =
+    let sz = k.RingPbufSize.[ringIdx]
+    let baseIdx = ringIdx * MOCK_PBUF_MAX
+    let mutable i = 0
+    let mutable found = -1
+    while i < sz && found = -1 do
+        if k.RingBufOwner.[baseIdx + i] = 0 then found <- i
+        i <- i + 1
+    found
+
+let mockUringInjectRecvMsg (k: MockUringKernel) (ringIdx: int) (fd: int) (payload: ReadOnlyView<int>) (payloadLen: int) (peerPort: int) : bool =
+    if fd < 0 || fd >= MOCK_MAX_FDS || k.FdOpen.[fd] = 0 then false
+    elif k.FdMultishotArmed.[fd] <> 1 || k.FdMultishotOp.[fd] <> IORING_OP_RECVMSG then false
+    else
+        let ud = k.FdMultishotUd.[fd]
+        let nameCap = k.FdRecvMsgNameCap.[fd]
+        let ctrlCap = k.FdRecvMsgCtrlCap.[fd]
+        let payloadOff = IORING_RECVMSG_OUT_HDR_BYTES + nameCap + ctrlCap
+        let totalLen = payloadOff + payloadLen
+        if totalLen > MOCK_PBUF_STRIDE then false
+        else
+            let bufId = mockUringPickKernelBuf k ringIdx
+            if bufId < 0 then false
+            else
+                k.RingBufOwner.[ringIdx * MOCK_PBUF_MAX + bufId] <- 1
+                let baseData = (ringIdx * MOCK_PBUF_MAX + bufId) * MOCK_PBUF_STRIDE
+                writeU32LeArr k.RingBufData baseData nameCap
+                writeU32LeArr k.RingBufData (baseData + 4) ctrlCap
+                writeU32LeArr k.RingBufData (baseData + 8) payloadLen
+                writeU32LeArr k.RingBufData (baseData + 12) 0
+                let mutable i = 0
+                while i < payloadLen && i < View.length payload do
+                    k.RingBufData.[baseData + payloadOff + i] <- payload.[i]
+                    i <- i + 1
+                k.RingBufLen.[ringIdx * MOCK_PBUF_MAX + bufId] <- totalLen
+                let flags = IORING_CQE_F_BUFFER ||| IORING_CQE_F_MORE ||| (bufId <<< IORING_CQE_BUFFER_SHIFT)
+                k.TotalUdpRecvd.[0] <- k.TotalUdpRecvd.[0] + 1
+                mockUringEnqueueCqe k ringIdx ud totalLen flags IORING_OP_RECVMSG fd peerPort
+
+let mockUringCompleteNextSend (k: MockUringKernel) (r: IoUringReactor) : bool =
+    let ringIdx = IoUringReactor.ringFd r
+    let cnt = k.PendingSendCount.[0]
+    let mutable found = -1
+    let mutable i = 0
+    while i < cnt && found = -1 do
+        if k.PendingSendRing.[i] = ringIdx then found <- i
+        i <- i + 1
+    if found < 0 then false
+    else
+        let fd = k.PendingSendFd.[found]
+        let op = k.PendingSendOp.[found]
+        let ud = k.PendingSendUd.[found]
+        let off = k.PendingSendOff.[found]
+        let len = k.PendingSendLen.[found]
+        let port = k.PendingSendPort.[found]
+        let copyLen = if len > MOCK_PBUF_STRIDE then MOCK_PBUF_STRIDE else len
+        let readOk =
+            match IoUringReactor.copyInFlightTxBytes r ud off (View.ofArray k.LastSentBytes) 0 copyLen with
+            | Ok copied when copied = copyLen ->
+                k.LastSentLen.[0] <- copyLen
+                k.TotalUdpSent.[0] <- k.TotalUdpSent.[0] + 1
+                true
+            | _ -> false
+        let last = cnt - 1
+        if found <> last then
+            k.PendingSendRing.[found] <- k.PendingSendRing.[last]
+            k.PendingSendFd.[found] <- k.PendingSendFd.[last]
+            k.PendingSendOp.[found] <- k.PendingSendOp.[last]
+            k.PendingSendUd.[found] <- k.PendingSendUd.[last]
+            k.PendingSendOff.[found] <- k.PendingSendOff.[last]
+            k.PendingSendLen.[found] <- k.PendingSendLen.[last]
+            k.PendingSendPort.[found] <- k.PendingSendPort.[last]
+        k.PendingSendCount.[0] <- last
+        if not readOk then false
+        else mockUringEnqueueCqe k ringIdx ud len 0 op fd port
+
+let buildMockIoUringOps (k: MockUringKernel) : IoUringOps = {
+    AllocIncarnationId = fun () ->
+        let cur = k.NextReactorId.[0]
+        k.NextReactorId.[0] <- cur + 1
+        Ok cur
+    IoUringSetup = fun _sq _cq _flags ->
+        if k.ForceSetupEperm.[0] <> 0 then
+            Error ERRNO_EPERM
+        else
+            let ridx = k.NextRingFd.[0]
+            if ridx < 0 || ridx >= MOCK_MAX_RINGS then Error ERRNO_EMFILE
+            else
+                k.NextRingFd.[0] <- ridx + 1
+                k.RingOpen.[ridx] <- 1
+                k.CqeHead.[ridx] <- 0
+                k.CqeCount.[ridx] <- 0
+                k.OpenRingCount.[0] <- k.OpenRingCount.[0] + 1
+                Ok ridx
+    RegisterPbufRing = fun ringFd _bgid ringSize _bufBytes ->
+        if ringFd < 0 || ringFd >= MOCK_MAX_RINGS || k.RingOpen.[ringFd] = 0 then Error ERRNO_EBADF
+        elif ringSize > MOCK_PBUF_MAX then Error ERRNO_EINVAL
+        else
+            k.RingPbufSize.[ringFd] <- ringSize
+            let baseIdx = ringFd * MOCK_PBUF_MAX
+            let mutable i = 0
+            while i < ringSize do
+                k.RingBufOwner.[baseIdx + i] <- 0
+                i <- i + 1
+            Ok ()
+    ReadPbufBytes = fun ringFd _bgid bufId srcOff dst dstOff len ->
+        if ringFd < 0 || ringFd >= MOCK_MAX_RINGS || k.RingOpen.[ringFd] = 0 then Error ERRNO_EBADF
+        elif bufId < 0 || bufId >= k.RingPbufSize.[ringFd] then Error ERRNO_EINVAL
+        elif srcOff < 0 || len < 0 || srcOff + len > MOCK_PBUF_STRIDE then Error ERRNO_EINVAL
+        elif dstOff < 0 || dstOff + len > View.length dst then Error ERRNO_EINVAL
+        else
+            let baseData = (ringFd * MOCK_PBUF_MAX + bufId) * MOCK_PBUF_STRIDE + srcOff
+            let mutable i = 0
+            while i < len do
+                dst.[dstOff + i] <- k.RingBufData.[baseData + i]
+                i <- i + 1
+            Ok len
+    ReturnPbufId = fun ringFd _bgid bufId ->
+        if ringFd < 0 || ringFd >= MOCK_MAX_RINGS || k.RingOpen.[ringFd] = 0 then Error ERRNO_EBADF
+        elif bufId < 0 || bufId >= k.RingPbufSize.[ringFd] then Error ERRNO_EINVAL
+        else
+            let idx = ringFd * MOCK_PBUF_MAX + bufId
+            if k.RingBufOwner.[idx] <> 1 then
+                k.RingDoubleReturnCount.[0] <- k.RingDoubleReturnCount.[0] + 1
+                Error ERRNO_EINVAL
+            else
+                k.RingBufOwner.[idx] <- 0
+                Ok ()
+    CreateSocket = fun _family _sockType _flags _opts ->
+        let fd = k.NextSockFd.[0]
+        if fd < 0 || fd >= MOCK_MAX_FDS then Error ERRNO_EMFILE
+        else
+            k.NextSockFd.[0] <- fd + 1
+            k.FdOpen.[fd] <- 1
+            k.FdMultishotArmed.[fd] <- 0
+            k.OpenFdCount.[0] <- k.OpenFdCount.[0] + 1
+            Ok fd
+    BindAndListen = fun fd _addr _backlog ->
+        if fd < 0 || fd >= MOCK_MAX_FDS || k.FdOpen.[fd] = 0 then Error ERRNO_EBADF else Ok ()
+    BindDatagram = fun fd _addr ->
+        if fd < 0 || fd >= MOCK_MAX_FDS || k.FdOpen.[fd] = 0 then Error ERRNO_EBADF else Ok ()
+    SubmitMultishotAccept = fun _ringFd _listenFd _ud -> Ok ()
+    SubmitMultishotRecv = fun _ringFd _fd _bgid _ud -> Ok ()
+    SubmitSend = fun _ringFd _fd _src _off _len _ud -> Ok ()
+    SubmitSendMsgDatagram = fun ringFd fd dst src off len _gso ud ->
+        if ringFd < 0 || ringFd >= MOCK_MAX_RINGS || k.RingOpen.[ringFd] = 0 then Error ERRNO_EBADF
+        elif fd < 0 || fd >= MOCK_MAX_FDS || k.FdOpen.[fd] = 0 then Error ERRNO_EBADF
+        elif off < 0 || len < 0 || off + len > View.length src then Error ERRNO_EINVAL
+        elif k.PendingSendCount.[0] >= MOCK_PENDING_SEND_CAP then Error ERRNO_ENOMEM
+        else
+            let slot = k.PendingSendCount.[0]
+            k.PendingSendRing.[slot] <- ringFd
+            k.PendingSendFd.[slot] <- fd
+            k.PendingSendOp.[slot] <- IORING_OP_SENDMSG
+            k.PendingSendUd.[slot] <- ud
+            k.PendingSendOff.[slot] <- off
+            k.PendingSendLen.[slot] <- len
+            k.PendingSendPort.[slot] <- dst.Port
+            k.PendingSendCount.[0] <- slot + 1
+            Ok ()
+    SubmitRecvMsgDatagram = fun ringFd fd _bgid nameCap ctrlCap ud ->
+        if ringFd < 0 || ringFd >= MOCK_MAX_RINGS || k.RingOpen.[ringFd] = 0 then Error ERRNO_EBADF
+        elif fd < 0 || fd >= MOCK_MAX_FDS || k.FdOpen.[fd] = 0 then Error ERRNO_EBADF
+        else
+            k.FdMultishotArmed.[fd] <- 1
+            k.FdMultishotOp.[fd] <- IORING_OP_RECVMSG
+            k.FdMultishotUd.[fd] <- ud
+            k.FdRecvMsgNameCap.[fd] <- nameCap
+            k.FdRecvMsgCtrlCap.[fd] <- ctrlCap
+            Ok ()
+    SubmitAndWait = fun ringFd _minComp _timeoutMs ->
+        if ringFd < 0 || ringFd >= MOCK_MAX_RINGS || k.RingOpen.[ringFd] = 0 then Error ERRNO_EBADF
+        else Ok k.CqeCount.[ringFd]
+    PopCqe = fun ringFd ->
+        if ringFd < 0 || ringFd >= MOCK_MAX_RINGS || k.RingOpen.[ringFd] = 0 then Error ERRNO_EBADF
+        elif k.CqeCount.[ringFd] <= 0 then Ok None
+        else
+            let h = k.CqeHead.[ringFd]
+            let idx = ringFd * MOCK_RING_CQE_CAP + h
+            let pPort = k.CqePeerPort.[idx]
+            match SocketTypes.ipv4Loopback pPort with
+            | Error _ -> Error ERRNO_EINVAL
+            | Ok peerAddr ->
+                let cqe : IoUringCqe = {
+                    UserData = k.CqeUd.[idx]
+                    Res = k.CqeRes.[idx]
+                    Flags = k.CqeFlags.[idx]
+                    Op = k.CqeOp.[idx]
+                    Fd = k.CqeFd.[idx]
+                    PeerAddr = peerAddr
+                }
+                k.CqeHead.[ringFd] <- (h + 1) % MOCK_RING_CQE_CAP
+                k.CqeCount.[ringFd] <- k.CqeCount.[ringFd] - 1
+                Ok (Some cqe)
+    CloseFd = fun fd ->
+        if fd >= 0 && fd < MOCK_MAX_FDS then
+            if k.FdOpen.[fd] = 1 then
+                k.FdOpen.[fd] <- 0
+                k.FdMultishotArmed.[fd] <- 0
+                k.OpenFdCount.[0] <- k.OpenFdCount.[0] - 1
+            else
+                k.DoubleCloseCount.[0] <- k.DoubleCloseCount.[0] + 1
+    CloseRing = fun ringFd ->
+        if ringFd >= 0 && ringFd < MOCK_MAX_RINGS then
+            if k.RingOpen.[ringFd] = 1 then
+                k.RingOpen.[ringFd] <- 0
+                k.OpenRingCount.[0] <- k.OpenRingCount.[0] - 1
+            else
+                k.DoubleCloseCount.[0] <- k.DoubleCloseCount.[0] + 1
+}
+
+type MockPollKernel = {
+    NextFd: int array
+    OpenFdCount: int array
+    FdOpen: int array
+    DgramBuf: int array
+    DgramLen: int array
+    DgramFromPort: int array
+}
+
+let createMockPollKernel () : MockPollKernel =
+    let nextF : int array = Array.zeroCreate 1
+    nextF.[0] <- 20
+    {
+        NextFd = nextF
+        OpenFdCount = Array.zeroCreate 1
+        FdOpen = Array.zeroCreate 128
+        DgramBuf = Array.zeroCreate 2048
+        DgramLen = Array.zeroCreate 1
+        DgramFromPort = Array.zeroCreate 1
+    }
+
+let buildMockPollOps (pk: MockPollKernel) : PollOps = {
+    CreateSocket = fun _fam _st _fl _opts ->
+        let fd = pk.NextFd.[0]
+        if fd < 0 || fd >= 128 then Error ERRNO_EMFILE
+        else
+            pk.NextFd.[0] <- fd + 1
+            pk.FdOpen.[fd] <- 1
+            pk.OpenFdCount.[0] <- pk.OpenFdCount.[0] + 1
+            Ok fd
+    BindAndListen = fun _fd _addr _bl -> Ok ()
+    BindDatagram = fun fd _addr ->
+        if fd < 0 || fd >= 128 || pk.FdOpen.[fd] = 0 then Error ERRNO_EBADF else Ok ()
+    AcceptNonBlocking = fun _fd -> Error ERRNO_EAGAIN
+    ConnectNonBlocking = fun _fd _addr -> Ok true
+    GetSocketError = fun _fd -> Ok 0
+    SendNonBlocking = fun _fd _src _off len -> Ok len
+    RecvNonBlocking = fun _fd _dst _off _len -> Error ERRNO_EAGAIN
+    SendToDatagram = fun fd dst src off len _gso ->
+        if fd < 0 || fd >= 128 || pk.FdOpen.[fd] = 0 then Error ERRNO_EBADF
+        elif off < 0 || len < 0 || off + len > View.length src || len > 2048 then Error ERRNO_EINVAL
+        else
+            let mutable i = 0
+            while i < len do
+                pk.DgramBuf.[i] <- src.[off + i]
+                i <- i + 1
+            pk.DgramLen.[0] <- len
+            pk.DgramFromPort.[0] <- dst.Port
+            Ok len
+    RecvFromDatagram = fun fd dst off len ->
+        if fd < 0 || fd >= 128 || pk.FdOpen.[fd] = 0 then Error ERRNO_EBADF
+        elif pk.DgramLen.[0] <= 0 then Error ERRNO_EAGAIN
+        elif off < 0 || len < pk.DgramLen.[0] || off + pk.DgramLen.[0] > View.length dst then Error ERRNO_EINVAL
+        else
+            let n = pk.DgramLen.[0]
+            let mutable i = 0
+            while i < n do
+                dst.[off + i] <- pk.DgramBuf.[i]
+                i <- i + 1
+            pk.DgramLen.[0] <- 0
+            match SocketTypes.ipv4Loopback pk.DgramFromPort.[0] with
+            | Error _ -> Error ERRNO_EINVAL
+            | Ok fromAddr -> Ok (n, fromAddr)
+    PollFds = fun fds events revents count _timeoutMs ->
+        let mutable ready = 0
+        let mutable i = 0
+        while i < count && i < View.length fds && i < View.length events && i < View.length revents do
+            if pk.DgramLen.[0] > 0 && (events.[i] &&& POLLIN) <> 0 then
+                revents.[i] <- POLLIN
+                ready <- ready + 1
+            else
+                revents.[i] <- 0
+            i <- i + 1
+        Ok ready
+    CloseFd = fun fd ->
+        if fd >= 0 && fd < 128 && pk.FdOpen.[fd] = 1 then
+            pk.FdOpen.[fd] <- 0
+            pk.OpenFdCount.[0] <- pk.OpenFdCount.[0] - 1
+}
+
+type MockSignalKernel = {
+    BlockedMask: int array
+    OpenCount: int array
+    SignalQueue: int array
+    QueueCount: int array
+}
+
+let createMockSignalKernel () : MockSignalKernel = {
+    BlockedMask = Array.zeroCreate 1
+    OpenCount = Array.zeroCreate 1
+    SignalQueue = Array.zeroCreate 16
+    QueueCount = Array.zeroCreate 1
+}
+
+let enqueueMockSignal (sk: MockSignalKernel) (signum: int) : unit =
+    let c = sk.QueueCount.[0]
+    if c < 16 then
+        sk.SignalQueue.[c] <- signum
+        sk.QueueCount.[0] <- c + 1
+
+let buildMockSignalFdOps (sk: MockSignalKernel) : SignalFdOps = {
+    BlockSignals = fun mask ->
+        sk.BlockedMask.[0] <- mask
+        Ok mask
+    CreateSignalFd = fun _mask _flags ->
+        sk.OpenCount.[0] <- sk.OpenCount.[0] + 1
+        Ok 7
+    ReadSignalNonBlocking = fun _fd ->
+        let c = sk.QueueCount.[0]
+        if c <= 0 then Ok None
+        else
+            let sigVal = sk.SignalQueue.[0]
+            let mutable i = 0
+            while i + 1 < c do
+                sk.SignalQueue.[i] <- sk.SignalQueue.[i + 1]
+                i <- i + 1
+            sk.QueueCount.[0] <- c - 1
+            Ok (Some sigVal)
+    CloseFd = fun _fd ->
+        if sk.OpenCount.[0] > 0 then
+            sk.OpenCount.[0] <- sk.OpenCount.[0] - 1
+}
+
+// =========================================================================
+// Live IoUringReactor UDP Pump for Quic/Native (M1: Verifies Received PeerAddr)
+// =========================================================================
+
+let socketAddrEqual (a: SocketAddr) (b: SocketAddr) : bool =
+    a.Family = b.Family
+    && a.AddrHi = b.AddrHi
+    && a.AddrLo = b.AddrLo
+    && a.Port = b.Port
+
+let transferQuicDatagramViaIoUring
+    (ops: IoUringOps)
+    (k: MockUringKernel)
+    (r0: IoUringReactor)
+    (udpFd: OwnedFd)
+    (srcSockAddr: SocketAddr)
+    (dstSockAddr: SocketAddr)
+    (dstConn: QuicConnection)
+    (pktBuf: ReadOnlyView<int>)
+    (pktLen: int)
+    (rxScratch: View<int>)
+    (nowNs: int) : Result<IoUringReactor, int> =
+    match IoUringReactor.acquireTxSlab r0 pktLen with
+    | Error _ -> Error 1
+    | Ok (lease, r1) ->
+        match IoUringReactor.writeTxSlabBytes r1 lease 0 pktBuf 0 pktLen with
+        | Error _ -> Error 2
+        | Ok written when written = pktLen ->
+            match IoUringReactor.submitSendDatagramFromSlab ops r1 udpFd dstSockAddr lease 0 with
+            | Error _ -> Error 3
+            | Ok (_udSend, r2) ->
+                if not (mockUringCompleteNextSend k r2) then Error 4
+                else
+                    match IoUringReactor.pollOneCqe ops r2 1 nowNs (Lifecycle.unarmedDeadline ()) 10 with
+                    | Error _ -> Error 5
+                    | Ok (Some (SendCompleted (_sfd, _opUd, sentN)), r3) when sentN = pktLen ->
+                        match IoUringReactor.releaseTxSlab r3 lease with
+                        | Error _ -> Error 11
+                        | Ok r3Rel ->
+                            let ringIdx = IoUringReactor.ringFd r3Rel
+                            let rawFd = IoUringReactor.ownedFdRaw udpFd
+                            // Inject actual sender peer port (srcSockAddr.Port) on receiving socket
+                            if not (mockUringInjectRecvMsg k ringIdx rawFd (makeView k.LastSentBytes) k.LastSentLen.[0] srcSockAddr.Port) then
+                                Error 6
+                            else
+                                match IoUringReactor.pollOneCqe ops r3Rel 1 nowNs (Lifecycle.unarmedDeadline ()) 10 with
+                                | Error _ -> Error 7
+                                | Ok (Some (RecvDatagramCompleted (_fdH, bufId, _payOff, payLen, peerSa, _mflags, _hasMore)), r4) when payLen = pktLen ->
+                                    // M1: verify actual received UDP peer address matches expected sender,
+                                    // and pass SocketTypes.toEndpointAddr peerSa (NOT an injected endpoint) to QUIC!
+                                    if not (socketAddrEqual peerSa srcSockAddr) then
+                                        Error 12
+                                    else
+                                        match IoUringReactor.copyProvidedBufferPayload ops r4 bufId 0 rxScratch 0 payLen with
+                                        | Error _ -> Error 8
+                                        | Ok copied when copied = pktLen ->
+                                            match IoUringReactor.recycleProvidedBuffer ops r4 bufId with
+                                            | Error _ -> Error 9
+                                            | Ok r5 ->
+                                                let safeCopied = if copied >= 0 then copied else 0
+                                                let safeNow = if nowNs >= 0 then nowNs else 0
+                                                let dg : QuicRecvDatagram = {
+                                                    Peer = SocketTypes.toEndpointAddr peerSa
+                                                    BufOffset = 0
+                                                    Len = safeCopied
+                                                    ReceivedAtNs = safeNow
+                                                    Ecn = QuicEcnCodepoint.EcnNotEct
+                                                }
+                                                match QuicNativeEngine.handleInput dstConn (RecvUdpDatagram dg) (View.asReadOnly rxScratch) with
+                                                | Ok () -> Ok r5
+                                                | Error _ -> Error 10
+                                        | _ -> Error 8
+                                | _ -> Error 7
+                    | _ -> Error 5
+        | _ -> Error 2
+
+let pumpQuicPairOverIoUring
+    (ops: IoUringOps)
+    (k: MockUringKernel)
+    (r0: IoUringReactor)
+    (udpFd: OwnedFd)
+    (cliSock: SocketAddr)
+    (srvSock: SocketAddr)
+    (cli: QuicConnection)
+    (srv: QuicConnection)
+    (txBuf: View<int>)
+    (rxBuf: View<int>)
+    (nowStart: int)
+    (maxRounds: int) : IoUringReactor * int * int * int =
+    let mutable r = r0
+    let mutable t = nowStart
+    let mutable pkts = 0
+    let mutable errs = 0
+    let mutable round = 0
+    let mutable active = true
+    while round < maxRounds && active && errs = 0 do
+        let mutable progressed = false
+        let mutable cBurst = 0
+        let mutable cMore = true
+        while cMore && cBurst < 16 && errs = 0 do
+            match QuicNativeEngine.pollTransmit cli t txBuf with
+            | Error _ -> errs <- errs + 1; cMore <- false
+            | Ok 0 -> cMore <- false
+            | Ok n ->
+                progressed <- true
+                t <- t + 1000000
+                match transferQuicDatagramViaIoUring ops k r udpFd cliSock srvSock srv (View.asReadOnly txBuf) n rxBuf t with
+                | Ok rNext ->
+                    r <- rNext
+                    pkts <- pkts + 1
+                | Error _ -> errs <- errs + 1
+                cBurst <- cBurst + 1
+        let mutable sBurst = 0
+        let mutable sMore = true
+        while sMore && sBurst < 16 && errs = 0 do
+            match QuicNativeEngine.pollTransmit srv t txBuf with
+            | Error _ -> errs <- errs + 1; sMore <- false
+            | Ok 0 -> sMore <- false
+            | Ok n ->
+                progressed <- true
+                t <- t + 1000000
+                match transferQuicDatagramViaIoUring ops k r udpFd srvSock cliSock cli (View.asReadOnly txBuf) n rxBuf t with
+                | Ok rNext ->
+                    r <- rNext
+                    pkts <- pkts + 1
+                | Error _ -> errs <- errs + 1
+                sBurst <- sBurst + 1
+        if not progressed then active <- false
+        round <- round + 1
+    (r, pkts, errs, t)
+
+// =========================================================================
+// Live Wire Helpers for Extended CONNECT & MoQ Control Exchanges (B4)
+// =========================================================================
+
+type DecodedWireSubPair = {
+    VideoAlias: int
+    VideoTrackName: RelayTrackName
+    HasAudio: bool
+    AudioAlias: int
+    AudioTrackName: RelayTrackName
+}
+
+let pumpNativeControlMsg
+    (ops: IoUringOps) (k: MockUringKernel) (r0: IoUringReactor) (udpFd: OwnedFd)
+    (cliSock: SocketAddr) (srvSock: SocketAddr)
+    (natCli: QuicConnection) (natSrv: QuicConnection)
+    (senderConn: QuicConnection) (receiverConn: QuicConnection)
+    (ctrlSid: QuicStreamId) (auxRo: ReadOnlyView<int>) (msg: MoqControlMessage)
+    (recvCtrl: MoqControlState)
+    (txV: View<int>) (rxV: View<int>) (tNow: int)
+    : Result<MoqControlMessage * ReadOnlyView<int> * MoqControlState * IoUringReactor * int, int> =
+    let wireBuf : int array = Array.zeroCreate 256
+    match MoqWireCodec.encodeControlMessage (View.ofArray wireBuf) (Faults.create 256) auxRo msg with
+    | (Error _, _) -> Error 1
+    | (Ok cEnd, _) ->
+        match QuicNativeEngine.writeStream senderConn ctrlSid (makeView wireBuf) 0 cEnd.Offset false with
+        | Error _ -> Error 2
+        | Ok written when written = cEnd.Offset ->
+            let (r1, _, errs, t1) =
+                pumpQuicPairOverIoUring ops k r0 udpFd cliSock srvSock natCli natSrv txV rxV tNow 8
+            if errs <> 0 then Error 3
+            else
+                let inBuf : int array = Array.zeroCreate 256
+                let (got, _) = QuicNativeEngine.readStreamInto receiverConn ctrlSid (View.ofArray inBuf) 0
+                if got <> cEnd.Offset then Error 4
+                else
+                    let inRo = makeView inBuf
+                    match MoqControlStateMachine.stepControlStreamFrame recvCtrl inRo (Faults.create got) false with
+                    | (Ok decMsg, nextCtrl, _) -> Ok (decMsg, inRo, nextCtrl, r1, t1)
+                    | (Error _, _, _) -> Error 5
+        | _ -> Error 2
+
+let pumpWtControlMsg
+    (ops: IoUringOps) (k: MockUringKernel) (r0: IoUringReactor) (udpFd: OwnedFd)
+    (cliSock: SocketAddr) (srvSock: SocketAddr)
+    (wtCli: QuicConnection) (wtSrv: QuicConnection)
+    (senderConn: QuicConnection) (receiverConn: QuicConnection)
+    (ctrlSid: QuicStreamId) (auxRo: ReadOnlyView<int>)
+    (senderBr: WtMoqBridgeState) (recvBr: WtMoqBridgeState) (msg: MoqControlMessage)
+    (txV: View<int>) (rxV: View<int>) (tNow: int)
+    : Result<MoqControlMessage * ReadOnlyView<int> * WtMoqBridgeState * IoUringReactor * int, int> =
+    let wireBuf : int array = Array.zeroCreate 256
+    match WtMoqBridge.encodeControlReply senderBr auxRo msg (View.ofArray wireBuf) (Faults.create 256) with
+    | (Error _, _) -> Error 1
+    | (Ok cEnd, _) ->
+        match QuicNativeEngine.writeStream senderConn ctrlSid (makeView wireBuf) 0 cEnd.Offset false with
+        | Error _ -> Error 2
+        | Ok written when written = cEnd.Offset ->
+            let (r1, _, errs, t1) =
+                pumpQuicPairOverIoUring ops k r0 udpFd cliSock srvSock wtCli wtSrv txV rxV tNow 8
+            if errs <> 0 then Error 3
+            else
+                let inBuf : int array = Array.zeroCreate 256
+                let (got, _) = QuicNativeEngine.readStreamInto receiverConn ctrlSid (View.ofArray inBuf) 0
+                if got <> cEnd.Offset then Error 4
+                else
+                    let inRo = makeView inBuf
+                    match WtMoqBridge.stepControlFrame recvBr inRo (Faults.create got) false with
+                    | (Ok decMsg, nextBr, _) -> Ok (decMsg, inRo, nextBr, r1, t1)
+                    | (Error _, _, _) -> Error 5
+        | _ -> Error 2
+
+let runLiveNativeMoqControlHandshake
+    (ops: IoUringOps) (k: MockUringKernel) (r0: IoUringReactor) (udpFd: OwnedFd)
+    (cliSock: SocketAddr) (srvSock: SocketAddr)
+    (natCli: QuicConnection) (natSrv: QuicConnection)
+    (auxRo: ReadOnlyView<int>) (wireNs: MoqNamespaceSpan)
+    (videoSpan: MoqByteSpan) (audioSpan: MoqByteSpan)
+    (includeAudioSub: bool)
+    (txV: View<int>) (rxV: View<int>) (tNow0: int)
+    : Result<MoqControlState * MoqControlState * DecodedWireSubPair * IoUringReactor * int, int> =
+    let setupCli : MoqClientSetupMsg = {
+        VersionCount = 1; Version0 = MOQT_DRAFT_10
+        Version1 = 0; Version2 = 0; Version3 = 0
+        HasPath = false; Path = MoqTypes.emptySpan ()
+        HasMaxSubscribeId = true; MaxSubscribeId = 16
+    }
+    let setupSrv : MoqServerSetupMsg = {
+        SelectedVersion = MOQT_DRAFT_10
+        HasMaxSubscribeId = true; MaxSubscribeId = 16
+    }
+    let annMsg : MoqAnnounceMsg = { Namespace = wireNs }
+    let annOkMsg : MoqAnnounceOkMsg = { Namespace = wireNs }
+    let subVideo : MoqSubscribeMsg = {
+        SubscribeId = 0; TrackAlias = 10; Namespace = wireNs
+        TrackName = videoSpan
+        TrackNameHash = MoqTypes.computeSpanHash auxRo videoSpan.Offset videoSpan.Len
+        SubscriberPriority = 16
+        GroupOrder = GroupOrder.GroupOrderAscending
+        FilterType = FilterType.FilterLatestObject
+        StartGroup = 0; StartObject = 0; EndGroup = 0
+    }
+    let subOkVideo : MoqSubscribeOkMsg = {
+        SubscribeId = 0; ExpiresMs = 0
+        GroupOrder = GroupOrder.GroupOrderAscending
+        ContentExists = false; LargestGroupId = 0; LargestObjectId = 0
+    }
+    let subAudio : MoqSubscribeMsg = {
+        SubscribeId = 2; TrackAlias = 20; Namespace = wireNs
+        TrackName = audioSpan
+        TrackNameHash = MoqTypes.computeSpanHash auxRo audioSpan.Offset audioSpan.Len
+        SubscriberPriority = 16
+        GroupOrder = GroupOrder.GroupOrderAscending
+        FilterType = FilterType.FilterLatestObject
+        StartGroup = 0; StartObject = 0; EndGroup = 0
+    }
+    let subOkAudio : MoqSubscribeOkMsg = {
+        SubscribeId = 2; ExpiresMs = 0
+        GroupOrder = GroupOrder.GroupOrderAscending
+        ContentExists = false; LargestGroupId = 0; LargestObjectId = 0
+    }
+    match QuicNativeEngine.openLocalStream natCli false,
+          MoqControlStateMachine.createSession MoqEndpointRole.MoqEndpointClient MoqRole.MoqRoleSubscriber 16,
+          MoqControlStateMachine.createSession MoqEndpointRole.MoqEndpointServer MoqRole.MoqRolePubSub 16 with
+    | Ok ctrlSid, Ok cli0, Ok srv0 ->
+        match MoqControlStateMachine.beginClientSetup cli0 setupCli with
+        | Error _ -> Error 101
+        | Ok cli1 ->
+            match pumpNativeControlMsg ops k r0 udpFd cliSock srvSock natCli natSrv natCli natSrv ctrlSid auxRo (MsgClientSetup setupCli) srv0 txV rxV tNow0 with
+            | Error e -> Error (110 + e)
+            | Ok (MsgClientSetup _, _, srv1, r1, t1) ->
+                match pumpNativeControlMsg ops k r1 udpFd cliSock srvSock natCli natSrv natSrv natCli ctrlSid auxRo (MsgServerSetup setupSrv) cli1 txV rxV t1 with
+                | Error e -> Error (120 + e)
+                | Ok (MsgServerSetup _, _, cli2, r2, t2) ->
+                    match MoqControlStateMachine.registerOutgoingAnnounce srv1 annMsg with
+                    | Error _ -> Error 130
+                    | Ok srv2 ->
+                        match pumpNativeControlMsg ops k r2 udpFd cliSock srvSock natCli natSrv natSrv natCli ctrlSid auxRo (MsgAnnounce annMsg) cli2 txV rxV t2 with
+                        | Error e -> Error (140 + e)
+                        | Ok (MsgAnnounce _, _, cli3, r3, t3) ->
+                            match MoqControlStateMachine.onSendAnnounceOk cli3 wireNs with
+                            | Error _ -> Error 150
+                            | Ok cli4 ->
+                                match pumpNativeControlMsg ops k r3 udpFd cliSock srvSock natCli natSrv natCli natSrv ctrlSid auxRo (MsgAnnounceOk annOkMsg) srv2 txV rxV t3 with
+                                | Error e -> Error (160 + e)
+                                | Ok (MsgAnnounceOk _, _, srv3, r4, t4) ->
+                                    match MoqControlStateMachine.registerOutgoingSubscribe cli4 subVideo with
+                                    | Error _ -> Error 170
+                                    | Ok cli5 ->
+                                        match pumpNativeControlMsg ops k r4 udpFd cliSock srvSock natCli natSrv natCli natSrv ctrlSid auxRo (MsgSubscribe subVideo) srv3 txV rxV t4 with
+                                        | Error e -> Error (180 + e)
+                                        | Ok (MsgSubscribe decSubV, subVInRo, srv4, r5, t5) ->
+                                            match TrackRouterActor.makeTrackName subVInRo decSubV.TrackName.Offset decSubV.TrackName.Len with
+                                            | Error _ -> Error 188
+                                            | Ok decVideoTn ->
+                                                match MoqControlStateMachine.onSendSubscribeOk srv4 subOkVideo with
+                                                | Error _ -> Error 190
+                                                | Ok srv5 ->
+                                                    match pumpNativeControlMsg ops k r5 udpFd cliSock srvSock natCli natSrv natSrv natCli ctrlSid auxRo (MsgSubscribeOk subOkVideo) cli5 txV rxV t5 with
+                                                    | Error e -> Error (200 + e)
+                                                    | Ok (MsgSubscribeOk _, _, cli6, r6, t6) ->
+                                                        if not includeAudioSub then
+                                                            let subsOut : DecodedWireSubPair = {
+                                                                VideoAlias = decSubV.TrackAlias
+                                                                VideoTrackName = decVideoTn
+                                                                HasAudio = false
+                                                                AudioAlias = 0
+                                                                AudioTrackName = decVideoTn
+                                                            }
+                                                            Ok (cli6, srv5, subsOut, r6, t6)
+                                                        else
+                                                            match MoqControlStateMachine.registerOutgoingSubscribe cli6 subAudio with
+                                                            | Error _ -> Error 210
+                                                            | Ok cli7 ->
+                                                                match pumpNativeControlMsg ops k r6 udpFd cliSock srvSock natCli natSrv natCli natSrv ctrlSid auxRo (MsgSubscribe subAudio) srv5 txV rxV t6 with
+                                                                | Error e -> Error (220 + e)
+                                                                | Ok (MsgSubscribe decSubA, subAInRo, srv6, r7, t7) ->
+                                                                    match TrackRouterActor.makeTrackName subAInRo decSubA.TrackName.Offset decSubA.TrackName.Len with
+                                                                    | Error _ -> Error 228
+                                                                    | Ok decAudioTn ->
+                                                                        match MoqControlStateMachine.onSendSubscribeOk srv6 subOkAudio with
+                                                                        | Error _ -> Error 230
+                                                                        | Ok srv7 ->
+                                                                            match pumpNativeControlMsg ops k r7 udpFd cliSock srvSock natCli natSrv natSrv natCli ctrlSid auxRo (MsgSubscribeOk subOkAudio) cli7 txV rxV t7 with
+                                                                            | Error e -> Error (240 + e)
+                                                                            | Ok (MsgSubscribeOk _, _, cli8, r8, t8) ->
+                                                                                let subsOut : DecodedWireSubPair = {
+                                                                                    VideoAlias = decSubV.TrackAlias
+                                                                                    VideoTrackName = decVideoTn
+                                                                                    HasAudio = true
+                                                                                    AudioAlias = decSubA.TrackAlias
+                                                                                    AudioTrackName = decAudioTn
+                                                                                }
+                                                                                Ok (cli8, srv7, subsOut, r8, t8)
+                                                                            | Ok (_, _, _, _, _) -> Error 249
+                                                                | Ok (_, _, _, _, _) -> Error 229
+                                                    | Ok (_, _, _, _, _) -> Error 209
+                                        | Ok (_, _, _, _, _) -> Error 189
+                                | Ok (_, _, _, _, _) -> Error 169
+                        | Ok (_, _, _, _, _) -> Error 149
+                | Ok (_, _, _, _, _) -> Error 129
+            | Ok (_, _, _, _, _) -> Error 119
+    | _ -> Error 100
+
+let runLiveWtMoqControlHandshake
+    (ops: IoUringOps) (k: MockUringKernel) (r0: IoUringReactor) (udpFd: OwnedFd)
+    (cliSock: SocketAddr) (srvSock: SocketAddr)
+    (wtCli: QuicConnection) (wtSrv: QuicConnection)
+    (wtCliBr0: WtMoqBridgeState) (wtSrvBr0: WtMoqBridgeState)
+    (auxRo: ReadOnlyView<int>) (wireNs: MoqNamespaceSpan)
+    (videoSpan: MoqByteSpan) (audioSpan: MoqByteSpan)
+    (includeAudioSub: bool)
+    (txV: View<int>) (rxV: View<int>) (tNow0: int)
+    : Result<WtMoqBridgeState * WtMoqBridgeState * DecodedWireSubPair * IoUringReactor * int, int> =
+    let setupCli : MoqClientSetupMsg = {
+        VersionCount = 1; Version0 = MOQT_DRAFT_10
+        Version1 = 0; Version2 = 0; Version3 = 0
+        HasPath = false; Path = MoqTypes.emptySpan ()
+        HasMaxSubscribeId = true; MaxSubscribeId = 16
+    }
+    let setupSrv : MoqServerSetupMsg = {
+        SelectedVersion = MOQT_DRAFT_10
+        HasMaxSubscribeId = true; MaxSubscribeId = 16
+    }
+    let annMsg : MoqAnnounceMsg = { Namespace = wireNs }
+    let annOkMsg : MoqAnnounceOkMsg = { Namespace = wireNs }
+    let subVideo : MoqSubscribeMsg = {
+        SubscribeId = 0; TrackAlias = 10; Namespace = wireNs
+        TrackName = videoSpan
+        TrackNameHash = MoqTypes.computeSpanHash auxRo videoSpan.Offset videoSpan.Len
+        SubscriberPriority = 16
+        GroupOrder = GroupOrder.GroupOrderAscending
+        FilterType = FilterType.FilterLatestObject
+        StartGroup = 0; StartObject = 0; EndGroup = 0
+    }
+    let subOkVideo : MoqSubscribeOkMsg = {
+        SubscribeId = 0; ExpiresMs = 0
+        GroupOrder = GroupOrder.GroupOrderAscending
+        ContentExists = false; LargestGroupId = 0; LargestObjectId = 0
+    }
+    let subAudio : MoqSubscribeMsg = {
+        SubscribeId = 2; TrackAlias = 20; Namespace = wireNs
+        TrackName = audioSpan
+        TrackNameHash = MoqTypes.computeSpanHash auxRo audioSpan.Offset audioSpan.Len
+        SubscriberPriority = 16
+        GroupOrder = GroupOrder.GroupOrderAscending
+        FilterType = FilterType.FilterLatestObject
+        StartGroup = 0; StartObject = 0; EndGroup = 0
+    }
+    let subOkAudio : MoqSubscribeOkMsg = {
+        SubscribeId = 2; ExpiresMs = 0
+        GroupOrder = GroupOrder.GroupOrderAscending
+        ContentExists = false; LargestGroupId = 0; LargestObjectId = 0
+    }
+    match QuicNativeEngine.openLocalStream wtCli false,
+          WtMoqBridge.beginClientSetup wtCliBr0 setupCli with
+    | Ok wtCtrlSid, Ok cb1 ->
+        let openWire : int array = Array.zeroCreate 256
+        let openV = View.ofArray openWire
+        match WtMoqBridge.openLocalControlStream cb1 wtCtrlSid openV (Faults.create 256) with
+        | (Error _, _) -> Error 301
+        | (Ok (cb2, cPref), _) ->
+            match WtMoqBridge.encodeControlReply cb2 auxRo (MsgClientSetup setupCli) openV cPref with
+            | (Error _, _) -> Error 302
+            | (Ok cCsEnd, _) ->
+                match QuicNativeEngine.writeStream wtCli wtCtrlSid (View.asReadOnly openV) 0 cCsEnd.Offset false with
+                | Error _ -> Error 303
+                | Ok written when written = cCsEnd.Offset ->
+                    let (r1, _, e1, t1) =
+                        pumpQuicPairOverIoUring ops k r0 udpFd cliSock srvSock wtCli wtSrv txV rxV tNow0 8
+                    if e1 <> 0 then Error 304
+                    else
+                        let srvIn : int array = Array.zeroCreate 256
+                        let (gotCs, _) = QuicNativeEngine.readStreamInto wtSrv wtCtrlSid (View.ofArray srvIn) 0
+                        if gotCs <> cCsEnd.Offset then Error 305
+                        else
+                            let srvInRo = makeView srvIn
+                            match WtMoqBridge.bindControlBidiStream wtSrvBr0 wtCtrlSid srvInRo (Faults.create gotCs) with
+                            | (Error _, _) -> Error 306
+                            | (Ok (_sl, sb1), cAfterPref) ->
+                                match WtMoqBridge.stepControlFrame sb1 srvInRo cAfterPref false with
+                                | (Ok (MsgClientSetup _), sb2, _) ->
+                                    match pumpWtControlMsg ops k r1 udpFd cliSock srvSock wtCli wtSrv wtSrv wtCli wtCtrlSid auxRo sb2 cb2 (MsgServerSetup setupSrv) txV rxV t1 with
+                                    | Error e -> Error (310 + e)
+                                    | Ok (MsgServerSetup _, _, cb3, r2, t2) ->
+                                        match WtMoqBridge.registerOutgoingAnnounce sb2 annMsg with
+                                        | Error _ -> Error 320
+                                        | Ok sb3 ->
+                                            match pumpWtControlMsg ops k r2 udpFd cliSock srvSock wtCli wtSrv wtSrv wtCli wtCtrlSid auxRo sb3 cb3 (MsgAnnounce annMsg) txV rxV t2 with
+                                            | Error e -> Error (330 + e)
+                                            | Ok (MsgAnnounce _, _, cb4, r3, t3) ->
+                                                match WtMoqBridge.onSendAnnounceOk cb4 wireNs with
+                                                | Error _ -> Error 340
+                                                | Ok cb5 ->
+                                                    match pumpWtControlMsg ops k r3 udpFd cliSock srvSock wtCli wtSrv wtCli wtSrv wtCtrlSid auxRo cb5 sb3 (MsgAnnounceOk annOkMsg) txV rxV t3 with
+                                                    | Error e -> Error (350 + e)
+                                                    | Ok (MsgAnnounceOk _, _, sb4, r4, t4) ->
+                                                        match WtMoqBridge.registerOutgoingSubscribe cb5 subVideo with
+                                                        | Error _ -> Error 360
+                                                        | Ok cb6 ->
+                                                            match pumpWtControlMsg ops k r4 udpFd cliSock srvSock wtCli wtSrv wtCli wtSrv wtCtrlSid auxRo cb6 sb4 (MsgSubscribe subVideo) txV rxV t4 with
+                                                            | Error e -> Error (370 + e)
+                                                            | Ok (MsgSubscribe decSubV, subVInRo, sb5, r5, t5) ->
+                                                                match TrackRouterActor.makeTrackName subVInRo decSubV.TrackName.Offset decSubV.TrackName.Len with
+                                                                | Error _ -> Error 378
+                                                                | Ok decVideoTn ->
+                                                                    match WtMoqBridge.onSendSubscribeOk sb5 subOkVideo with
+                                                                    | Error _ -> Error 380
+                                                                    | Ok sb6 ->
+                                                                        match pumpWtControlMsg ops k r5 udpFd cliSock srvSock wtCli wtSrv wtSrv wtCli wtCtrlSid auxRo sb6 cb6 (MsgSubscribeOk subOkVideo) txV rxV t5 with
+                                                                        | Error e -> Error (390 + e)
+                                                                        | Ok (MsgSubscribeOk _, _, cb7, r6, t6) ->
+                                                                            if not includeAudioSub then
+                                                                                let subsOut : DecodedWireSubPair = {
+                                                                                    VideoAlias = decSubV.TrackAlias
+                                                                                    VideoTrackName = decVideoTn
+                                                                                    HasAudio = false
+                                                                                    AudioAlias = 0
+                                                                                    AudioTrackName = decVideoTn
+                                                                                }
+                                                                                Ok (cb7, sb6, subsOut, r6, t6)
+                                                                            else
+                                                                                match WtMoqBridge.registerOutgoingSubscribe cb7 subAudio with
+                                                                                | Error _ -> Error 400
+                                                                                | Ok cb8 ->
+                                                                                    match pumpWtControlMsg ops k r6 udpFd cliSock srvSock wtCli wtSrv wtCli wtSrv wtCtrlSid auxRo cb8 sb6 (MsgSubscribe subAudio) txV rxV t6 with
+                                                                                    | Error e -> Error (410 + e)
+                                                                                    | Ok (MsgSubscribe decSubA, subAInRo, sb7, r7, t7) ->
+                                                                                        match TrackRouterActor.makeTrackName subAInRo decSubA.TrackName.Offset decSubA.TrackName.Len with
+                                                                                        | Error _ -> Error 418
+                                                                                        | Ok decAudioTn ->
+                                                                                            match WtMoqBridge.onSendSubscribeOk sb7 subOkAudio with
+                                                                                            | Error _ -> Error 420
+                                                                                            | Ok sb8 ->
+                                                                                                match pumpWtControlMsg ops k r7 udpFd cliSock srvSock wtCli wtSrv wtSrv wtCli wtCtrlSid auxRo sb8 cb8 (MsgSubscribeOk subOkAudio) txV rxV t7 with
+                                                                                                | Error e -> Error (430 + e)
+                                                                                                | Ok (MsgSubscribeOk _, _, cb9, r8, t8) ->
+                                                                                                    let subsOut : DecodedWireSubPair = {
+                                                                                                        VideoAlias = decSubV.TrackAlias
+                                                                                                        VideoTrackName = decVideoTn
+                                                                                                        HasAudio = true
+                                                                                                        AudioAlias = decSubA.TrackAlias
+                                                                                                        AudioTrackName = decAudioTn
+                                                                                                    }
+                                                                                                    Ok (cb9, sb8, subsOut, r8, t8)
+                                                                                                | Ok (_, _, _, _, _) -> Error 439
+                                                                                    | Ok (_, _, _, _, _) -> Error 419
+                                                                        | Ok (_, _, _, _, _) -> Error 399
+                                                            | Ok (_, _, _, _, _) -> Error 379
+                                                    | Ok (_, _, _, _, _) -> Error 359
+                                            | Ok (_, _, _, _, _) -> Error 339
+                                    | Ok (_, _, _, _, _) -> Error 319
+                                | _ -> Error 307
+                | _ -> Error 303
+    | _ -> Error 300
+
+/// TRUE ZERO-COPY (TR-017) subgroup uni-stream delivery for BOTH Native QUIC (moq-00) AND
+/// Browser WebTransport (h3, 0x54 + SessionId): writes ONLY the compact MoQ/WT framing header
+/// with fin=false, then writes the SharedObjectArena ReadOnlyView<int> DIRECTLY with fin=true
+/// (0 per-subscriber payload byte copies!). All wire metadata binds directly from EgressSendAction.
+let deliverSubgroupStreamZeroCopy
+    (ops: IoUringOps) (k: MockUringKernel) (r0: IoUringReactor) (udpFd: OwnedFd)
+    (natCliSock: SocketAddr) (wtCliSock: SocketAddr) (relaySock: SocketAddr)
+    (natCli: QuicConnection) (natSrv: QuicConnection)
+    (wtCli: QuicConnection) (wtSrv: QuicConnection)
+    (natCliCtrl: MoqControlState) (natDm0: MoqDataMapperState)
+    (wtCliBr0: WtMoqBridgeState) (wtSrvBr0: WtMoqBridgeState)
+    (arena: SharedObjectArenaState)
+    (pubMeta: RelayObjectMeta)
+    (actNat: EgressSendAction) (actWt: EgressSendAction)
+    (expectedPayload: int array)
+    (txV: View<int>) (rxV: View<int>) (tNow0: int)
+    : Result<MoqDataMapperState * WtMoqBridgeState * WtMoqBridgeState * IoUringReactor * int, int> =
+    if actNat.TrackAlias <> pubMeta.TrackAlias || actWt.TrackAlias <> pubMeta.TrackAlias
+       || actNat.GroupId <> pubMeta.GroupId || actWt.GroupId <> pubMeta.GroupId
+       || actNat.SubgroupId <> pubMeta.SubgroupId || actWt.SubgroupId <> pubMeta.SubgroupId
+       || actNat.ObjectId <> pubMeta.ObjectId || actWt.ObjectId <> pubMeta.ObjectId
+       || actNat.PublisherPriority <> pubMeta.PublisherPriority || actWt.PublisherPriority <> pubMeta.PublisherPriority
+       || actNat.PayloadLen <> expectedPayload.Length || actWt.PayloadLen <> expectedPayload.Length
+       || actNat.TrackAlias < 0 || actNat.TrackAlias > QUIC_VARINT_MAX_8
+       || actNat.GroupId < 0 || actNat.GroupId > QUIC_VARINT_MAX_8
+       || actNat.SubgroupId < 0 || actNat.SubgroupId > QUIC_VARINT_MAX_8
+       || actNat.ObjectId < 0 || actNat.ObjectId > QUIC_VARINT_MAX_8
+       || actNat.PublisherPriority < 0 || actNat.PublisherPriority > 255
+       || actNat.PayloadLen < 0
+       || actWt.TrackAlias < 0 || actWt.TrackAlias > QUIC_VARINT_MAX_8
+       || actWt.GroupId < 0 || actWt.GroupId > QUIC_VARINT_MAX_8
+       || actWt.SubgroupId < 0 || actWt.SubgroupId > QUIC_VARINT_MAX_8
+       || actWt.ObjectId < 0 || actWt.ObjectId > QUIC_VARINT_MAX_8
+       || actWt.PublisherPriority < 0 || actWt.PublisherPriority > 255
+       || actWt.PayloadLen < 0 then
+        Error 501
+    else
+        match SharedObjectArena.readSharedPayload arena actNat.Share,
+              SharedObjectArena.readSharedPayload arena actWt.Share,
+              SharedObjectArena.shareBackingOffset arena actNat.Share,
+              SharedObjectArena.shareBackingOffset arena actWt.Share with
+        | Ok (spNat, roNat), Ok (spWt, roWt), Ok offNat, Ok offWt ->
+            if offNat <> offWt || spNat.SlabOffset <> offNat || spWt.SlabOffset <> offWt || spNat.SlabIdx <> spWt.SlabIdx then
+                Error 502
+            elif SharedObjectArena.shareFrac actNat.Share <> DEFAULT_SHARE_FRAC || SharedObjectArena.shareFrac actWt.Share <> DEFAULT_SHARE_FRAC then
+                Error 503
+            else
+                // (A) Native QUIC moq-00 uni-stream: header (fin=false) + Arena ReadOnlyView directly (fin=true)
+                match QuicNativeEngine.openLocalStream natSrv true with
+                | Error _ -> Error 504
+                | Ok natUniSid ->
+                    let sgHdrNat : MoqSubgroupHeader = {
+                        TrackAlias = actNat.TrackAlias
+                        GroupId = actNat.GroupId
+                        SubgroupId = actNat.SubgroupId
+                        PublisherPriority = actNat.PublisherPriority
+                    }
+                    let sgObjNat : MoqStreamObject = {
+                        ObjectId = actNat.ObjectId
+                        ExtensionHeaders = MoqTypes.emptySpan ()
+                        Status = ObjectStatus.ObjStatusNormal
+                        Payload = { Offset = 0; Len = actNat.PayloadLen }
+                    }
+                    let natHdrBuf : int array = Array.zeroCreate 128
+                    let natHdrV = View.ofArray natHdrBuf
+                    match MoqWireCodec.encodeSubgroupHeader natHdrV (Faults.create 128) sgHdrNat with
+                    | (Error _, _) -> Error 505
+                    | (Ok cAfterSg, _) ->
+                        match MoqWireCodec.encodeSubgroupObjectHeaderInto natHdrV cAfterSg roNat sgObjNat with
+                        | (Error _, _) -> Error 506
+                        | (Ok zcNat, cAfterObjHdr) ->
+                            let natHdrLen = cAfterObjHdr.Offset
+                            let natTotalExpected = natHdrLen + zcNat.PayloadView.Len
+                            match QuicNativeEngine.writeStream natSrv natUniSid (View.asReadOnly natHdrV) 0 natHdrLen false,
+                                  QuicNativeEngine.writeStream natSrv natUniSid roNat zcNat.PayloadView.Offset zcNat.PayloadView.Len true with
+                            | Ok wH, Ok wP when wH = natHdrLen && wP = zcNat.PayloadView.Len ->
+                                let (r1, _, e1, t1) =
+                                    pumpQuicPairOverIoUring ops k r0 udpFd natCliSock relaySock natCli natSrv txV rxV tNow0 8
+                                let natRecvBuf : int array = Array.zeroCreate 512
+                                let (natGot, natFin) = QuicNativeEngine.readStreamInto natCli natUniSid (View.ofArray natRecvBuf) 0
+                                if e1 <> 0 || natGot <> natTotalExpected || not natFin then Error 507
+                                else
+                                    let natRecvRo = makeView natRecvBuf
+                                    match MoqDataMapper.openIncomingSubgroupStream natCliCtrl natDm0 natUniSid natRecvRo (Faults.create natGot) with
+                                    | (Error _, _, _) -> Error 508
+                                    | (Ok decH, dm1, cAfterNatH) ->
+                                        match MoqDataMapper.decodeNextSubgroupObject natCliCtrl dm1 natUniSid natRecvRo cAfterNatH with
+                                        | (Error _, _, _) -> Error 509
+                                        | (Ok recvObj, dm2, _) ->
+                                            let dmDone = MoqDataMapper.closeSubgroupStream dm2 natUniSid
+                                            if decH.TrackAlias <> pubMeta.TrackAlias
+                                               || decH.GroupId <> pubMeta.GroupId
+                                               || decH.SubgroupId <> pubMeta.SubgroupId
+                                               || decH.PublisherPriority <> pubMeta.PublisherPriority
+                                               || recvObj.TrackAlias <> pubMeta.TrackAlias
+                                               || recvObj.ObjectId <> pubMeta.ObjectId
+                                               || not (sliceMatchesArray natRecvRo recvObj.Payload.Offset recvObj.Payload.Len expectedPayload) then
+                                                Error 510
+                                            else
+                                                // (B) Browser WebTransport h3 uni-stream (0x54): header (fin=false) + Arena ReadOnlyView directly (fin=true)
+                                                if actWt.TrackAlias < 0 || actWt.TrackAlias > QUIC_VARINT_MAX_8
+                                                   || actWt.GroupId < 0 || actWt.GroupId > QUIC_VARINT_MAX_8
+                                                   || actWt.SubgroupId < 0 || actWt.SubgroupId > QUIC_VARINT_MAX_8
+                                                   || actWt.ObjectId < 0 || actWt.ObjectId > QUIC_VARINT_MAX_8
+                                                   || actWt.PublisherPriority < 0 || actWt.PublisherPriority > 255
+                                                   || actWt.PayloadLen < 0 then
+                                                    Error 511
+                                                else
+                                                    match QuicNativeEngine.openLocalStream wtSrv true with
+                                                    | Error _ -> Error 511
+                                                    | Ok wtUniSid ->
+                                                        let sgHdrWt : MoqSubgroupHeader = {
+                                                            TrackAlias = actWt.TrackAlias
+                                                            GroupId = actWt.GroupId
+                                                            SubgroupId = actWt.SubgroupId
+                                                            PublisherPriority = actWt.PublisherPriority
+                                                        }
+                                                        let sgObjWt : MoqStreamObject = {
+                                                            ObjectId = actWt.ObjectId
+                                                            ExtensionHeaders = MoqTypes.emptySpan ()
+                                                            Status = ObjectStatus.ObjStatusNormal
+                                                            Payload = { Offset = 0; Len = actWt.PayloadLen }
+                                                        }
+                                                        let wtHdrBuf : int array = Array.zeroCreate 128
+                                                        let wtHdrV = View.ofArray wtHdrBuf
+                                                        match WtMoqBridge.openLocalSubgroupStream wtSrvBr0 wtUniSid sgHdrWt wtHdrV (Faults.create 128) with
+                                                        | (Error _, _) -> Error 512
+                                                        | (Ok (sb1, cWtOpen), _) ->
+                                                            match MoqWireCodec.encodeSubgroupObjectHeaderInto wtHdrV cWtOpen roWt sgObjWt with
+                                                            | (Error _, _) -> Error 513
+                                                            | (Ok zcWt, cWtObjHdr) ->
+                                                                let wtHdrLen = cWtObjHdr.Offset
+                                                                let wtTotalExpected = wtHdrLen + zcWt.PayloadView.Len
+                                                                match QuicNativeEngine.writeStream wtSrv wtUniSid (View.asReadOnly wtHdrV) 0 wtHdrLen false,
+                                                                      QuicNativeEngine.writeStream wtSrv wtUniSid roWt zcWt.PayloadView.Offset zcWt.PayloadView.Len true with
+                                                                | Ok wwH, Ok wwP when wwH = wtHdrLen && wwP = zcWt.PayloadView.Len ->
+                                                                    let (r2, _, e2, t2) =
+                                                                        pumpQuicPairOverIoUring ops k r1 udpFd wtCliSock relaySock wtCli wtSrv txV rxV t1 8
+                                                                    let wtRecvBuf : int array = Array.zeroCreate 512
+                                                                    let (wtGot, wtFin) = QuicNativeEngine.readStreamInto wtCli wtUniSid (View.ofArray wtRecvBuf) 0
+                                                                    if e2 <> 0 || wtGot <> wtTotalExpected || not wtFin then Error 514
+                                                                    else
+                                                                        let wtRecvRo = makeView wtRecvBuf
+                                                                        match WtMoqBridge.openIncomingSubgroupUniStream wtCliBr0 wtUniSid wtRecvRo (Faults.create wtGot) with
+                                                                        | (Error _, _, _) -> Error 515
+                                                                        | (Ok decWtH, cb1, cAfterWtH) ->
+                                                                            match WtMoqBridge.decodeNextSubgroupObject cb1 wtUniSid wtRecvRo cAfterWtH with
+                                                                            | (Error _, _, _) -> Error 516
+                                                                            | (Ok recvWt, cb2, _) ->
+                                                                                let cbDone = WtMoqBridge.closeChildStream cb2 wtUniSid
+                                                                                let sbDone = WtMoqBridge.closeChildStream sb1 wtUniSid
+                                                                                if decWtH.TrackAlias <> pubMeta.TrackAlias
+                                                                                   || decWtH.GroupId <> pubMeta.GroupId
+                                                                                   || decWtH.SubgroupId <> pubMeta.SubgroupId
+                                                                                   || decWtH.PublisherPriority <> pubMeta.PublisherPriority
+                                                                                   || recvWt.TrackAlias <> pubMeta.TrackAlias
+                                                                                   || recvWt.ObjectId <> pubMeta.ObjectId
+                                                                                   || not (sliceMatchesArray wtRecvRo recvWt.Payload.Offset recvWt.Payload.Len expectedPayload) then
+                                                                                    Error 517
+                                                                                else
+                                                                                    Ok (dmDone, cbDone, sbDone, r2, t2)
+                                                                | _ -> Error 518
+                            | _ -> Error 519
+        | _ -> Error 520
+
+/// TRUE ZERO-COPY (TR-017) Track 20 (audio) RFC 9221/9297 datagram fan-out to BOTH Native QUIC (moq-00)
+/// AND Browser WebTransport (h3): the single Arena slab holds `[QuarterStreamId || MoQ OBJECT_DATAGRAM Header || AudioPayload]`
+/// written ONCE at ingress. Native QUIC sends `roNat.[qsidLen ..]` directly, Browser WT sends `roWt.[0 ..]` directly
+/// (0 per-subscriber payload byte copies!).
+let deliverTrack20DatagramZeroCopy
+    (ops: IoUringOps) (k: MockUringKernel) (r0: IoUringReactor) (udpFd: OwnedFd)
+    (natCliSock: SocketAddr) (wtCliSock: SocketAddr) (relaySock: SocketAddr)
+    (natCli: QuicConnection) (natSrv: QuicConnection)
+    (wtCli: QuicConnection) (wtSrv: QuicConnection)
+    (natCliCtrl: MoqControlState)
+    (wtCliBr0: WtMoqBridgeState)
+    (dgramGuard: QuicDatagramGuard)
+    (arena: SharedObjectArenaState)
+    (pubMeta: RelayObjectMeta)
+    (actNat: EgressSendAction) (actWt: EgressSendAction)
+    (qsidPrefixLen: int) (expectedQsidByte: int)
+    (ingressSlab: int array) (audioPayloadOff: int) (audioPayloadLen: int)
+    (txV: View<int>) (rxV: View<int>) (tNow0: int)
+    : Result<WtMoqBridgeState * IoUringReactor * int, int> =
+    if actNat.TrackAlias <> pubMeta.TrackAlias || actWt.TrackAlias <> pubMeta.TrackAlias
+       || actNat.GroupId <> pubMeta.GroupId || actWt.GroupId <> pubMeta.GroupId
+       || actNat.ObjectId <> pubMeta.ObjectId || actWt.ObjectId <> pubMeta.ObjectId
+       || actNat.PublisherPriority <> pubMeta.PublisherPriority || actWt.PublisherPriority <> pubMeta.PublisherPriority
+       || actNat.PayloadLen <> actWt.PayloadLen || actNat.PayloadLen <= qsidPrefixLen then
+        Error 601
+    else
+        match SharedObjectArena.readSharedPayload arena actNat.Share,
+              SharedObjectArena.readSharedPayload arena actWt.Share,
+              SharedObjectArena.shareBackingOffset arena actNat.Share,
+              SharedObjectArena.shareBackingOffset arena actWt.Share with
+        | Ok (spNat, roNat), Ok (spWt, roWt), Ok offNat, Ok offWt ->
+            if offNat <> offWt || spNat.SlabOffset <> offNat || spWt.SlabOffset <> offWt || spNat.SlabIdx <> spWt.SlabIdx then
+                Error 602
+            elif roWt.[0] <> expectedQsidByte then
+                Error 603
+            else
+                // (A) Native QUIC moq-00 RFC 9221 OBJECT_DATAGRAM directly from Arena ReadOnlyView (offset qsidPrefixLen)
+                let natDgLen = actNat.PayloadLen - qsidPrefixLen
+                match QuicNativeEngine.sendDatagram natSrv roNat qsidPrefixLen natDgLen with
+                | Error _ -> Error 604
+                | Ok () ->
+                    let (r1, _, e1, t1) =
+                        pumpQuicPairOverIoUring ops k r0 udpFd natCliSock relaySock natCli natSrv txV rxV tNow0 8
+                    let natDgRecv : int array = Array.zeroCreate 512
+                    match QuicNativeEngine.popReceivedDatagramInto natCli (View.ofArray natDgRecv) 0 with
+                    | Some natGot when e1 = 0 && natGot = natDgLen ->
+                        let natDgRo = makeView natDgRecv
+                        match MoqDataMapper.receiveObjectDatagram natCliCtrl dgramGuard false natDgRo (Faults.create natGot) with
+                        | (Error _, _) -> Error 605
+                        | (Ok recvNatDg, _) ->
+                            if recvNatDg.TrackAlias <> pubMeta.TrackAlias
+                               || recvNatDg.GroupId <> pubMeta.GroupId
+                               || recvNatDg.ObjectId <> pubMeta.ObjectId
+                               || recvNatDg.PublisherPriority <> pubMeta.PublisherPriority
+                               || recvNatDg.Mode <> DeliveryMode.DeliveryDatagram
+                               || not (sliceMatchesArrayRange natDgRo recvNatDg.Payload.Offset recvNatDg.Payload.Len ingressSlab audioPayloadOff audioPayloadLen) then
+                                Error 606
+                            else
+                                // (B) Browser WebTransport h3 RFC 9297 Quarter Stream ID Datagram directly from Arena ReadOnlyView (offset 0)
+                                match QuicNativeEngine.sendDatagram wtSrv roWt 0 actWt.PayloadLen with
+                                | Error _ -> Error 607
+                                | Ok () ->
+                                    let (r2, _, e2, t2) =
+                                        pumpQuicPairOverIoUring ops k r1 udpFd wtCliSock relaySock wtCli wtSrv txV rxV t1 8
+                                    let wtDgRecv : int array = Array.zeroCreate 512
+                                    match QuicNativeEngine.popReceivedDatagramInto wtCli (View.ofArray wtDgRecv) 0 with
+                                    | Some wtGot when e2 = 0 && wtGot = actWt.PayloadLen ->
+                                        let wtDgRo = makeView wtDgRecv
+                                        match WtMoqBridge.receiveMoqDatagram wtCliBr0 dgramGuard wtDgRo (Faults.create wtGot) with
+                                        | (Error _, _, _) -> Error 608
+                                        | (Ok recvWtDg, cbNext, _) ->
+                                            if recvWtDg.TrackAlias <> pubMeta.TrackAlias
+                                               || recvWtDg.GroupId <> pubMeta.GroupId
+                                               || recvWtDg.ObjectId <> pubMeta.ObjectId
+                                               || recvWtDg.PublisherPriority <> pubMeta.PublisherPriority
+                                               || recvWtDg.Mode <> DeliveryMode.DeliveryDatagram
+                                               || not (sliceMatchesArrayRange wtDgRo recvWtDg.Payload.Offset recvWtDg.Payload.Len ingressSlab audioPayloadOff audioPayloadLen) then
+                                                Error 609
+                                            else
+                                                Ok (cbNext, r2, t2)
+                                    | _ -> Error 610
+                    | _ -> Error 611
+        | _ -> Error 612
+
+// =========================================================================
+// 1. Positive Control 1: Profile Capabilities, Single-Authority ALPN Mask &
+//    Reactor Mode Switching (B1, B2)
+// =========================================================================
+
+let testCapabilitiesAndConfig () : int =
+    let mutable fails = 0
+    let caps = HostMoqRelayProfile.capabilities ()
+    fails <- checkCond (caps.ProfileId = 704 && caps.StratumLayer = 7) "caps: ProfileId=704, StratumLayer=7" fails
+    fails <- checkCond (caps.StrictPqOnly && not caps.AllowsHostTls && not caps.AllowsExternalQuic) "caps: strict PQ, zero HostTls/ExternalQuic" fails
+    fails <- checkCond (not caps.AllowsHttp1 && not caps.AllowsWebSocket && not caps.AllowsGrpc && not caps.AllowsProtobuf) "caps: excludes Http1/WebSocket/Grpc/Protobuf" fails
+    fails <- checkCond (not caps.AllowsLocalIpc && not caps.AllowsLinkSerialRadio && not caps.AllowsUnikernelIp) "caps: excludes Local/Link/UnikernelIp" fails
+    fails <- checkCond (caps.SupportsIoUring && caps.SupportsPoll && caps.SupportsSignalFdDrain && caps.SupportsQuicNative && caps.SupportsMoqRelay && caps.SupportsHttp3 && caps.SupportsWebTransport) "caps: supports full relay stack" fails
+    fails <- checkCond (HostMoqRelayProfile.verifyProfileInvariants ()) "verifyProfileInvariants" fails
+
+    let defCfg = HostMoqRelayProfile.defaultConfig ()
+    fails <- checkCond (defCfg.ReactorMode = RelayReactorMode.ReactorIoUring && defCfg.PreferredGroup = PqGroup.GroupX25519MlKem768 && defCfg.PreferredSigScheme = PqSigScheme.SigMlDsa65 && defCfg.EnabledAlpnMask = 3) "defaultConfig bounds" fails
+    fails <- checkCond (HostMoqRelayProfile.allowsMoqAlpn defCfg && HostMoqRelayProfile.allowsH3WebTransportAlpn defCfg) "defaultConfig single-authority mask=3 permits both moq-00 and h3" fails
+    fails <- checkCond (match HostMoqRelayProfile.validateConfig defCfg with | Ok v -> v = defCfg | Error _ -> false) "validateConfig(defaultConfig)" fails
+
+    // B1: validateAlpnMaskConsistency positive and contradictory-pair negative controls
+    fails <- checkCond (match HostMoqRelayProfile.validateAlpnMaskConsistency true true 3 with | Ok 3 -> true | _ -> false) "validateAlpnMaskConsistency(true,true,3)=Ok 3" fails
+    fails <- checkCond (match HostMoqRelayProfile.validateAlpnMaskConsistency true false 1 with | Ok 1 -> true | _ -> false) "validateAlpnMaskConsistency(true,false,1)=Ok 1" fails
+    fails <- checkCond (match HostMoqRelayProfile.validateAlpnMaskConsistency false true 2 with | Ok 2 -> true | _ -> false) "validateAlpnMaskConsistency(false,true,2)=Ok 2" fails
+    fails <- checkCond (match HostMoqRelayProfile.validateAlpnMaskConsistency true true 1 with | Error FaultKind.FaultProtocolViolation -> true | _ -> false) "reject contradictory mask (true,true,1)" fails
+    fails <- checkCond (match HostMoqRelayProfile.validateAlpnMaskConsistency true false 3 with | Error FaultKind.FaultProtocolViolation -> true | _ -> false) "reject contradictory mask (true,false,3)" fails
+    fails <- checkCond (match HostMoqRelayProfile.validateAlpnMaskConsistency false true 1 with | Error FaultKind.FaultProtocolViolation -> true | _ -> false) "reject contradictory mask (false,true,1)" fails
+    fails <- checkCond (match HostMoqRelayProfile.validateAlpnMaskConsistency false false 0 with | Error FaultKind.FaultProtocolViolation -> true | _ -> false) "reject zero mask (false,false,0)" fails
+
+    // B1: Single-ALPN moq-00-only positive + disabled h3 negative controls
+    match HostMoqRelayProfile.createConfig
+            RelayReactorMode.ReactorPoll 2 32 32 256 25 1000000000 1280
+            PqGroup.GroupMlKem768 PqSigScheme.SigFnDsa512 TlsCipherSuite.TlsAes256GcmSha384 TlsVerifyMode.VerifyPinnedPqRoot
+            true false 64 2048 4096 128 4 16 12 65536 4 1200,
+          makeTestCid 5 8, makeTestCid 6 8 with
+    | Ok moqOnlyCfg, Ok cidA, Ok cidB ->
+        fails <- checkCond (moqOnlyCfg.ReactorMode = RelayReactorMode.ReactorPoll && moqOnlyCfg.EnabledAlpnMask = 1 && HostMoqRelayProfile.allowsMoqAlpn moqOnlyCfg && not (HostMoqRelayProfile.allowsH3WebTransportAlpn moqOnlyCfg)) "moq-00-only single-ALPN config mask=1" fails
+        fails <- checkCond (match HostMoqRelayProfile.validateNegotiatedAlpn moqOnlyCfg TlsAlpn.AlpnMoq00 with | Ok TlsAlpn.AlpnMoq00 -> true | _ -> false) "moq-00-only accepts AlpnMoq00" fails
+        fails <- checkCond (match HostMoqRelayProfile.validateNegotiatedAlpn moqOnlyCfg TlsAlpn.AlpnH3 with | Error FaultKind.FaultProtocolViolation -> true | _ -> false) "moq-00-only rejects disabled AlpnH3" fails
+        fails <- checkCond (match HostMoqRelayProfile.validatePeerPqHandshake moqOnlyCfg (TlsContracts.pqGroupCode PqGroup.GroupMlKem768) (TlsContracts.pqSigSchemeCode PqSigScheme.SigFnDsa512) TlsAlpn.AlpnMoq00 with | Ok (PqGroup.GroupMlKem768, PqSigScheme.SigFnDsa512, TlsAlpn.AlpnMoq00) -> true | _ -> false) "moq-00-only handshake accepts ML-KEM-768 + FN-DSA-512 + moq-00" fails
+        fails <- checkCond (match HostMoqRelayProfile.validatePeerPqHandshake moqOnlyCfg (TlsContracts.pqGroupCode PqGroup.GroupMlKem768) (TlsContracts.pqSigSchemeCode PqSigScheme.SigFnDsa512) TlsAlpn.AlpnH3 with | Error TlsError.NoApplicationProtocol -> true | _ -> false) "moq-00-only handshake rejects disabled h3" fails
+        fails <- checkCond (match HostMoqRelayProfile.createWebTransportH3Settings moqOnlyCfg QuicRole.QuicRoleServer with | Error WtError.WtMissingWebTransportSetting -> true | _ -> false) "moq-00-only rejects WebTransport H3 settings" fails
+        fails <- checkCond (match HostMoqRelayProfile.buildQuicRelayConfig moqOnlyCfg QuicRole.QuicRoleClient TlsAlpn.AlpnH3 cidA cidB with | Error FaultKind.FaultProtocolViolation -> true | _ -> false) "moq-00-only rejects buildQuicRelayConfig(h3)" fails
+        // Verify explicit withReactorMode preserves mask=1 & switches cleanly back to IoUring
+        match HostMoqRelayProfile.withReactorMode moqOnlyCfg RelayReactorMode.ReactorIoUring with
+        | Ok backUring ->
+            fails <- checkCond (backUring.ReactorMode = RelayReactorMode.ReactorIoUring && backUring.EnabledAlpnMask = 1 && backUring.PreferredGroup = PqGroup.GroupMlKem768) "withReactorMode ReactorIoUring preserves fields" fails
+        | Error _ -> fails <- checkCond false "withReactorMode ReactorIoUring failed" fails
+    | _ -> fails <- checkCond false "createConfig moq-00-only failed" fails
+
+    // B1: Single-ALPN h3-only positive + disabled moq-00 negative controls
+    match HostMoqRelayProfile.createConfig
+            RelayReactorMode.ReactorIoUring 2 32 32 256 25 1000000000 1280
+            PqGroup.GroupMlKem1024 PqSigScheme.SigMlDsa87 TlsCipherSuite.TlsChaCha20Poly1305Sha256 TlsVerifyMode.VerifyPinnedPqRoot
+            false true 64 2048 4096 128 4 16 12 65536 4 1200,
+          makeTestCid 7 8, makeTestCid 8 8 with
+    | Ok h3OnlyCfg, Ok cidC, Ok cidD ->
+        fails <- checkCond (h3OnlyCfg.EnabledAlpnMask = 2 && not (HostMoqRelayProfile.allowsMoqAlpn h3OnlyCfg) && HostMoqRelayProfile.allowsH3WebTransportAlpn h3OnlyCfg) "h3-only single-ALPN config mask=2" fails
+        fails <- checkCond (match HostMoqRelayProfile.validateNegotiatedAlpn h3OnlyCfg TlsAlpn.AlpnH3 with | Ok TlsAlpn.AlpnH3 -> true | _ -> false) "h3-only accepts AlpnH3" fails
+        fails <- checkCond (match HostMoqRelayProfile.validateNegotiatedAlpn h3OnlyCfg TlsAlpn.AlpnMoq00 with | Error FaultKind.FaultProtocolViolation -> true | _ -> false) "h3-only rejects disabled AlpnMoq00" fails
+        fails <- checkCond (match HostMoqRelayProfile.validatePeerPqHandshake h3OnlyCfg (TlsContracts.pqGroupCode PqGroup.GroupMlKem1024) (TlsContracts.pqSigSchemeCode PqSigScheme.SigMlDsa87) TlsAlpn.AlpnH3 with | Ok (PqGroup.GroupMlKem1024, PqSigScheme.SigMlDsa87, TlsAlpn.AlpnH3) -> true | _ -> false) "h3-only handshake accepts ML-KEM-1024 + ML-DSA-87 + h3" fails
+        fails <- checkCond (match HostMoqRelayProfile.validatePeerPqHandshake h3OnlyCfg (TlsContracts.pqGroupCode PqGroup.GroupMlKem1024) (TlsContracts.pqSigSchemeCode PqSigScheme.SigMlDsa87) TlsAlpn.AlpnMoq00 with | Error TlsError.NoApplicationProtocol -> true | _ -> false) "h3-only handshake rejects disabled moq-00" fails
+        fails <- checkCond (match HostMoqRelayProfile.buildQuicRelayConfig h3OnlyCfg QuicRole.QuicRoleClient TlsAlpn.AlpnMoq00 cidC cidD with | Error FaultKind.FaultProtocolViolation -> true | _ -> false) "h3-only rejects buildQuicRelayConfig(moq-00)" fails
+    | _ -> fails <- checkCond false "createConfig h3-only failed" fails
+
+    // Negative config bounds
+    fails <- checkCond (match HostMoqRelayProfile.createConfig RelayReactorMode.ReactorIoUring 2 48 32 256 25 1000 1200 PqGroup.GroupX25519MlKem768 PqSigScheme.SigMlDsa65 TlsCipherSuite.TlsAes256GcmSha384 TlsVerifyMode.VerifyPinnedPqRoot true true 64 1024 4096 64 4 16 8 65536 4 1200 with | Error FaultKind.FaultBoundsExceeded -> true | _ -> false) "reject non-power-of-two PbufRingSize=48" fails
+    fails <- checkCond (match HostMoqRelayProfile.createConfig RelayReactorMode.ReactorIoUring 2 32 32 256 25 1000 1199 PqGroup.GroupX25519MlKem768 PqSigScheme.SigMlDsa65 TlsCipherSuite.TlsAes256GcmSha384 TlsVerifyMode.VerifyPinnedPqRoot true true 64 1024 4096 64 4 16 8 65536 4 1200 with | Error FaultKind.FaultBoundsExceeded -> true | _ -> false) "reject MaxUdpPayloadBytes=1199 < 1200" fails
+    fails <- checkCond (match HostMoqRelayProfile.createConfig RelayReactorMode.ReactorIoUring 2 32 32 256 25 1000 1200 PqGroup.GroupX25519MlKem768 PqSigScheme.SigMlDsa65 TlsCipherSuite.TlsAes256GcmSha384 TlsVerifyMode.VerifyPinnedPqRoot false false 64 1024 4096 64 4 16 8 65536 4 1200 with | Error FaultKind.FaultProtocolViolation -> true | _ -> false) "reject zero enabled ALPNs" fails
+    fails <- checkCond (match HostMoqRelayProfile.createConfig RelayReactorMode.ReactorIoUring 2 32 32 256 25 1000 1200 PqGroup.GroupX25519MlKem768 PqSigScheme.SigMlDsa65 TlsCipherSuite.TlsAes256GcmSha384 TlsVerifyMode.VerifyPinnedPqRoot true true 64 1024 4096 64 4 8 12 65536 4 1200 with | Error FaultKind.FaultBoundsExceeded -> true | _ -> false) "reject HighWatermark > QueueCap" fails
+
+    match HostMoqRelayProfile.validateNegotiatedAlpn defCfg TlsAlpn.AlpnMoq00,
+          HostMoqRelayProfile.validateNegotiatedAlpn defCfg TlsAlpn.AlpnH3,
+          HostMoqRelayProfile.validatePeerPqHandshake defCfg (TlsContracts.pqGroupCode PqGroup.GroupX25519MlKem768) (TlsContracts.pqSigSchemeCode PqSigScheme.SigMlDsa65) TlsAlpn.AlpnMoq00,
+          HostMoqRelayProfile.validatePeerPqHandshake defCfg (TlsContracts.pqGroupCode PqGroup.GroupMlKem768) (TlsContracts.pqSigSchemeCode PqSigScheme.SigFnDsa512) TlsAlpn.AlpnH3 with
+    | Ok TlsAlpn.AlpnMoq00,
+      Ok TlsAlpn.AlpnH3,
+      Ok (PqGroup.GroupX25519MlKem768, PqSigScheme.SigMlDsa65, TlsAlpn.AlpnMoq00),
+      Ok (PqGroup.GroupMlKem768, PqSigScheme.SigFnDsa512, TlsAlpn.AlpnH3) -> ()
+    | _ -> fails <- checkCond false "validateNegotiatedAlpn / validatePeerPqHandshake positives" fails
+    fails
+
+// =========================================================================
+// 2. Positive Control 2: End-to-End Publisher -> Moq/Relay -> Native QUIC
+//    AND Browser WebTransport (TRUE Zero-Copy Fan-Out, Real Wire CONNECT +
+//    MoQ Control, Dual Tracks 10 & 20, Boyland Share Conservation, and
+//    Live-In-Flight SIGTERM Reclamation) (B3, B4, B5, B6, M1)
+// =========================================================================
+
+let testBoylandShareConservationOnArena (cfg: HostMoqRelayConfig) : int =
+    let mutable fails = 0
+    let alloc = SharedObjectArena.createArenaIdAllocator ()
+    match HostMoqRelayProfile.createRelayArena cfg alloc with
+    | Error _ -> checkCond false "conservation: createRelayArena" fails
+    | Ok (ar0, _) ->
+        let pay : int array = Array.zeroCreate 128
+        fillPattern pay 41
+        let meta : RelayObjectMeta = { TrackAlias = 10; GroupId = 0; SubgroupId = 0; ObjectId = 0; PublisherPriority = 32; TimestampMs = 50 }
+        match SharedObjectArena.publishObjectOnce ar0 meta (makeView pay) 0 128 with
+        | Error _ -> checkCond false "conservation: publishObjectOnce" fails
+        | Ok (h, ar1) ->
+            match SharedObjectArena.slabOwnerRemaining ar1 h,
+                  SharedObjectArena.slabActiveShareSum ar1 h,
+                  SharedObjectArena.slabActiveShareCount ar1 h with
+            | Ok o0, Ok s0, Ok c0 ->
+                fails <- checkCond (o0 = FRAC_FULL && s0 = 0 && c0 = 0 && o0 + s0 = FRAC_FULL) "Boyland conservation at publish: ownerRemaining=FRAC_FULL, activeSum=0" fails
+            | _ -> fails <- checkCond false "conservation: query 0 shares" fails
+            match SharedObjectArena.splitReadShare ar1 h DEFAULT_SHARE_FRAC with
+            | Error _ -> fails <- checkCond false "conservation: splitReadShare 1" fails
+            | Ok (sh1, ar2) ->
+                match SharedObjectArena.slabOwnerRemaining ar2 h,
+                      SharedObjectArena.slabActiveShareSum ar2 h,
+                      SharedObjectArena.slabActiveShareCount ar2 h with
+                | Ok o1, Ok s1, Ok c1 ->
+                    fails <- checkCond (o1 = FRAC_FULL - DEFAULT_SHARE_FRAC && s1 = DEFAULT_SHARE_FRAC && c1 = 1 && o1 + s1 = FRAC_FULL) "Boyland conservation at 1 share: ownerRemaining + activeShareSum = FRAC_FULL" fails
+                | _ -> fails <- checkCond false "conservation: query 1 share" fails
+                match SharedObjectArena.splitReadShare ar2 h DEFAULT_SHARE_FRAC with
+                | Error _ -> fails <- checkCond false "conservation: splitReadShare 2" fails
+                | Ok (sh2, ar3) ->
+                    match SharedObjectArena.slabOwnerRemaining ar3 h,
+                          SharedObjectArena.slabActiveShareSum ar3 h,
+                          SharedObjectArena.slabActiveShareCount ar3 h,
+                          SharedObjectArena.shareBackingOffset ar3 sh1,
+                          SharedObjectArena.shareBackingOffset ar3 sh2 with
+                    | Ok o2, Ok s2, Ok c2, Ok off1, Ok off2 ->
+                        fails <- checkCond (o2 = FRAC_FULL - 2 * DEFAULT_SHARE_FRAC && s2 = 2 * DEFAULT_SHARE_FRAC && c2 = 2 && o2 + s2 = FRAC_FULL && off1 = off2) "Boyland conservation at 2 shares: ownerRemaining + activeShareSum = FRAC_FULL & shared offset" fails
+                    | _ -> fails <- checkCond false "conservation: query 2 shares" fails
+                    match SharedObjectArena.releaseReadShare ar3 sh1 with
+                    | Error _ -> fails <- checkCond false "conservation: release sh1" fails
+                    | Ok (rec1, ar4) ->
+                        fails <- checkCond (not rec1) "slab not prematurely reclaimed while 1 share + publisher remain" fails
+                        match SharedObjectArena.releaseReadShare ar4 sh2 with
+                        | Error _ -> fails <- checkCond false "conservation: release sh2" fails
+                        | Ok (rec2, ar5) ->
+                            fails <- checkCond (not rec2) "slab not prematurely reclaimed while publisher pin remains" fails
+                            match SharedObjectArena.slabOwnerRemaining ar5 h,
+                                  SharedObjectArena.slabActiveShareSum ar5 h with
+                            | Ok oEnd, Ok sEnd ->
+                                fails <- checkCond (oEnd = FRAC_FULL && sEnd = 0 && oEnd + sEnd = FRAC_FULL) "Boyland conservation after share release: 100% returned to owner" fails
+                            | _ -> fails <- checkCond false "conservation: query after release" fails
+                            match SharedObjectArena.unpinPublisher ar5 h with
+                            | Ok (recFinal, ar6) ->
+                                let tel = SharedObjectArena.telemetry ar6
+                                fails <- checkCond (recFinal && tel.LiveSlabs = 0 && tel.LiveShares = 0 && tel.TotalReclaimed = 1) "conservation: final unpin reclaims slab" fails
+                            | Error _ -> fails <- checkCond false "conservation: unpinPublisher" fails
+            fails
+
+let runH3SettingsExchange
+    (cfg: HostMoqRelayConfig)
+    (ops: IoUringOps) (k: MockUringKernel) (r0: IoUringReactor) (udpFd: OwnedFd)
+    (wtCliSock: SocketAddr) (relaySock: SocketAddr)
+    (wtCliQCfg: QuicConnectionConfig) (wtSrvQCfg: QuicConnectionConfig)
+    (wtCli: QuicConnection) (wtSrv: QuicConnection)
+    (txV: View<int>) (rxV: View<int>) (tNow0: int)
+    : Result<H3Connection * H3Connection * IoUringReactor * int, int> =
+    match HostMoqRelayProfile.createWebTransportH3Connection cfg wtCliQCfg,
+          HostMoqRelayProfile.createWebTransportH3Connection cfg wtSrvQCfg,
+          QuicNativeEngine.openLocalStream wtCli true,
+          QuicNativeEngine.openLocalStream wtSrv true with
+    | Ok h3Cli0, Ok h3Srv0, Ok qCliCtrlSid, Ok qSrvCtrlSid ->
+        let cCtrlBuf : int array = Array.zeroCreate 256
+        let sCtrlBuf : int array = Array.zeroCreate 256
+        match H3Connection.emitInitialControlStream h3Cli0 (View.ofArray cCtrlBuf) (Faults.create 256),
+              H3Connection.emitInitialControlStream h3Srv0 (View.ofArray sCtrlBuf) (Faults.create 256) with
+        | Ok (h3Cli1, _, cCtrlEnd), Ok (h3Srv1, _, sCtrlEnd) ->
+            match QuicNativeEngine.writeStream wtCli qCliCtrlSid (makeView cCtrlBuf) 0 cCtrlEnd.Offset false,
+                  QuicNativeEngine.writeStream wtSrv qSrvCtrlSid (makeView sCtrlBuf) 0 sCtrlEnd.Offset false with
+            | Ok _, Ok _ ->
+                let (r1, _, e1, t1) = pumpQuicPairOverIoUring ops k r0 udpFd wtCliSock relaySock wtCli wtSrv txV rxV tNow0 16
+                let sReadBuf : int array = Array.zeroCreate 512
+                let cReadBuf : int array = Array.zeroCreate 512
+                let (sCtrlRead, _) = QuicNativeEngine.readStreamInto wtSrv qCliCtrlSid (View.ofArray sReadBuf) 0
+                let (cCtrlRead, _) = QuicNativeEngine.readStreamInto wtCli qSrvCtrlSid (View.ofArray cReadBuf) 0
+                if e1 <> 0 || sCtrlRead <> cCtrlEnd.Offset || cCtrlRead <> sCtrlEnd.Offset then Error 701
+                else
+                    match H3Connection.onUniStreamOpen h3Srv1 qCliCtrlSid (makeView sReadBuf) (Faults.create sCtrlRead),
+                          H3Connection.onUniStreamOpen h3Cli1 qSrvCtrlSid (makeView cReadBuf) (Faults.create cCtrlRead) with
+                    | Ok (_, h3Srv2, cS1), Ok (_, h3Cli2, cC1) ->
+                        match H3Connection.onControlFrame h3Srv2 (makeView sReadBuf) cS1,
+                              H3Connection.onControlFrame h3Cli2 (makeView cReadBuf) cC1 with
+                        | Ok (H3EventSettingsReceived _, h3Srv3, _), Ok (H3EventSettingsReceived _, h3Cli3, _) ->
+                            Ok (h3Cli3, h3Srv3, r1, t1)
+                        | _ -> Error 718
+                    | _ -> Error 719
+            | _ -> Error 720
+        | _ -> Error 721
+    | _ -> Error 722
+
+let runH3SettingsAndConnectHandshake
+    (cfg: HostMoqRelayConfig)
+    (ops: IoUringOps) (k: MockUringKernel) (r0: IoUringReactor) (udpFd: OwnedFd)
+    (wtCliSock: SocketAddr) (relaySock: SocketAddr)
+    (wtCliQCfg: QuicConnectionConfig) (wtSrvQCfg: QuicConnectionConfig)
+    (wtCli: QuicConnection) (wtSrv: QuicConnection)
+    (txV: View<int>) (rxV: View<int>) (tNow0: int)
+    : Result<WtSession * WtSession * WtMoqBridgeState * WtMoqBridgeState * IoUringReactor * int, int> =
+    match runH3SettingsExchange cfg ops k r0 udpFd wtCliSock relaySock wtCliQCfg wtSrvQCfg wtCli wtSrv txV rxV tNow0 with
+    | Error ec -> Error ec
+    | Ok (h3Cli3, h3Srv3, r1, t1) ->
+        match QuicNativeEngine.openLocalStream wtCli false,
+              H3Connection.openRequestStream h3Cli3 with
+        | Ok qConnectSid, Ok (h3ConnectSid, h3Cli4) ->
+            if qConnectSid.Value <> h3ConnectSid.Value then Error 702
+            else
+                let reqHdrs = WtSessionCodec.buildConnectRequestHeaders "relay.braidpoint.dev" "/moq" "https://browser.braidpoint.dev"
+                let allowedOrigins : string array = [ "https://browser.braidpoint.dev" ]
+                let qEncBuf : int array = Array.zeroCreate 256
+                let reqWireBuf : int array = Array.zeroCreate 512
+                match H3Connection.encodeRequestHeaders h3Cli4 h3ConnectSid reqHdrs false false (View.ofArray qEncBuf) (Faults.create 256) (View.ofArray reqWireBuf) (Faults.create 512) with
+                | Error _ -> Error 703
+                | Ok (h3Cli5, _, reqEnd) ->
+                    match QuicNativeEngine.writeStream wtCli qConnectSid (makeView reqWireBuf) 0 reqEnd.Offset false with
+                    | Error _ -> Error 704
+                    | Ok _ ->
+                        let (r2, _, e2, t2) = pumpQuicPairOverIoUring ops k r1 udpFd wtCliSock relaySock wtCli wtSrv txV rxV t1 16
+                        let srvReqWire : int array = Array.zeroCreate 512
+                        let (srvReqGot, srvReqFin) = QuicNativeEngine.readStreamInto wtSrv qConnectSid (View.ofArray srvReqWire) 0
+                        if e2 <> 0 || srvReqGot <> reqEnd.Offset || srvReqFin then Error 705
+                        else
+                            let srvHdrArena : int array = Array.zeroCreate 1024
+                            let srvDecOut : int array = Array.zeroCreate 256
+                            match H3Connection.onRequestStreamFrame h3Srv3 qConnectSid (makeView srvReqWire) (Faults.create srvReqGot) false (View.ofArray srvHdrArena) (View.ofArray srvDecOut) (Faults.create 256) with
+                            | Ok (H3EventHeadersReceived (recvConnectSid, parsedReq, reqIsFin), h3Srv4, _, _) ->
+                                let srvArenaRo = makeView srvHdrArena
+                                let originSpan = H3Connection.getRegularHeaderSpanAt h3Srv4 parsedReq 0
+                                if recvConnectSid.Value <> qConnectSid.Value
+                                   || reqIsFin
+                                   || not parsedReq.IsExtendedConnect
+                                   || not (H3Connection.sliceEqualsString srvArenaRo parsedReq.AuthorityOff parsedReq.AuthorityLen "relay.braidpoint.dev")
+                                   || not (H3Connection.sliceEqualsString srvArenaRo parsedReq.PathOff parsedReq.PathLen "/moq")
+                                   || not (H3Connection.sliceEqualsString srvArenaRo originSpan.ValOff originSpan.ValLen "https://browser.braidpoint.dev") then
+                                    Error 706
+                                else
+                                    match WtSessionCodec.validateParsedConnectRequest h3Srv4 srvArenaRo parsedReq allowedOrigins,
+                                          WtStreamAndDatagramMux.createMux cfg.MaxWebTransportSessions,
+                                          WtStreamAndDatagramMux.createMux cfg.MaxWebTransportSessions with
+                                    | Ok true, Ok srvMux0, Ok cliMux0 ->
+                                        match HostMoqRelayProfile.openServerWebTransportMoqBridge cfg srvMux0 h3Srv4 recvConnectSid reqHdrs allowedOrigins MoqRole.MoqRolePubSub 16 with
+                                        | Error _ -> Error 707
+                                        | Ok (srvWtSess, _srvMux1, wtSrvBr0) ->
+                                            let respHdrs = WtSessionCodec.buildConnectResponseHeaders WT_HTTP_STATUS_OK
+                                            let respEncBuf : int array = Array.zeroCreate 256
+                                            let respWireBuf : int array = Array.zeroCreate 256
+                                            match H3Connection.encodeResponseHeaders h3Srv4 recvConnectSid respHdrs false false (View.ofArray respEncBuf) (Faults.create 256) (View.ofArray respWireBuf) (Faults.create 256) with
+                                            | Error _ -> Error 708
+                                            | Ok (_h3Srv5, _, respEnd) ->
+                                                match QuicNativeEngine.writeStream wtSrv qConnectSid (makeView respWireBuf) 0 respEnd.Offset false with
+                                                | Error _ -> Error 709
+                                                | Ok _ ->
+                                                    let (r3, _, e3, t3) = pumpQuicPairOverIoUring ops k r2 udpFd wtCliSock relaySock wtCli wtSrv txV rxV t2 16
+                                                    let cliRespWire : int array = Array.zeroCreate 256
+                                                    let (cliRespGot, cliRespFin) = QuicNativeEngine.readStreamInto wtCli qConnectSid (View.ofArray cliRespWire) 0
+                                                    if e3 <> 0 || cliRespGot <> respEnd.Offset || cliRespFin then Error 710
+                                                    else
+                                                        let cliHdrArena : int array = Array.zeroCreate 512
+                                                        let cliDecOut : int array = Array.zeroCreate 256
+                                                        match H3Connection.onRequestStreamFrame h3Cli5 qConnectSid (makeView cliRespWire) (Faults.create cliRespGot) false (View.ofArray cliHdrArena) (View.ofArray cliDecOut) (Faults.create 256) with
+                                                        | Ok (H3EventHeadersReceived (cliRespSid, parsedResp, _), h3Cli6, _, _) ->
+                                                            if not parsedResp.IsResponse || parsedResp.StatusCode <> WT_HTTP_STATUS_OK then Error 711
+                                                            else
+                                                                match HostMoqRelayProfile.openClientWebTransportMoqBridge cfg cliMux0 h3Cli6 cliRespSid parsedResp.StatusCode MoqRole.MoqRolePubSub 16 with
+                                                                | Error _ -> Error 712
+                                                                | Ok (cliWtSess, _cliMux1, wtCliBr0) ->
+                                                                    if srvWtSess.SessionId <> cliWtSess.SessionId || srvWtSess.QuarterStreamId <> cliWtSess.QuarterStreamId then Error 713
+                                                                    else Ok (srvWtSess, cliWtSess, wtCliBr0, wtSrvBr0, r3, t3)
+                                                        | _ -> Error 714
+                                    | _ -> Error 715
+                            | _ -> Error 716
+        | _ -> Error 717
+
+let runLiveInFlightSigtermDrain
+    (cfg: HostMoqRelayConfig)
+    (uOps: IoUringOps) (uk: MockUringKernel)
+    (sOps: SignalFdOps) (sk: MockSignalKernel)
+    (drain0: SignalFdDrain) (ring0: IoUringReactor) (udpFd: OwnedFd)
+    (natCliSock: SocketAddr)
+    (natCli: QuicConnection) (natSrv: QuicConnection)
+    (wtCli: QuicConnection) (wtSrv: QuicConnection)
+    (wtCliBr0: WtMoqBridgeState) (wtSrvBr0: WtMoqBridgeState)
+    (router0: TrackRouterState) (arena0: SharedObjectArenaState) (subs: SubscriberEgressState array)
+    (payLen: int) (tNow: int) : int =
+    let mutable fails = 0
+    let mutable ring = ring0
+    let mutable arena = arena0
+    let mutable router = router0
+    let mutable drain = drain0
+    let mutable wtCliBr = wtCliBr0
+    let mutable wtSrvBr = wtSrvBr0
+
+    let liveTermPayload : int array = Array.zeroCreate payLen
+    fillPattern liveTermPayload 299
+    let metaLiveTerm : RelayObjectMeta = {
+        TrackAlias = 10; GroupId = 3; SubgroupId = 0; ObjectId = 0
+        PublisherPriority = 32; TimestampMs = 1500
+    }
+    match TrackRouterActor.publishAndFanOut router arena subs metaLiveTerm (makeView liveTermPayload) 0 payLen with
+    | Error _ -> checkCond false "publish live pre-SIGTERM object" fails
+    | Ok (_, rtrLive, arLive) ->
+        router <- rtrLive; arena <- arLive
+        match SubscriberEgressActor.pollNextTransmit subs.[0] arena,
+              QuicNativeEngine.openLocalStream wtSrv true with
+        | Ok (Some _liveInflightAct, s0Inflight), Ok liveWtUniSid ->
+            subs.[0] <- s0Inflight
+            let liveSgHdr : MoqSubgroupHeader = { TrackAlias = 10; GroupId = 3; SubgroupId = 0; PublisherPriority = 32 }
+            let liveWtHdrBuf : int array = Array.zeroCreate 64
+            match WtMoqBridge.openLocalSubgroupStream wtSrvBr liveWtUniSid liveSgHdr (View.ofArray liveWtHdrBuf) (Faults.create 64) with
+            | (Error _, _) -> checkCond false "openLocalSubgroupStream pre-SIGTERM" fails
+            | (Ok (sbLive, cLiveWtH), _) ->
+                wtSrvBr <- sbLive
+                match WtMoqBridge.openIncomingSubgroupUniStream wtCliBr liveWtUniSid (makeView liveWtHdrBuf) (Faults.create cLiveWtH.Offset) with
+                | (Error _, _, _) -> checkCond false "openIncomingSubgroupUniStream pre-SIGTERM" fails
+                | (Ok _, cbLive, _) ->
+                    wtCliBr <- cbLive
+                    match IoUringReactor.acquireTxSlab ring 64 with
+                    | Error _ -> checkCond false "acquire live pre-SIGTERM TX slab" fails
+                    | Ok (liveTxLease, ringWithTx) ->
+                        ring <- ringWithTx
+                        let ringIdx = IoUringReactor.ringFd ring
+                        let rawUdpFd = IoUringReactor.ownedFdRaw udpFd
+                        let dummyRx : int array = Array.zeroCreate 32
+                        fillPattern dummyRx 77
+                        let injOk = mockUringInjectRecvMsg uk ringIdx rawUdpFd (makeView dummyRx) 32 natCliSock.Port
+                        fails <- checkCond injOk "inject live pre-SIGTERM PBUF_RING datagram" fails
+                        match IoUringReactor.pollOneCqe uOps ring 1 tNow (Lifecycle.unarmedDeadline ()) 10 with
+                        | Ok (Some (RecvDatagramCompleted (_fdH, liveBufId, _pOff, _pLen, _pSa, _mf, _hm)), ringWithPbuf) ->
+                            ring <- ringWithPbuf
+                            let aTelPreTerm = SharedObjectArena.telemetry arena
+                            let s0TelPre = SubscriberEgressActor.telemetry subs.[0]
+                            let s1TelPre = SubscriberEgressActor.telemetry subs.[1]
+                            fails <- checkCond (aTelPreTerm.LiveShares = 2 && aTelPreTerm.LiveSlabs >= 1 && s0TelPre.InflightCount = 1 && s1TelPre.QueuedCount = 1) "pre-SIGTERM: 1 live in-flight + 1 live queued Arena share active" fails
+                            fails <- checkCond (WtMoqBridge.activeOwnedShareCount wtSrvBr > 0 && WtMoqBridge.activeOwnedShareCount wtCliBr > 0 && WtMoqBridge.ownerRemainingFraction wtSrvBr + WtMoqBridge.activeFractionSum wtSrvBr = WT_BOYLAND_FRAC_FULL && WtMoqBridge.ownerRemainingFraction wtCliBr + WtMoqBridge.activeFractionSum wtCliBr = WT_BOYLAND_FRAC_FULL) "pre-SIGTERM: live WtMoqBridge owned shares conserved & active on both sides" fails
+                            fails <- checkCond (IoUringReactor.appOwnedCount ring = 1 && IoUringReactor.kernelOwnedCount ring = cfg.PbufRingSize - 1 && IoUringReactor.txActiveCount ring = 1 && IoUringReactor.trackedFdCount ring = 1 && countMockKernelAppOwnedBufs uk ringIdx = 1 && countMockKernelKernelOwnedBufs uk ringIdx = cfg.PbufRingSize - 1) "pre-SIGTERM: live app-owned PBUF_RING, live TX slab, live fd verified on reactor & mock kernel" fails
+
+                            enqueueMockSignal sk SIGTERM
+                            match SignalFdDrain.pollSignalAndAdvanceDrain sOps drain tNow with
+                            | Error _ -> fails <- checkCond false "pollSignalAndAdvanceDrain SIGTERM" fails
+                            | Ok drAfterTerm ->
+                                drain <- drAfterTerm
+                                fails <- checkCond (SignalFdDrain.drainPhase drain = DrainPhase.DrainDraining && SignalFdDrain.lastSignal drain = SIGTERM && SignalFdDrain.isDrainingOrClosed drain) "SIGTERM transitioned SignalFdDrain to DrainDraining" fails
+                                fails <- checkCond (match SignalFdDrain.admitWork drain with | Error SocketError.InvalidState -> true | _ -> false) "new work rejected while draining" fails
+
+                                let srvTd = WtMoqBridge.onConnectStreamClosed wtSrvBr
+                                let cliTd = WtMoqBridge.onConnectStreamClosed wtCliBr
+                                fails <- checkCond (srvTd.TeardownSucceeded && srvTd.TerminatedWtChildStreams >= 2 && srvTd.ReleasedShareHandles > 0 && srvTd.RemainingOwnedShares = 0 && srvTd.OwnerRemainingAfter = WT_BOYLAND_FRAC_FULL && srvTd.ActiveFractionSumAfter = 0 && srvTd.RemainingChildStreams = 0 && srvTd.RemainingSessions = 0 && srvTd.RemainingMoqSubgroups = 0) "server WT cascade teardown reclaimed live child streams & 100% Boyland shares" fails
+                                fails <- checkCond (cliTd.TeardownSucceeded && cliTd.TerminatedWtChildStreams >= 2 && cliTd.ReleasedShareHandles > 0 && cliTd.ResetMoqSubgroups > 0 && cliTd.RemainingOwnedShares = 0 && cliTd.OwnerRemainingAfter = WT_BOYLAND_FRAC_FULL && cliTd.ActiveFractionSumAfter = 0 && cliTd.RemainingChildStreams = 0 && cliTd.RemainingSessions = 0 && cliTd.RemainingMoqSubgroups = 0) "client WT cascade teardown reclaimed live subgroup & 100% Boyland shares" fails
+                                fails <- checkCond (WtMoqBridge.activeOwnedShareCount srvTd.Bridge = 0 && WtMoqBridge.activeOwnedShareCount cliTd.Bridge = 0) "post-teardown WtMoqBridge activeOwnedShareCount = 0" fails
+
+                                match SubscriberEgressActor.disconnectSubscriber subs.[0] arena with
+                                | Error _ -> fails <- checkCond false "disconnectSubscriber 0 (in-flight)" fails
+                                | Ok (_, s0Disc, arD1) ->
+                                    subs.[0] <- s0Disc; arena <- arD1
+                                    match SubscriberEgressActor.disconnectSubscriber subs.[1] arena with
+                                    | Error _ -> fails <- checkCond false "disconnectSubscriber 1 (queued)" fails
+                                    | Ok (_, s1Disc, arD2) ->
+                                        subs.[1] <- s1Disc; arena <- arD2
+                                        match TrackRouterActor.drainRouter router arena with
+                                        | Error _ -> fails <- checkCond false "drainRouter" fails
+                                        | Ok (_reclaimed, _rtrEnd, arFinal) ->
+                                            arena <- arFinal
+                                            match IoUringReactor.recycleProvidedBuffer uOps ring liveBufId,
+                                                  SignalFdDrain.completeWork drain with
+                                            | Ok ringBufRet, Ok drC1 ->
+                                                match IoUringReactor.releaseTxSlab ringBufRet liveTxLease,
+                                                      SignalFdDrain.completeWork drC1 with
+                                                | Ok ringTxRet, Ok drC2 ->
+                                                    let drClosed = SignalFdDrain.close sOps drC2
+                                                    match IoUringReactor.beginDrain ringTxRet (Lifecycle.unarmedDeadline ()) with
+                                                    | Error _ -> fails <- checkCond false "IoUringReactor.beginDrain" fails
+                                                    | Ok ringDraining ->
+                                                        match IoUringReactor.closeTrackedFd uOps ringDraining udpFd with
+                                                        | Error _ -> fails <- checkCond false "closeTrackedFd udpFd" fails
+                                                        | Ok ringNoFd ->
+                                                            match IoUringReactor.closeReactor uOps ringNoFd with
+                                                            | Error _ -> fails <- checkCond false "closeReactor" fails
+                                                            | Ok ringClosed ->
+                                                                QuicNativeEngine.retireConnection natCli
+                                                                QuicNativeEngine.retireConnection natSrv
+                                                                QuicNativeEngine.retireConnection wtCli
+                                                                QuicNativeEngine.retireConnection wtSrv
+                                                                let aTelEnd = SharedObjectArena.telemetry arena
+                                                                fails <- checkCond (aTelEnd.LiveSlabs = 0 && aTelEnd.LiveShares = 0 && aTelEnd.TotalReclaimed = aTelEnd.TotalPublished && aTelEnd.TotalPublished = 7) "100% Arena slab & share reclamation after live-in-flight SIGTERM drain" fails
+                                                                fails <- checkCond (IoUringReactor.isClosed ringClosed && IoUringReactor.appOwnedCount ringClosed = 0 && IoUringReactor.kernelOwnedCount ringClosed = cfg.PbufRingSize && IoUringReactor.txActiveCount ringClosed = 0 && IoUringReactor.txInFlightCount ringClosed = 0 && IoUringReactor.trackedFdCount ringClosed = 0) "100% IoUring PBUF_RING, TX slab & fd reclamation" fails
+                                                                fails <- checkCond (countMockKernelAppOwnedBufs uk ringIdx = 0 && countMockKernelKernelOwnedBufs uk ringIdx = cfg.PbufRingSize && uk.OpenFdCount.[0] = 0 && uk.OpenRingCount.[0] = 0 && uk.DoubleCloseCount.[0] = 0 && uk.RingDoubleReturnCount.[0] = 0 && sk.OpenCount.[0] = 0) "independent mock-kernel ownership restoration: 0 app bufs, ringCap kernel bufs, 0 leaked fds/rings, 0 double-close/double-return" fails
+                                                                fails <- checkCond (HostMoqRelayProfile.verifyCleanDrainReclamation arena drClosed (IoUringReactor.isClosed ringClosed) (IoUringReactor.appOwnedCount ringClosed) (IoUringReactor.txActiveCount ringClosed) (IoUringReactor.trackedFdCount ringClosed)) "verifyCleanDrainReclamation = true" fails
+                                                | _ -> fails <- checkCond false "releaseTxSlab / completeWork 2" fails
+                                            | _ -> fails <- checkCond false "recycleProvidedBuffer / completeWork 1" fails
+                        | _ -> fails <- checkCond false "poll live pre-SIGTERM PBUF_RING CQE" fails
+                    fails
+        | _ -> checkCond false "poll pre-SIGTERM in-flight / open WT uni-stream" fails
+
+let runOneDualTrackGopCycle
+    (uOps: IoUringOps) (uk: MockUringKernel) (ring0: IoUringReactor) (udpFd: OwnedFd)
+    (natCliSock: SocketAddr) (wtCliSock: SocketAddr) (relaySock: SocketAddr)
+    (natCli: QuicConnection) (natSrv: QuicConnection)
+    (wtCli: QuicConnection) (wtSrv: QuicConnection)
+    (natCliCtrl: MoqControlState) (natDm0: MoqDataMapperState)
+    (srvWtSess: WtSession) (wtCliBr0: WtMoqBridgeState) (wtSrvBr0: WtMoqBridgeState)
+    (dgramGuard: QuicDatagramGuard)
+    (router0: TrackRouterState) (arena0: SharedObjectArenaState) (subs: SubscriberEgressState array)
+    (gop: int) (payLen: int) (expectedBytes0: int)
+    (txV: View<int>) (rxV: View<int>) (tNow0: int)
+    : int * int * int * int * TrackRouterState * SharedObjectArenaState * MoqDataMapperState * WtMoqBridgeState * WtMoqBridgeState * IoUringReactor * int =
+    require (0 <= gop && gop < 3 && payLen = 256)
+    let mutable fails = 0
+    let mutable router = router0
+    let mutable arena = arena0
+    let mutable natDataMapper = natDm0
+    let mutable wtCliBr = wtCliBr0
+    let mutable wtSrvBr = wtSrvBr0
+    let mutable ring = ring0
+    let mutable tNow = tNow0
+    let mutable expectedBytesCopied = expectedBytes0
+    let mutable deliveredV = 0
+    let mutable deliveredA = 0
+
+    let videoArr : int array = Array.zeroCreate payLen
+    fillPattern videoArr (200 + gop * 10)
+    let metaVideo : RelayObjectMeta = {
+        TrackAlias = 10; GroupId = gop; SubgroupId = 0; ObjectId = 0
+        PublisherPriority = 32; TimestampMs = 1000 + gop * 100
+    }
+    match TrackRouterActor.publishAndFanOut router arena subs metaVideo (makeView videoArr) 0 payLen with
+    | Error _ -> fails <- checkCond false "publishAndFanOut video track 10" fails
+    | Ok (stepV, rtrV, arV) ->
+        router <- rtrV; arena <- arV
+        expectedBytesCopied <- expectedBytesCopied + payLen
+        let aTelV = SharedObjectArena.telemetry arena
+        fails <- checkCond (stepV.MatchedSubscribers = 2 && stepV.DeliveredShares = 2 && aTelV.LiveShares = 2 && aTelV.IngressWrites = gop * 2 + 1 && aTelV.TotalPayloadBytesCopied = expectedBytesCopied) "Track 10 video 1x ingress copy & 2 live shares" fails
+        match SubscriberEgressActor.pollNextTransmit subs.[0] arena,
+              SubscriberEgressActor.pollNextTransmit subs.[1] arena with
+        | Ok (Some actNatV, s0If), Ok (Some actWtV, s1If) ->
+            subs.[0] <- s0If; subs.[1] <- s1If
+            match deliverSubgroupStreamZeroCopy uOps uk ring udpFd natCliSock wtCliSock relaySock natCli natSrv wtCli wtSrv natCliCtrl natDataMapper wtCliBr wtSrvBr arena metaVideo actNatV actWtV videoArr txV rxV tNow with
+            | Error errC -> fails <- checkCond (errC = 0) "deliverSubgroupStreamZeroCopy Track 10 failed" fails
+            | Ok (dmN, cbN, sbN, rN, tN) ->
+                natDataMapper <- dmN; wtCliBr <- cbN; wtSrvBr <- sbN; ring <- rN; tNow <- tN
+                deliveredV <- 1
+            match SubscriberEgressActor.onTransmitComplete subs.[0] arena actNatV.SendTokenId with
+            | Error _ -> fails <- checkCond false "onTransmitComplete video sub 0" fails
+            | Ok (_, s0D, arC1) ->
+                subs.[0] <- s0D; arena <- arC1
+                match SubscriberEgressActor.onTransmitComplete subs.[1] arena actWtV.SendTokenId with
+                | Error _ -> fails <- checkCond false "onTransmitComplete video sub 1" fails
+                | Ok (_, s1D, arC2) -> subs.[1] <- s1D; arena <- arC2
+        | _ -> fails <- checkCond false "pollNextTransmit Track 10 video" fails
+
+    let audioIngressBuf : int array = Array.zeroCreate 512
+    let audioIngressV = View.ofArray audioIngressBuf
+    let emptyExt : int array = Array.zeroCreate 0
+    if gop < 0 || gop > 3 then
+        fails <- checkCond false "gop bounds for Track 20 datagram" fails
+    else
+        let dgMeta : MoqObjectDatagram = {
+            TrackAlias = 20; GroupId = gop; ObjectId = 1; PublisherPriority = 16
+            ExtensionHeaders = MoqTypes.emptySpan ()
+            IsStatusOnly = false; Status = ObjectStatus.ObjStatusNormal
+            Payload = { Offset = 0; Len = payLen }
+        }
+        match WtMoqBridge.encodeMoqDatagramHeaderInto wtSrvBr dgramGuard audioIngressV (Faults.create 512) (makeView emptyExt) dgMeta with
+        | (Error _, _) -> fails <- checkCond false "encodeMoqDatagramHeaderInto Track 20 ingress" fails
+        | (Ok _zcDg, cDgHdr) ->
+            let dgHdrLen = cDgHdr.Offset
+            let totalDgLen = dgHdrLen + payLen
+            fillPatternRange audioIngressBuf dgHdrLen payLen (201 + gop * 10)
+            let metaAudio : RelayObjectMeta = {
+                TrackAlias = 20; GroupId = gop; SubgroupId = 0; ObjectId = 1
+                PublisherPriority = 16; TimestampMs = 1010 + gop * 100
+            }
+            match TrackRouterActor.publishAndFanOut router arena subs metaAudio (makeView audioIngressBuf) 0 totalDgLen with
+            | Error _ -> fails <- checkCond false "publishAndFanOut audio track 20" fails
+            | Ok (stepA, rtrA, arA) ->
+                router <- rtrA; arena <- arA
+                expectedBytesCopied <- expectedBytesCopied + totalDgLen
+                let aTelA = SharedObjectArena.telemetry arena
+                fails <- checkCond (stepA.MatchedSubscribers = 2 && stepA.DeliveredShares = 2 && aTelA.LiveShares = 2 && aTelA.IngressWrites = gop * 2 + 2 && aTelA.TotalPayloadBytesCopied = expectedBytesCopied) "Track 20 audio 1x ingress copy & 2 live shares" fails
+                match SubscriberEgressActor.pollNextTransmit subs.[0] arena,
+                      SubscriberEgressActor.pollNextTransmit subs.[1] arena with
+                | Ok (Some actNatA, s0IfA), Ok (Some actWtA, s1IfA) ->
+                    subs.[0] <- s0IfA; subs.[1] <- s1IfA
+                    let qsid = srvWtSess.QuarterStreamId
+                    if qsid < 0 || qsid > QUIC_VARINT_MAX_8 then
+                        fails <- checkCond false "QuarterStreamId varint range" fails
+                    else
+                        let qsidLen = QuicVarInt.encodedLength qsid
+                        match deliverTrack20DatagramZeroCopy uOps uk ring udpFd natCliSock wtCliSock relaySock natCli natSrv wtCli wtSrv natCliCtrl wtCliBr dgramGuard arena metaAudio actNatA actWtA qsidLen qsid audioIngressBuf dgHdrLen payLen txV rxV tNow with
+                        | Error errC -> fails <- checkCond (errC = 0) "deliverTrack20DatagramZeroCopy Track 20 failed" fails
+                        | Ok (cbA, rA, tA2) ->
+                            wtCliBr <- cbA; ring <- rA; tNow <- tA2
+                            deliveredA <- 1
+                    match SubscriberEgressActor.onTransmitComplete subs.[0] arena actNatA.SendTokenId with
+                    | Error _ -> fails <- checkCond false "onTransmitComplete audio sub 0" fails
+                    | Ok (_, s0DA, arCA1) ->
+                        subs.[0] <- s0DA; arena <- arCA1
+                        match SubscriberEgressActor.onTransmitComplete subs.[1] arena actWtA.SendTokenId with
+                        | Error _ -> fails <- checkCond false "onTransmitComplete audio sub 1" fails
+                        | Ok (_, s1DA, arCA2) -> subs.[1] <- s1DA; arena <- arCA2
+                | _ -> fails <- checkCond false "pollNextTransmit Track 20 audio" fails
+
+    (fails, deliveredV, deliveredA, expectedBytesCopied, router, arena, natDataMapper, wtCliBr, wtSrvBr, ring, tNow)
+
+let runDualTrackZeroCopyRelayAndDrain
+    (cfg: HostMoqRelayConfig)
+    (uOps: IoUringOps) (uk: MockUringKernel)
+    (sOps: SignalFdOps) (sk: MockSignalKernel)
+    (drain0: SignalFdDrain) (ring0: IoUringReactor) (udpFd: OwnedFd)
+    (natCliSock: SocketAddr) (wtCliSock: SocketAddr) (relaySock: SocketAddr)
+    (natCli: QuicConnection) (natSrv: QuicConnection)
+    (wtCli: QuicConnection) (wtSrv: QuicConnection)
+    (srvWtSess: WtSession) (wtCliBr0: WtMoqBridgeState) (wtSrvBr0: WtMoqBridgeState)
+    (dgramGuard: QuicDatagramGuard)
+    (txV: View<int>) (rxV: View<int>) (tNow0: int) : int =
+    let mutable fails = 0
+    let mutable ring = ring0
+    let mutable tNow = tNow0
+
+    let auxBuf : int array = Array.zeroCreate 256
+    let auxV = View.ofArray auxBuf
+    let nsP0 = String.toBytes "live"
+    let nsP1 = String.toBytes "studio"
+    let videoBytes = String.toBytes "video"
+    let audioBytes = String.toBytes "audio"
+    match buildTwoPartWireNs auxV nsP0 nsP1 with
+    | Error _ -> checkCond false "buildTwoPartWireNs" fails
+    | Ok (wireNs, afterNs) ->
+        match writeSliceBytes auxV afterNs videoBytes,
+              writeSliceBytes auxV (afterNs + videoBytes.Length) audioBytes with
+        | Ok videoSpan, Ok audioSpan ->
+            let auxRo = View.asReadOnly auxV
+            match runLiveNativeMoqControlHandshake uOps uk ring udpFd natCliSock relaySock natCli natSrv auxRo wireNs videoSpan audioSpan true txV rxV tNow with
+            | Error errCode -> checkCond (errCode = 0) "runLiveNativeMoqControlHandshake failed" fails
+            | Ok (natCliCtrl, _natSrvCtrl, natWireSubs, rNatCtrl, tNatCtrl) ->
+                ring <- rNatCtrl; tNow <- tNatCtrl
+                fails <- checkCond (natCliCtrl.Phase = MoqSessionPhase.MoqSessionEstablished && MoqControlStateMachine.activeSubscriptionCount natCliCtrl = 2 && natWireSubs.HasAudio) "native MoQ control established over live QUIC with 2 subscriptions (tracks 10 & 20)" fails
+                match runLiveWtMoqControlHandshake uOps uk ring udpFd wtCliSock relaySock wtCli wtSrv wtCliBr0 wtSrvBr0 auxRo wireNs videoSpan audioSpan true txV rxV tNow with
+                | Error errCode -> checkCond (errCode = 0) "runLiveWtMoqControlHandshake failed" fails
+                | Ok (wtCliBrInit, wtSrvBrInit, wtWireSubs, rWtCtrl, tWtCtrl) ->
+                    ring <- rWtCtrl; tNow <- tWtCtrl
+                    let mutable wtCliBr = wtCliBrInit
+                    let mutable wtSrvBr = wtSrvBrInit
+                    let mutable natDataMapper = MoqDataMapper.createDataMapper ()
+
+                    let alloc0 = SharedObjectArena.createArenaIdAllocator ()
+                    match HostMoqRelayProfile.createRelayArena cfg alloc0,
+                          HostMoqRelayProfile.createRelayTrackRouter cfg,
+                          HostMoqRelayProfile.createRelaySubscriberPool cfg 2,
+                          TrackRouterActor.makeNamespace2 (makeView nsP0) 0 nsP0.Length (makeView nsP1) 0 nsP1.Length,
+                          TrackRouterActor.makeTrackName (makeView videoBytes) 0 videoBytes.Length,
+                          TrackRouterActor.makeTrackName (makeView audioBytes) 0 audioBytes.Length with
+                    | Ok (arena0, _alloc1), Ok router0, Ok subs, Ok relayNs, Ok relayVideoName, Ok relayAudioName ->
+                        fails <- checkCond (natWireSubs.VideoAlias = 10 && natWireSubs.AudioAlias = 20 && wtWireSubs.VideoAlias = 10 && wtWireSubs.AudioAlias = 20 && wtWireSubs.HasAudio) "B4: wire-decoded subscription aliases match registered tracks 10 & 20" fails
+                        let mutable arena = arena0
+                        let mutable router = router0
+                        match TrackRouterActor.announceNamespace router relayNs 1 with
+                        | Error _ -> fails <- checkCond false "announceNamespace" fails
+                        | Ok rtr1 ->
+                            match TrackRouterActor.registerTrack rtr1 10 relayNs relayVideoName with
+                            | Error _ -> fails <- checkCond false "registerTrack 10 (video)" fails
+                            | Ok rtr2 ->
+                                match TrackRouterActor.registerTrack rtr2 20 relayNs relayAudioName with
+                                | Error _ -> fails <- checkCond false "registerTrack 20 (audio)" fails
+                                | Ok rtr3 ->
+                                    router <- rtr3
+                                    // B4: Feed wire-decoded TrackAlias & TrackName from live SUBSCRIBE messages directly into TrackRouterActor.subscribe!
+                                    let subOk0 =
+                                        match TrackRouterActor.subscribe router arena subs 0 natWireSubs.VideoAlias relayNs natWireSubs.VideoTrackName RelayMatchMode.MatchExact RelayJoinMode.JoinLiveOnly with
+                                        | Ok (_, rS1, aS1) -> router <- rS1; arena <- aS1; true
+                                        | Error _ -> false
+                                    let subOk1 =
+                                        match TrackRouterActor.subscribe router arena subs 1 wtWireSubs.VideoAlias relayNs wtWireSubs.VideoTrackName RelayMatchMode.MatchExact RelayJoinMode.JoinLiveOnly with
+                                        | Ok (_, rS2, aS2) -> router <- rS2; arena <- aS2; true
+                                        | Error _ -> false
+                                    let subOk2 =
+                                        match TrackRouterActor.subscribe router arena subs 0 natWireSubs.AudioAlias relayNs natWireSubs.AudioTrackName RelayMatchMode.MatchExact RelayJoinMode.JoinLiveOnly with
+                                        | Ok (_, rS3, aS3) -> router <- rS3; arena <- aS3; true
+                                        | Error _ -> false
+                                    let subOk3 =
+                                        match TrackRouterActor.subscribe router arena subs 1 wtWireSubs.AudioAlias relayNs wtWireSubs.AudioTrackName RelayMatchMode.MatchExact RelayJoinMode.JoinLiveOnly with
+                                        | Ok (_, rS4, aS4) -> router <- rS4; arena <- aS4; true
+                                        | Error _ -> false
+                                    fails <- checkCond (subOk0 && subOk1 && subOk2 && subOk3) "B4: wire-decoded subscriptions bound & verified against router tracks 10 (video) & 20 (audio)" fails
+
+                                    let payLen = 256
+                                    let mutable expectedBytesCopied = 0
+                                    let mutable totalDeliveredVideo = 0
+                                    let mutable totalDeliveredAudio = 0
+                                    let mutable gop = 0
+                                    while gop < 3 do
+                                        invariant (0 <= gop && gop <= 3)
+                                        let (gf, dv, da, ebN, rtrN, arN, dmN, cbN, sbN, rngN, tN) =
+                                            runOneDualTrackGopCycle uOps uk ring udpFd natCliSock wtCliSock relaySock natCli natSrv wtCli wtSrv natCliCtrl natDataMapper srvWtSess wtCliBr wtSrvBr dgramGuard router arena subs gop payLen expectedBytesCopied txV rxV tNow
+                                        fails <- fails + gf
+                                        totalDeliveredVideo <- totalDeliveredVideo + dv
+                                        totalDeliveredAudio <- totalDeliveredAudio + da
+                                        expectedBytesCopied <- ebN
+                                        router <- rtrN; arena <- arN; natDataMapper <- dmN; wtCliBr <- cbN; wtSrvBr <- sbN; ring <- rngN; tNow <- tN
+                                        gop <- gop + 1
+
+                                    fails <- checkCond (totalDeliveredVideo = 3 && totalDeliveredAudio = 3) "all 3 Track 10 video + 3 Track 20 audio delivered zero-copy to BOTH subscribers" fails
+                                    fails <- checkCond (uk.TotalUdpSent.[0] > 0 && uk.TotalUdpRecvd.[0] > 0) "real IoUring UDP datagrams transmitted & received" fails
+                                    fails <- fails + runLiveInFlightSigtermDrain cfg uOps uk sOps sk drain0 ring udpFd natCliSock natCli natSrv wtCli wtSrv wtCliBr wtSrvBr router arena subs payLen tNow
+                    | _ -> fails <- checkCond false "createRelayArena / TrackRouter / SubscriberPool / TrackNames" fails
+                    fails
+        | _ -> checkCond false "writeSliceBytes tracks" fails
+
+let testEndToEndDualSubscriberRelayAndDrain () : int =
+    let mutable fails = 0
+    let cfg = HostMoqRelayProfile.defaultConfig ()
+    fails <- fails + testBoylandShareConservationOnArena cfg
+
+    let uk = createMockUringKernel ()
+    let uOps = buildMockIoUringOps uk
+    let sk = createMockSignalKernel ()
+    let sOps = buildMockSignalFdOps sk
+
+    let seed : int array = Array.zeroCreate 32
+    let rndSign : int array = Array.zeroCreate 32
+    fillPattern seed 71
+    fillPattern rndSign 72
+    let pk : int array = Array.zeroCreate 1952
+    let skKey : int array = Array.zeroCreate 4032
+
+    match MlDsa.keygenInternal MlDsa65Param (makeView seed) (View.ofArray pk) (View.ofArray skKey),
+          HostMoqRelayProfile.createDrainController sOps cfg,
+          HostMoqRelayProfile.createIoUringWorker uOps cfg 0,
+          SocketTypes.ipv4Loopback 4433,
+          SocketTypes.ipv4Loopback 51001,
+          SocketTypes.ipv4Loopback 51002,
+          makeTestCid 11 8,
+          makeTestCid 12 8,
+          makeTestCid 13 8,
+          makeTestCid 21 8,
+          makeTestCid 22 8,
+          makeTestCid 23 8,
+          makeDefaultDgramGuard 1200 1200 with
+    | Ok (), Ok drain0, Ok ring0, Ok relaySock, Ok natCliSock, Ok wtCliSock,
+      Ok natCliCid, Ok natOrigDcid, Ok natSrvCid,
+      Ok wtCliCid, Ok wtOrigDcid, Ok wtSrvCid, Ok dgramGuard ->
+        match SignalFdDrain.admitWork drain0,
+              HostMoqRelayProfile.openRelayUdpIoUring uOps ring0 relaySock true 0 with
+        | Ok drain1, Ok (udpFd, ring1) ->
+            match SignalFdDrain.admitWork drain1,
+                  IoUringReactor.submitRecvDatagram uOps ring1 udpFd 16 16 with
+            | Ok drain2, Ok (_recvUd, ring2) ->
+                fails <- checkCond (SignalFdDrain.inFlightCount drain2 = 2 && SignalFdDrain.blockedMask drain2 = SIGMASK_REQUIRED_DRAIN) "SignalFdDrain admitted 2 sessions with SIGINT|SIGPIPE|SIGTERM blocked" fails
+                let pkRo = makeView pk
+                let srvId = ServerMlDsaIdentity (PqSigScheme.SigMlDsa65, TlsCredentialFormat.CredentialRawPublicKeyOnly, pkRo, pkRo, makeView skKey, makeView rndSign)
+                let cliVerify = PeerVerifyPinnedRawPq (PqSigScheme.SigMlDsa65, pkRo, 1798000000)
+                let sni = String.toBytes "relay.braidpoint.dev"
+                let relayEp = SocketTypes.toEndpointAddr relaySock
+                let natCliEp = SocketTypes.toEndpointAddr natCliSock
+                let wtCliEp = SocketTypes.toEndpointAddr wtCliSock
+
+                let cRandA : int array = Array.zeroCreate 32
+                let sRandA : int array = Array.zeroCreate 32
+                let cEntA : int array = Array.zeroCreate 96
+                let sEntA : int array = Array.zeroCreate 64
+                let cRandB : int array = Array.zeroCreate 32
+                let sRandB : int array = Array.zeroCreate 32
+                let cEntB : int array = Array.zeroCreate 96
+                let sEntB : int array = Array.zeroCreate 64
+                fillPattern cRandA 81; fillPattern sRandA 82; fillPattern cEntA 83; fillPattern sEntA 84
+                fillPattern cRandB 91; fillPattern sRandB 92; fillPattern cEntB 93; fillPattern sEntB 94
+
+                let txBuf : int array = Array.zeroCreate 2048
+                let rxBuf : int array = Array.zeroCreate 2048
+                let txV = View.ofArray txBuf
+                let rxV = View.ofArray rxBuf
+
+                match HostMoqRelayProfile.createQuicRelayClient cfg TlsAlpn.AlpnMoq00 natCliCid natOrigDcid relayEp (makeView sni) cliVerify (makeView cRandA) (View.ofArray cEntA) CongestionMode.CongestionNewReno 1000000,
+                      HostMoqRelayProfile.createQuicRelayServer cfg TlsAlpn.AlpnMoq00 natSrvCid natOrigDcid natCliEp srvId (makeView sRandA) (makeView sEntA) CongestionMode.CongestionNewReno 1000000,
+                      HostMoqRelayProfile.buildQuicRelayConfig cfg QuicRole.QuicRoleClient TlsAlpn.AlpnH3 wtCliCid wtOrigDcid,
+                      HostMoqRelayProfile.buildQuicRelayConfig cfg QuicRole.QuicRoleServer TlsAlpn.AlpnH3 wtSrvCid wtOrigDcid,
+                      HostMoqRelayProfile.createQuicRelayClient cfg TlsAlpn.AlpnH3 wtCliCid wtOrigDcid relayEp (makeView sni) cliVerify (makeView cRandB) (View.ofArray cEntB) CongestionMode.CongestionNewReno 1000000,
+                      HostMoqRelayProfile.createQuicRelayServer cfg TlsAlpn.AlpnH3 wtSrvCid wtOrigDcid wtCliEp srvId (makeView sRandB) (makeView sEntB) CongestionMode.CongestionNewReno 1000000 with
+                | Ok natCli, Ok natSrv, Ok wtCliQCfg, Ok wtSrvQCfg, Ok wtCli, Ok wtSrv ->
+                    let (rAfterA, pktsA, errsA, tA) = pumpQuicPairOverIoUring uOps uk ring2 udpFd natCliSock relaySock natCli natSrv txV rxV 2000000 32
+                    let (rAfterB, pktsB, errsB, tB) = pumpQuicPairOverIoUring uOps uk rAfterA udpFd wtCliSock relaySock wtCli wtSrv txV rxV tA 32
+                    fails <- checkCond (errsA = 0 && pktsA > 0 && QuicNativeEngine.isHandshakeConfirmed natCli && QuicNativeEngine.isHandshakeConfirmed natSrv) "native QUIC PQ handshake confirmed over IoUring UDP" fails
+                    fails <- checkCond (QuicNativeEngine.negotiatedAlpn natCli = TlsAlpn.AlpnMoq00 && QuicNativeEngine.negotiatedGroup natCli = PqGroup.GroupX25519MlKem768) "native QUIC negotiated moq-00 + X25519MLKEM768" fails
+                    fails <- checkCond (errsB = 0 && pktsB > 0 && QuicNativeEngine.isHandshakeConfirmed wtCli && QuicNativeEngine.isHandshakeConfirmed wtSrv) "browser H3/WT QUIC PQ handshake confirmed over IoUring UDP" fails
+                    fails <- checkCond (QuicNativeEngine.negotiatedAlpn wtCli = TlsAlpn.AlpnH3 && QuicNativeEngine.negotiatedGroup wtCli = PqGroup.GroupX25519MlKem768) "browser QUIC negotiated h3 + X25519MLKEM768" fails
+
+                    match runH3SettingsAndConnectHandshake cfg uOps uk rAfterB udpFd wtCliSock relaySock wtCliQCfg wtSrvQCfg wtCli wtSrv txV rxV tB with
+                    | Error ec -> fails <- checkCond (ec = 0) "runH3SettingsAndConnectHandshake failed" fails
+                    | Ok (srvWtSess, _cliWtSess, wtCliBr0, wtSrvBr0, rH3, tH3) ->
+                        fails <- fails + runDualTrackZeroCopyRelayAndDrain cfg uOps uk sOps sk drain2 rH3 udpFd natCliSock wtCliSock relaySock natCli natSrv wtCli wtSrv srvWtSess wtCliBr0 wtSrvBr0 dgramGuard txV rxV tH3
+                | _ -> fails <- checkCond false "createQuicRelayClient/Server" fails
+            | _ -> fails <- checkCond false "admitWork 2 / submitRecvDatagram" fails
+        | _ -> fails <- checkCond false "admitWork 1 / openRelayUdpIoUring" fails
+    | _ -> fails <- checkCond false "setup fixtures for end-to-end test" fails
+    fails
+
+// =========================================================================
+// 3. Exact-Reason Negative Controls: ALPN, Classical TLS, EPERM->Poll,
+//    Populated StaleArena (M2), and Profile-Bridge Origin Rejection (B7)
+// =========================================================================
+
+let testExactReasonNegativeControls () : int =
+    let mutable fails = 0
+    let cfg = HostMoqRelayProfile.defaultConfig ()
+
+    // 3a. Unauthorized ALPN rejection at profile policy level
+    fails <- checkCond (match HostMoqRelayProfile.validateNegotiatedAlpn cfg TlsAlpn.AlpnHttp11 with | Error FaultKind.FaultProtocolViolation -> true | _ -> false) "reject unauthorized ALPN http/1.1" fails
+    fails <- checkCond (match HostMoqRelayProfile.validateNegotiatedAlpn cfg TlsAlpn.AlpnH2 with | Error FaultKind.FaultProtocolViolation -> true | _ -> false) "reject unauthorized ALPN h2" fails
+    fails <- checkCond (match HostMoqRelayProfile.validateNegotiatedAlpn cfg TlsAlpn.AlpnBareWire1 with | Error FaultKind.FaultProtocolViolation -> true | _ -> false) "reject unauthorized ALPN barewire/1" fails
+    fails <- checkCond (match HostMoqRelayProfile.validateNegotiatedAlpn cfg TlsAlpn.AlpnNone with | Error FaultKind.FaultProtocolViolation -> true | _ -> false) "reject AlpnNone" fails
+    fails <- checkCond (match HostMoqRelayProfile.validatePeerPqHandshake cfg (TlsContracts.pqGroupCode PqGroup.GroupX25519MlKem768) (TlsContracts.pqSigSchemeCode PqSigScheme.SigMlDsa65) TlsAlpn.AlpnHttp11 with | Error TlsError.NoApplicationProtocol -> true | _ -> false) "validatePeerPqHandshake rejects http/1.1 -> NoApplicationProtocol" fails
+
+    // 3b. Live Quic/Native wire ALPN mismatch (exact QuicProtocolViolation for http/1.1; exact TLS alert 120 for barewire/1)
+    let seed : int array = Array.zeroCreate 32
+    let rndSign : int array = Array.zeroCreate 32
+    fillPattern seed 111; fillPattern rndSign 112
+    let pk : int array = Array.zeroCreate 1952
+    let skKey : int array = Array.zeroCreate 4032
+    match MlDsa.keygenInternal MlDsa65Param (makeView seed) (View.ofArray pk) (View.ofArray skKey),
+          makeTestCid 31 8, makeTestCid 32 8, makeTestCid 33 8,
+          SocketTypes.ipv4Loopback 4433, SocketTypes.ipv4Loopback 52001 with
+    | Ok (), Ok cCid, Ok oDcid, Ok sCid, Ok srvSock, Ok cliSock ->
+        let pkRo = makeView pk
+        let srvId = ServerMlDsaIdentity (PqSigScheme.SigMlDsa65, TlsCredentialFormat.CredentialRawPublicKeyOnly, pkRo, pkRo, makeView skKey, makeView rndSign)
+        let cliVerify = PeerVerifyPinnedRawPq (PqSigScheme.SigMlDsa65, pkRo, 1798000000)
+        let sni = String.toBytes "relay.braidpoint.dev"
+        let cRand : int array = Array.zeroCreate 32
+        let sRand : int array = Array.zeroCreate 32
+        let cEnt : int array = Array.zeroCreate 96
+        let sEnt : int array = Array.zeroCreate 64
+        fillPattern cRand 113; fillPattern sRand 114; fillPattern cEnt 115; fillPattern sEnt 116
+        match HostMoqRelayProfile.buildQuicRelayConfig cfg QuicRole.QuicRoleClient TlsAlpn.AlpnMoq00 cCid oDcid,
+              HostMoqRelayProfile.createQuicRelayServer cfg TlsAlpn.AlpnMoq00 sCid oDcid (SocketTypes.toEndpointAddr cliSock) srvId (makeView sRand) (makeView sEnt) CongestionMode.CongestionNewReno 1000000 with
+        | Ok baseCliCfg, Ok srvConn ->
+            // B5: Assert EXACT QuicError.QuicProtocolViolation for http/1.1 (no wildcard Error _!)
+            let rogueHttp11Cfg : QuicConnectionConfig = { baseCliCfg with Alpns = QuicTypes.singleAlpnList TlsAlpn.AlpnHttp11 }
+            fails <- checkCond (match QuicNativeEngine.createClientConnection rogueHttp11Cfg cCid oDcid (SocketTypes.toEndpointAddr srvSock) (makeView sni) cliVerify (makeView cRand) (View.ofArray cEnt) CongestionMode.CongestionNewReno 1000000 with | Error QuicError.QuicProtocolViolation -> true | _ -> false) "QuicNativeEngine rejects http/1.1 ALPN with exact QuicProtocolViolation" fails
+            // Unauthorized QUIC ALPN barewire/1 rejected on live wire with exact TLS alert 120 (no_application_protocol)
+            let rogueBareCfg : QuicConnectionConfig = { baseCliCfg with Alpns = QuicTypes.singleAlpnList TlsAlpn.AlpnBareWire1 }
+            match QuicNativeEngine.createClientConnection rogueBareCfg cCid oDcid (SocketTypes.toEndpointAddr srvSock) (makeView sni) cliVerify (makeView cRand) (View.ofArray cEnt) CongestionMode.CongestionNewReno 1000000 with
+            | Ok rogueCli ->
+                let pkt : int array = Array.zeroCreate 2048
+                let mutable step = 0
+                let mutable sawAlert120 = false
+                let mutable unexpectedErr = false
+                let mutable keepPolling = true
+                while step < 4 && not sawAlert120 && not unexpectedErr && keepPolling do
+                    invariant (0 <= step && step <= 4)
+                    match QuicNativeEngine.pollTransmit rogueCli (2000000 + step * 1000000) (View.ofArray pkt) with
+                    | Ok 0 -> keepPolling <- false
+                    | Ok n when n > 0 && n <= 2048 ->
+                        let dg : QuicRecvDatagram = { Peer = SocketTypes.toEndpointAddr cliSock; BufOffset = 0; Len = n; ReceivedAtNs = 2000000 + step * 1000000; Ecn = QuicEcnCodepoint.EcnNotEct }
+                        match QuicNativeEngine.handleInput srvConn (RecvUdpDatagram dg) (makeView pkt) with
+                        | Ok () -> ()
+                        | Error (QuicCryptoAlertError 120) -> sawAlert120 <- true
+                        | Error _ -> unexpectedErr <- true
+                    | Ok _ -> unexpectedErr <- true
+                    | Error _ -> unexpectedErr <- true
+                    step <- step + 1
+                fails <- checkCond (sawAlert120 && not unexpectedErr) "live QUIC server rejected unauthorized barewire/1 peer with exact TLS alert 120 (no_application_protocol)" fails
+                fails <- checkCond (not (QuicNativeEngine.isHandshakeConfirmed srvConn)) "ALPN mismatch server never confirms handshake" fails
+                QuicNativeEngine.retireConnection rogueCli
+                QuicNativeEngine.retireConnection srvConn
+            | Error _ -> fails <- checkCond false "create rogue barewire/1 client" fails
+        | _ -> fails <- checkCond false "buildQuicRelayConfig for ALPN negative" fails
+
+        // 3c. Classical-only TLS peer rejection (TR-013) at BOTH profile validation AND live Net/Tls/Native wire
+        fails <- checkCond (match HostMoqRelayProfile.validatePeerPqHandshake cfg 0x001D (TlsContracts.pqSigSchemeCode PqSigScheme.SigMlDsa65) TlsAlpn.AlpnMoq00 with | Error TlsError.ClassicalGroupRejected -> true | _ -> false) "reject classical X25519 (0x001D) -> ClassicalGroupRejected" fails
+        fails <- checkCond (match HostMoqRelayProfile.validatePeerPqHandshake cfg 0x0017 (TlsContracts.pqSigSchemeCode PqSigScheme.SigMlDsa65) TlsAlpn.AlpnH3 with | Error TlsError.ClassicalGroupRejected -> true | _ -> false) "reject classical secp256r1 (0x0017) -> ClassicalGroupRejected" fails
+        fails <- checkCond (match HostMoqRelayProfile.validatePeerPqHandshake cfg (TlsContracts.pqGroupCode PqGroup.GroupX25519MlKem768) 0x0804 TlsAlpn.AlpnMoq00 with | Error TlsError.ClassicalSignatureRejected -> true | _ -> false) "reject classical RSA-PSS (0x0804) -> ClassicalSignatureRejected" fails
+        fails <- checkCond (match HostMoqRelayProfile.validatePeerPqHandshake cfg (TlsContracts.pqGroupCode PqGroup.GroupX25519MlKem768) 0x0403 TlsAlpn.AlpnH3 with | Error TlsError.ClassicalSignatureRejected -> true | _ -> false) "reject classical ECDSA-P256 (0x0403) -> ClassicalSignatureRejected" fails
+
+        match TlsHandshake.createServerSession (TlsContracts.defaultPqGroupPolicy ()) (TlsContracts.defaultPqSigPolicy ()) cfg.CipherSuite TlsAlpn.AlpnMoq00 srvId,
+              buildSyntheticClientHelloRecord 0x0304 0x001D 0x0804 32 with
+        | Ok tlsSrv, Ok classicalCh ->
+            let tlsOut : int array = Array.zeroCreate 512
+            let appOut : int array = Array.zeroCreate 64
+            let tlsRes = TlsHandshake.processIncomingInto tlsSrv (makeView classicalCh) (makeView sRand) (View.ofArray sEnt) (View.ofArray tlsOut) (View.ofArray appOut)
+            fails <- checkCond (match tlsRes with | Error TlsError.ClassicalGroupRejected -> true | _ -> false) "live Net/Tls/Native server rejected classical ClientHello (X25519+RSA) with ClassicalGroupRejected" fails
+        | _ -> fails <- checkCond false "createServerSession / buildSyntheticClientHelloRecord for classical TLS negative" fails
+    | _ -> fails <- checkCond false "ML-DSA keygen for negative controls" fails
+
+    // 3d. EPERM on io_uring_setup -> exact IoUringUnavailable (zero silent fallback!), then explicit PollReactor switch
+    let ukEperm = createMockUringKernel ()
+    ukEperm.ForceSetupEperm.[0] <- 1
+    let uOpsEperm = buildMockIoUringOps ukEperm
+    let ringEpermRes = HostMoqRelayProfile.createIoUringWorker uOpsEperm cfg 0
+    fails <- checkCond (match ringEpermRes with | Error SocketError.IoUringUnavailable -> true | _ -> false) "EPERM on io_uring_setup surfaces exact IoUringUnavailable" fails
+    fails <- checkCond (ukEperm.OpenRingCount.[0] = 0) "EPERM leaked 0 rings" fails
+    fails <- checkCond (match HostMoqRelayProfile.createPollWorker cfg with | Error SocketError.InvalidConfig -> true | _ -> false) "createPollWorker rejected while config is ReactorIoUring (zero silent fallback)" fails
+    match HostMoqRelayProfile.withReactorMode cfg RelayReactorMode.ReactorPoll with
+    | Error _ -> fails <- checkCond false "withReactorMode ReactorPoll" fails
+    | Ok pollCfg ->
+        fails <- checkCond (pollCfg.ReactorMode = RelayReactorMode.ReactorPoll) "explicit reactor mode switched to ReactorPoll" fails
+        match HostMoqRelayProfile.createPollWorker pollCfg, SocketTypes.ipv4Loopback 4434 with
+        | Ok pollR0, Ok pollAddr ->
+            let pk = createMockPollKernel ()
+            let pOps = buildMockPollOps pk
+            match HostMoqRelayProfile.openRelayUdpPoll pOps pollAddr true 0 with
+            | Ok udpPollFd ->
+                match PollReactor.registerFd pollR0 udpPollFd PollInterest.PollRead { ActorSlot = 1; Generation = 1; Interest = PollInterest.PollRead } with
+                | Ok pollR1 ->
+                    let dgramPay : int array = [ 0x4D; 0x4F; 0x51; 0x30; 0x50; 0x4F; 0x4C; 0x4C ]
+                    let rxDgram : int array = Array.zeroCreate 32
+                    match PollReactor.sendDatagram pOps udpPollFd pollAddr (makeView dgramPay) 0 dgramPay.Length 0 with
+                    | Ok sent when sent = dgramPay.Length ->
+                        match PollReactor.pollStep pOps pollR1 1000000 (Lifecycle.unarmedDeadline ()) with
+                        | Ok (readyCnt, pollR2) when readyCnt = 1 ->
+                            match PollReactor.recvDatagram pOps udpPollFd (View.ofArray rxDgram) 0 32 with
+                            | Ok (gotLen, fromAddr) ->
+                                fails <- checkCond (gotLen = dgramPay.Length && socketAddrEqual fromAddr pollAddr && sliceMatchesArray (makeView rxDgram) 0 gotLen dgramPay) "explicit PollReactor UDP datagram round-trip + peer address verified" fails
+                            | Error _ -> fails <- checkCond false "PollReactor.recvDatagram" fails
+                            let pollClosed = PollReactor.closeAll pOps pollR2
+                            fails <- checkCond (PollReactor.isClosed pollClosed && pk.OpenFdCount.[0] = 0) "PollReactor.closeAll reclaimed 100% fds" fails
+                        | _ -> fails <- checkCond false "PollReactor.pollStep" fails
+                    | _ -> fails <- checkCond false "PollReactor.sendDatagram" fails
+                | Error _ -> fails <- checkCond false "PollReactor.registerFd" fails
+            | Error _ -> fails <- checkCond false "openRelayUdpPoll" fails
+        | _ -> fails <- checkCond false "createPollWorker after explicit switch" fails
+
+    // 3e (M2). Stale Arena token rejection (StaleArena) across independent Arena incarnations WITH a populated
+    //          matching live object at slot 0 / generation 1 AND live share at slot 0 in Arena B!
+    let alloc0 = SharedObjectArena.createArenaIdAllocator ()
+    match HostMoqRelayProfile.createRelayArena cfg alloc0 with
+    | Error _ -> fails <- checkCond false "createRelayArena A" fails
+    | Ok (arenaA0, alloc1) ->
+        match HostMoqRelayProfile.createRelayArena cfg alloc1 with
+        | Error _ -> fails <- checkCond false "createRelayArena B" fails
+        | Ok (arenaB0, _alloc2) ->
+            fails <- checkCond (SharedObjectArena.arenaId arenaA0 <> SharedObjectArena.arenaId arenaB0) "distinct Arena incarnation IDs" fails
+            let payA : int array = [ 1; 2; 3; 4; 5; 6; 7; 8 ]
+            let payB : int array = [ 91; 92; 93; 94; 95; 96; 97; 98 ]
+            let meta : RelayObjectMeta = { TrackAlias = 10; GroupId = 1; SubgroupId = 0; ObjectId = 0; PublisherPriority = 16; TimestampMs = 100 }
+            match SharedObjectArena.publishObjectOnce arenaA0 meta (makeView payA) 0 payA.Length,
+                  SharedObjectArena.publishObjectOnce arenaB0 meta (makeView payB) 0 payB.Length with
+            | Ok (handleA, arenaA1), Ok (handleB, arenaB1) ->
+                // Confirm matching slot 0 & generation 1 across distinct incarnations!
+                fails <- checkCond (SharedObjectArena.handleSlabIdx handleA = SharedObjectArena.handleSlabIdx handleB && SharedObjectArena.handleGeneration handleA = SharedObjectArena.handleGeneration handleB && SharedObjectArena.handleArenaId handleA <> SharedObjectArena.handleArenaId handleB) "M2: Arena A and Arena B share identical live slot 0 / generation 1 with distinct incarnation IDs" fails
+                match SharedObjectArena.splitReadShare arenaA1 handleA DEFAULT_SHARE_FRAC,
+                      SharedObjectArena.splitReadShare arenaB1 handleB DEFAULT_SHARE_FRAC with
+                | Ok (shareA, arenaA2), Ok (shareB, arenaB2) ->
+                    fails <- checkCond (SharedObjectArena.shareSlot shareA = SharedObjectArena.shareSlot shareB && SharedObjectArena.shareSlabIdx shareA = SharedObjectArena.shareSlabIdx shareB && SharedObjectArena.shareSlabGen shareA = SharedObjectArena.shareSlabGen shareB) "M2: shareA and shareB share identical slot/slab/gen across distinct incarnations" fails
+                    fails <- checkCond (match SharedObjectArena.splitReadShare arenaB2 handleA DEFAULT_SHARE_FRAC with | Error RelayError.StaleArena -> true | _ -> false) "cross-arena splitReadShare rejected on populated slot -> StaleArena" fails
+                    fails <- checkCond (match SharedObjectArena.readSharedPayload arenaB2 shareA with | Error RelayError.StaleArena -> true | _ -> false) "cross-arena readSharedPayload rejected on populated slot -> StaleArena" fails
+                    fails <- checkCond (match SharedObjectArena.releaseReadShare arenaB2 shareA with | Error RelayError.StaleArena -> true | _ -> false) "cross-arena releaseReadShare rejected on populated slot -> StaleArena" fails
+                    fails <- checkCond (match SharedObjectArena.unpinPublisher arenaB2 handleA with | Error RelayError.StaleArena -> true | _ -> false) "cross-arena unpinPublisher rejected on populated slot -> StaleArena" fails
+                    // Verify Arena B live object & telemetry are 100% unmutated!
+                    let telB = SharedObjectArena.telemetry arenaB2
+                    match SharedObjectArena.readSharedPayload arenaB2 shareB with
+                    | Ok (_, roB) ->
+                        fails <- checkCond (telB.LiveSlabs = 1 && telB.LiveShares = 1 && telB.TotalPublished = 1 && sliceMatchesArray roB 0 payB.Length payB) "Arena B live object & telemetry completely unmutated after StaleArena rejections" fails
+                    | Error _ -> fails <- checkCond false "Arena B shareB still readable" fails
+                    // Cleanly reclaim BOTH Arena A and Arena B
+                    match SharedObjectArena.releaseReadShare arenaA2 shareA, SharedObjectArena.releaseReadShare arenaB2 shareB with
+                    | Ok (_, arenaA3), Ok (_, arenaB3) ->
+                        match SharedObjectArena.unpinPublisher arenaA3 handleA, SharedObjectArena.unpinPublisher arenaB3 handleB with
+                        | Ok (recA, arenaA4), Ok (recB, arenaB4) ->
+                            let telAEnd = SharedObjectArena.telemetry arenaA4
+                            let telBEnd = SharedObjectArena.telemetry arenaB4
+                            fails <- checkCond (recA && recB && telAEnd.LiveSlabs = 0 && telAEnd.LiveShares = 0 && telBEnd.LiveSlabs = 0 && telBEnd.LiveShares = 0) "Arena A & B cleanly reclaimed after StaleArena test" fails
+                        | _ -> fails <- checkCond false "Arena A/B unpinPublisher" fails
+                    | _ -> fails <- checkCond false "Arena A/B releaseReadShare" fails
+                | _ -> fails <- checkCond false "splitReadShare Arena A/B" fails
+            | _ -> fails <- checkCond false "publishObjectOnce Arena A/B" fails
+
+    // 3f (B7). Disallowed WebTransport Origin routed DIRECTLY through HostMoqRelayProfile.openServerWebTransportMoqBridge!
+    match makeTestCid 41 8, makeTestCid 42 8, makeTestCid 43 8, QuicTypes.streamIdFromInt 0 with
+    | Ok cliCidO, Ok origDcidO, Ok srvCidO, Ok connectSidO ->
+        match HostMoqRelayProfile.buildQuicRelayConfig cfg QuicRole.QuicRoleClient TlsAlpn.AlpnH3 cliCidO origDcidO,
+              HostMoqRelayProfile.buildQuicRelayConfig cfg QuicRole.QuicRoleServer TlsAlpn.AlpnH3 srvCidO origDcidO,
+              WtStreamAndDatagramMux.createMux cfg.MaxWebTransportSessions,
+              QuicTypes.streamIdFromInt 2 with
+        | Ok cliQCfgO, Ok srvQCfgO, Ok mux0, Ok cliUniCtrlSid ->
+            match HostMoqRelayProfile.createWebTransportH3Connection cfg cliQCfgO,
+                  HostMoqRelayProfile.createWebTransportH3Connection cfg srvQCfgO with
+            | Ok h3CliO0, Ok h3SrvO0 ->
+                let cCtrlWire : int array = Array.zeroCreate 256
+                match H3Connection.emitInitialControlStream h3CliO0 (View.ofArray cCtrlWire) (Faults.create 256) with
+                | Ok (_, _, cEndO) ->
+                    match H3Connection.onUniStreamOpen h3SrvO0 cliUniCtrlSid (makeView cCtrlWire) (Faults.create cEndO.Offset) with
+                    | Ok (_, h3SrvO1, cAfterUni) ->
+                        match H3Connection.onControlFrame h3SrvO1 (makeView cCtrlWire) cAfterUni with
+                        | Ok (H3EventSettingsReceived _, h3SrvReady, _) ->
+                            let badOriginHdrs = WtSessionCodec.buildConnectRequestHeaders "relay.braidpoint.dev" "/moq" "https://evil.example"
+                            let allowed : string array = [ "https://browser.braidpoint.dev" ]
+                            let bridgeOriginRes =
+                                HostMoqRelayProfile.openServerWebTransportMoqBridge cfg mux0 h3SrvReady connectSidO badOriginHdrs allowed MoqRole.MoqRolePubSub 16
+                            fails <- checkCond (match bridgeOriginRes with | Error WtError.WtForbiddenOrigin -> true | _ -> false) "B7: openServerWebTransportMoqBridge rejects disallowed Origin -> WtForbiddenOrigin (403)" fails
+                            fails <- checkCond (WtTypes.wtErrorHttpStatus WtError.WtForbiddenOrigin = 403 && WtStreamAndDatagramMux.activeSessionCount mux0 = 0) "WtForbiddenOrigin HTTP status = 403 & zero opened sessions" fails
+                            // Also verify moq-00-only config rejects openServerWebTransportMoqBridge -> WtMissingWebTransportSetting
+                            match HostMoqRelayProfile.createConfig RelayReactorMode.ReactorIoUring 1 32 16 64 25 1000 1200 PqGroup.GroupX25519MlKem768 PqSigScheme.SigMlDsa65 TlsCipherSuite.TlsAes256GcmSha384 TlsVerifyMode.VerifyPinnedPqRoot true false 16 512 256 16 1 4 2 65536 4 1200 with
+                            | Ok moqOnlyCfg ->
+                                let goodOriginHdrs = WtSessionCodec.buildConnectRequestHeaders "relay.braidpoint.dev" "/moq" "https://browser.braidpoint.dev"
+                                fails <- checkCond (match HostMoqRelayProfile.openServerWebTransportMoqBridge moqOnlyCfg mux0 h3SrvReady connectSidO goodOriginHdrs allowed MoqRole.MoqRolePubSub 16 with | Error WtError.WtMissingWebTransportSetting -> true | _ -> false) "B1/B7: openServerWebTransportMoqBridge rejects moq-00-only config -> WtMissingWebTransportSetting" fails
+                            | Error _ -> fails <- checkCond false "createConfig moq-00-only for WT bridge check" fails
+                        | _ -> fails <- checkCond false "H3 onControlFrame SETTINGS for Origin negative" fails
+                    | _ -> fails <- checkCond false "H3 onUniStreamOpen for Origin negative" fails
+                | _ -> fails <- checkCond false "H3 emitInitialControlStream for Origin negative" fails
+            | _ -> fails <- checkCond false "createWebTransportH3Connection for Origin negative" fails
+        | _ -> fails <- checkCond false "buildQuicRelayConfig / createMux for Origin negative" fails
+    | _ -> fails <- checkCond false "makeTestCid / streamIdFromInt for Origin negative" fails
+
+    fails
+
+// =========================================================================
+// 4. Pre-Allocation Congestion Shedding inside Tight 2-Slab Arena with LIVE
+//    PQ QUIC & WebTransport Healthy Delivery (B7)
+// =========================================================================
+
+let runTwoSlabPreAllocSheddingLoop
+    (tightCfg: HostMoqRelayConfig)
+    (uOps: IoUringOps) (uk: MockUringKernel) (ring0: IoUringReactor) (udpFd: OwnedFd)
+    (natCliSock: SocketAddr) (wtCliSock: SocketAddr) (relaySock: SocketAddr)
+    (natCli: QuicConnection) (natSrv: QuicConnection)
+    (wtCli: QuicConnection) (wtSrv: QuicConnection)
+    (wtCB0: WtMoqBridgeState) (wtSB0: WtMoqBridgeState)
+    (txV: View<int>) (rxV: View<int>) (tNow0: int) : int =
+    let mutable fails = 0
+    let mutable ring = ring0
+    let mutable tNow = tNow0
+
+    let auxB : int array = Array.zeroCreate 256
+    let auxV = View.ofArray auxB
+    let p0 = String.toBytes "live"
+    let p1 = String.toBytes "shed"
+    let trk = String.toBytes "av"
+    match buildTwoPartWireNs auxV p0 p1 with
+    | Error _ -> checkCond false "shed: buildTwoPartWireNs" fails
+    | Ok (wNs, afterNs) ->
+        match writeSliceBytes auxV afterNs trk with
+        | Error _ -> checkCond false "shed: writeSliceBytes" fails
+        | Ok trkSp ->
+            let auxRo = View.asReadOnly auxV
+            match runLiveNativeMoqControlHandshake uOps uk ring udpFd natCliSock relaySock natCli natSrv auxRo wNs trkSp trkSp false txV rxV tNow with
+            | Error ec -> checkCond (ec = 0) "shed: native MoQ control handshake" fails
+            | Ok (natCliCtrl, _, natWireSub, rMC, tMC) ->
+                ring <- rMC; tNow <- tMC
+                match runLiveWtMoqControlHandshake uOps uk ring udpFd wtCliSock relaySock wtCli wtSrv wtCB0 wtSB0 auxRo wNs trkSp trkSp false txV rxV tNow with
+                | Error ec -> checkCond (ec = 0) "shed: WT MoQ control handshake" fails
+                | Ok (wtCBInit, wtSBInit, wtWireSub, rWC, tWC) ->
+                    ring <- rWC; tNow <- tWC
+                    let mutable wtCliBr = wtCBInit
+                    let mutable wtSrvBr = wtSBInit
+                    let mutable natDm = MoqDataMapper.createDataMapper ()
+
+                    let alloc0 = SharedObjectArena.createArenaIdAllocator ()
+                    match HostMoqRelayProfile.createRelayArena tightCfg alloc0,
+                          HostMoqRelayProfile.createRelayTrackRouter tightCfg,
+                          HostMoqRelayProfile.createRelaySubscriberPool tightCfg 3,
+                          TrackRouterActor.makeNamespace2 (makeView p0) 0 p0.Length (makeView p1) 0 p1.Length,
+                          TrackRouterActor.makeTrackName (makeView trk) 0 trk.Length with
+                    | Ok (arena0, _), Ok router0, Ok subs, Ok ns, Ok trkName ->
+                        let mutable arena = arena0
+                        let mutable router = router0
+                        subs.[2] <- SubscriberEgressActor.updateCongestion subs.[2] 0 true
+                        match TrackRouterActor.announceNamespace router ns 1 with
+                        | Error _ -> fails <- checkCond false "shed: announceNamespace" fails
+                        | Ok r1 ->
+                            match TrackRouterActor.registerTrack r1 10 ns trkName with
+                            | Error _ -> fails <- checkCond false "shed: registerTrack" fails
+                            | Ok r2 ->
+                                router <- r2
+                                // Subscribe native (0) and WT (1) using wire-decoded alias/name, plus stalled (2)
+                                match TrackRouterActor.subscribe router arena subs 0 natWireSub.VideoAlias ns natWireSub.VideoTrackName RelayMatchMode.MatchExact RelayJoinMode.JoinLiveOnly with
+                                | Ok (_, rS0, aS0) ->
+                                    router <- rS0; arena <- aS0
+                                    match TrackRouterActor.subscribe router arena subs 1 wtWireSub.VideoAlias ns wtWireSub.VideoTrackName RelayMatchMode.MatchExact RelayJoinMode.JoinLiveOnly with
+                                    | Ok (_, rS1, aS1) ->
+                                        router <- rS1; arena <- aS1
+                                        match TrackRouterActor.subscribe router arena subs 2 10 ns trkName RelayMatchMode.MatchExact RelayJoinMode.JoinLiveOnly with
+                                        | Ok (_, rS2, aS2) -> router <- rS2; arena <- aS2
+                                        | Error _ -> fails <- checkCond false "shed: subscribe sub 2" fails
+                                    | Error _ -> fails <- checkCond false "shed: subscribe sub 1" fails
+                                | Error _ -> fails <- checkCond false "shed: subscribe sub 0" fails
+
+                                let payLen = 256
+                                let mutable stepIdx = 0
+                                let mutable deliveredHealthyOverQuic = 0
+                                while stepIdx < 5 do
+                                    invariant (0 <= stepIdx && stepIdx <= 5)
+                                    let gCur = if stepIdx <= 1 then 0 else stepIdx - 1
+                                    let oCur = if stepIdx = 1 then 1 else 0
+                                    if stepIdx = 2 then
+                                        let telFull = SharedObjectArena.telemetry arena
+                                        fails <- checkCond (SharedObjectArena.freeSlabCount arena = 0 && telFull.LiveSlabs = 2 && telFull.LiveShares = 2) "B7: 2-slab Arena 100% full (freeSlabCount=0, LiveSlabs=2) BEFORE GOP 1 publish" fails
+
+                                    let payArr : int array = Array.zeroCreate payLen
+                                    fillPattern payArr (300 + stepIdx * 11)
+                                    // B7: Distinct SubgroupId per uni-stream (MOQT draft-10 s2.2) while filling 2/2 slabs in GOP 0!
+                                    let meta : RelayObjectMeta = {
+                                        TrackAlias = 10; GroupId = gCur; SubgroupId = oCur; ObjectId = oCur
+                                        PublisherPriority = 32; TimestampMs = 2000 + stepIdx * 50
+                                    }
+                                    match TrackRouterActor.publishAndFanOut router arena subs meta (makeView payArr) 0 payLen with
+                                    | Error _ -> fails <- checkCond false "B7: publisher stalled / ArenaExhausted (pre-allocation shedding failed!)" fails
+                                    | Ok (stepOut, rN, aN) ->
+                                        router <- rN; arena <- aN
+                                        if stepIdx = 2 then
+                                            fails <- checkCond (stepOut.ShedObjects >= 2 && stepOut.ReclaimedSlabs >= 1) "B7: GOP 1 publish succeeded ONLY via pre-allocation shedding (ShedObjects>=2, ReclaimedSlabs>=1)" fails
+                                        match SubscriberEgressActor.pollNextTransmit subs.[0] arena,
+                                              SubscriberEgressActor.pollNextTransmit subs.[1] arena with
+                                        | Ok (Some act0, s0If), Ok (Some act1, s1If) ->
+                                            subs.[0] <- s0If; subs.[1] <- s1If
+                                            match deliverSubgroupStreamZeroCopy uOps uk ring udpFd natCliSock wtCliSock relaySock natCli natSrv wtCli wtSrv natCliCtrl natDm wtCliBr wtSrvBr arena meta act0 act1 payArr txV rxV tNow with
+                                            | Error ec -> fails <- checkCond (ec = 0) "B7: live QUIC/WT healthy delivery during shedding failed" fails
+                                            | Ok (dmNext, cbNext, sbNext, rNext, tNext) ->
+                                                natDm <- dmNext; wtCliBr <- cbNext; wtSrvBr <- sbNext; ring <- rNext; tNow <- tNext
+                                                deliveredHealthyOverQuic <- deliveredHealthyOverQuic + 1
+                                            match SubscriberEgressActor.onTransmitComplete subs.[0] arena act0.SendTokenId with
+                                            | Ok (_, s0Done, a1) ->
+                                                subs.[0] <- s0Done; arena <- a1
+                                                match SubscriberEgressActor.onTransmitComplete subs.[1] arena act1.SendTokenId with
+                                                | Ok (_, s1Done, a2) -> subs.[1] <- s1Done; arena <- a2
+                                                | Error _ -> fails <- checkCond false "shed: complete sub 1" fails
+                                            | Error _ -> fails <- checkCond false "shed: complete sub 0" fails
+                                        | _ -> fails <- checkCond false "shed: pollNextTransmit healthy subs" fails
+                                    stepIdx <- stepIdx + 1
+
+                                let tel0 = SubscriberEgressActor.telemetry subs.[0]
+                                let tel1 = SubscriberEgressActor.telemetry subs.[1]
+                                let tel2 = SubscriberEgressActor.telemetry subs.[2]
+                                fails <- checkCond (deliveredHealthyOverQuic = 5 && tel0.DeliveredObjects = 5 && tel0.DroppedObjects = 0 && tel1.DeliveredObjects = 5 && tel1.DroppedObjects = 0) "B7: healthy native QUIC & browser WT subs received 5/5 over live QUIC/WT with 0 drops" fails
+                                fails <- checkCond (tel2.IsStalled && tel2.DroppedObjects >= 4 && tel2.DroppedGroups >= 3) "B7: stalled subscriber shed older GOPs pre-allocation" fails
+
+                                let tdS = WtMoqBridge.onConnectStreamClosed wtSrvBr
+                                let tdC = WtMoqBridge.onConnectStreamClosed wtCliBr
+                                fails <- checkCond (tdS.TeardownSucceeded && tdS.RemainingOwnedShares = 0 && tdC.TeardownSucceeded && tdC.RemainingOwnedShares = 0) "shed: WT bridges cleanly torn down" fails
+                                let mutable di = 0
+                                while di < 3 do
+                                    invariant (0 <= di && di <= 3)
+                                    match SubscriberEgressActor.disconnectSubscriber subs.[di] arena with
+                                    | Ok (_, sDisc, aNext) -> subs.[di] <- sDisc; arena <- aNext
+                                    | Error _ -> fails <- checkCond false "shed: disconnectSubscriber" fails
+                                    di <- di + 1
+                                match TrackRouterActor.drainRouter router arena with
+                                | Ok (_, _, aEnd) ->
+                                    let aTel = SharedObjectArena.telemetry aEnd
+                                    fails <- checkCond (aTel.IngressWrites = 5 && aTel.TotalPayloadBytesCopied = 5 * payLen && aTel.LiveSlabs = 0 && aTel.LiveShares = 0 && aTel.TotalReclaimed = 5) "shed: 1x ingress copy & 100% Arena reclamation" fails
+                                | Error _ -> fails <- checkCond false "shed: drainRouter" fails
+                                match IoUringReactor.beginDrain ring (Lifecycle.unarmedDeadline ()) with
+                                | Ok rDr ->
+                                    match IoUringReactor.closeTrackedFd uOps rDr udpFd with
+                                    | Ok rNf ->
+                                        match IoUringReactor.closeReactor uOps rNf with
+                                        | Ok rCl ->
+                                            QuicNativeEngine.retireConnection natCli
+                                            QuicNativeEngine.retireConnection natSrv
+                                            QuicNativeEngine.retireConnection wtCli
+                                            QuicNativeEngine.retireConnection wtSrv
+                                            fails <- checkCond (IoUringReactor.isClosed rCl && uk.OpenFdCount.[0] = 0 && uk.OpenRingCount.[0] = 0 && uk.DoubleCloseCount.[0] = 0 && uk.RingDoubleReturnCount.[0] = 0) "shed: 100% IoUring reclamation" fails
+                                        | Error _ -> fails <- checkCond false "shed: closeReactor" fails
+                                    | Error _ -> fails <- checkCond false "shed: closeTrackedFd" fails
+                                | Error _ -> fails <- checkCond false "shed: beginDrain" fails
+                    | _ -> fails <- checkCond false "shed: setup arena/router/subs" fails
+                    fails
+
+let testStalledSubscriberSheddingPreservesHealthyDelivery () : int =
+    let mutable fails = 0
+    // Tight 2-slab Arena, GopCacheCap = 1, QueueCap = 4, HighWatermark = 2!
+    // GOP 0 fills 2/2 slabs (freeSlabCount = 0); GOP 1 can ONLY succeed if stalled subscriber's
+    // GOP 0 shares are shed BEFORE slab allocation!
+    match HostMoqRelayProfile.createConfig
+            RelayReactorMode.ReactorIoUring 1 32 16 64 25 1000000000 1200
+            PqGroup.GroupX25519MlKem768 PqSigScheme.SigMlDsa65 TlsCipherSuite.TlsAes256GcmSha384 TlsVerifyMode.VerifyPinnedPqRoot
+            true true 2 512 256 16 1 4 2 65536 4 1200 with
+    | Error _ -> fails <- checkCond false "createConfig tight 2-slab arena" fails
+    | Ok tightCfg ->
+        let uk = createMockUringKernel ()
+        let uOps = buildMockIoUringOps uk
+        let seed : int array = Array.zeroCreate 32
+        let rndSign : int array = Array.zeroCreate 32
+        fillPattern seed 151; fillPattern rndSign 152
+        let pk : int array = Array.zeroCreate 1952
+        let skKey : int array = Array.zeroCreate 4032
+
+        match MlDsa.keygenInternal MlDsa65Param (makeView seed) (View.ofArray pk) (View.ofArray skKey),
+              HostMoqRelayProfile.createIoUringWorker uOps tightCfg 0,
+              SocketTypes.ipv4Loopback 4435, SocketTypes.ipv4Loopback 53001, SocketTypes.ipv4Loopback 53002,
+              makeTestCid 51 8, makeTestCid 52 8, makeTestCid 53 8,
+              makeTestCid 61 8, makeTestCid 62 8, makeTestCid 63 8 with
+        | Ok (), Ok ring0, Ok relaySock, Ok natCliSock, Ok wtCliSock,
+          Ok natCliCid, Ok natOrigDcid, Ok natSrvCid,
+          Ok wtCliCid, Ok wtOrigDcid, Ok wtSrvCid ->
+            match HostMoqRelayProfile.openRelayUdpIoUring uOps ring0 relaySock true 0 with
+            | Error _ -> fails <- checkCond false "shed: openRelayUdpIoUring" fails
+            | Ok (udpFd, ring1) ->
+                match IoUringReactor.submitRecvDatagram uOps ring1 udpFd 16 16 with
+                | Error _ -> fails <- checkCond false "shed: submitRecvDatagram" fails
+                | Ok (_, ring2) ->
+                    let pkRo = makeView pk
+                    let srvId = ServerMlDsaIdentity (PqSigScheme.SigMlDsa65, TlsCredentialFormat.CredentialRawPublicKeyOnly, pkRo, pkRo, makeView skKey, makeView rndSign)
+                    let cliVerify = PeerVerifyPinnedRawPq (PqSigScheme.SigMlDsa65, pkRo, 1798000000)
+                    let sni = String.toBytes "relay.braidpoint.dev"
+                    let relayEp = SocketTypes.toEndpointAddr relaySock
+                    let natCliEp = SocketTypes.toEndpointAddr natCliSock
+                    let wtCliEp = SocketTypes.toEndpointAddr wtCliSock
+
+                    let cRA : int array = Array.zeroCreate 32
+                    let sRA : int array = Array.zeroCreate 32
+                    let cEA : int array = Array.zeroCreate 96
+                    let sEA : int array = Array.zeroCreate 64
+                    let cRB : int array = Array.zeroCreate 32
+                    let sRB : int array = Array.zeroCreate 32
+                    let cEB : int array = Array.zeroCreate 96
+                    let sEB : int array = Array.zeroCreate 64
+                    fillPattern cRA 161; fillPattern sRA 162; fillPattern cEA 163; fillPattern sEA 164
+                    fillPattern cRB 171; fillPattern sRB 172; fillPattern cEB 173; fillPattern sEB 174
+                    let txBuf : int array = Array.zeroCreate 2048
+                    let rxBuf : int array = Array.zeroCreate 2048
+                    let txV = View.ofArray txBuf
+                    let rxV = View.ofArray rxBuf
+
+                    match HostMoqRelayProfile.createQuicRelayClient tightCfg TlsAlpn.AlpnMoq00 natCliCid natOrigDcid relayEp (makeView sni) cliVerify (makeView cRA) (View.ofArray cEA) CongestionMode.CongestionNewReno 1000000,
+                          HostMoqRelayProfile.createQuicRelayServer tightCfg TlsAlpn.AlpnMoq00 natSrvCid natOrigDcid natCliEp srvId (makeView sRA) (makeView sEA) CongestionMode.CongestionNewReno 1000000,
+                          HostMoqRelayProfile.buildQuicRelayConfig tightCfg QuicRole.QuicRoleClient TlsAlpn.AlpnH3 wtCliCid wtOrigDcid,
+                          HostMoqRelayProfile.buildQuicRelayConfig tightCfg QuicRole.QuicRoleServer TlsAlpn.AlpnH3 wtSrvCid wtOrigDcid,
+                          HostMoqRelayProfile.createQuicRelayClient tightCfg TlsAlpn.AlpnH3 wtCliCid wtOrigDcid relayEp (makeView sni) cliVerify (makeView cRB) (View.ofArray cEB) CongestionMode.CongestionNewReno 1000000,
+                          HostMoqRelayProfile.createQuicRelayServer tightCfg TlsAlpn.AlpnH3 wtSrvCid wtOrigDcid wtCliEp srvId (makeView sRB) (makeView sEB) CongestionMode.CongestionNewReno 1000000 with
+                    | Ok natCli, Ok natSrv, Ok wtCliQCfg, Ok wtSrvQCfg, Ok wtCli, Ok wtSrv ->
+                        let (rA, _, eA, tA) = pumpQuicPairOverIoUring uOps uk ring2 udpFd natCliSock relaySock natCli natSrv txV rxV 2000000 32
+                        let (rB, _, eB, tB) = pumpQuicPairOverIoUring uOps uk rA udpFd wtCliSock relaySock wtCli wtSrv txV rxV tA 32
+                        fails <- checkCond (eA = 0 && eB = 0 && QuicNativeEngine.isHandshakeConfirmed natCli && QuicNativeEngine.isHandshakeConfirmed wtCli) "shed: live PQ QUIC & WT handshakes confirmed" fails
+
+                        match runH3SettingsAndConnectHandshake tightCfg uOps uk rB udpFd wtCliSock relaySock wtCliQCfg wtSrvQCfg wtCli wtSrv txV rxV tB with
+                        | Error ec -> fails <- checkCond (ec = 0) "shed: runH3SettingsAndConnectHandshake failed" fails
+                        | Ok (_, _, wtCB0, wtSB0, rH3, tH3) ->
+                            fails <- fails + runTwoSlabPreAllocSheddingLoop tightCfg uOps uk rH3 udpFd natCliSock wtCliSock relaySock natCli natSrv wtCli wtSrv wtCB0 wtSB0 txV rxV tH3
+                    | _ -> fails <- checkCond false "shed: createQuicRelayClient/Server" fails
+        | _ -> fails <- checkCond false "shed: setup PQ keys / IoUring / CIDs" fails
+    fails
+
+[<EntryPoint>]
+let main () : int =
+    let mutable totalFails = 0
+    totalFails <- totalFails + testCapabilitiesAndConfig ()
+    totalFails <- totalFails + testEndToEndDualSubscriberRelayAndDrain ()
+    totalFails <- totalFails + testExactReasonNegativeControls ()
+    totalFails <- totalFails + testStalledSubscriberSheddingPreservesHealthyDelivery ()
+    if totalFails = 0 then
+        Console.writeln "HostMoqRelayProfileTests: ALL PASSED"
+        0
+    else
+        Console.writeln "HostMoqRelayProfileTests: FAILED"
+        1
