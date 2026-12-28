@@ -1,0 +1,1547 @@
+///{ Stratum 4: RFC 9002 sections 4-7 QUIC Loss Detection, RTT Estimation, Probe Timeout (PTO),
+     NewReno & CUBIC Congestion Control, Pacing, and Received Packet Number ACK Tracking
+     (Fidelity.Transport #33, TR-002, TR-003, TR-004, TR-005, TR-014, TR-025).
+     Pure-NTU Zone A core: zero FFI, zero exceptions, ProofKernel-verified monotonic packet numbers
+     and congestion bounds, signature-sealed.
+}///
+module Fidelity.Transport.Quic.Native.QuicLossRecovery
+
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Contracts.Lifecycle
+open Fidelity.Transport.Quic.Contracts.QuicTypes
+open Fidelity.Transport.Quic.Native.QuicPacketCodec
+open Fidelity.Transport.Quic.Native.QuicFrames
+
+let literal NS_PER_US = 1000
+let literal NS_PER_MS = 1000000
+let literal INITIAL_RTT_NS = 333000000
+let literal GRANULARITY_NS = 1000000
+let literal DEFAULT_MAX_ACK_DELAY_NS = 25000000
+let literal PACKET_THRESHOLD = 3
+let literal MAX_DATAGRAM_SIZE = 1200
+let literal INITIAL_CWND = 12000
+let literal MIN_CWND = 2400
+let literal MAX_CWND = 100000000
+let literal SENT_RING_CAP = 256
+let literal SENT_RING_PTO_RESERVE = 2
+let literal PERSISTENT_CONGESTION_THRESHOLD = 3
+
+type PnSpace =
+    | PnSpaceInitial = 0
+    | PnSpaceHandshake = 1
+    | PnSpaceApplication = 2
+
+/// Per-space monotonic packet-number counters (mutable in-place for zero-alloc hot path;
+/// exact monotonicity & cross-space isolation proved by `allocNextPnSelected` and `nextSpaceCounterAfterAlloc`).
+type PnSpaceCounters = {
+    mutable InitNextPn: int
+    mutable HsNextPn: int
+    mutable AppNextPn: int
+}
+
+type CongestionMode =
+    | CongestionNewReno = 0
+    | CongestionCubic = 1
+
+/// RFC 9002 section 5.3 RTT estimator value struct with ProofKernel non-negativity invariants.
+type RttEstimator : struct = {
+    LatestRttNs: int
+    MinRttNs: int
+    SmoothedRttNs: int
+    RttVarNs: int
+    MaxAckDelayNs: int
+    HasSample: bool
+}
+    invariant (
+        0 <= LatestRttNs
+        && 0 <= MinRttNs
+        && 0 <= SmoothedRttNs
+        && 0 <= RttVarNs
+        && 0 <= MaxAckDelayNs)
+
+/// RFC 9002 section 7 NewReno & RFC 9438 CUBIC congestion controller + pacing bucket with ProofKernel bounds.
+type CongestionState : struct = {
+    Mode: CongestionMode
+    Cwnd: int
+    Ssthresh: int
+    BytesInFlight: int
+    RecoveryStartTimeNs: int
+    InRecovery: bool
+    CubicWMax: int
+    CubicWEst: int
+    CubicEpochStartNs: int
+    PacingTokens: int
+    LastPacingRefillNs: int
+}
+    invariant (
+        2400 <= Cwnd && Cwnd <= 100000000
+        && 2400 <= Ssthresh && Ssthresh <= 100000000
+        && 2400 <= CubicWEst && CubicWEst <= 100000000
+        && 0 <= BytesInFlight
+        && 0 <= PacingTokens)
+
+/// Lightweight retransmission & acknowledgment descriptor attached to each sent packet ring entry.
+type SentPacketTag : struct = {
+    CryptoOffset: int
+    CryptoLen: int
+    StreamId: int
+    StreamOffset: int
+    StreamLen: int
+    StreamFin: bool
+    HasHandshakeDone: bool
+    MaxDataVal: int
+    MaxStreamDataSid: int
+    MaxStreamDataVal: int
+    ResetStreamSid: int
+    ResetStreamErr: int
+    ResetStreamFinal: int
+    StopSendingSid: int
+    StopSendingErr: int
+    NewCidSeq: int
+    RetireCidSeq: int
+    HasPathResponse: bool
+}
+    invariant (
+        0 <= CryptoOffset && 0 <= CryptoLen
+        && 0 <= StreamOffset && 0 <= StreamLen
+        && 0 <= MaxDataVal && 0 <= MaxStreamDataVal
+        && 0 <= ResetStreamErr && 0 <= ResetStreamFinal
+        && 0 <= StopSendingErr)
+
+/// Outcome of processing an RFC 9002 timeout event (loss detection or PTO).
+type TimeoutAction : struct = {
+    LostCount: int
+    TriggerPto: bool
+    PtoSpace: PnSpace
+    PtoCountAfter: int
+}
+    invariant (0 <= LostCount && 0 <= PtoCountAfter)
+
+signature
+    type SentSpaceRing
+    type RecvPnTracker
+    type LossRecoveryState
+
+    val emptySentTag () : SentPacketTag
+    val nextMonotonicPn (curNextPn: int) (maxPn: int) : int
+    val allocNextPnSelected (curInit: int) (curHs: int) (curApp: int) (space: PnSpace) : int
+    val nextSpaceCounter (curVal: int) (maxPn: int) (selFlag: int) : int
+    val allocNextPn (counters: PnSpaceCounters) (space: PnSpace) : int
+    val checkedRingIndex (pn: int) : int
+    val cubicTargetCwndBytes (wMaxBytes: int) (elapsedMs: int) : int
+
+    val createRttEstimator (maxAckDelayMs: int) : RttEstimator
+    val updateRtt (est: RttEstimator) (latestRttNs: int) (ackDelayNs: int) (handshakeConfirmed: bool) : RttEstimator
+    val computeLossDelayNs (est: RttEstimator) : int
+    val computePtoDurationNs (est: RttEstimator) (ptoCount: int) (includeMaxAckDelay: bool) : int
+
+    val createCongestionState (mode: CongestionMode) (nowNs: int) : CongestionState
+    val congestionOnSent (cc: CongestionState) (sentBytes: int) : CongestionState
+    val congestionOnAckedWithRtt (cc: CongestionState) (ackedBytes: int) (sentTimeNs: int) (nowNs: int) (rttNs: int) : CongestionState
+    val congestionOnAcked (cc: CongestionState) (ackedBytes: int) (sentTimeNs: int) (nowNs: int) : CongestionState
+    val congestionOnLost (cc: CongestionState) (lostBytes: int) (largestLostSentTimeNs: int) (nowNs: int) : CongestionState
+    val congestionOnPersistentCongestion (cc: CongestionState) : CongestionState
+    val refillPacingTokens (cc: CongestionState) (rtt: RttEstimator) (nowNs: int) : CongestionState
+    val availableSendAllowance (cc: CongestionState) : int
+    val canSendMore (cc: CongestionState) (packetBytes: int) : bool
+
+    val createRecvPnTracker () : RecvPnTracker
+    val recordReceivedPn (tr: RecvPnTracker) (pn: int) (recvTimeNs: int) (ackEliciting: bool) : bool
+    val markAckPending (tr: RecvPnTracker) : unit
+    val hasPendingAck (tr: RecvPnTracker) : bool
+    val largestRecvPn (tr: RecvPnTracker) : int
+    val buildAckFrame (tr: RecvPnTracker) (nowNs: int) (ackDelayExponent: int) : Result<QuicAckFrame, QuicError>
+    val clearPendingAck (tr: RecvPnTracker) : unit
+
+    val createLossRecovery (mode: CongestionMode) (maxAckDelayMs: int) (nowNs: int) : LossRecoveryState
+    val allocatePacketNumber (lr: LossRecoveryState) (space: PnSpace) : Result<int, QuicError>
+    val hasSentSlotCapacity (lr: LossRecoveryState) (space: PnSpace) : bool
+    val hasPtoSentSlotCapacity (lr: LossRecoveryState) (space: PnSpace) : bool
+    val spaceUnackedCount (lr: LossRecoveryState) (space: PnSpace) : int
+    val spaceLargestAcked (lr: LossRecoveryState) (space: PnSpace) : int
+    val spaceNextPn (lr: LossRecoveryState) (space: PnSpace) : int
+    val lrPnCounters (lr: LossRecoveryState) : PnSpaceCounters
+    val recordPacketSent
+        (lr: LossRecoveryState)
+        (space: PnSpace)
+        (pn: int)
+        (sentTimeNs: int)
+        (sentBytes: int)
+        (ackEliciting: bool)
+        (inFlight: bool)
+        (tag: SentPacketTag) : unit
+
+    val onAckFrameReceivedWire
+        (lr: LossRecoveryState)
+        (space: PnSpace)
+        (ack: QuicAckFrame)
+        (ackSrc: ReadOnlyView<int>)
+        (hasAckSrc: bool)
+        (ackDelayExponent: int)
+        (nowNs: int)
+        (handshakeConfirmed: bool)
+        (outLostTags: SentPacketTag array)
+        (outAckedTags: SentPacketTag array) : int * int
+
+    val onAckFrameReceived
+        (lr: LossRecoveryState)
+        (space: PnSpace)
+        (ack: QuicAckFrame)
+        (ackDelayExponent: int)
+        (nowNs: int)
+        (handshakeConfirmed: bool)
+        (outLostTags: SentPacketTag array) : int
+
+    val onTimeoutExpired
+        (lr: LossRecoveryState)
+        (nowNs: int)
+        (handshakeConfirmed: bool)
+        (outLostTags: SentPacketTag array) : TimeoutAction
+
+    val resetSpaceInFlightForRetry (lr: LossRecoveryState) (space: PnSpace) (nowNs: int) : unit
+    val discardSpace (lr: LossRecoveryState) (space: PnSpace) : unit
+    val computeTimerDeadline (lr: LossRecoveryState) (nowNs: int) (handshakeConfirmed: bool) : DeadlineNs
+    val collectUnackedTagsForPto (lr: LossRecoveryState) (space: PnSpace) (outTags: SentPacketTag array) : int
+    val lrRefillPacing (lr: LossRecoveryState) (nowNs: int) : unit
+    val lrRtt (lr: LossRecoveryState) : RttEstimator
+    val lrCongestion (lr: LossRecoveryState) : CongestionState
+    val lrPtoCount (lr: LossRecoveryState) : int
+    val lrTotalLost (lr: LossRecoveryState) : int
+    val lrTotalAcked (lr: LossRecoveryState) : int
+    val lrTotalPtoFires (lr: LossRecoveryState) : int
+    val lrHasAckElicitingInFlight (lr: LossRecoveryState) (space: PnSpace) : bool
+    val lrSetMaxAckDelayMs (lr: LossRecoveryState) (maxAckDelayMs: int) : unit
+    val lrSetPeerAddressValidated (lr: LossRecoveryState) (validated: bool) : unit
+    val lrSetServerRole (lr: LossRecoveryState) (isServer: bool) : unit
+    val lrSetAntiAmpBlocked (lr: LossRecoveryState) (blocked: bool) : unit
+    val lrSetHandshakeKeysReady (lr: LossRecoveryState) (ready: bool) : unit
+end
+
+module QuicLossRecovery : gradeZero =
+    let literal PKT_EMPTY = 0
+    let literal PKT_SENT = 1
+    let literal PKT_ACKED = 2
+    let literal PKT_LOST = 3
+    let literal RECV_PN_WORDS = 4
+    let literal RECV_PN_BITS_PER_WORD = 60
+    let literal RECV_PN_WINDOW = 240
+    let literal RECV_PN_MASK60 = 1152921504606846975
+
+    let emptyArr : int array = Array.zeroCreate 0
+    let emptyRo () : ReadOnlyView<int> = View.asReadOnly (View.ofArray emptyArr)
+
+    type SentSpaceRing = {
+        mutable LargestAckedPn: int
+        mutable LargestSentAckElicitingTimeNs: int
+        mutable AckElicitingInFlight: int
+        mutable UnackedCount: int
+        mutable LossTimeNs: int
+        mutable PcConsumedMaxPn: int
+        mutable Discarded: bool
+        State: int array
+        Pns: int array
+        SentTimeNs: int array
+        SentBytes: int array
+        AckEliciting: bool array
+        InFlight: bool array
+        CryptoOffset: int array
+        CryptoLen: int array
+        StreamId: int array
+        StreamOffset: int array
+        StreamLen: int array
+        StreamFin: bool array
+        HasHandshakeDone: bool array
+        MaxDataVal: int array
+        MaxStreamDataSid: int array
+        MaxStreamDataVal: int array
+        ResetStreamSid: int array
+        ResetStreamErr: int array
+        ResetStreamFinal: int array
+        StopSendingSid: int array
+        StopSendingErr: int array
+        NewCidSeq: int array
+        RetireCidSeq: int array
+        HasPathResponse: bool array
+    }
+
+    type RecvPnTracker = {
+        mutable LargestPn: int
+        mutable LargestRecvTimeNs: int
+        RecentBits: int array
+        mutable AckPending: bool
+        mutable AckElicitingSinceAck: int
+        mutable HasAny: bool
+    }
+
+    type LossRecoveryState = {
+        mutable InitNextPn: int
+        mutable HsNextPn: int
+        mutable AppNextPn: int
+        InitialSpace: SentSpaceRing
+        HandshakeSpace: SentSpaceRing
+        AppSpace: SentSpaceRing
+        mutable Rtt: RttEstimator
+        mutable Congestion: CongestionState
+        mutable PtoCount: int
+        mutable IsServer: bool
+        mutable PeerAddressValidated: bool
+        mutable AntiAmpBlocked: bool
+        mutable HandshakeKeysReady: bool
+        mutable FirstRttSampleTimeNs: int
+        mutable TotalLostPackets: int
+        mutable TotalAckedPackets: int
+        mutable TotalPtoFires: int
+    }
+
+    let emptySentTag () : SentPacketTag =
+        {
+            CryptoOffset = 0
+            CryptoLen = 0
+            StreamId = -1
+            StreamOffset = 0
+            StreamLen = 0
+            StreamFin = false
+            HasHandshakeDone = false
+            MaxDataVal = 0
+            MaxStreamDataSid = -1
+            MaxStreamDataVal = 0
+            ResetStreamSid = -1
+            ResetStreamErr = 0
+            ResetStreamFinal = 0
+            StopSendingSid = -1
+            StopSendingErr = 0
+            NewCidSeq = -1
+            RetireCidSeq = -1
+            HasPathResponse = false
+        }
+
+    /// ProofKernel-verified strictly monotonic QUIC packet number increment.
+    let nextMonotonicPn (curNextPn: int) (maxPn: int) : int =
+        require (0 <= curNextPn && 0 <= maxPn && curNextPn <= maxPn - 1)
+        ensure (fun r -> r = curNextPn + 1 && r > curNextPn && r <= maxPn)
+        curNextPn + 1
+
+    /// ProofKernel-verified zero-allocation selected packet number calculation (B3 + B19):
+    /// returns the current NextPn for `space` if `< QUIC_MAX_PACKET_NUMBER`, or `-1` on exhaustion.
+    let allocNextPnSelected (curInit: int) (curHs: int) (curApp: int) (space: PnSpace) : int =
+        require (
+            0 <= curInit && curInit <= 4611686018427387903
+            && 0 <= curHs && curHs <= 4611686018427387903
+            && 0 <= curApp && curApp <= 4611686018427387903)
+        ensure (fun r ->
+            -1 <= r && r < 4611686018427387903
+            && (space <> PnSpace.PnSpaceInitial || ((curInit <= 4611686018427387902 && r = curInit) || (curInit > 4611686018427387902 && r = -1)))
+            && (space <> PnSpace.PnSpaceHandshake || ((curHs <= 4611686018427387902 && r = curHs) || (curHs > 4611686018427387902 && r = -1)))
+            && (space <> PnSpace.PnSpaceApplication || ((curApp <= 4611686018427387902 && r = curApp) || (curApp > 4611686018427387902 && r = -1))))
+        if space = PnSpace.PnSpaceInitial then
+            if curInit <= 4611686018427387902 then curInit else -1
+        elif space = PnSpace.PnSpaceHandshake then
+            if curHs <= 4611686018427387902 then curHs else -1
+        else
+            if curApp <= 4611686018427387902 then curApp else -1
+
+    /// ProofKernel-verified zero-allocation per-space counter transition (B3 + B19):
+    /// increments ONLY when `selFlag = 1` (and `<= maxPn - 1`); strictly preserves any unselected space (`selFlag <> 1`) unchanged!
+    let nextSpaceCounter (curVal: int) (maxPn: int) (selFlag: int) : int =
+        require (0 <= curVal && 0 <= maxPn && curVal <= maxPn)
+        ensure (fun r -> 0 <= r && r <= maxPn)
+        ensure (fun r -> selFlag = 1 || r = curVal)
+        ensure (fun r -> selFlag <> 1 || curVal > maxPn - 1 || r = curVal + 1)
+        ensure (fun r -> selFlag <> 1 || curVal <= maxPn - 1 || r = curVal)
+        if selFlag <> 1 then
+            curVal
+        elif curVal <= maxPn - 1 then
+            nextMonotonicPn curVal maxPn
+        else
+            curVal
+
+    /// ProofKernel-verified zero-allocation per-space packet number allocator (B3 + B19):
+    /// mutates ONLY the selected space counter in-place and returns the allocated PN (`>= 0`) or `-1`.
+    /// Emits ZERO `memref.alloc` and ZERO `__phg_box_i64ref`!
+    let allocNextPn (counters: PnSpaceCounters) (space: PnSpace) : int =
+        ensure (fun r -> -1 <= r && r < 4611686018427387903)
+        let ci = counters.InitNextPn
+        let ch = counters.HsNextPn
+        let ca = counters.AppNextPn
+        if 0 <= ci && ci <= 4611686018427387903 && 0 <= ch && ch <= 4611686018427387903 && 0 <= ca && ca <= 4611686018427387903 then
+            let pn = allocNextPnSelected ci ch ca space
+            let nInit = nextSpaceCounter ci 4611686018427387903 (if space = PnSpace.PnSpaceInitial then 1 else 0)
+            let nHs = nextSpaceCounter ch 4611686018427387903 (if space = PnSpace.PnSpaceHandshake then 1 else 0)
+            let nApp = nextSpaceCounter ca 4611686018427387903 (if space = PnSpace.PnSpaceApplication then 1 else 0)
+            counters.InitNextPn <- nInit
+            counters.HsNextPn <- nHs
+            counters.AppNextPn <- nApp
+            pn
+        else
+            -1
+
+    /// ProofKernel-verified fixed-capacity sent-packet ring index (0 .. SENT_RING_CAP - 1).
+    let checkedRingIndex (pn: int) : int =
+        require (0 <= pn && pn <= QUIC_MAX_PACKET_NUMBER)
+        ensure (fun r -> 0 <= r && r < SENT_RING_CAP)
+        pn % SENT_RING_CAP
+
+    /// Bounded integer cube root floor(cbrt(n)) via binary search for RFC 9438 CUBIC K computation.
+    let icbrt (n: int) : int =
+        if n <= 0 then 0
+        else
+            let mutable lo = 0
+            let mutable hi = 2000000
+            let mutable step = 0
+            while step < 24 && lo < hi do
+                decreases (24 - step)
+                step <- step + 1
+                let mid = (lo + hi + 1) / 2
+                let midSq = mid * mid
+                if midSq <= n / mid then
+                    lo <- mid
+                else
+                    hi <- mid - 1
+            lo
+
+    /// RFC 9438 section 4.2 exact integer CUBIC window W_cubic(t) = C * (t - K)^3 + W_max
+    /// with beta = 0.7, C = 0.4, MSS = 1200 (C * MSS = 480 bytes/s^3) in centisecond precision.
+    let cubicTargetCwndBytes (wMaxBytes: int) (elapsedMs: int) : int =
+        let safeWMax = if wMaxBytes < MIN_CWND then MIN_CWND elif wMaxBytes > MAX_CWND then MAX_CWND else wMaxBytes
+        let safeElapsedMs = if elapsedMs < 0 then 0 elif elapsedMs > 50000 then 50000 else elapsedMs
+        // K_cs^3 = (0.3 / 0.4) * (W_max / 1200) * 100^3 = 750000 * W_max / 1200 = 625 * W_max
+        let kCsCubed = 625 * safeWMax
+        let kCs = icbrt kCsCubed
+        let tCs = safeElapsedMs / 10
+        let rawDt = tCs - kCs
+        let dt =
+            if rawDt < -5000 then -5000
+            elif rawDt > 5000 then 5000
+            else rawDt
+        let absDt = if dt < 0 then -dt else dt
+        let deltaBytes = (48 * absDt * absDt * absDt) / 100000
+        let rawTarget =
+            if dt < 0 then safeWMax - deltaBytes
+            else safeWMax + deltaBytes
+        if rawTarget < MIN_CWND then MIN_CWND
+        elif rawTarget > MAX_CWND then MAX_CWND
+        else rawTarget
+
+    // =========================================================================
+    // RFC 9002 Section 5.3 RTT Estimator & Section 6.2 PTO Calculation
+    // =========================================================================
+
+    let createRttEstimator (maxAckDelayMs: int) : RttEstimator =
+        let madNs =
+            if maxAckDelayMs <= 0 then DEFAULT_MAX_ACK_DELAY_NS
+            elif maxAckDelayMs > 16383 then 16383 * NS_PER_MS
+            else maxAckDelayMs * NS_PER_MS
+        {
+            LatestRttNs = INITIAL_RTT_NS
+            MinRttNs = 0
+            SmoothedRttNs = INITIAL_RTT_NS
+            RttVarNs = INITIAL_RTT_NS / 2
+            MaxAckDelayNs = madNs
+            HasSample = false
+        }
+
+    let updateRtt (est: RttEstimator) (latestRttNs: int) (ackDelayNs: int) (handshakeConfirmed: bool) : RttEstimator =
+        require (0 <= latestRttNs && latestRttNs <= 2000000000 && 0 <= ackDelayNs && ackDelayNs <= 2000000000)
+        ensure (fun r ->
+            0 <= r.LatestRttNs
+            && 0 <= r.MinRttNs
+            && 0 <= r.SmoothedRttNs
+            && 0 <= r.RttVarNs
+            && r.HasSample = true)
+        if not est.HasSample then
+            {
+                LatestRttNs = latestRttNs
+                MinRttNs = latestRttNs
+                SmoothedRttNs = latestRttNs
+                RttVarNs = latestRttNs / 2
+                MaxAckDelayNs = est.MaxAckDelayNs
+                HasSample = true
+            }
+        else
+            let nextMin = if latestRttNs < est.MinRttNs then latestRttNs else est.MinRttNs
+            let clampedDelay =
+                if handshakeConfirmed && ackDelayNs > est.MaxAckDelayNs then est.MaxAckDelayNs
+                else ackDelayNs
+            let adjustedRtt =
+                if latestRttNs >= nextMin + clampedDelay then latestRttNs - clampedDelay
+                else latestRttNs
+            let diff =
+                if est.SmoothedRttNs >= adjustedRtt then est.SmoothedRttNs - adjustedRtt
+                else adjustedRtt - est.SmoothedRttNs
+            let rawVar = (est.RttVarNs + est.RttVarNs + est.RttVarNs + diff) / 4
+            let nextVar = if rawVar >= 0 then rawVar else 0
+            let srtt7 =
+                est.SmoothedRttNs + est.SmoothedRttNs + est.SmoothedRttNs
+                + est.SmoothedRttNs + est.SmoothedRttNs + est.SmoothedRttNs + est.SmoothedRttNs
+            let rawSrtt = (srtt7 + adjustedRtt) / 8
+            let nextSrtt = if rawSrtt >= 0 then rawSrtt else 0
+            let safeMin = if nextMin >= 0 then nextMin else 0
+            {
+                LatestRttNs = latestRttNs
+                MinRttNs = safeMin
+                SmoothedRttNs = nextSrtt
+                RttVarNs = nextVar
+                MaxAckDelayNs = est.MaxAckDelayNs
+                HasSample = true
+            }
+
+    /// RFC 9002 section 6.1.2 time-threshold loss delay: max(9/8 * max(smoothed_rtt, latest_rtt), kGranularity).
+    let computeLossDelayNs (est: RttEstimator) : int =
+        ensure (fun r -> r >= GRANULARITY_NS)
+        let baseRtt =
+            if est.SmoothedRttNs >= est.LatestRttNs then est.SmoothedRttNs
+            else est.LatestRttNs
+        let scaled = baseRtt + (baseRtt / 8)
+        if scaled >= GRANULARITY_NS then scaled
+        else GRANULARITY_NS
+
+    /// RFC 9002 section 6.2.1 Probe Timeout duration with bounded exponential backoff (2^min(ptoCount, 10)).
+    let computePtoDurationNs (est: RttEstimator) (ptoCount: int) (includeMaxAckDelay: bool) : int =
+        require (0 <= ptoCount && ptoCount <= 16)
+        ensure (fun r -> r >= GRANULARITY_NS)
+        let fourVar = est.RttVarNs + est.RttVarNs + est.RttVarNs + est.RttVarNs
+        let varTerm = if fourVar >= GRANULARITY_NS then fourVar else GRANULARITY_NS
+        let ackTerm = if includeMaxAckDelay then est.MaxAckDelayNs else 0
+        let basePto = est.SmoothedRttNs + varTerm + ackTerm
+        let clampedBase = if basePto > 30000000000 then 30000000000 else basePto
+        let shift = if ptoCount <= 6 then ptoCount else 6
+        let mutable res = clampedBase
+        let mutable i = 0
+        while i < shift do
+            decreases (shift - i)
+            if res <= 15000000000 then
+                res <- res + res
+            i <- i + 1
+        if res >= GRANULARITY_NS then res else GRANULARITY_NS
+
+    // =========================================================================
+    // RFC 9002 Section 7 NewReno & CUBIC Congestion Control + Pacing
+    // =========================================================================
+
+    let createCongestionState (mode: CongestionMode) (nowNs: int) : CongestionState =
+        let t0 = if nowNs >= 0 then nowNs else 0
+        {
+            Mode = mode
+            Cwnd = INITIAL_CWND
+            Ssthresh = MAX_CWND
+            BytesInFlight = 0
+            RecoveryStartTimeNs = 0
+            InRecovery = false
+            CubicWMax = INITIAL_CWND
+            CubicWEst = INITIAL_CWND
+            CubicEpochStartNs = t0
+            PacingTokens = INITIAL_CWND
+            LastPacingRefillNs = t0
+        }
+
+    let clampCwnd (v: int) : int =
+        ensure (fun r -> 2400 <= r && r <= 100000000)
+        if v < 2400 then 2400
+        elif v > 100000000 then 100000000
+        else v
+
+    let clampNonNeg (v: int) : int =
+        ensure (fun r -> 0 <= r)
+        if v < 0 then 0 else v
+
+    let clampRttNs (v: int) : int =
+        ensure (fun r -> 0 <= r && r <= 2000000000)
+        if v < 0 then 0
+        elif v > 2000000000 then 2000000000
+        else v
+
+    let congestionOnSent (cc: CongestionState) (sentBytes: int) : CongestionState =
+        require (0 <= sentBytes && sentBytes <= 65536)
+        ensure (fun r -> 2400 <= r.Cwnd && r.Cwnd <= 100000000 && 0 <= r.BytesInFlight)
+        let safeCwnd = clampCwnd cc.Cwnd
+        let safeSsthresh = clampCwnd cc.Ssthresh
+        let safeWEst = clampCwnd cc.CubicWEst
+        let safeInFlight = clampNonNeg cc.BytesInFlight
+        let nextTokens = clampNonNeg (cc.PacingTokens - sentBytes)
+        {
+            Mode = cc.Mode
+            Cwnd = safeCwnd
+            Ssthresh = safeSsthresh
+            BytesInFlight = safeInFlight + sentBytes
+            RecoveryStartTimeNs = cc.RecoveryStartTimeNs
+            InRecovery = cc.InRecovery
+            CubicWMax = cc.CubicWMax
+            CubicWEst = safeWEst
+            CubicEpochStartNs = cc.CubicEpochStartNs
+            PacingTokens = nextTokens
+            LastPacingRefillNs = cc.LastPacingRefillNs
+        }
+
+    let congestionOnAckedWithRtt (cc: CongestionState) (ackedBytes: int) (sentTimeNs: int) (nowNs: int) (rttNs: int) : CongestionState =
+        require (0 <= ackedBytes && ackedBytes <= 65536 && 0 <= sentTimeNs && 0 <= nowNs && 0 <= rttNs)
+        ensure (fun r -> 2400 <= r.Cwnd && r.Cwnd <= 100000000 && 0 <= r.BytesInFlight)
+        let nextInFlight = clampNonNeg (cc.BytesInFlight - ackedBytes)
+        let inRec = cc.InRecovery && sentTimeNs <= cc.RecoveryStartTimeNs
+        let mutable nextWEst = clampCwnd cc.CubicWEst
+        let rawCwnd =
+            if inRec then
+                cc.Cwnd
+            elif cc.Cwnd < cc.Ssthresh then
+                let ssCwnd = cc.Cwnd + ackedBytes
+                nextWEst <- clampCwnd ssCwnd
+                ssCwnd
+            elif cc.Mode = CongestionMode.CongestionCubic then
+                // RFC 9438 sections 4.2-4.4 (B13):
+                // 1) Update ACK-dependent W_est += alpha_aimd * ackedBytes * maxDatagramSize / cwnd (alpha_aimd = 9/17).
+                // 2) Compute W_cubic(t) and target = min(W_cubic(t + RTT), 1.5 * cwnd).
+                // 3) Per RFC 9438 section 4.3, enter TCP-friendly region (cwnd <- W_est) whenever W_est > W_cubic(t);
+                //    otherwise use concave/convex CUBIC region (target > cwnd -> cwnd += (target - cwnd) * ackedBytes / cwnd),
+                //    with NO unconditional Reno increment on top.
+                let wEstInc = (9 * ackedBytes * MAX_DATAGRAM_SIZE) / (17 * cc.Cwnd)
+                let updatedWEst = clampCwnd (cc.CubicWEst + wEstInc)
+                nextWEst <- updatedWEst
+                let elapsedMs = if nowNs > cc.CubicEpochStartNs then (nowNs - cc.CubicEpochStartNs) / NS_PER_MS else 0
+                let clampedElapsedMs = if elapsedMs > 50000 then 50000 else elapsedMs
+                let rttMsRaw = rttNs / NS_PER_MS
+                let rttMs = if rttMsRaw < 1 then 1 elif rttMsRaw > 5000 then 5000 else rttMsRaw
+                let wCubicNow = cubicTargetCwndBytes cc.CubicWMax clampedElapsedMs
+                let wCubicNext = cubicTargetCwndBytes cc.CubicWMax (clampedElapsedMs + rttMs)
+                let maxTarget = cc.Cwnd + (cc.Cwnd / 2)
+                let target = if wCubicNext > maxTarget then maxTarget else wCubicNext
+                if updatedWEst > wCubicNow then
+                    if updatedWEst > cc.Cwnd then updatedWEst else cc.Cwnd
+                elif target > cc.Cwnd then
+                    cc.Cwnd + (((target - cc.Cwnd) * ackedBytes) / cc.Cwnd)
+                else
+                    cc.Cwnd
+            else
+                let inc = (MAX_DATAGRAM_SIZE * ackedBytes) / cc.Cwnd
+                let step = if inc < 1 && ackedBytes > 0 then 1 else inc
+                cc.Cwnd + step
+        let nextCwnd = clampCwnd rawCwnd
+        let safeSsthresh = clampCwnd cc.Ssthresh
+        let safeTokens = clampNonNeg cc.PacingTokens
+        let nextInRecovery = if cc.InRecovery && sentTimeNs > cc.RecoveryStartTimeNs then false else cc.InRecovery
+        {
+            Mode = cc.Mode
+            Cwnd = nextCwnd
+            Ssthresh = safeSsthresh
+            BytesInFlight = nextInFlight
+            RecoveryStartTimeNs = cc.RecoveryStartTimeNs
+            InRecovery = nextInRecovery
+            CubicWMax = cc.CubicWMax
+            CubicWEst = nextWEst
+            CubicEpochStartNs = cc.CubicEpochStartNs
+            PacingTokens = safeTokens
+            LastPacingRefillNs = cc.LastPacingRefillNs
+        }
+
+    let congestionOnAcked (cc: CongestionState) (ackedBytes: int) (sentTimeNs: int) (nowNs: int) : CongestionState =
+        require (0 <= ackedBytes && ackedBytes <= 65536 && 0 <= sentTimeNs && 0 <= nowNs)
+        ensure (fun r -> 2400 <= r.Cwnd && r.Cwnd <= 100000000 && 0 <= r.BytesInFlight)
+        congestionOnAckedWithRtt cc ackedBytes sentTimeNs nowNs INITIAL_RTT_NS
+
+    let congestionOnLost (cc: CongestionState) (lostBytes: int) (largestLostSentTimeNs: int) (nowNs: int) : CongestionState =
+        require (0 <= lostBytes && lostBytes <= 1000000 && 0 <= largestLostSentTimeNs && 0 <= nowNs)
+        ensure (fun r -> 2400 <= r.Cwnd && r.Cwnd <= 100000000 && 2400 <= r.Ssthresh && 0 <= r.BytesInFlight)
+        let nextInFlight = clampNonNeg (cc.BytesInFlight - lostBytes)
+        let safeTokens = clampNonNeg cc.PacingTokens
+        if cc.InRecovery && largestLostSentTimeNs <= cc.RecoveryStartTimeNs then
+            let safeCwnd = clampCwnd cc.Cwnd
+            let safeSsthresh = clampCwnd cc.Ssthresh
+            let safeWEst = clampCwnd cc.CubicWEst
+            {
+                Mode = cc.Mode
+                Cwnd = safeCwnd
+                Ssthresh = safeSsthresh
+                BytesInFlight = nextInFlight
+                RecoveryStartTimeNs = cc.RecoveryStartTimeNs
+                InRecovery = cc.InRecovery
+                CubicWMax = cc.CubicWMax
+                CubicWEst = safeWEst
+                CubicEpochStartNs = cc.CubicEpochStartNs
+                PacingTokens = safeTokens
+                LastPacingRefillNs = cc.LastPacingRefillNs
+            }
+        else
+            let reduced =
+                if cc.Mode = CongestionMode.CongestionCubic then
+                    (cc.Cwnd * 7) / 10
+                else
+                    cc.Cwnd / 2
+            let nextCwnd = clampCwnd reduced
+            {
+                Mode = cc.Mode
+                Cwnd = nextCwnd
+                Ssthresh = nextCwnd
+                BytesInFlight = nextInFlight
+                RecoveryStartTimeNs = nowNs
+                InRecovery = true
+                CubicWMax = cc.Cwnd
+                CubicWEst = nextCwnd
+                CubicEpochStartNs = nowNs
+                PacingTokens = safeTokens
+                LastPacingRefillNs = cc.LastPacingRefillNs
+            }
+
+    let congestionOnPersistentCongestion (cc: CongestionState) : CongestionState =
+        ensure (fun r -> r.Cwnd = MIN_CWND && r.InRecovery = false)
+        {
+            Mode = cc.Mode
+            Cwnd = MIN_CWND
+            Ssthresh = cc.Ssthresh
+            BytesInFlight = cc.BytesInFlight
+            RecoveryStartTimeNs = 0
+            InRecovery = false
+            CubicWMax = cc.Cwnd
+            CubicWEst = MIN_CWND
+            CubicEpochStartNs = cc.CubicEpochStartNs
+            PacingTokens = MIN_CWND
+            LastPacingRefillNs = cc.LastPacingRefillNs
+        }
+
+    let refillPacingTokens (cc: CongestionState) (rtt: RttEstimator) (nowNs: int) : CongestionState =
+        if nowNs <= cc.LastPacingRefillNs then
+            cc
+        else
+            let elapsedUs = (nowNs - cc.LastPacingRefillNs) / NS_PER_US
+            let rttUs = if rtt.SmoothedRttNs >= NS_PER_MS then rtt.SmoothedRttNs / NS_PER_US else 1000
+            let addTokens =
+                if elapsedUs <= 0 then 0
+                else
+                    let clampedUs = if elapsedUs > 1000000 then 1000000 else elapsedUs
+                    // RFC 9002 section 7.7 pacing gain = 1.25 * cwnd / smoothed_rtt
+                    (cc.Cwnd * 5 * clampedUs) / (4 * rttUs)
+            let maxBurst = if cc.Cwnd > INITIAL_CWND then cc.Cwnd else INITIAL_CWND
+            let rawTokens = cc.PacingTokens + addTokens
+            let nextTokens =
+                if rawTokens < 0 then 0
+                elif rawTokens > maxBurst then maxBurst
+                else rawTokens
+            let safeCwnd = clampCwnd cc.Cwnd
+            let safeSsthresh = clampCwnd cc.Ssthresh
+            let safeWEst = clampCwnd cc.CubicWEst
+            let safeInFlight = if cc.BytesInFlight >= 0 then cc.BytesInFlight else 0
+            {
+                Mode = cc.Mode
+                Cwnd = safeCwnd
+                Ssthresh = safeSsthresh
+                BytesInFlight = safeInFlight
+                RecoveryStartTimeNs = cc.RecoveryStartTimeNs
+                InRecovery = cc.InRecovery
+                CubicWMax = cc.CubicWMax
+                CubicWEst = safeWEst
+                CubicEpochStartNs = cc.CubicEpochStartNs
+                PacingTokens = nextTokens
+                LastPacingRefillNs = nowNs
+            }
+
+    let availableSendAllowance (cc: CongestionState) : int =
+        let cwndRem = if cc.Cwnd > cc.BytesInFlight then cc.Cwnd - cc.BytesInFlight else 0
+        if cwndRem < cc.PacingTokens then cwndRem else cc.PacingTokens
+
+    let canSendMore (cc: CongestionState) (packetBytes: int) : bool =
+        if packetBytes <= 0 then true
+        else cc.BytesInFlight + packetBytes <= cc.Cwnd && packetBytes <= cc.PacingTokens
+
+    // =========================================================================
+    // Received Packet Number ACK Tracker (240-packet 4x60-bit sliding bitmap)
+    // =========================================================================
+
+    let recvBitIsSet (bits: int array) (dist: int) : bool =
+        if dist >= 0 && dist < RECV_PN_WINDOW then
+            let w = dist / RECV_PN_BITS_PER_WORD
+            let b = dist % RECV_PN_BITS_PER_WORD
+            (bits.[w] &&& (1 <<< b)) <> 0
+        else
+            false
+
+    let recvBitSet (bits: int array) (dist: int) : unit =
+        if dist >= 0 && dist < RECV_PN_WINDOW then
+            let w = dist / RECV_PN_BITS_PER_WORD
+            let b = dist % RECV_PN_BITS_PER_WORD
+            bits.[w] <- bits.[w] ||| (1 <<< b)
+
+    let shiftRecvBitsLeft (bits: int array) (diff: int) : unit =
+        if diff >= RECV_PN_WINDOW then
+            bits.[0] <- 1
+            bits.[1] <- 0
+            bits.[2] <- 0
+            bits.[3] <- 0
+        elif diff > 0 then
+            let wShift = diff / RECV_PN_BITS_PER_WORD
+            let bShift = diff % RECV_PN_BITS_PER_WORD
+            let mutable w = RECV_PN_WORDS - 1
+            while w >= 0 do
+                decreases (w + 1)
+                let srcW = w - wShift
+                let newVal =
+                    if srcW < 0 then 0
+                    else
+                        let loPart = (bits.[srcW] <<< bShift) &&& RECV_PN_MASK60
+                        let hiPart =
+                            if bShift > 0 && srcW - 1 >= 0 then
+                                bits.[srcW - 1] >>> (RECV_PN_BITS_PER_WORD - bShift)
+                            else 0
+                        loPart ||| hiPart
+                bits.[w] <- newVal
+                w <- w - 1
+            bits.[0] <- bits.[0] ||| 1
+
+    let createRecvPnTracker () : RecvPnTracker =
+        {
+            LargestPn = -1
+            LargestRecvTimeNs = 0
+            RecentBits = Array.zeroCreate RECV_PN_WORDS
+            AckPending = false
+            AckElicitingSinceAck = 0
+            HasAny = false
+        }
+
+    /// Records a received packet number; returns false if duplicate (already seen within 240-pn window).
+    let recordReceivedPn (tr: RecvPnTracker) (pn: int) (recvTimeNs: int) (ackEliciting: bool) : bool =
+        if pn < 0 then
+            false
+        elif not tr.HasAny then
+            tr.HasAny <- true
+            tr.LargestPn <- pn
+            tr.LargestRecvTimeNs <- recvTimeNs
+            tr.RecentBits.[0] <- 1
+            tr.RecentBits.[1] <- 0
+            tr.RecentBits.[2] <- 0
+            tr.RecentBits.[3] <- 0
+            if ackEliciting then
+                tr.AckPending <- true
+                tr.AckElicitingSinceAck <- tr.AckElicitingSinceAck + 1
+            true
+        elif pn > tr.LargestPn then
+            let diff = pn - tr.LargestPn
+            shiftRecvBitsLeft tr.RecentBits diff
+            tr.LargestPn <- pn
+            tr.LargestRecvTimeNs <- recvTimeNs
+            if ackEliciting then
+                tr.AckPending <- true
+                tr.AckElicitingSinceAck <- tr.AckElicitingSinceAck + 1
+            true
+        else
+            let diff = tr.LargestPn - pn
+            if diff >= RECV_PN_WINDOW then
+                // Older than 240-packet tracking window -> treat as duplicate
+                false
+            elif recvBitIsSet tr.RecentBits diff then
+                false
+            else
+                recvBitSet tr.RecentBits diff
+                if ackEliciting then
+                    tr.AckPending <- true
+                    tr.AckElicitingSinceAck <- tr.AckElicitingSinceAck + 1
+                true
+
+    let markAckPending (tr: RecvPnTracker) : unit =
+        if tr.HasAny then
+            tr.AckPending <- true
+            tr.AckElicitingSinceAck <- tr.AckElicitingSinceAck + 1
+
+    let hasPendingAck (tr: RecvPnTracker) : bool = tr.HasAny && tr.AckPending
+    let largestRecvPn (tr: RecvPnTracker) : int = tr.LargestPn
+
+    let clearPendingAck (tr: RecvPnTracker) : unit =
+        tr.AckPending <- false
+        tr.AckElicitingSinceAck <- 0
+
+    let buildAckFrame (tr: RecvPnTracker) (nowNs: int) (ackDelayExponent: int) : Result<QuicAckFrame, QuicError> =
+        if not tr.HasAny || tr.LargestPn < 0 then
+            Error QuicInternalError
+        else
+            // Compute first contiguous ACK range starting at LargestPn (bit 0) across 240-packet window
+            let mutable firstRange = 0
+            let mutable bitIdx = 1
+            while bitIdx < RECV_PN_WINDOW && firstRange < tr.LargestPn do
+                decreases (RECV_PN_WINDOW - bitIdx)
+                if recvBitIsSet tr.RecentBits bitIdx then
+                    firstRange <- firstRange + 1
+                    bitIdx <- bitIdx + 1
+                else
+                    bitIdx <- RECV_PN_WINDOW
+
+            // Extract up to 4 additional gap/range pairs from the remaining bitmap
+            let mutable extraCount = 0
+            let mutable g0 = 0
+            let mutable r0 = 0
+            let mutable g1 = 0
+            let mutable r1 = 0
+            let mutable g2 = 0
+            let mutable r2 = 0
+            let mutable g3 = 0
+            let mutable r3 = 0
+            let mutable pos = firstRange + 1
+            let mutable outerStep = 0
+            while outerStep < RECV_PN_WINDOW && pos < RECV_PN_WINDOW && pos <= tr.LargestPn && extraCount < 4 do
+                decreases (RECV_PN_WINDOW - outerStep)
+                outerStep <- outerStep + 1
+                // Count zero bits (gap)
+                let mutable zeros = 0
+                while pos < RECV_PN_WINDOW && pos <= tr.LargestPn && not (recvBitIsSet tr.RecentBits pos) do
+                    decreases (RECV_PN_WINDOW - pos)
+                    zeros <- zeros + 1
+                    pos <- pos + 1
+                if pos < RECV_PN_WINDOW && pos <= tr.LargestPn && zeros > 0 then
+                    // Count one bits (ack range)
+                    let mutable ones = 0
+                    while pos < RECV_PN_WINDOW && pos <= tr.LargestPn && recvBitIsSet tr.RecentBits pos do
+                        decreases (RECV_PN_WINDOW - pos)
+                        ones <- ones + 1
+                        pos <- pos + 1
+                    if ones > 0 then
+                        let gapField = zeros - 1
+                        let rngField = ones - 1
+                        if extraCount = 0 then
+                            g0 <- gapField
+                            r0 <- rngField
+                        elif extraCount = 1 then
+                            g1 <- gapField
+                            r1 <- rngField
+                        elif extraCount = 2 then
+                            g2 <- gapField
+                            r2 <- rngField
+                        else
+                            g3 <- gapField
+                            r3 <- rngField
+                        extraCount <- extraCount + 1
+            let delayNs = if nowNs > tr.LargestRecvTimeNs then nowNs - tr.LargestRecvTimeNs else 0
+            let expClamped = if ackDelayExponent >= 0 && ackDelayExponent <= 20 then ackDelayExponent else 3
+            let rawDelayVal = (delayNs / NS_PER_US) >>> expClamped
+            let ackDelayVal = if rawDelayVal >= 0 then rawDelayVal else 0
+            let safeFirstRange =
+                if firstRange < 0 then 0
+                elif firstRange > tr.LargestPn then tr.LargestPn
+                else firstRange
+            let safeExtra =
+                if extraCount < 0 then 0
+                elif extraCount > 4 then 4
+                else extraCount
+            Ok {
+                LargestAcked = tr.LargestPn
+                AckDelay = ackDelayVal
+                FirstAckRange = safeFirstRange
+                ExtraRangeCount = safeExtra
+                TotalExtraRanges = safeExtra
+                ExtraRangesStartOff = 0
+                ExtraRangesEndOff = 0
+                Gap0 = g0
+                Range0 = r0
+                Gap1 = g1
+                Range1 = r1
+                Gap2 = g2
+                Range2 = r2
+                Gap3 = g3
+                Range3 = r3
+                HasEcn = false
+                Ect0Count = 0
+                Ect1Count = 0
+                EcnCeCount = 0
+            }
+
+    // =========================================================================
+    // Per-Space Sent Ring & RFC 9002 Loss Recovery Engine
+    // =========================================================================
+
+    let createSpaceRing () : SentSpaceRing =
+        {
+            LargestAckedPn = -1
+            LargestSentAckElicitingTimeNs = -1
+            AckElicitingInFlight = 0
+            UnackedCount = 0
+            LossTimeNs = 0
+            PcConsumedMaxPn = -1
+            Discarded = false
+            State = Array.zeroCreate SENT_RING_CAP
+            Pns = Array.zeroCreate SENT_RING_CAP
+            SentTimeNs = Array.zeroCreate SENT_RING_CAP
+            SentBytes = Array.zeroCreate SENT_RING_CAP
+            AckEliciting = Array.create SENT_RING_CAP false
+            InFlight = Array.create SENT_RING_CAP false
+            CryptoOffset = Array.zeroCreate SENT_RING_CAP
+            CryptoLen = Array.zeroCreate SENT_RING_CAP
+            StreamId = Array.create SENT_RING_CAP (-1)
+            StreamOffset = Array.zeroCreate SENT_RING_CAP
+            StreamLen = Array.zeroCreate SENT_RING_CAP
+            StreamFin = Array.create SENT_RING_CAP false
+            HasHandshakeDone = Array.create SENT_RING_CAP false
+            MaxDataVal = Array.zeroCreate SENT_RING_CAP
+            MaxStreamDataSid = Array.create SENT_RING_CAP (-1)
+            MaxStreamDataVal = Array.zeroCreate SENT_RING_CAP
+            ResetStreamSid = Array.create SENT_RING_CAP (-1)
+            ResetStreamErr = Array.zeroCreate SENT_RING_CAP
+            ResetStreamFinal = Array.zeroCreate SENT_RING_CAP
+            StopSendingSid = Array.create SENT_RING_CAP (-1)
+            StopSendingErr = Array.zeroCreate SENT_RING_CAP
+            NewCidSeq = Array.create SENT_RING_CAP (-1)
+            RetireCidSeq = Array.create SENT_RING_CAP (-1)
+            HasPathResponse = Array.create SENT_RING_CAP false
+        }
+
+    let getSpace (lr: LossRecoveryState) (space: PnSpace) : SentSpaceRing =
+        if space = PnSpace.PnSpaceInitial then lr.InitialSpace
+        elif space = PnSpace.PnSpaceHandshake then lr.HandshakeSpace
+        else lr.AppSpace
+
+    let createLossRecovery (mode: CongestionMode) (maxAckDelayMs: int) (nowNs: int) : LossRecoveryState =
+        {
+            InitNextPn = 0
+            HsNextPn = 0
+            AppNextPn = 0
+            InitialSpace = createSpaceRing ()
+            HandshakeSpace = createSpaceRing ()
+            AppSpace = createSpaceRing ()
+            Rtt = createRttEstimator maxAckDelayMs
+            Congestion = createCongestionState mode nowNs
+            PtoCount = 0
+            IsServer = false
+            PeerAddressValidated = false
+            AntiAmpBlocked = false
+            HandshakeKeysReady = false
+            FirstRttSampleTimeNs = -1
+            TotalLostPackets = 0
+            TotalAckedPackets = 0
+            TotalPtoFires = 0
+        }
+
+    /// Zero-allocation per-space packet number allocation directly over LossRecoveryState scalar counters (B19).
+    let allocatePacketNumber (lr: LossRecoveryState) (space: PnSpace) : Result<int, QuicError> =
+        let ci = lr.InitNextPn
+        let ch = lr.HsNextPn
+        let ca = lr.AppNextPn
+        if 0 <= ci && ci <= 4611686018427387903 && 0 <= ch && ch <= 4611686018427387903 && 0 <= ca && ca <= 4611686018427387903 then
+            let pn = allocNextPnSelected ci ch ca space
+            if pn < 0 then
+                Error QuicInternalError
+            else
+                let nInit = nextSpaceCounter ci 4611686018427387903 (if space = PnSpace.PnSpaceInitial then 1 else 0)
+                let nHs = nextSpaceCounter ch 4611686018427387903 (if space = PnSpace.PnSpaceHandshake then 1 else 0)
+                let nApp = nextSpaceCounter ca 4611686018427387903 (if space = PnSpace.PnSpaceApplication then 1 else 0)
+                lr.InitNextPn <- nInit
+                lr.HsNextPn <- nHs
+                lr.AppNextPn <- nApp
+                Ok pn
+        else
+            Error QuicInternalError
+
+    /// Reserves 2 dedicated PTO probe slots in the 256-slot sent ring (RFC 9002 §7.5 / B12):
+    /// non-PTO admissions cap at 254, while PTO probes admit up to 256 (never transmitting unrecorded!).
+    let hasSentSlotCapacity (lr: LossRecoveryState) (space: PnSpace) : bool =
+        let sp = getSpace lr space
+        not sp.Discarded && sp.UnackedCount < SENT_RING_CAP - SENT_RING_PTO_RESERVE
+
+    let hasPtoSentSlotCapacity (lr: LossRecoveryState) (space: PnSpace) : bool =
+        let sp = getSpace lr space
+        not sp.Discarded && sp.UnackedCount < SENT_RING_CAP
+
+    let spaceUnackedCount (lr: LossRecoveryState) (space: PnSpace) : int =
+        let sp = getSpace lr space
+        sp.UnackedCount
+
+    let spaceLargestAcked (lr: LossRecoveryState) (space: PnSpace) : int =
+        let sp = getSpace lr space
+        sp.LargestAckedPn
+
+    let spaceNextPn (lr: LossRecoveryState) (space: PnSpace) : int =
+        if space = PnSpace.PnSpaceInitial then lr.InitNextPn
+        elif space = PnSpace.PnSpaceHandshake then lr.HsNextPn
+        else lr.AppNextPn
+
+    let lrPnCounters (lr: LossRecoveryState) : PnSpaceCounters =
+        let ci = if 0 <= lr.InitNextPn && lr.InitNextPn <= 4611686018427387903 then lr.InitNextPn else 0
+        let ch = if 0 <= lr.HsNextPn && lr.HsNextPn <= 4611686018427387903 then lr.HsNextPn else 0
+        let ca = if 0 <= lr.AppNextPn && lr.AppNextPn <= 4611686018427387903 then lr.AppNextPn else 0
+        { InitNextPn = ci; HsNextPn = ch; AppNextPn = ca }
+
+    let findFreeSentSlot (sp: SentSpaceRing) (pn: int) : int =
+        require (0 <= pn && pn <= QUIC_MAX_PACKET_NUMBER)
+        let startIdx = checkedRingIndex pn
+        let mutable chosen = -1
+        let mutable step = 0
+        while step < SENT_RING_CAP && chosen = -1 do
+            decreases (SENT_RING_CAP - step)
+            let idx = (startIdx + step) % SENT_RING_CAP
+            if sp.State.[idx] <> PKT_SENT then
+                chosen <- idx
+            step <- step + 1
+        chosen
+
+    let recordPacketSent
+        (lr: LossRecoveryState)
+        (space: PnSpace)
+        (pn: int)
+        (sentTimeNs: int)
+        (sentBytes: int)
+        (ackEliciting: bool)
+        (inFlight: bool)
+        (tag: SentPacketTag) : unit =
+        let sp = getSpace lr space
+        // RFC 9002 (B12): ACK-only packets (not ackEliciting and not inFlight) NEVER consume sent-ring slots!
+        if pn >= 0 && pn <= QUIC_MAX_PACKET_NUMBER && not sp.Discarded && (ackEliciting || inFlight) then
+            // NEVER overwrite an unacknowledged PKT_SENT slot!
+            let idx = findFreeSentSlot sp pn
+            if idx >= 0 then
+                sp.State.[idx] <- PKT_SENT
+                sp.UnackedCount <- sp.UnackedCount + 1
+                sp.Pns.[idx] <- pn
+                sp.SentTimeNs.[idx] <- sentTimeNs
+                sp.SentBytes.[idx] <- sentBytes
+                sp.AckEliciting.[idx] <- ackEliciting
+                sp.InFlight.[idx] <- inFlight
+                sp.CryptoOffset.[idx] <- tag.CryptoOffset
+                sp.CryptoLen.[idx] <- tag.CryptoLen
+                sp.StreamId.[idx] <- tag.StreamId
+                sp.StreamOffset.[idx] <- tag.StreamOffset
+                sp.StreamLen.[idx] <- tag.StreamLen
+                sp.StreamFin.[idx] <- tag.StreamFin
+                sp.HasHandshakeDone.[idx] <- tag.HasHandshakeDone
+                sp.MaxDataVal.[idx] <- tag.MaxDataVal
+                sp.MaxStreamDataSid.[idx] <- tag.MaxStreamDataSid
+                sp.MaxStreamDataVal.[idx] <- tag.MaxStreamDataVal
+                sp.ResetStreamSid.[idx] <- tag.ResetStreamSid
+                sp.ResetStreamErr.[idx] <- tag.ResetStreamErr
+                sp.ResetStreamFinal.[idx] <- tag.ResetStreamFinal
+                sp.StopSendingSid.[idx] <- tag.StopSendingSid
+                sp.StopSendingErr.[idx] <- tag.StopSendingErr
+                sp.NewCidSeq.[idx] <- tag.NewCidSeq
+                sp.RetireCidSeq.[idx] <- tag.RetireCidSeq
+                sp.HasPathResponse.[idx] <- tag.HasPathResponse
+                if inFlight then
+                    let clampedBytes = if sentBytes >= 0 && sentBytes <= 65536 then sentBytes else 0
+                    let curCc = lr.Congestion
+                    if 0 <= curCc.BytesInFlight && 2400 <= curCc.Cwnd && curCc.Cwnd <= 100000000 && 2400 <= curCc.Ssthresh && curCc.Ssthresh <= 100000000 && 0 <= curCc.PacingTokens then
+                        lr.Congestion <- congestionOnSent curCc clampedBytes
+                    if ackEliciting then
+                        sp.AckElicitingInFlight <- sp.AckElicitingInFlight + 1
+                        sp.LargestSentAckElicitingTimeNs <- sentTimeNs
+
+    let readTagFromSlot (sp: SentSpaceRing) (idx: int) : SentPacketTag =
+        let cOff = if sp.CryptoOffset.[idx] >= 0 then sp.CryptoOffset.[idx] else 0
+        let cLen = if sp.CryptoLen.[idx] >= 0 then sp.CryptoLen.[idx] else 0
+        let sOff = if sp.StreamOffset.[idx] >= 0 then sp.StreamOffset.[idx] else 0
+        let sLen = if sp.StreamLen.[idx] >= 0 then sp.StreamLen.[idx] else 0
+        let mdVal = if sp.MaxDataVal.[idx] >= 0 then sp.MaxDataVal.[idx] else 0
+        let msdVal = if sp.MaxStreamDataVal.[idx] >= 0 then sp.MaxStreamDataVal.[idx] else 0
+        let rsErr = if sp.ResetStreamErr.[idx] >= 0 then sp.ResetStreamErr.[idx] else 0
+        let rsFin = if sp.ResetStreamFinal.[idx] >= 0 then sp.ResetStreamFinal.[idx] else 0
+        let ssErr = if sp.StopSendingErr.[idx] >= 0 then sp.StopSendingErr.[idx] else 0
+        {
+            CryptoOffset = cOff
+            CryptoLen = cLen
+            StreamId = sp.StreamId.[idx]
+            StreamOffset = sOff
+            StreamLen = sLen
+            StreamFin = sp.StreamFin.[idx]
+            HasHandshakeDone = sp.HasHandshakeDone.[idx]
+            MaxDataVal = mdVal
+            MaxStreamDataSid = sp.MaxStreamDataSid.[idx]
+            MaxStreamDataVal = msdVal
+            ResetStreamSid = sp.ResetStreamSid.[idx]
+            ResetStreamErr = rsErr
+            ResetStreamFinal = rsFin
+            StopSendingSid = sp.StopSendingSid.[idx]
+            StopSendingErr = ssErr
+            NewCidSeq = sp.NewCidSeq.[idx]
+            RetireCidSeq = sp.RetireCidSeq.[idx]
+            HasPathResponse = sp.HasPathResponse.[idx]
+        }
+
+    /// RFC 9002 section 6.1 Packet-Threshold (3) and Time-Threshold (9/8 * RTT) loss detection for one space,
+    /// using safe elapsed-duration comparison (`nowNs - sentT >= lossDelay`, never clamping threshold to 0)
+    /// and RFC 9002 section 7.6 persistent congestion detection.
+    let detectLostInSpace
+        (lr: LossRecoveryState)
+        (sp: SentSpaceRing)
+        (nowNs: int)
+        (outLostTags: SentPacketTag array)
+        (outStartIdx: int) : int =
+        if sp.Discarded || sp.LargestAckedPn < 0 then
+            sp.LossTimeNs <- 0
+            0
+        else
+            let lossDelay = computeLossDelayNs lr.Rtt
+            sp.LossTimeNs <- 0
+            let mutable lostCount = 0
+            let mutable lostBytes = 0
+            let mutable earliestLostSentTime = -1
+            let mutable largestLostSentTime = -1
+            let mutable i = 0
+            while i < SENT_RING_CAP do
+                decreases (SENT_RING_CAP - i)
+                if sp.State.[i] = PKT_SENT then
+                    let pn = sp.Pns.[i]
+                    if pn < sp.LargestAckedPn then
+                        let sentT = sp.SentTimeNs.[i]
+                        let byPacketThreshold = (sp.LargestAckedPn - pn) >= PACKET_THRESHOLD
+                        // Safe elapsed comparison: never clamp (nowNs - lossDelay) to 0!
+                        let elapsed = if nowNs >= sentT then nowNs - sentT else 0
+                        let byTimeThreshold = nowNs >= sentT && elapsed >= lossDelay
+                        if byPacketThreshold || byTimeThreshold then
+                            sp.State.[i] <- PKT_LOST
+                            if sp.UnackedCount > 0 then
+                                sp.UnackedCount <- sp.UnackedCount - 1
+                            if sp.AckEliciting.[i] && sp.AckElicitingInFlight > 0 then
+                                sp.AckElicitingInFlight <- sp.AckElicitingInFlight - 1
+                            if sp.InFlight.[i] then
+                                lostBytes <- lostBytes + sp.SentBytes.[i]
+                                if earliestLostSentTime < 0 || sentT < earliestLostSentTime then
+                                    earliestLostSentTime <- sentT
+                                if sentT > largestLostSentTime then
+                                    largestLostSentTime <- sentT
+                            lr.TotalLostPackets <- lr.TotalLostPackets + 1
+                            let dstIdx = outStartIdx + lostCount
+                            if dstIdx < outLostTags.Length then
+                                outLostTags.[dstIdx] <- readTagFromSlot sp i
+                            lostCount <- lostCount + 1
+                        else
+                            let candidateLossTime = sentT + lossDelay
+                            if sp.LossTimeNs = 0 || candidateLossTime < sp.LossTimeNs then
+                                sp.LossTimeNs <- candidateLossTime
+                i <- i + 1
+            if lostBytes > 0 then
+                let clampedLost = if lostBytes <= 1000000 then lostBytes else 1000000
+                let clampedTime = if largestLostSentTime >= 0 then largestLostSentTime else 0
+                let clampedNow = if nowNs >= 0 then nowNs else 0
+                lr.Congestion <- congestionOnLost lr.Congestion clampedLost clampedTime clampedNow
+                // RFC 9002 section 7.6.2 (B13): contiguous persistent congestion check requiring BOTH endpoints
+                // to be AckEliciting, excluding ANY intervening ACKed packet, with strict `endT - startT > pcDuration`!
+                if lr.Rtt.HasSample && lr.FirstRttSampleTimeNs >= 0 then
+                    let pcDuration = PERSISTENT_CONGESTION_THRESHOLD * computePtoDurationNs lr.Rtt 0 true
+                    let mutable pcTriggered = false
+                    let mutable pcBestEndPn = sp.PcConsumedMaxPn
+                    let mutable a = 0
+                    while a < SENT_RING_CAP do
+                        decreases (SENT_RING_CAP - a)
+                        if sp.State.[a] = PKT_LOST && sp.AckEliciting.[a] && sp.Pns.[a] > sp.PcConsumedMaxPn && sp.SentTimeNs.[a] >= lr.FirstRttSampleTimeNs then
+                            let startPn = sp.Pns.[a]
+                            let startT = sp.SentTimeNs.[a]
+                            // Find smallest ACKed packet number strictly greater than startPn
+                            let mutable nextAckPn = -1
+                            let mutable k = 0
+                            while k < SENT_RING_CAP do
+                                decreases (SENT_RING_CAP - k)
+                                if sp.State.[k] = PKT_ACKED && sp.Pns.[k] > startPn then
+                                    if nextAckPn < 0 || sp.Pns.[k] < nextAckPn then
+                                        nextAckPn <- sp.Pns.[k]
+                                k <- k + 1
+                            // Scan lost ack-eliciting packets strictly between startPn and nextAckPn (contiguous lost span!)
+                            let mutable b = 0
+                            while b < SENT_RING_CAP do
+                                decreases (SENT_RING_CAP - b)
+                                if sp.State.[b] = PKT_LOST && sp.AckEliciting.[b] && sp.Pns.[b] > startPn && (nextAckPn < 0 || sp.Pns.[b] < nextAckPn) && sp.SentTimeNs.[b] >= lr.FirstRttSampleTimeNs then
+                                    let endT = sp.SentTimeNs.[b]
+                                    if endT > startT && endT - startT > pcDuration then
+                                        pcTriggered <- true
+                                        if sp.Pns.[b] > pcBestEndPn then
+                                            pcBestEndPn <- sp.Pns.[b]
+                                b <- b + 1
+                        a <- a + 1
+                    if pcTriggered then
+                        lr.Congestion <- congestionOnPersistentCongestion lr.Congestion
+                        sp.PcConsumedMaxPn <- pcBestEndPn
+            lostCount
+
+    let onAckFrameReceivedWire
+        (lr: LossRecoveryState)
+        (space: PnSpace)
+        (ack: QuicAckFrame)
+        (ackSrc: ReadOnlyView<int>)
+        (hasAckSrc: bool)
+        (ackDelayExponent: int)
+        (nowNs: int)
+        (handshakeConfirmed: bool)
+        (outLostTags: SentPacketTag array)
+        (outAckedTags: SentPacketTag array) : int * int =
+        let sp = getSpace lr space
+        if sp.Discarded then
+            (0, 0)
+        else
+            let mutable newlyAckedLargest = false
+            let mutable largestAckedSentTime = 0
+            let mutable newlyAckedAckEliciting = false
+            let mutable ackedTagCount = 0
+            let mutable i = 0
+            while i < SENT_RING_CAP do
+                decreases (SENT_RING_CAP - i)
+                if sp.State.[i] = PKT_SENT then
+                    let pn = sp.Pns.[i]
+                    if QuicFrames.isPnInWireAckFrame ack ackSrc hasAckSrc pn then
+                        sp.State.[i] <- PKT_ACKED
+                        if sp.UnackedCount > 0 then
+                            sp.UnackedCount <- sp.UnackedCount - 1
+                        lr.TotalAckedPackets <- lr.TotalAckedPackets + 1
+                        if ackedTagCount < outAckedTags.Length then
+                            outAckedTags.[ackedTagCount] <- readTagFromSlot sp i
+                            ackedTagCount <- ackedTagCount + 1
+                        if sp.AckEliciting.[i] then
+                            newlyAckedAckEliciting <- true
+                            if sp.AckElicitingInFlight > 0 then
+                                sp.AckElicitingInFlight <- sp.AckElicitingInFlight - 1
+                        if pn = ack.LargestAcked then
+                            newlyAckedLargest <- true
+                            largestAckedSentTime <- sp.SentTimeNs.[i]
+                        if sp.InFlight.[i] then
+                            let sb = if sp.SentBytes.[i] >= 0 && sp.SentBytes.[i] <= 65536 then sp.SentBytes.[i] else 0
+                            let st = if sp.SentTimeNs.[i] >= 0 then sp.SentTimeNs.[i] else 0
+                            let nt = if nowNs >= 0 then nowNs else 0
+                            let rttForCc = if lr.Rtt.SmoothedRttNs >= 0 then lr.Rtt.SmoothedRttNs else INITIAL_RTT_NS
+                            lr.Congestion <- congestionOnAckedWithRtt lr.Congestion sb st nt rttForCc
+                i <- i + 1
+            if ack.LargestAcked > sp.LargestAckedPn then
+                sp.LargestAckedPn <- ack.LargestAcked
+            // RFC 9002 section 6.2.1: reset pto_count ONLY when an ack-eliciting packet is newly acknowledged
+            // in an expected space (never on duplicate or non-ack-eliciting ACKs).
+            if newlyAckedAckEliciting then
+                if space <> PnSpace.PnSpaceApplication || handshakeConfirmed || lr.PeerAddressValidated then
+                    lr.PtoCount <- 0
+                if newlyAckedLargest && nowNs >= largestAckedSentTime then
+                    let hadSampleBefore = lr.Rtt.HasSample
+                    let latestRtt = nowNs - largestAckedSentTime
+                    let expClamped = if ackDelayExponent >= 0 && ackDelayExponent <= 20 then ackDelayExponent else 3
+                    let rawAckDelayNs =
+                        if space = PnSpace.PnSpaceApplication then
+                            let rawUs = ack.AckDelay <<< expClamped
+                            let clampedUs =
+                                if rawUs < 0 then 0
+                                elif rawUs > 2000000 then 2000000
+                                else rawUs
+                            clampedUs * NS_PER_US
+                        else
+                            0
+                    let ackDelayNs = clampRttNs rawAckDelayNs
+                    let clampedRtt = clampRttNs latestRtt
+                    lr.Rtt <- updateRtt lr.Rtt clampedRtt ackDelayNs handshakeConfirmed
+                    if not hadSampleBefore && lr.Rtt.HasSample then
+                        lr.FirstRttSampleTimeNs <- if nowNs >= 0 then nowNs else 0
+            let lostN = detectLostInSpace lr sp nowNs outLostTags 0
+            (lostN, ackedTagCount)
+
+    let dummyAckedTags : SentPacketTag array = Array.create 0 (emptySentTag ())
+
+    let onAckFrameReceived
+        (lr: LossRecoveryState)
+        (space: PnSpace)
+        (ack: QuicAckFrame)
+        (ackDelayExponent: int)
+        (nowNs: int)
+        (handshakeConfirmed: bool)
+        (outLostTags: SentPacketTag array) : int =
+        let (lostN, _) = onAckFrameReceivedWire lr space ack (emptyRo ()) false ackDelayExponent nowNs handshakeConfirmed outLostTags dummyAckedTags
+        lostN
+
+    let earliestLossTime (lr: LossRecoveryState) : int * PnSpace =
+        let mutable bestT = 0
+        let mutable bestSp = PnSpace.PnSpaceInitial
+        if not lr.InitialSpace.Discarded && lr.InitialSpace.LossTimeNs > 0 then
+            bestT <- lr.InitialSpace.LossTimeNs
+            bestSp <- PnSpace.PnSpaceInitial
+        if not lr.HandshakeSpace.Discarded && lr.HandshakeSpace.LossTimeNs > 0 then
+            if bestT = 0 || lr.HandshakeSpace.LossTimeNs < bestT then
+                bestT <- lr.HandshakeSpace.LossTimeNs
+                bestSp <- PnSpace.PnSpaceHandshake
+        if not lr.AppSpace.Discarded && lr.AppSpace.LossTimeNs > 0 then
+            if bestT = 0 || lr.AppSpace.LossTimeNs < bestT then
+                bestT <- lr.AppSpace.LossTimeNs
+                bestSp <- PnSpace.PnSpaceApplication
+        (bestT, bestSp)
+
+    let earliestPtoSpaceAndTime (lr: LossRecoveryState) (nowNs: int) (handshakeConfirmed: bool) : int * PnSpace =
+        // RFC 9002 section 6.2.2.1: Server at anti-amplification limit MUST NOT arm PTO!
+        if lr.IsServer && lr.AntiAmpBlocked then
+            (0, PnSpace.PnSpaceInitial)
+        else
+            let ptoCountClamped = if lr.PtoCount >= 0 && lr.PtoCount <= 16 then lr.PtoCount else 16
+            let ptoBaseNoDelay = computePtoDurationNs lr.Rtt ptoCountClamped false
+            let ptoApp = computePtoDurationNs lr.Rtt ptoCountClamped true
+            let mutable bestT = 0
+            let mutable bestSp = PnSpace.PnSpaceInitial
+            if not lr.InitialSpace.Discarded && lr.InitialSpace.AckElicitingInFlight > 0 then
+                bestT <- lr.InitialSpace.LargestSentAckElicitingTimeNs + ptoBaseNoDelay
+                bestSp <- PnSpace.PnSpaceInitial
+            if not lr.HandshakeSpace.Discarded && lr.HandshakeSpace.AckElicitingInFlight > 0 then
+                let tHs = lr.HandshakeSpace.LargestSentAckElicitingTimeNs + ptoBaseNoDelay
+                if bestT = 0 || tHs < bestT then
+                    bestT <- tHs
+                    bestSp <- PnSpace.PnSpaceHandshake
+            if not lr.AppSpace.Discarded && lr.AppSpace.AckElicitingInFlight > 0 && handshakeConfirmed then
+                let tApp = lr.AppSpace.LargestSentAckElicitingTimeNs + ptoApp
+                if bestT = 0 || tApp < bestT then
+                    bestT <- tApp
+                    bestSp <- PnSpace.PnSpaceApplication
+            if bestT = 0 && not lr.IsServer && not handshakeConfirmed then
+                // RFC 9002 section 6.2.2.1: Client awaiting handshake completion with no in-flight packets
+                // arms PTO in Handshake space if Handshake keys exist (or Initial discarded), else Initial.
+                if not lr.HandshakeSpace.Discarded && (lr.HandshakeKeysReady || lr.InitialSpace.Discarded) then
+                    let lastT =
+                        if lr.HandshakeSpace.LargestSentAckElicitingTimeNs > 0 then lr.HandshakeSpace.LargestSentAckElicitingTimeNs
+                        elif lr.InitialSpace.LargestSentAckElicitingTimeNs > 0 then lr.InitialSpace.LargestSentAckElicitingTimeNs
+                        else nowNs
+                    bestT <- lastT + ptoBaseNoDelay
+                    bestSp <- PnSpace.PnSpaceHandshake
+                elif not lr.InitialSpace.Discarded then
+                    let lastT =
+                        if lr.InitialSpace.LargestSentAckElicitingTimeNs > 0 then lr.InitialSpace.LargestSentAckElicitingTimeNs
+                        else nowNs
+                    bestT <- lastT + ptoBaseNoDelay
+                    bestSp <- PnSpace.PnSpaceInitial
+            (bestT, bestSp)
+
+    let computeTimerDeadline (lr: LossRecoveryState) (nowNs: int) (handshakeConfirmed: bool) : DeadlineNs =
+        if lr.IsServer && lr.AntiAmpBlocked then
+            Lifecycle.unarmedDeadline ()
+        else
+            let (lossT, _) = earliestLossTime lr
+            if lossT > 0 then
+                { TargetNs = lossT; Armed = true }
+            else
+                let (ptoT, _) = earliestPtoSpaceAndTime lr nowNs handshakeConfirmed
+                if ptoT > 0 then
+                    { TargetNs = ptoT; Armed = true }
+                else
+                    Lifecycle.unarmedDeadline ()
+
+    let onTimeoutExpired
+        (lr: LossRecoveryState)
+        (nowNs: int)
+        (handshakeConfirmed: bool)
+        (outLostTags: SentPacketTag array) : TimeoutAction =
+        if lr.IsServer && lr.AntiAmpBlocked then
+            let safePto = if lr.PtoCount >= 0 then lr.PtoCount else 0
+            { LostCount = 0; TriggerPto = false; PtoSpace = PnSpace.PnSpaceInitial; PtoCountAfter = safePto }
+        else
+            let (lossT, lossSp) = earliestLossTime lr
+            if lossT > 0 && nowNs >= lossT then
+                let sp = getSpace lr lossSp
+                let rawLost = detectLostInSpace lr sp nowNs outLostTags 0
+                let safeLost = if rawLost >= 0 then rawLost else 0
+                let safePto = if lr.PtoCount >= 0 then lr.PtoCount else 0
+                {
+                    LostCount = safeLost
+                    TriggerPto = false
+                    PtoSpace = lossSp
+                    PtoCountAfter = safePto
+                }
+            else
+                let (ptoT, ptoSp) = earliestPtoSpaceAndTime lr nowNs handshakeConfirmed
+                if ptoT > 0 && nowNs >= ptoT then
+                    lr.PtoCount <- lr.PtoCount + 1
+                    lr.TotalPtoFires <- lr.TotalPtoFires + 1
+                    let safePto = if lr.PtoCount >= 0 then lr.PtoCount else 0
+                    {
+                        LostCount = 0
+                        TriggerPto = true
+                        PtoSpace = ptoSp
+                        PtoCountAfter = safePto
+                    }
+                else
+                    let safePto = if lr.PtoCount >= 0 then lr.PtoCount else 0
+                    {
+                        LostCount = 0
+                        TriggerPto = false
+                        PtoSpace = PnSpace.PnSpaceInitial
+                        PtoCountAfter = safePto
+                    }
+
+    let collectUnackedTagsForPto (lr: LossRecoveryState) (space: PnSpace) (outTags: SentPacketTag array) : int =
+        let sp = getSpace lr space
+        if sp.Discarded then
+            0
+        else
+            let mutable n = 0
+            let mutable i = 0
+            while i < SENT_RING_CAP && n < outTags.Length do
+                decreases (SENT_RING_CAP - i)
+                if sp.State.[i] = PKT_SENT && sp.AckEliciting.[i] then
+                    outTags.[n] <- readTagFromSlot sp i
+                    n <- n + 1
+                i <- i + 1
+            n
+
+    let clearSpaceSlots (lr: LossRecoveryState) (sp: SentSpaceRing) : unit =
+        let mutable freedBytes = 0
+        let mutable i = 0
+        while i < SENT_RING_CAP do
+            decreases (SENT_RING_CAP - i)
+            if sp.State.[i] = PKT_SENT && sp.InFlight.[i] then
+                freedBytes <- freedBytes + sp.SentBytes.[i]
+            sp.State.[i] <- PKT_EMPTY
+            i <- i + 1
+        sp.AckElicitingInFlight <- 0
+        sp.UnackedCount <- 0
+        sp.LossTimeNs <- 0
+        sp.LargestSentAckElicitingTimeNs <- -1
+        let nextInFlight = clampNonNeg (lr.Congestion.BytesInFlight - freedBytes)
+        let safeCwnd = clampCwnd lr.Congestion.Cwnd
+        let safeSsthresh = clampCwnd lr.Congestion.Ssthresh
+        let safeWEst = clampCwnd lr.Congestion.CubicWEst
+        let safeTokens = clampNonNeg lr.Congestion.PacingTokens
+        lr.Congestion <- {
+            Mode = lr.Congestion.Mode
+            Cwnd = safeCwnd
+            Ssthresh = safeSsthresh
+            BytesInFlight = nextInFlight
+            RecoveryStartTimeNs = lr.Congestion.RecoveryStartTimeNs
+            InRecovery = lr.Congestion.InRecovery
+            CubicWMax = lr.Congestion.CubicWMax
+            CubicWEst = safeWEst
+            CubicEpochStartNs = lr.Congestion.CubicEpochStartNs
+            PacingTokens = safeTokens
+            LastPacingRefillNs = lr.Congestion.LastPacingRefillNs
+        }
+
+    /// RFC 9000 section 17.2.5.2 & RFC 9002 section 6.3 (B5):
+    /// clear Initial in-flight tracking (including LargestSentAckElicitingTimeNs) on Retry AND reset
+    /// PtoCount, RTT estimator, and congestion state while keeping packet numbers strictly monotonic.
+    let resetSpaceInFlightForRetry (lr: LossRecoveryState) (space: PnSpace) (nowNs: int) : unit =
+        let sp = getSpace lr space
+        if not sp.Discarded then
+            clearSpaceSlots lr sp
+            sp.LargestSentAckElicitingTimeNs <- -1
+            sp.PcConsumedMaxPn <- -1
+        lr.PtoCount <- 0
+        lr.FirstRttSampleTimeNs <- -1
+        let maxAckMs = lr.Rtt.MaxAckDelayNs / NS_PER_MS
+        lr.Rtt <- createRttEstimator maxAckMs
+        let safeNow = if nowNs >= 0 then nowNs else 0
+        lr.Congestion <- createCongestionState lr.Congestion.Mode safeNow
+
+    let discardSpace (lr: LossRecoveryState) (space: PnSpace) : unit =
+        let sp = getSpace lr space
+        if not sp.Discarded then
+            clearSpaceSlots lr sp
+            sp.PcConsumedMaxPn <- -1
+            sp.Discarded <- true
+
+    let lrRefillPacing (lr: LossRecoveryState) (nowNs: int) : unit =
+        lr.Congestion <- refillPacingTokens lr.Congestion lr.Rtt nowNs
+
+    let lrRtt (lr: LossRecoveryState) : RttEstimator = lr.Rtt
+    let lrCongestion (lr: LossRecoveryState) : CongestionState = lr.Congestion
+    let lrPtoCount (lr: LossRecoveryState) : int = lr.PtoCount
+    let lrTotalLost (lr: LossRecoveryState) : int = lr.TotalLostPackets
+    let lrTotalAcked (lr: LossRecoveryState) : int = lr.TotalAckedPackets
+    let lrTotalPtoFires (lr: LossRecoveryState) : int = lr.TotalPtoFires
+    let lrHasAckElicitingInFlight (lr: LossRecoveryState) (space: PnSpace) : bool =
+        let sp = getSpace lr space
+        not sp.Discarded && sp.AckElicitingInFlight > 0
+
+    let lrSetMaxAckDelayMs (lr: LossRecoveryState) (maxAckDelayMs: int) : unit =
+        if maxAckDelayMs > 0 && maxAckDelayMs <= 16383 then
+            lr.Rtt <- {
+                LatestRttNs = lr.Rtt.LatestRttNs
+                MinRttNs = lr.Rtt.MinRttNs
+                SmoothedRttNs = lr.Rtt.SmoothedRttNs
+                RttVarNs = lr.Rtt.RttVarNs
+                MaxAckDelayNs = maxAckDelayMs * NS_PER_MS
+                HasSample = lr.Rtt.HasSample
+            }
+
+    let lrSetPeerAddressValidated (lr: LossRecoveryState) (validated: bool) : unit =
+        lr.PeerAddressValidated <- validated
+
+    let lrSetServerRole (lr: LossRecoveryState) (isServer: bool) : unit =
+        lr.IsServer <- isServer
+
+    let lrSetAntiAmpBlocked (lr: LossRecoveryState) (blocked: bool) : unit =
+        lr.AntiAmpBlocked <- blocked
+
+    let lrSetHandshakeKeysReady (lr: LossRecoveryState) (ready: bool) : unit =
+        lr.HandshakeKeysReady <- ready
