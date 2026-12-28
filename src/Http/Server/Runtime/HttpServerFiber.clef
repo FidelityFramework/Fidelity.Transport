@@ -1,0 +1,1131 @@
+///{ Stratum 6 (Http/Server): Ariel/DCont cooperative request fiber state machine, strict PQ TLS 1.3
+     security policy and loopback-only plaintext enforcement, bounded admission & watermark backpressure
+     invariants, lean value-type RespWriter over TxArenaCoalescer, and RFC 6455 WebSocket upgrade/frame
+     dispatch descriptors (Fidelity.Transport #22, TR-002, TR-003, TR-004, TR-005, TR-011, TR-013, TR-018,
+     TR-023, TR-025).
+     100% Pure-NTU Zone A Clef: zero FFI, zero OS syscalls, zero runtime ITransport polymorphism,
+     zero classical-only TLS fallback, sealed abstract RespWriter (CCS8461), inline ProofKernel contracts.
+}///
+module Fidelity.Transport.Http.Server.HttpServerFiber
+
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Contracts.Lifecycle
+open Fidelity.Transport.Net.Sockets.SocketTypes
+open Fidelity.Transport.Net.Tls.Contracts.TlsContracts
+open Fidelity.Transport.Http.Core.HttpTypes
+open Fidelity.Transport.Http.Core.UtcClock
+open Fidelity.Transport.Http.Core.RespSpan
+open Fidelity.Transport.Http.Http1.Http1Parser
+open Fidelity.Transport.Http.WebSocket.WsTypes
+open Fidelity.Transport.Http.WebSocket.WsHandshake
+open Fidelity.Transport.Http.WebSocket.WsFrameCodec
+open Fidelity.Transport.Http.Server.ServerHandles
+open Fidelity.Transport.Http.Server.ServerAlpn
+open Fidelity.Transport.Http.Server.TxArenaCoalescer
+open Fidelity.Transport.Http.Server.PerRequestArena
+open Fidelity.Transport.Http.Server.ContainerLifecycle
+
+let literal MAX_SERVER_CONNS = 4096
+let literal MAX_TIMEOUT_MS = 3600000
+let literal IPV4_LOOPBACK_WORD = 2130706433 // 127.0.0.1 = 0x7F000001
+let literal TLS_ALERT_RECORD_LEN = 7
+let literal MAX_TLS_PLAINTEXT_CHUNK = 16384
+let literal TLS13_RECORD_OVERHEAD = 22 // 5-byte TLS record header + 1-byte inner content type + 16-byte AEAD tag
+
+/// Explicit server transport security mode (TR-013).
+/// StrictPqTls enforces post-quantum TLS 1.3 via Net/Tls/Contracts;
+/// PlaintextLoopbackOnly fails closed on any non-loopback bind address.
+type ServerSecurityMode =
+    | StrictPqTls
+    | PlaintextLoopbackOnly
+
+/// Strict PQ TLS 1.3 server policy requiring PQ key exchange, PQ signatures, and admitted HTTP ALPN.
+type PqTlsPolicy : struct = {
+    GroupPolicy: PqGroupPolicy
+    SigPolicy: PqSigPolicy
+    RequirePqKeyExchange: bool
+    RequirePqSignature: bool
+    AlpnPolicy: ServerAlpnPolicy
+}
+
+/// Verified PQ TLS 1.3 session handshake metadata reported by a statically bound TLS backend.
+/// Carries an explicit NegotiatedTlsVersion witness (must equal 0x0304 / TLS 1.3).
+type TlsSessionInfo : struct = {
+    Connected: bool
+    NegotiatedTlsVersion: int
+    NegotiatedGroupCode: int
+    NegotiatedSigSchemeCode: int
+    NegotiatedAlpn: TlsAlpn
+    PeerVerifiedPq: bool
+}
+
+/// Value-type sans-IO TLS driver step result matching Net/Tls/Contracts.TlsStepResult.
+type TlsDriverStep : struct = {
+    Phase: TlsHandshakePhase
+    OutWireBytes: int
+    OutAppBytes: int
+    HandshakeCompleted: bool
+    KeyUpdateApplied: bool
+}
+    invariant (0 <= OutWireBytes && 0 <= OutAppBytes)
+
+/// Pure function-type strict PQ TLS server seam (zero runtime ITransport boxing, TR-005).
+/// Compatible with Net/Tls/Native (TlsHandshake.TlsSession) and PQ-enforcing Net/Tls/HostTls.
+type PqTlsServerOps = {
+    OpenSession: int -> Result<int, TlsError>
+    ProcessIncoming: int -> ReadOnlyView<int> -> int -> View<int> -> View<int> -> Result<TlsDriverStep, TlsError>
+    EncryptAppData: int -> ReadOnlyView<int> -> int -> View<int> -> Result<int, TlsError>
+    SessionInfo: int -> Result<TlsSessionInfo, TlsError>
+    EncodeFatalAlert: int -> TlsError -> View<int> -> Result<int, TlsError>
+    CloseSession: int -> unit
+}
+
+/// Closed structured runtime error taxonomy for Http/Server worker loops (zero exceptions CCS8300).
+type HttpRuntimeError =
+    | NonLoopbackPlaintextRejected
+    | MaxConnectionsExceeded
+    | MaxConcurrentStreamsExceeded
+    | HeaderReadTimeoutExceeded
+    | IdleKeepAliveExpired
+    | WriteDeadlineExceeded
+    | BodyTooLarge of int
+    | RequestParseRejected of Http1ParseError
+    | TlsRejected of TlsError
+    | WebSocketRejected of WsError
+    | SocketFailure of SocketError
+    | EngineError of ServerError
+    | ServerIsDraining
+    | ServerIsStopped
+    | DrainPending
+    | InvalidConfig of string
+
+/// Ariel / DCont cooperative request fiber continuation states (zero OS thread per connection).
+type FiberState =
+    | FiberFree = 0
+    | FiberTlsHandshake = 1
+    | FiberReadHeaders = 2
+    | FiberReadBody = 3
+    | FiberDispatchHandler = 4
+    | FiberWriteResponse = 5
+    | FiberWebSocketActive = 6
+    | FiberDraining = 7
+    | FiberClosed = 8
+    | FiberAlpnDelegated = 9
+
+/// Cooperative suspension cut returned when a fiber yields back to the worker loop.
+type FiberSuspendReason =
+    | SuspendNone = 0
+    | SuspendAwaitTlsRead = 1
+    | SuspendAwaitTlsWrite = 2
+    | SuspendAwaitHeaders = 3
+    | SuspendAwaitBody = 4
+    | SuspendTxBackpressure = 5
+    | SuspendAwaitWriteFlush = 6
+    | SuspendAwaitWsFrame = 7
+    | SuspendAwaitKeepAlive = 8
+    | SuspendCompleted = 9
+    | SuspendAborted = 10
+
+/// Value-type cooperative fiber step descriptor (zero heap allocation).
+type FiberStepOutcome : struct = {
+    NextState: FiberState
+    Suspend: FiberSuspendReason
+    Interest: PollInterest
+    TxPaused: bool
+    CloseNow: bool
+    HttpErrorCode: int
+}
+    invariant (0 <= HttpErrorCode && HttpErrorCode <= 599)
+
+/// Bounded admission, timeout, arena, and TX backpressure watermark configuration.
+type HttpServerConfig : struct = {
+    BindAddr: SocketAddr
+    SecurityMode: ServerSecurityMode
+    PqTls: PqTlsPolicy
+    MaxConnections: int
+    MaxConcurrentStreams: int
+    HeaderReadTimeoutMs: int
+    IdleKeepAliveTimeoutMs: int
+    WriteDeadlineMs: int
+    DrainWindowMs: int
+    MaxRequestLineBytes: int
+    MaxHeaders: int
+    MaxHeaderBytes: int
+    MaxBodyBytes: int
+    PerRequestArenaBytes: int
+    RxBufferBytes: int
+    TxSliceCapBytes: int
+    TxHighWatermarkBytes: int
+    TxLowWatermarkBytes: int
+    WsMaxFrameBytes: int
+    WsMaxMessageBytes: int
+}
+    invariant (
+        0 < MaxConnections && MaxConnections <= MAX_SERVER_CONNS
+        && 0 < MaxConcurrentStreams && MaxConcurrentStreams <= MaxConnections
+        && 0 < HeaderReadTimeoutMs && 0 < IdleKeepAliveTimeoutMs && 0 < WriteDeadlineMs
+        && 0 < TxLowWatermarkBytes && TxLowWatermarkBytes < TxHighWatermarkBytes
+        && TxHighWatermarkBytes <= TxSliceCapBytes)
+
+/// Outcome returned by a lean value-type HTTP request handler.
+type HttpHandlerOutcome : struct = {
+    Handled: bool
+    StartStreaming: bool
+    StreamToken: int
+    CloseConnection: bool
+}
+
+/// Reply action returned by a WebSocket frame handler (zero heap allocation).
+type WsFrameReplyAction : struct = {
+    SendReply: bool
+    Opcode: WsOpcode
+    PayloadLen: int
+    CloseCode: int
+    CloseConnection: bool
+}
+    invariant (0 <= PayloadLen && 0 <= CloseCode && CloseCode <= 65535)
+
+signature
+    /// Sealed value-oriented response writer bound to a live TxSlab slice and backpressure policy (CCS8461).
+    type RespWriter
+
+    /// Lean value-type server handler dispatch table (zero reflection, zero DI, zero middleware chains).
+    /// Passes borrowed inref<HttpRequestView>, byref<PerRequestArena>, and byref<RespWriter>.
+    type HttpServerHandlers = {
+        OnHttpRequest: inref<HttpRequestView> -> ReadOnlyView<int> -> HeaderSpanTable -> ReadOnlyView<int> -> int -> byref<PerRequestArena> -> byref<RespWriter> -> Result<HttpHandlerOutcome, ServerError>
+        OnBodyChunk: int -> inref<HttpRequestView> -> ReadOnlyView<int> -> HeaderSpanTable -> ReadOnlyView<int> -> int -> int -> bool -> byref<PerRequestArena> -> Result<unit, ServerError>
+        OnStreamPull: int -> int -> byref<RespWriter> -> Result<bool, ServerError>
+        OnWebSocketUpgrade: inref<HttpRequestView> -> ReadOnlyView<int> -> WsClientUpgradeInfo -> Result<string, int>
+        OnWebSocketFrame: int -> WsDecodedFrame -> ReadOnlyView<int> -> View<int> -> Result<WsFrameReplyAction, WsError>
+        OnAlpnHook: TlsAlpn -> HttpVersion -> Result<unit, ServerError>
+    }
+
+    val noopTlsOps () : PqTlsServerOps
+    val defaultPqTlsPolicy () : PqTlsPolicy
+    val defaultServerConfig (bindAddr: SocketAddr) (securityMode: ServerSecurityMode) : Result<HttpServerConfig, HttpRuntimeError>
+    val isLoopbackBindAddr (addr: SocketAddr) : bool
+    val validateServerConfig (cfg: HttpServerConfig) : Result<HttpServerConfig, HttpRuntimeError>
+    val validatePqSessionInfo (pol: PqTlsPolicy) (info: TlsSessionInfo) : Result<TlsAlpn * HttpVersion, TlsError>
+    val encodePlaintextFatalAlertInto (err: TlsError) (dst: View<int>) : int
+
+    // Substantive ProofKernel-verified runtime guards (TR-025)
+    val checkTxBackpressure (pendingBytes: int) (currentlyPaused: bool) (lowWm: int) (highWm: int) : bool
+    val isDeadlineExpired (nowMs: int) (deadlineMs: int) : bool
+    val computeDeadlineMs (nowMs: int) (timeoutMs: int) : int
+    val canAdmitConnection (activeConns: int) (maxConns: int) : bool
+    val canAdmitStream (activeStreams: int) (maxStreams: int) : bool
+    val isLegalFiberTransition (cur: FiberState) (next: FiberState) : bool
+    val advanceFiberState (cur: FiberState) (next: FiberState) : Result<FiberState, HttpRuntimeError>
+    val interestForFiber (st: FiberState) (hasPendingTx: bool) (txPaused: bool) : PollInterest
+    val makeFiberWakeHandle (slot: int) (gen: int) (interest: PollInterest) : Result<WakeHandle, HttpRuntimeError>
+
+    // Zero-copy inref<HttpRequestView> inspection helpers
+    val requestMethod (req: inref<HttpRequestView>) : HttpMethod
+    val requestTargetEquals (req: inref<HttpRequestView>) (rxBuf: ReadOnlyView<int>) (expected: string) : bool
+    val copyRequestTarget (req: inref<HttpRequestView>) (rxBuf: ReadOnlyView<int>) (dst: View<int>) : Result<int, ServerError>
+    val copyIntoBorrowedArena (arena: byref<PerRequestArena>) (src: ReadOnlyView<int>) (srcOff: int) (srcLen: int) : Result<ArenaSliceHandle, ServerError>
+    val readBorrowedArenaSlice (arena: inref<PerRequestArena>) (h: ArenaSliceHandle) (dst: View<int>) (dstOff: int) : Result<int, ServerError>
+
+    // Sealed RespWriter lifecycle and streaming backpressure APIs (no raw plaintext wire append)
+    val createRespWriter
+        (slab: TxSlab)
+        (owner: ConnHandle)
+        (slice: ConnTxSlice)
+        (epochSec: int)
+        (dateCache: HttpDateCache)
+        (keepAlive: bool)
+        (lowWm: int)
+        (highWm: int)
+        (useTls: bool)
+        (tlsSessionId: int)
+        (tlsOps: PqTlsServerOps)
+        (plainScratch: View<int>)
+        (wireScratch: View<int>)
+        (statusAlreadyWritten: bool) : RespWriter
+
+    val writerSlice (w: inref<RespWriter>) : ConnTxSlice
+    val writerIsTxPaused (w: inref<RespWriter>) : bool
+    val writerPendingBytes (w: inref<RespWriter>) : int
+    val writerStatusWritten (w: inref<RespWriter>) : bool
+    val writerBytesQueued (w: inref<RespWriter>) : int
+    val writeResponse
+        (w: byref<RespWriter>)
+        (statusCode: int)
+        (contentType: string)
+        (extraHeaders: HttpHeader array)
+        (body: ReadOnlyView<int>)
+        (bodyOff: int)
+        (bodyLen: int) : Result<RespSpan, ServerError>
+    val writeStreamingHeaders
+        (w: byref<RespWriter>)
+        (statusCode: int)
+        (contentType: string)
+        (contentLength: int)
+        (extraHeaders: HttpHeader array) : Result<int, ServerError>
+    val writeStreamChunk
+        (w: byref<RespWriter>)
+        (chunk: ReadOnlyView<int>)
+        (off: int)
+        (len: int) : Result<int * bool, ServerError>
+    val writeFixedErrorResponse
+        (w: byref<RespWriter>)
+        (statusCode: int)
+        (jsonBody: string) : Result<RespSpan, ServerError>
+
+    val defaultNoopHandlers () : HttpServerHandlers
+    val wsNoReply () : WsFrameReplyAction
+    val wsReplyFrame (opcode: WsOpcode) (payloadLen: int) : Result<WsFrameReplyAction, WsError>
+    val wsCloseReply (closeCode: int) : Result<WsFrameReplyAction, WsError>
+    val wsServerWireBytes (opcode: WsOpcode) (payloadLen: int) (useTls: bool) : int
+    val canQueueWsReplyWithinWatermark (pendingBytes: int) (wireBytes: int) (highWm: int) : bool
+end
+
+module HttpServerFiber : gradeZero =
+    type RespWriter = {
+        Slab: TxSlab
+        Owner: ConnHandle
+        mutable Slice: ConnTxSlice
+        EpochSec: int
+        DateCache: HttpDateCache
+        KeepAlive: bool
+        LowWm: int
+        HighWm: int
+        UseTls: bool
+        TlsSessionId: int
+        TlsOps: PqTlsServerOps
+        PlainScratch: View<int>
+        WireScratch: View<int>
+        mutable StatusWritten: bool
+        mutable TxPaused: bool
+        mutable BytesQueued: int
+    }
+
+    type HttpServerHandlers = {
+        OnHttpRequest: inref<HttpRequestView> -> ReadOnlyView<int> -> HeaderSpanTable -> ReadOnlyView<int> -> int -> byref<PerRequestArena> -> byref<RespWriter> -> Result<HttpHandlerOutcome, ServerError>
+        OnBodyChunk: int -> inref<HttpRequestView> -> ReadOnlyView<int> -> HeaderSpanTable -> ReadOnlyView<int> -> int -> int -> bool -> byref<PerRequestArena> -> Result<unit, ServerError>
+        OnStreamPull: int -> int -> byref<RespWriter> -> Result<bool, ServerError>
+        OnWebSocketUpgrade: inref<HttpRequestView> -> ReadOnlyView<int> -> WsClientUpgradeInfo -> Result<string, int>
+        OnWebSocketFrame: int -> WsDecodedFrame -> ReadOnlyView<int> -> View<int> -> Result<WsFrameReplyAction, WsError>
+        OnAlpnHook: TlsAlpn -> HttpVersion -> Result<unit, ServerError>
+    }
+
+    let emptyHeaders : HttpHeader array = Array.zeroCreate 0
+    let closeHeaders : HttpHeader array = [ { Name = "Connection"; Value = "close" } ]
+    let keepAliveHeaders : HttpHeader array = [ { Name = "Connection"; Value = "keep-alive" } ]
+
+    let noopTlsOps () : PqTlsServerOps =
+        {
+            OpenSession = fun _ -> Error TlsError.InvalidStateTransition
+            ProcessIncoming = fun _ _ _ _ _ -> Error TlsError.InvalidStateTransition
+            EncryptAppData = fun _ _ _ _ -> Error TlsError.InvalidStateTransition
+            SessionInfo = fun _ -> Error TlsError.InvalidStateTransition
+            EncodeFatalAlert = fun _ _ _ -> Error TlsError.InvalidStateTransition
+            CloseSession = fun _ -> ()
+        }
+
+    let defaultPqTlsPolicy () : PqTlsPolicy =
+        let alpnPol : ServerAlpnPolicy = {
+            AllowHttp11 = true
+            AllowH2 = true
+            AllowH3 = true
+            PreferredAlpn = TlsAlpn.AlpnHttp11
+            AltSvcPort = DEFAULT_ALT_SVC_PORT
+            AltSvcMaxAgeSec = DEFAULT_ALT_SVC_AGE_SEC
+        }
+        {
+            GroupPolicy = TlsContracts.defaultPqGroupPolicy ()
+            SigPolicy = TlsContracts.defaultPqSigPolicy ()
+            RequirePqKeyExchange = true
+            RequirePqSignature = true
+            AlpnPolicy = alpnPol
+        }
+
+    /// Strict loopback bind verification for PlaintextLoopbackOnly (127.0.0.1 or ::1 ONLY).
+    let isLoopbackBindAddr (addr: SocketAddr) : bool =
+        ensure (fun ok ->
+            ok = false
+            || (int addr.Family = 2 && addr.AddrHi = 0 && addr.AddrLo = 2130706433 && addr.ScopeId = 0 && addr.FlowInfo = 0)
+            || (int addr.Family = 10 && addr.AddrHi = 0 && addr.AddrLo = 1))
+        let fam = int addr.Family
+        if fam = 2 && addr.AddrHi = 0 && addr.AddrLo = 2130706433 && addr.ScopeId = 0 && addr.FlowInfo = 0 then
+            true
+        elif fam = 10 && addr.AddrHi = 0 && addr.AddrLo = 1 then
+            true
+        else
+            false
+
+    let defaultServerConfig (bindAddr: SocketAddr) (securityMode: ServerSecurityMode) : Result<HttpServerConfig, HttpRuntimeError> =
+        match SocketTypes.validateSocketAddr bindAddr with
+        | Error e -> Error (SocketFailure e)
+        | Ok validAddr ->
+            if securityMode = ServerSecurityMode.PlaintextLoopbackOnly && not (isLoopbackBindAddr validAddr) then
+                Error NonLoopbackPlaintextRejected
+            else
+                Ok {
+                    BindAddr = validAddr
+                    SecurityMode = securityMode
+                    PqTls = defaultPqTlsPolicy ()
+                    MaxConnections = 128
+                    MaxConcurrentStreams = 128
+                    HeaderReadTimeoutMs = 5000
+                    IdleKeepAliveTimeoutMs = 30000
+                    WriteDeadlineMs = 10000
+                    DrainWindowMs = 5000
+                    MaxRequestLineBytes = 8192
+                    MaxHeaders = 64
+                    MaxHeaderBytes = 16384
+                    MaxBodyBytes = 1048576
+                    PerRequestArenaBytes = 16384
+                    RxBufferBytes = 32768
+                    TxSliceCapBytes = 32768
+                    TxHighWatermarkBytes = 24576
+                    TxLowWatermarkBytes = 8192
+                    WsMaxFrameBytes = 16384
+                    WsMaxMessageBytes = 65536
+                }
+
+    let validateServerConfig (cfg: HttpServerConfig) : Result<HttpServerConfig, HttpRuntimeError> =
+        match SocketTypes.validateSocketAddr cfg.BindAddr with
+        | Error e -> Error (SocketFailure e)
+        | Ok _ ->
+            if cfg.SecurityMode = ServerSecurityMode.PlaintextLoopbackOnly && not (isLoopbackBindAddr cfg.BindAddr) then
+                Error NonLoopbackPlaintextRejected
+            elif cfg.SecurityMode = ServerSecurityMode.StrictPqTls && not cfg.PqTls.RequirePqKeyExchange then
+                Error (TlsRejected TlsError.ClassicalGroupRejected)
+            elif cfg.SecurityMode = ServerSecurityMode.StrictPqTls && not cfg.PqTls.RequirePqSignature then
+                Error (TlsRejected TlsError.ClassicalSignatureRejected)
+            elif cfg.SecurityMode = ServerSecurityMode.StrictPqTls && not (TlsContracts.isPqGroupPolicyValid cfg.PqTls.GroupPolicy) then
+                Error (TlsRejected TlsError.NoMutualGroup)
+            elif cfg.SecurityMode = ServerSecurityMode.StrictPqTls && not (TlsContracts.isPqSigPolicyValid cfg.PqTls.SigPolicy) then
+                Error (TlsRejected TlsError.NoMutualSignatureScheme)
+            elif cfg.SecurityMode = ServerSecurityMode.StrictPqTls && not (ServerAlpn.isValidPolicy cfg.PqTls.AlpnPolicy) then
+                Error (EngineError ServerError.UnsupportedAlpn)
+            elif cfg.MaxConnections <= 0 || cfg.MaxConnections > MAX_SERVER_CONNS then
+                Error (InvalidConfig "MaxConnections out of range")
+            elif cfg.MaxConcurrentStreams <= 0 || cfg.MaxConcurrentStreams > cfg.MaxConnections then
+                Error (InvalidConfig "MaxConcurrentStreams out of range")
+            elif cfg.HeaderReadTimeoutMs <= 0 || cfg.HeaderReadTimeoutMs > MAX_TIMEOUT_MS then
+                Error (InvalidConfig "HeaderReadTimeoutMs out of range")
+            elif cfg.IdleKeepAliveTimeoutMs <= 0 || cfg.IdleKeepAliveTimeoutMs > MAX_TIMEOUT_MS then
+                Error (InvalidConfig "IdleKeepAliveTimeoutMs out of range")
+            elif cfg.WriteDeadlineMs <= 0 || cfg.WriteDeadlineMs > MAX_TIMEOUT_MS then
+                Error (InvalidConfig "WriteDeadlineMs out of range")
+            elif cfg.DrainWindowMs < 0 || cfg.DrainWindowMs > MAX_TIMEOUT_MS then
+                Error (InvalidConfig "DrainWindowMs out of range")
+            elif cfg.MaxRequestLineBytes <= 0 || cfg.MaxHeaders <= 0 || cfg.MaxHeaderBytes <= 0 || cfg.MaxBodyBytes < 0 then
+                Error (InvalidConfig "HTTP/1.1 parser limits out of range")
+            elif cfg.PerRequestArenaBytes <= 0 || cfg.PerRequestArenaBytes > MAX_ARENA_CAPACITY then
+                Error (InvalidConfig "PerRequestArenaBytes out of range")
+            elif cfg.RxBufferBytes <= 0 || cfg.RxBufferBytes > 1048576 then
+                Error (InvalidConfig "RxBufferBytes out of range")
+            elif cfg.TxSliceCapBytes <= 0 || cfg.TxSliceCapBytes > MAX_TX_SLICE_CAP then
+                Error (InvalidConfig "TxSliceCapBytes out of range")
+            elif cfg.TxLowWatermarkBytes <= 0 || cfg.TxLowWatermarkBytes >= cfg.TxHighWatermarkBytes || cfg.TxHighWatermarkBytes > cfg.TxSliceCapBytes then
+                Error (InvalidConfig "TX backpressure watermarks invalid")
+            elif cfg.WsMaxFrameBytes <= 0 || cfg.WsMaxFrameBytes > 65536 || cfg.WsMaxMessageBytes < cfg.WsMaxFrameBytes then
+                Error (InvalidConfig "WebSocket frame/message limits out of range")
+            else
+                Ok cfg
+
+    /// Strict post-quantum TLS 1.3 handshake completion verification (TR-013):
+    /// rejects any non-TLS-1.3 version (must be 0x0304), classical-only group, classical signature,
+    /// unverified peer, or unadmitted ALPN.
+    let validatePqSessionInfo (pol: PqTlsPolicy) (info: TlsSessionInfo) : Result<TlsAlpn * HttpVersion, TlsError> =
+        if not pol.RequirePqKeyExchange then
+            Error TlsError.ClassicalGroupRejected
+        elif not pol.RequirePqSignature then
+            Error TlsError.ClassicalSignatureRejected
+        elif not info.Connected then
+            Error TlsError.InvalidStateTransition
+        elif info.NegotiatedTlsVersion <> TlsContracts.tlsVersion13 then
+            Error TlsError.Tls12DowngradeRejected
+        elif not info.PeerVerifiedPq then
+            Error TlsError.ClassicalAlgorithmRejected
+        else
+            match TlsContracts.parsePqGroup info.NegotiatedGroupCode with
+            | Error e -> Error e
+            | Ok grp ->
+                if not (TlsContracts.isGroupAdmitted pol.GroupPolicy grp) then
+                    Error TlsError.NoMutualGroup
+                else
+                    match TlsContracts.parsePqSigScheme info.NegotiatedSigSchemeCode with
+                    | Error e -> Error e
+                    | Ok sigScheme ->
+                        if not (TlsContracts.isSigSchemeAdmitted pol.SigPolicy sigScheme) then
+                            Error TlsError.NoMutualSignatureScheme
+                        else
+                            match ServerAlpn.selectAlpn pol.AlpnPolicy info.NegotiatedAlpn with
+                            | Error _ -> Error TlsError.NoApplicationProtocol
+                            | Ok (alpn, ver) -> Ok (alpn, ver)
+
+    /// Encodes an exact 7-byte pre-encryption RFC 8446 fatal alert record (`ContentAlert=21`, legacy `0x0303`, len `2`, level `2`, code).
+    /// MUST ONLY be used before TLS traffic encryption keys are established (RFC 8446 section 6).
+    let encodePlaintextFatalAlertInto (err: TlsError) (dst: View<int>) : int =
+        ensure (fun r -> r = 0 || r = TLS_ALERT_RECORD_LEN)
+        if View.length dst < TLS_ALERT_RECORD_LEN then
+            0
+        else
+            let code = TlsContracts.alertCode (TlsContracts.alertForError err)
+            dst.[0] <- int TlsContentType.ContentAlert
+            dst.[1] <- 3
+            dst.[2] <- 3
+            dst.[3] <- 0
+            dst.[4] <- 2
+            dst.[5] <- 2
+            dst.[6] <- code &&& 255
+            TLS_ALERT_RECORD_LEN
+
+    /// ProofKernel-verified TX high/low-watermark hysteresis gate (TR-023, TR-025):
+    /// pauses deterministically at `pendingBytes >= highWm`, resumes deterministically at
+    /// `pendingBytes <= lowWm`, and preserves `currentlyPaused` strictly between thresholds.
+    let checkTxBackpressure (pendingBytes: int) (currentlyPaused: bool) (lowWm: int) (highWm: int) : bool =
+        require (0 <= pendingBytes && 0 < lowWm && lowWm < highWm)
+        ensure (fun paused ->
+            (pendingBytes < highWm || paused = true)
+            && (pendingBytes > lowWm || paused = false)
+            && (pendingBytes <= lowWm || pendingBytes >= highWm || paused = currentlyPaused))
+        if pendingBytes >= highWm then true
+        elif pendingBytes <= lowWm then false
+        else currentlyPaused
+
+    /// ProofKernel-verified monotonic deadline expiry guard (TR-025).
+    let isDeadlineExpired (nowMs: int) (deadlineMs: int) : bool =
+        require (0 <= nowMs && 0 <= deadlineMs)
+        ensure (fun expired -> expired = (deadlineMs > 0 && nowMs >= deadlineMs))
+        deadlineMs > 0 && nowMs >= deadlineMs
+
+    /// ProofKernel-verified monotonic deadline arithmetic preventing signed overflow.
+    let computeDeadlineMs (nowMs: int) (timeoutMs: int) : int =
+        require (0 <= nowMs && 0 <= timeoutMs && nowMs <= MAX_CONTAINER_MS && timeoutMs <= MAX_CONTAINER_MS - nowMs)
+        ensure (fun dl -> dl = nowMs + timeoutMs && dl >= nowMs && dl <= MAX_CONTAINER_MS)
+        nowMs + timeoutMs
+
+    /// ProofKernel-verified connection admission bound check.
+    let canAdmitConnection (activeConns: int) (maxConns: int) : bool =
+        require (0 <= activeConns && 0 < maxConns)
+        ensure (fun ok -> ok = (activeConns < maxConns))
+        activeConns < maxConns
+
+    /// ProofKernel-verified concurrent stream admission bound check.
+    let canAdmitStream (activeStreams: int) (maxStreams: int) : bool =
+        require (0 <= activeStreams && 0 < maxStreams)
+        ensure (fun ok -> ok = (activeStreams < maxStreams))
+        activeStreams < maxStreams
+
+    /// ProofKernel-verified helper covering FiberState 0..4 (Free, TlsHandshake, ReadHeaders, ReadBody, DispatchHandler).
+    let isLegalTransition0To4 (c: int) (n: int) : bool =
+        require (0 <= c && c <= 4)
+        ensure (fun ok ->
+            (c <> n || ok = true)
+            && (c <> 0 || ok = false || n = 0 || n = 1 || n = 2)
+            && (c <> 0 || n <> 1 || ok = true)
+            && (c <> 0 || n <> 2 || ok = true)
+            && (c <> 1 || ok = false || n = 1 || n = 2 || n = 5 || n = 7 || n = 8 || n = 9)
+            && (c <> 1 || n <> 2 || ok = true)
+            && (c <> 1 || n <> 5 || ok = true)
+            && (c <> 1 || n <> 7 || ok = true)
+            && (c <> 1 || n <> 8 || ok = true)
+            && (c <> 1 || n <> 9 || ok = true)
+            && (c <> 2 || ok = false || n = 2 || n = 3 || n = 4 || n = 5 || n = 6 || n = 7 || n = 8)
+            && (c <> 2 || n <> 3 || ok = true)
+            && (c <> 2 || n <> 4 || ok = true)
+            && (c <> 2 || n <> 5 || ok = true)
+            && (c <> 2 || n <> 6 || ok = true)
+            && (c <> 2 || n <> 7 || ok = true)
+            && (c <> 2 || n <> 8 || ok = true)
+            && (c <> 3 || ok = false || n = 3 || n = 4 || n = 5 || n = 7 || n = 8)
+            && (c <> 3 || n <> 4 || ok = true)
+            && (c <> 3 || n <> 5 || ok = true)
+            && (c <> 3 || n <> 7 || ok = true)
+            && (c <> 3 || n <> 8 || ok = true)
+            && (c <> 4 || ok = false || n = 4 || n = 5 || n = 6 || n = 7 || n = 8)
+            && (c <> 4 || n <> 5 || ok = true)
+            && (c <> 4 || n <> 6 || ok = true)
+            && (c <> 4 || n <> 7 || ok = true)
+            && (c <> 4 || n <> 8 || ok = true))
+        if c = n then true
+        elif c = 0 then
+            if n = 1 || n = 2 then true else false
+        elif c = 1 then
+            if n = 2 || n = 5 || n = 7 || n = 8 || n = 9 then true else false
+        elif c = 2 then
+            if n = 3 || n = 4 || n = 5 || n = 6 || n = 7 || n = 8 then true else false
+        elif c = 3 then
+            if n = 4 || n = 5 || n = 7 || n = 8 then true else false
+        else
+            if n = 5 || n = 6 || n = 7 || n = 8 then true else false
+
+    /// ProofKernel-verified helper covering FiberState 5..9 (WriteResponse, WebSocketActive, Draining, Closed, AlpnDelegated).
+    let isLegalTransition5To9 (c: int) (n: int) : bool =
+        require (5 <= c && c <= 9)
+        ensure (fun ok ->
+            (c <> n || ok = true)
+            && (c <> 8 || n = 8 || ok = false)
+            && (c <> 5 || ok = false || n = 5 || n = 2 || n = 6 || n = 7 || n = 8)
+            && (c <> 5 || n <> 2 || ok = true)
+            && (c <> 5 || n <> 6 || ok = true)
+            && (c <> 5 || n <> 7 || ok = true)
+            && (c <> 5 || n <> 8 || ok = true)
+            && (c <> 6 || ok = false || n = 6 || n = 5 || n = 7 || n = 8)
+            && (c <> 6 || n <> 5 || ok = true)
+            && (c <> 6 || n <> 7 || ok = true)
+            && (c <> 6 || n <> 8 || ok = true)
+            && (c <> 7 || ok = false || n = 7 || n = 5 || n = 8)
+            && (c <> 7 || n <> 5 || ok = true)
+            && (c <> 7 || n <> 8 || ok = true)
+            && (c <> 9 || ok = false || n = 9 || n = 5 || n = 7 || n = 8)
+            && (c <> 9 || n <> 5 || ok = true)
+            && (c <> 9 || n <> 7 || ok = true)
+            && (c <> 9 || n <> 8 || ok = true))
+        if c = n then true
+        elif c = 8 then false
+        elif c = 5 then
+            if n = 2 || n = 6 || n = 7 || n = 8 then true else false
+        elif c = 6 then
+            if n = 5 || n = 7 || n = 8 then true else false
+        elif c = 7 then
+            if n = 5 || n = 8 then true else false
+        else
+            if n = 5 || n = 7 || n = 8 then true else false
+
+    /// ProofKernel-verified cooperative fiber state transition law covering ALL 10 FiberState variants:
+    /// 0=Free, 1=TlsHandshake, 2=ReadHeaders, 3=ReadBody, 4=DispatchHandler, 5=WriteResponse,
+    /// 6=WebSocketActive, 7=Draining, 8=Closed (strictly absorbing), 9=AlpnDelegated.
+    let isLegalFiberTransition (cur: FiberState) (next: FiberState) : bool =
+        ensure (fun ok ->
+            (int cur <> int next || ok = true)
+            && (int cur <> 8 || int next = 8 || ok = false)
+            && (int cur <> 0 || (ok = false || int next = 0 || int next = 1 || int next = 2))
+            && (int cur <> 1 || (ok = false || int next = 1 || int next = 2 || int next = 5 || int next = 7 || int next = 8 || int next = 9))
+            && (int cur <> 2 || (ok = false || int next = 2 || int next = 3 || int next = 4 || int next = 5 || int next = 6 || int next = 7 || int next = 8))
+            && (int cur <> 3 || (ok = false || int next = 3 || int next = 4 || int next = 5 || int next = 7 || int next = 8))
+            && (int cur <> 4 || (ok = false || int next = 4 || int next = 5 || int next = 6 || int next = 7 || int next = 8))
+            && (int cur <> 5 || (ok = false || int next = 5 || int next = 2 || int next = 6 || int next = 7 || int next = 8))
+            && (int cur <> 6 || (ok = false || int next = 6 || int next = 5 || int next = 7 || int next = 8))
+            && (int cur <> 7 || (ok = false || int next = 7 || int next = 5 || int next = 8))
+            && (int cur <> 9 || (ok = false || int next = 9 || int next = 5 || int next = 7 || int next = 8)))
+        let c = int cur
+        let n = int next
+        if c = n then true
+        elif c >= 0 && c <= 4 then isLegalTransition0To4 c n
+        elif c >= 5 && c <= 9 then isLegalTransition5To9 c n
+        else false
+
+    let advanceFiberState (cur: FiberState) (next: FiberState) : Result<FiberState, HttpRuntimeError> =
+        if isLegalFiberTransition cur next then Ok next
+        else Error (EngineError ServerError.InvalidLifecycleTransition)
+
+    let interestForFiber (st: FiberState) (hasPendingTx: bool) (txPaused: bool) : PollInterest =
+        if st = FiberState.FiberClosed || st = FiberState.FiberFree then
+            PollInterest.PollNone
+        elif txPaused then
+            // Backpressure active: focus strictly on draining TX until below low watermark.
+            if hasPendingTx then PollInterest.PollWrite else PollInterest.PollRead
+        elif hasPendingTx then
+            PollInterest.PollReadWrite
+        else
+            PollInterest.PollRead
+
+    let makeFiberWakeHandle (slot: int) (gen: int) (interest: PollInterest) : Result<WakeHandle, HttpRuntimeError> =
+        match Lifecycle.createWakeHandle slot gen interest with
+        | Ok wh -> Ok wh
+        | Error _ -> Error (EngineError ServerError.InvalidSlotIndex)
+
+    let requestMethod (req: inref<HttpRequestView>) : HttpMethod =
+        req.Method
+
+    let requestTargetEquals (req: inref<HttpRequestView>) (rxBuf: ReadOnlyView<int>) (expected: string) : bool =
+        let n = View.length rxBuf
+        if req.TargetLen <> expected.Length || req.TargetOff > n || req.TargetLen > n - req.TargetOff then
+            false
+        else
+            let mutable eq = true
+            let mutable i = 0
+            while i < req.TargetLen && eq do
+                invariant (0 <= i && i <= req.TargetLen)
+                decreases (req.TargetLen - i)
+                if rxBuf.[req.TargetOff + i] <> ((int expected.[i]) &&& 255) then
+                    eq <- false
+                i <- i + 1
+            eq
+
+    let copyRequestTarget (req: inref<HttpRequestView>) (rxBuf: ReadOnlyView<int>) (dst: View<int>) : Result<int, ServerError> =
+        let srcLen = View.length rxBuf
+        let dstLen = View.length dst
+        let tOff = req.TargetOff
+        let tLen = req.TargetLen
+        if tOff < 0 || tLen < 0 || tOff > srcLen || tLen > srcLen - tOff || tLen > dstLen then
+            Error InvalidArgument
+        else
+            let mutable i = 0
+            while i < tLen do
+                invariant (0 <= i && i <= tLen)
+                decreases (tLen - i)
+                dst.[i] <- rxBuf.[tOff + i]
+                i <- i + 1
+            Ok tLen
+
+    let copyIntoBorrowedArena (arena: byref<PerRequestArena>) (src: ReadOnlyView<int>) (srcOff: int) (srcLen: int) : Result<ArenaSliceHandle, ServerError> =
+        PerRequestArena.copyIntoArena arena src srcOff srcLen
+
+    let readBorrowedArenaSlice (arena: inref<PerRequestArena>) (h: ArenaSliceHandle) (dst: View<int>) (dstOff: int) : Result<int, ServerError> =
+        PerRequestArena.withArenaSlice arena h dst dstOff
+
+    let createRespWriter
+        (slab: TxSlab)
+        (owner: ConnHandle)
+        (slice: ConnTxSlice)
+        (epochSec: int)
+        (dateCache: HttpDateCache)
+        (keepAlive: bool)
+        (lowWm: int)
+        (highWm: int)
+        (useTls: bool)
+        (tlsSessionId: int)
+        (tlsOps: PqTlsServerOps)
+        (plainScratch: View<int>)
+        (wireScratch: View<int>)
+        (statusAlreadyWritten: bool) : RespWriter =
+        let pending = TxArenaCoalescer.pendingBytes slice
+        let paused =
+            if lowWm > 0 && lowWm < highWm then checkTxBackpressure pending false lowWm highWm
+            else false
+        {
+            Slab = slab
+            Owner = owner
+            Slice = slice
+            EpochSec = epochSec
+            DateCache = dateCache
+            KeepAlive = keepAlive
+            LowWm = lowWm
+            HighWm = highWm
+            UseTls = useTls
+            TlsSessionId = tlsSessionId
+            TlsOps = tlsOps
+            PlainScratch = plainScratch
+            WireScratch = wireScratch
+            StatusWritten = statusAlreadyWritten
+            TxPaused = paused
+            BytesQueued = 0
+        }
+
+    let writerSlice (w: inref<RespWriter>) : ConnTxSlice = w.Slice
+    let writerIsTxPaused (w: inref<RespWriter>) : bool = w.TxPaused
+    let writerPendingBytes (w: inref<RespWriter>) : int = TxArenaCoalescer.pendingBytes w.Slice
+    let writerStatusWritten (w: inref<RespWriter>) : bool = w.StatusWritten
+    let writerBytesQueued (w: inref<RespWriter>) : int = w.BytesQueued
+
+    let refreshWriterBackpressure (w: byref<RespWriter>) : bool =
+        let pending = TxArenaCoalescer.pendingBytes w.Slice
+        let paused =
+            if w.LowWm > 0 && w.LowWm < w.HighWm then
+                checkTxBackpressure pending w.TxPaused w.LowWm w.HighWm
+            else
+                false
+        w.TxPaused <- paused
+        paused
+
+    /// Private plaintext wire append; fails closed if called while StrictPqTls encryption is active.
+    let appendPlaintextWireOnly (w: byref<RespWriter>) (src: ReadOnlyView<int>) (off: int) (len: int) : Result<int * bool, ServerError> =
+        if w.UseTls then
+            Error (ServerError.TxFault FaultKind.FaultProtocolViolation)
+        elif len < 0 || off < 0 || off > View.length src || len > View.length src - off then
+            Error InvalidArgument
+        elif len = 0 then
+            Ok (0, w.TxPaused)
+        else
+            match TxArenaCoalescer.appendSpan w.Slab w.Owner w.Slice src off len with
+            | Error e -> Error e
+            | Ok nextSlice ->
+                w.Slice <- nextSlice
+                w.BytesQueued <- w.BytesQueued + len
+                let paused = refreshWriterBackpressure w
+                Ok (len, paused)
+
+    let encryptAndAppendOneChunk
+        (w: byref<RespWriter>)
+        (src: ReadOnlyView<int>)
+        (srcStart: int)
+        (chunkLen: int) : Result<int, ServerError> =
+        if chunkLen <= 0 || chunkLen > View.length w.PlainScratch
+           || srcStart < 0 || srcStart > View.length src || chunkLen > View.length src - srcStart then
+            Error ServerError.TxSlabExhausted
+        else
+            let mutable i = 0
+            while i < chunkLen do
+                invariant (0 <= i && i <= chunkLen)
+                decreases (chunkLen - i)
+                w.PlainScratch.[i] <- src.[srcStart + i]
+                i <- i + 1
+            match w.TlsOps.EncryptAppData w.TlsSessionId (View.asReadOnly w.PlainScratch) chunkLen w.WireScratch with
+            | Error _ -> Error (ServerError.TxFault FaultKind.FaultProtocolViolation)
+            | Ok encLen ->
+                if encLen < 0 || encLen > View.length w.WireScratch then
+                    Error (ServerError.TxFault FaultKind.FaultBoundsExceeded)
+                else
+                    match TxArenaCoalescer.appendSpan w.Slab w.Owner w.Slice (View.asReadOnly w.WireScratch) 0 encLen with
+                    | Error e -> Error e
+                    | Ok nextSlice ->
+                        w.Slice <- nextSlice
+                        w.BytesQueued <- w.BytesQueued + encLen
+                        Ok encLen
+
+    let encryptAndAppendOneChunkCode
+        (w: byref<RespWriter>)
+        (src: ReadOnlyView<int>)
+        (srcStart: int)
+        (chunkLen: int) : int =
+        match encryptAndAppendOneChunk w src srcStart chunkLen with
+        | Ok encLen -> if encLen >= 0 then encLen else 0
+        | Error ServerError.TxSlabExhausted -> -1
+        | Error (ServerError.TxFault FaultKind.FaultBoundsExceeded) -> -2
+        | Error _ -> -3
+
+    let appendPlainBytes (w: byref<RespWriter>) (src: ReadOnlyView<int>) (off: int) (len: int) : Result<int * bool, ServerError> =
+        if len < 0 || off < 0 || off > View.length src || len > View.length src - off then
+            Error InvalidArgument
+        elif len = 0 then
+            Ok (0, w.TxPaused)
+        elif not w.UseTls then
+            appendPlaintextWireOnly w src off len
+        else
+            // Encrypt in bounded TLS 1.3 records (<= 16384 bytes per record, RFC 8446 section 5.1).
+            let rawChunks = ((len - 1) / 16384) + 1
+            let maxChunks = if rawChunks > 0 then rawChunks else 1
+            let mutable chunkIdx = 0
+            let mutable totalWire = 0
+            let mutable errCode = 0
+            while chunkIdx < maxChunks && errCode = 0 do
+                invariant (0 <= chunkIdx && chunkIdx <= maxChunks)
+                decreases (maxChunks - chunkIdx)
+                let pos = chunkIdx * 16384
+                let rem = len - pos
+                let step = if rem > 16384 then 16384 else rem
+                let encLen = encryptAndAppendOneChunkCode w src (off + pos) step
+                if encLen < 0 then
+                    errCode <- encLen
+                else
+                    totalWire <- totalWire + encLen
+                chunkIdx <- chunkIdx + 1
+            if errCode = -1 then
+                Error ServerError.TxSlabExhausted
+            elif errCode = -2 then
+                Error (ServerError.TxFault FaultKind.FaultBoundsExceeded)
+            elif errCode <> 0 then
+                Error (ServerError.TxFault FaultKind.FaultProtocolViolation)
+            else
+                let paused = refreshWriterBackpressure w
+                Ok (totalWire, paused)
+
+    let encryptAndAppendPlainScratchChunk
+        (w: byref<RespWriter>)
+        (srcStart: int)
+        (chunkLen: int) : int =
+        if chunkLen <= 0 || chunkLen > View.length w.PlainScratch
+           || srcStart < 0 || srcStart > View.length w.PlainScratch || chunkLen > View.length w.PlainScratch - srcStart then
+            -1
+        else
+            if srcStart > 0 then
+                let mutable i = 0
+                while i < chunkLen do
+                    invariant (0 <= i && i <= chunkLen)
+                    decreases (chunkLen - i)
+                    w.PlainScratch.[i] <- w.PlainScratch.[srcStart + i]
+                    i <- i + 1
+            match w.TlsOps.EncryptAppData w.TlsSessionId (View.asReadOnly w.PlainScratch) chunkLen w.WireScratch with
+            | Error _ -> -3
+            | Ok encLen ->
+                if encLen < 0 || encLen > View.length w.WireScratch then
+                    -2
+                else
+                    match TxArenaCoalescer.appendSpan w.Slab w.Owner w.Slice (View.asReadOnly w.WireScratch) 0 encLen with
+                    | Error ServerError.TxSlabExhausted -> -1
+                    | Error _ -> -3
+                    | Ok nextSlice ->
+                        w.Slice <- nextSlice
+                        w.BytesQueued <- w.BytesQueued + encLen
+                        if encLen >= 0 then encLen else 0
+
+    let appendPlainScratchBytes (w: byref<RespWriter>) (off: int) (len: int) : Result<int * bool, ServerError> =
+        if len < 0 || off < 0 || off > View.length w.PlainScratch || len > View.length w.PlainScratch - off then
+            Error InvalidArgument
+        elif len = 0 then
+            Ok (0, w.TxPaused)
+        elif not w.UseTls then
+            match TxArenaCoalescer.appendSpan w.Slab w.Owner w.Slice (View.asReadOnly w.PlainScratch) off len with
+            | Error e -> Error e
+            | Ok nextSlice ->
+                w.Slice <- nextSlice
+                w.BytesQueued <- w.BytesQueued + len
+                let paused = refreshWriterBackpressure w
+                Ok (len, paused)
+        else
+            let rawChunks = ((len - 1) / 16384) + 1
+            let maxChunks = if rawChunks > 0 then rawChunks else 1
+            let mutable chunkIdx = 0
+            let mutable totalWire = 0
+            let mutable errCode = 0
+            while chunkIdx < maxChunks && errCode = 0 do
+                invariant (0 <= chunkIdx && chunkIdx <= maxChunks)
+                decreases (maxChunks - chunkIdx)
+                let pos = chunkIdx * 16384
+                let rem = len - pos
+                let step = if rem > 16384 then 16384 else rem
+                let encLen = encryptAndAppendPlainScratchChunk w (off + pos) step
+                if encLen < 0 then
+                    errCode <- encLen
+                else
+                    totalWire <- totalWire + encLen
+                chunkIdx <- chunkIdx + 1
+            if errCode = -1 then
+                Error ServerError.TxSlabExhausted
+            elif errCode = -2 then
+                Error (ServerError.TxFault FaultKind.FaultBoundsExceeded)
+            elif errCode <> 0 then
+                Error (ServerError.TxFault FaultKind.FaultProtocolViolation)
+            else
+                let paused = refreshWriterBackpressure w
+                Ok (totalWire, paused)
+
+    let writeResponse
+        (w: byref<RespWriter>)
+        (statusCode: int)
+        (contentType: string)
+        (extraHeaders: HttpHeader array)
+        (body: ReadOnlyView<int>)
+        (bodyOff: int)
+        (bodyLen: int) : Result<RespSpan, ServerError> =
+        if w.StatusWritten then
+            Error InvalidLifecycleTransition
+        elif not w.UseTls then
+            match TxArenaCoalescer.appendHttp1Response w.Slab w.Owner w.Slice HttpVersion.Http11 statusCode w.EpochSec w.DateCache contentType extraHeaders body bodyOff bodyLen with
+            | Error e -> Error e
+            | Ok (nextSlice, span) ->
+                w.Slice <- nextSlice
+                w.StatusWritten <- true
+                w.BytesQueued <- w.BytesQueued + span.Len
+                let _ = refreshWriterBackpressure w
+                Ok span
+        else
+            let cur0 = Faults.create (View.length w.PlainScratch)
+            let (span, cur1) =
+                RespSpan.formatResponse w.PlainScratch cur0 HttpVersion.Http11 statusCode w.EpochSec w.DateCache contentType extraHeaders body bodyOff bodyLen
+            if Faults.isFaulted cur1 || not span.Ok then
+                Error (TxFault (if Faults.isFaulted cur1 then cur1.Fault else FaultKind.FaultBoundsExceeded))
+            else
+                match appendPlainScratchBytes w span.Off span.Len with
+                | Error e -> Error e
+                | Ok _ ->
+                    w.StatusWritten <- true
+                    Ok span
+
+    let writeStreamingHeaders
+        (w: byref<RespWriter>)
+        (statusCode: int)
+        (contentType: string)
+        (contentLength: int)
+        (extraHeaders: HttpHeader array) : Result<int, ServerError> =
+        if w.StatusWritten || contentLength < 0 then
+            Error InvalidLifecycleTransition
+        else
+            let cur0 = Faults.create (View.length w.PlainScratch)
+            let c1 = RespSpan.writeStatusLine w.PlainScratch cur0 HttpVersion.Http11 statusCode
+            let c2 = RespSpan.writeDateHeader w.PlainScratch c1 w.EpochSec w.DateCache
+            let c3 =
+                if contentType.Length > 0 then RespSpan.writeHeader w.PlainScratch c2 "Content-Type" contentType
+                else c2
+            let c4 = RespSpan.writeContentLengthHeader w.PlainScratch c3 contentLength
+            let mutable c = c4
+            let mutable i = 0
+            while i < extraHeaders.Length && not (Faults.isFaulted c) do
+                invariant (0 <= i && i <= extraHeaders.Length)
+                decreases (extraHeaders.Length - i)
+                c <- RespSpan.writeHeader w.PlainScratch c extraHeaders.[i].Name extraHeaders.[i].Value
+                i <- i + 1
+            let cEnd = RespSpan.writeHeaderEnd w.PlainScratch c
+            if Faults.isFaulted cEnd then
+                Error (TxFault cEnd.Fault)
+            else
+                match appendPlainScratchBytes w 0 cEnd.Offset with
+                | Error e -> Error e
+                | Ok (written, _) ->
+                    w.StatusWritten <- true
+                    Ok written
+
+    /// Queues a streaming response chunk strictly bounded by remaining HighWatermarkBytes headroom
+    /// (and available TX slice capacity) so queued TX bytes NEVER overshoot HighWatermarkBytes.
+    let writeStreamChunk
+        (w: byref<RespWriter>)
+        (chunk: ReadOnlyView<int>)
+        (off: int)
+        (len: int) : Result<int * bool, ServerError> =
+        if not w.StatusWritten then
+            Error InvalidLifecycleTransition
+        elif off < 0 || len < 0 || off > View.length chunk || len > View.length chunk - off then
+            Error InvalidArgument
+        elif w.TxPaused then
+            Ok (0, true)
+        elif len = 0 then
+            Ok (0, w.TxPaused)
+        else
+            let pending = TxArenaCoalescer.pendingBytes w.Slice
+            if pending >= w.HighWm then
+                w.TxPaused <- true
+                Ok (0, true)
+            else
+                let wmHeadroom = w.HighWm - pending
+                let sliceAvail = TxArenaCoalescer.writableBytes w.Slice
+                let budget = if wmHeadroom < sliceAvail then wmHeadroom else sliceAvail
+                let tlsOverhead = if w.UseTls then TLS13_RECORD_OVERHEAD else 0
+                if budget <= tlsOverhead then
+                    w.TxPaused <- true
+                    Ok (0, true)
+                else
+                    let maxPlain = budget - tlsOverhead
+                    let maxChunk = if w.UseTls && maxPlain > MAX_TLS_PLAINTEXT_CHUNK then MAX_TLS_PLAINTEXT_CHUNK else maxPlain
+                    let take = if len < maxChunk then len else maxChunk
+                    match appendPlainBytes w chunk off take with
+                    | Error e -> Error e
+                    | Ok (_, paused) -> Ok (take, paused)
+
+    let writeFixedErrorResponse
+        (w: byref<RespWriter>)
+        (statusCode: int)
+        (jsonBody: string) : Result<RespSpan, ServerError> =
+        let bodyLen = jsonBody.Length
+        if bodyLen > View.length w.WireScratch then
+            Error InvalidArgument
+        else
+            let bodyArr = String.toBytes jsonBody
+            writeResponse w statusCode "application/json" closeHeaders (View.asReadOnly (View.ofArray bodyArr)) 0 bodyArr.Length
+
+    let wsNoReply () : WsFrameReplyAction =
+        { SendReply = false; Opcode = WsOpcode.Binary; PayloadLen = 0; CloseCode = 0; CloseConnection = false }
+
+    /// Constructs a validated WebSocket reply frame action; rejects negative lengths and oversized control frames.
+    let wsReplyFrame (opcode: WsOpcode) (payloadLen: int) : Result<WsFrameReplyAction, WsError> =
+        if payloadLen < 0 then
+            Error (WsCursorFault FaultKind.FaultBoundsExceeded)
+        elif WsTypes.isControlOpcode opcode && payloadLen > 125 then
+            Error (WsControlPayloadTooLarge payloadLen)
+        elif opcode = WsOpcode.Close then
+            Error (WsInvalidCloseCode 0)
+        else
+            Ok { SendReply = true; Opcode = opcode; PayloadLen = payloadLen; CloseCode = 0; CloseConnection = false }
+
+    /// Constructs a validated RFC 6455 server outbound close reply action; rejects invalid close codes.
+    let wsCloseReply (closeCode: int) : Result<WsFrameReplyAction, WsError> =
+        if closeCode < 0 || closeCode > 65535 || not (WsTypes.isValidOutboundCloseCode WsRole.WsServer closeCode) then
+            Error (WsInvalidCloseCode closeCode)
+        else
+            Ok { SendReply = true; Opcode = WsOpcode.Close; PayloadLen = 0; CloseCode = closeCode; CloseConnection = true }
+
+    /// Exact RFC 6455 section 5.2 server-to-client (unmasked) plaintext frame wire byte size (B6).
+    let wsServerPlainFrameBytes (bodyLen: int) : int =
+        require (0 <= bodyLen && bodyLen <= 65538)
+        ensure (fun r ->
+            (bodyLen <= 125 && r = 2 + bodyLen)
+            || (126 <= bodyLen && bodyLen <= 65535 && r = 4 + bodyLen)
+            || (65536 <= bodyLen && r = 10 + bodyLen))
+        if bodyLen <= 125 then 2 + bodyLen
+        elif bodyLen <= 65535 then 4 + bodyLen
+        else 10 + bodyLen
+
+    /// Exact TLS 1.3 record wire byte size for a plaintext span `1 <= plainLen <= 65548` (B6).
+    let tls13WireBytes (plainLen: int) (tlsFlag: int) : int =
+        require (1 <= plainLen && plainLen <= 65548 && (tlsFlag = 0 || tlsFlag = 1))
+        ensure (fun total ->
+            (tlsFlag = 0 && total = plainLen)
+            || (tlsFlag = 1 && plainLen <= 16384 && total = plainLen + 22)
+            || (tlsFlag = 1 && 16385 <= plainLen && plainLen <= 32768 && total = plainLen + 44)
+            || (tlsFlag = 1 && 32769 <= plainLen && plainLen <= 49152 && total = plainLen + 66)
+            || (tlsFlag = 1 && 49153 <= plainLen && plainLen <= 65536 && total = plainLen + 88)
+            || (tlsFlag = 1 && 65537 <= plainLen && total = plainLen + 110))
+        if tlsFlag = 0 then
+            plainLen
+        elif plainLen <= 16384 then
+            plainLen + 22
+        elif plainLen <= 32768 then
+            plainLen + 44
+        elif plainLen <= 49152 then
+            plainLen + 66
+        elif plainLen <= 65536 then
+            plainLen + 88
+        else
+            plainLen + 110
+
+    /// Exact RFC 6455 section 5.2 server-to-client (unmasked) wire byte size including TLS 1.3 record overhead (B6).
+    let wsServerWireBytes (opcode: WsOpcode) (payloadLen: int) (useTls: bool) : int =
+        require (0 <= payloadLen && payloadLen <= 65536)
+        ensure (fun total -> total >= 2 + payloadLen)
+        ensure (fun total -> useTls = false || total >= 2 + payloadLen + 22)
+        ensure (fun total -> useTls <> false || int opcode = 8 || payloadLen > 125 || total = 2 + payloadLen)
+        ensure (fun total -> useTls <> false || int opcode = 8 || payloadLen <= 125 || payloadLen > 65535 || total = 4 + payloadLen)
+        ensure (fun total -> useTls <> false || int opcode = 8 || payloadLen <= 65535 || total = 10 + payloadLen)
+        ensure (fun total -> useTls <> false || int opcode <> 8 || payloadLen > 123 || total = 4 + payloadLen)
+        ensure (fun total -> useTls <> false || int opcode <> 8 || payloadLen <= 123 || payloadLen > 65533 || total = 6 + payloadLen)
+        ensure (fun total -> useTls <> false || int opcode <> 8 || payloadLen <= 65533 || total = 12 + payloadLen)
+        ensure (fun total -> useTls = false || int opcode = 8 || payloadLen > 125 || total = 2 + payloadLen + 22)
+        ensure (fun total -> useTls = false || int opcode = 8 || payloadLen <= 125 || payloadLen > 16380 || total = 4 + payloadLen + 22)
+        ensure (fun total -> useTls = false || int opcode = 8 || payloadLen <= 16380 || payloadLen > 32764 || total = 4 + payloadLen + 44)
+        ensure (fun total -> useTls = false || int opcode = 8 || payloadLen <= 32764 || payloadLen > 49148 || total = 4 + payloadLen + 66)
+        ensure (fun total -> useTls = false || int opcode = 8 || payloadLen <= 49148 || payloadLen > 65532 || total = 4 + payloadLen + 88)
+        ensure (fun total -> useTls = false || int opcode = 8 || payloadLen <= 65532 || payloadLen > 65535 || total = 4 + payloadLen + 110)
+        ensure (fun total -> useTls = false || int opcode = 8 || payloadLen <= 65535 || total = 10 + payloadLen + 110)
+        ensure (fun total -> useTls = false || int opcode <> 8 || payloadLen > 123 || total = 4 + payloadLen + 22)
+        ensure (fun total -> useTls = false || int opcode <> 8 || payloadLen <= 123 || payloadLen > 16378 || total = 6 + payloadLen + 22)
+        ensure (fun total -> useTls = false || int opcode <> 8 || payloadLen <= 16378 || payloadLen > 32762 || total = 6 + payloadLen + 44)
+        ensure (fun total -> useTls = false || int opcode <> 8 || payloadLen <= 32762 || payloadLen > 49146 || total = 6 + payloadLen + 66)
+        ensure (fun total -> useTls = false || int opcode <> 8 || payloadLen <= 49146 || payloadLen > 65530 || total = 6 + payloadLen + 88)
+        ensure (fun total -> useTls = false || int opcode <> 8 || payloadLen <= 65530 || payloadLen > 65533 || total = 6 + payloadLen + 110)
+        ensure (fun total -> useTls = false || int opcode <> 8 || payloadLen <= 65533 || total = 12 + payloadLen + 110)
+        if useTls = false then
+            if int opcode = 8 then
+                if payloadLen <= 123 then 4 + payloadLen
+                elif payloadLen <= 65533 then 6 + payloadLen
+                else 12 + payloadLen
+            else
+                if payloadLen <= 125 then 2 + payloadLen
+                elif payloadLen <= 65535 then 4 + payloadLen
+                else 10 + payloadLen
+        else
+            if int opcode = 8 then
+                if payloadLen <= 123 then 4 + payloadLen + 22
+                elif payloadLen <= 16378 then 6 + payloadLen + 22
+                elif payloadLen <= 32762 then 6 + payloadLen + 44
+                elif payloadLen <= 49146 then 6 + payloadLen + 66
+                elif payloadLen <= 65530 then 6 + payloadLen + 88
+                elif payloadLen <= 65533 then 6 + payloadLen + 110
+                else 12 + payloadLen + 110
+            else
+                if payloadLen <= 125 then 2 + payloadLen + 22
+                elif payloadLen <= 16380 then 4 + payloadLen + 22
+                elif payloadLen <= 32764 then 4 + payloadLen + 44
+                elif payloadLen <= 49148 then 4 + payloadLen + 66
+                elif payloadLen <= 65532 then 4 + payloadLen + 88
+                elif payloadLen <= 65535 then 4 + payloadLen + 110
+                else 10 + payloadLen + 110
+
+    /// ProofKernel-verified WebSocket reply high-watermark admission guard (B6):
+    /// unconditionally enforces pendingBytes + wireBytes <= highWm (including when pendingBytes = 0).
+    let canQueueWsReplyWithinWatermark (pendingBytes: int) (wireBytes: int) (highWm: int) : bool =
+        require (0 <= pendingBytes && 0 <= wireBytes && 0 < highWm)
+        ensure (fun ok ->
+            (pendingBytes + wireBytes > highWm || ok = true)
+            && (pendingBytes + wireBytes <= highWm || ok = false))
+        if pendingBytes + wireBytes <= highWm then true
+        else false
+
+    let defaultNoopHandlers () : HttpServerHandlers =
+        {
+            OnHttpRequest = fun _ _ _ _ _ _ w ->
+                let okArr = String.toBytes "ok"
+                match writeResponse w 200 "text/plain" keepAliveHeaders (View.asReadOnly (View.ofArray okArr)) 0 okArr.Length with
+                | Error e -> Error e
+                | Ok _ -> Ok { Handled = true; StartStreaming = false; StreamToken = 0; CloseConnection = false }
+            OnBodyChunk = fun _ _ _ _ _ _ _ _ _ -> Ok ()
+            OnStreamPull = fun _ _ _ -> Ok true
+            OnWebSocketUpgrade = fun _ _ _ -> Ok ""
+            OnWebSocketFrame = fun _ _ _ _ -> Ok (wsNoReply ())
+            OnAlpnHook = fun _ _ -> Ok ()
+        }
