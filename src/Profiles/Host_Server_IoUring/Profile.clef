@@ -1,14 +1,2269 @@
-///{ Stratum 7 anchor: Fidelity.Transport.Profile.HostServerIoUring (Fidelity.Transport #1, TR-002, TR-003, TR-005, TR-013).
-     Defines stratum identity constants only; zero placeholder success paths.
+// SPDX-License-Identifier: Apache-2.0
+///{ Stratum 7: Fidelity.Transport.Profile.HostServerIoUring (Fidelity.Transport #39 slice 6/6,
+     TR-002, TR-003, TR-005, TR-013, TR-023, TR-025).
+     Apache-2.0 Pure-NTU multi-ring Linux io_uring high-throughput HTTP/1.1, WebSocket, HTTP/2,
+     and QUIC/HTTP/3 server profile wiring:
+       - Net/Sockets (multi-ring IoUringReactor with PBUF_RING + bound TX slabs, explicit PollReactor
+         mode with zero silent fallback on seccomp EPERM, and SignalFdDrain for SIGTERM/SIGINT/SIGPIPE)
+       - Net/Tls/Native (strict post-quantum TLS 1.3: X25519MLKEM768 / ML-KEM-768 / ML-KEM-1024 +
+         ML-DSA-65 / ML-DSA-87 / FN-DSA-512 / FN-DSA-1024; zero classical-only fallback, zero SafeSSL)
+       - Quic/Native (RFC 9000/9001 native PQ QUIC v1 over UDP for HTTP/3)
+       - Http/Core + Http/Http1 + Http/WebSocket + Http/Http2 + Http/Http3
+       - Http/Server + Http/Server/Runtime (ConnectionTableSoA, TxArenaCoalescer, PerRequestArena,
+         ServerAlpn + RFC 9114 Alt-Svc, ContainerLifecycle readiness/liveness /healthz & /readyz,
+         and monomorphized IoUringHttpServer / PollHttpServer cooperative fiber loops)
+     Strictly excludes Link/, Local/, Net/UnikernelIp, Net/Tls/HostTls, Quic/External,
+     Protocols/Moq, Protocols/Protobuf, Http/Grpc, Http/Client, Farscape, [<FidelityExtern>],
+     [link], Libssl, SafeSSL, and ITransport. Signature-sealed gradeZero.
 }///
 module Fidelity.Transport.Profile.HostServerIoUring.Profile
+
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Contracts.Lifecycle
+open Fidelity.Transport.Net.Sockets.SocketTypes
+open Fidelity.Transport.Net.Sockets.IoUringReactor
+open Fidelity.Transport.Net.Sockets.PollReactor
+open Fidelity.Transport.Net.Sockets.SignalFdDrain
+open Fidelity.Transport.Net.Tls.Contracts.TlsContracts
+open Fidelity.Transport.Net.Tls.Native.TlsHandshake
+open Fidelity.Transport.Quic.Contracts.QuicTypes
+open Fidelity.Transport.Quic.Native.QuicLossRecovery
+open Fidelity.Transport.Quic.Native.QuicNativeEngine
+open Fidelity.Transport.Http.Core.HttpTypes
+open Fidelity.Transport.Http.Core.UtcClock
+open Fidelity.Transport.Http.Core.RespSpan
+open Fidelity.Transport.Http.Http2.H2FrameCodec
+open Fidelity.Transport.Http.Http2.H2Connection
+open Fidelity.Transport.Http.Http3.H3Types
+open Fidelity.Transport.Http.Http3.H3Connection
+open Fidelity.Transport.Http.Server.ServerHandles
+open Fidelity.Transport.Http.Server.ServerAlpn
+open Fidelity.Transport.Http.Server.TxArenaCoalescer
+open Fidelity.Transport.Http.Server.ConnectionTableSoA
+open Fidelity.Transport.Http.Server.PerRequestArena
+open Fidelity.Transport.Http.Server.ContainerLifecycle
+open Fidelity.Transport.Http.Server.HttpServerFiber
+open Fidelity.Transport.Http.Server.HttpServerLoop
 
 let literal STRATUM_LAYER = 7
 let literal STRATUM_ID = 702
 let literal PROFILE_ID = 702
 let literal ALLOWS_NETWORK_CLOSURE = true
 
-// ProofKernel Tier 2 guard: one-way stratum DAG ordering and identity bounds.
-prove tr_fidelity_transport_profile_host_server_iouring_layer_bounds (depLayer: int) (layer: int) (sid: int) =
-    require (0 <= depLayer && depLayer <= 7 && layer = 7 && sid = 702)
-    ensure (depLayer <= layer && layer = 7 && sid >= 700 && sid < 800)
+let literal HOST_SERVER_DEFAULT_WORKERS = 4
+let literal HOST_SERVER_DEFAULT_PBUF_RING = 64
+let literal HOST_SERVER_DEFAULT_TX_SLABS = 64
+let literal HOST_SERVER_DEFAULT_POLL_MAX_FDS = 1024
+let literal HOST_SERVER_DEFAULT_POLL_TIMEOUT_MS = 50
+let literal HOST_SERVER_DEFAULT_MAX_CONNS = 1024
+let literal HOST_SERVER_DEFAULT_MAX_H2_STREAMS = 64
+let literal HOST_SERVER_DEFAULT_MAX_H3_STREAMS = 64
+let literal HOST_SERVER_DEFAULT_DRAIN_WINDOW_MS = 15000
+let literal HOST_SERVER_MAX_DRAIN_WINDOW_MS = 300000
+let literal HOST_SERVER_MIN_UDP_PAYLOAD = 1200
+let literal HOST_SERVER_MAX_UDP_PAYLOAD = 1472
+let literal HOST_SERVER_DEFAULT_UDP_PAYLOAD = 1200
+let literal HOST_SERVER_DEFAULT_ALT_SVC_PORT = 443
+let literal HOST_SERVER_DEFAULT_ALT_SVC_MAX_AGE = 86400
+let literal HOST_SERVER_DEFAULT_TX_SLICE_CAP = 32768
+let literal HOST_SERVER_DEFAULT_TX_HIGH_WM = 24576
+let literal HOST_SERVER_DEFAULT_TX_LOW_WM = 8192
+let literal HOST_SERVER_DEFAULT_PER_REQ_ARENA = 16384
+let literal MAX_COORDINATED_H2_CONNS = 16
+let literal MAX_COORDINATED_H3_CONNS = 16
+
+/// Explicit kernel socket reactor mode for Host_Server_IoUring (zero silent fallback).
+/// ReactorIoUring requires io_uring_setup to succeed and fails closed with SeccompIoUringRestricted
+/// on EPERM; ReactorPoll explicitly selects portable PollReactor.
+type HostServerReactorMode =
+    | ReactorIoUring = 1
+    | ReactorPoll = 2
+
+/// Closed structured setup and runtime transition error taxonomy (zero silent fallback).
+type HostServerSetupError =
+    | SeccompIoUringRestricted
+    | ReactorModeMismatch
+    | ReactorSocketFailure of SocketError
+    | ConfigInvalid of FaultKind
+    | ServerEngineError of ServerError
+    | HttpRuntimeFailure of HttpRuntimeError
+    | H2GoawayFailed of H2ErrorCode
+    | H3GoawayFailed of H3ErrorCode
+
+/// Static capability descriptor for the Stratum 7 Host_Server_IoUring profile.
+type HostServerIoUringCapabilities : struct = {
+    ProfileId: int
+    StratumLayer: int
+    StrictPqOnly: bool
+    AllowsHostTls: bool
+    AllowsExternalQuic: bool
+    AllowsUnikernelIp: bool
+    AllowsMoq: bool
+    AllowsGrpc: bool
+    AllowsProtobuf: bool
+    AllowsHttpClient: bool
+    AllowsLocalIpc: bool
+    AllowsLinkSerialRadio: bool
+    SupportsIoUring: bool
+    SupportsPoll: bool
+    SupportsSignalFdDrain: bool
+    SupportsHttp11: bool
+    SupportsWebSocket: bool
+    SupportsHttp2: bool
+    SupportsQuicNative: bool
+    SupportsHttp3: bool
+    SupportsAltSvcH3: bool
+    MaxWorkersLimit: int
+    MaxConnectionsLimit: int
+    MaxConcurrentH2StreamsLimit: int
+    MaxConcurrentH3StreamsLimit: int
+    MaxDrainWindowMsLimit: int
+    MinQuicUdpPayloadBytes: int
+}
+    invariant (
+        ProfileId = 702
+        && StratumLayer = 7
+        && MaxWorkersLimit = 256
+        && MaxConnectionsLimit = 4096
+        && MaxConcurrentH2StreamsLimit = 128
+        && MaxConcurrentH3StreamsLimit = 64
+        && MaxDrainWindowMsLimit = 300000
+        && MinQuicUdpPayloadBytes = 1200
+    )
+
+/// Single-authority bounded configuration for Host_Server_IoUring enforcing strict PQ TLS 1.3,
+/// explicit reactor mode (zero silent fallback), multi-ring PBUF_RING/TxSlab budgets,
+/// TX watermark backpressure, and single-authority EnabledAlpnMask
+/// (bit 0 = http/1.1 [1], bit 1 = h2 [2], bit 2 = h3 [4]; 1 <= EnabledAlpnMask <= 7,
+/// zero redundant mirror booleans).
+type HostServerIoUringConfig : struct = {
+    ReactorMode: HostServerReactorMode
+    WorkerCount: int
+    PbufRingSize: int
+    TxSlabCount: int
+    PollMaxFds: int
+    PollMaxTimeoutMs: int
+    MaxConnections: int
+    MaxConcurrentH2Streams: int
+    MaxConcurrentH3Streams: int
+    DrainGraceWindowMs: int
+    MaxUdpPayloadBytes: int
+    AltSvcPort: int
+    AltSvcMaxAgeSec: int
+    PreferredGroup: PqGroup
+    PreferredSigScheme: PqSigScheme
+    CipherSuite: TlsCipherSuite
+    VerifyMode: TlsVerifyMode
+    EnabledAlpnMask: int
+    TxSliceCapBytes: int
+    TxHighWatermarkBytes: int
+    TxLowWatermarkBytes: int
+    PerRequestArenaBytes: int
+}
+    invariant (
+        (ReactorMode = HostServerReactorMode.ReactorIoUring
+         || ReactorMode = HostServerReactorMode.ReactorPoll)
+        && 1 <= WorkerCount && WorkerCount <= 256
+        && (PbufRingSize = 16 || PbufRingSize = 32 || PbufRingSize = 64 || PbufRingSize = 128
+            || PbufRingSize = 256 || PbufRingSize = 512 || PbufRingSize = 1024
+            || PbufRingSize = 2048 || PbufRingSize = 4096)
+        && 1 <= TxSlabCount && TxSlabCount <= 1024
+        && 1 <= PollMaxFds && PollMaxFds <= 4096
+        && 0 <= PollMaxTimeoutMs && PollMaxTimeoutMs <= 3600000
+        && 1 <= MaxConnections && MaxConnections <= 4096
+        && 1 <= MaxConcurrentH2Streams && MaxConcurrentH2Streams <= 128
+        && 1 <= MaxConcurrentH3Streams && MaxConcurrentH3Streams <= 64
+        && 1 <= DrainGraceWindowMs && DrainGraceWindowMs <= 300000
+        && 1200 <= MaxUdpPayloadBytes && MaxUdpPayloadBytes <= 1472
+        && 1 <= AltSvcPort && AltSvcPort <= 65535
+        && 0 <= AltSvcMaxAgeSec && AltSvcMaxAgeSec <= 31536000
+        && (PreferredGroup = PqGroup.GroupX25519MlKem768
+            || PreferredGroup = PqGroup.GroupMlKem768
+            || PreferredGroup = PqGroup.GroupMlKem1024)
+        && (PreferredSigScheme = PqSigScheme.SigMlDsa65
+            || PreferredSigScheme = PqSigScheme.SigMlDsa87
+            || PreferredSigScheme = PqSigScheme.SigFnDsa512
+            || PreferredSigScheme = PqSigScheme.SigFnDsa1024)
+        && (CipherSuite = TlsCipherSuite.TlsAes256GcmSha384
+            || CipherSuite = TlsCipherSuite.TlsAes128GcmSha256
+            || CipherSuite = TlsCipherSuite.TlsChaCha20Poly1305Sha256)
+        && 1 <= EnabledAlpnMask && EnabledAlpnMask <= 7
+        && 4096 <= TxSliceCapBytes && TxSliceCapBytes <= 1048576
+        && 512 <= TxLowWatermarkBytes && TxLowWatermarkBytes < TxHighWatermarkBytes
+        && TxHighWatermarkBytes <= TxSliceCapBytes
+        && 1024 <= PerRequestArenaBytes && PerRequestArenaBytes <= 1048576
+    )
+
+/// Verified snapshot of multi-protocol HTTP/1.1 + HTTP/2 + HTTP/3 in-flight drain accounting across SIGTERM.
+type HostServerDrainStatus : struct = {
+    LifecyclePhase: ContainerPhase
+    SignalDrainPhase: DrainPhase
+    Http11InFlight: int
+    H2InFlight: int
+    H3InFlight: int
+    TotalInFlight: int
+    LastAdmittedH2StreamId: int
+    GoawayH2LastStreamId: int
+    LastAdmittedH3StreamId: int
+    GoawayH3Id: int
+    ExitStatus: int
+    CleanlyDrained: bool
+}
+    invariant (
+        0 <= Http11InFlight
+        && 0 <= H2InFlight
+        && 0 <= H3InFlight
+        && TotalInFlight = Http11InFlight + H2InFlight + H3InFlight
+        && 0 <= LastAdmittedH2StreamId
+        && 0 <= GoawayH2LastStreamId
+        && 0 <= LastAdmittedH3StreamId
+        && 0 <= GoawayH3Id
+        && (ExitStatus = 0 || ExitStatus = 124)
+    )
+
+signature
+    /// Sealed opaque multi-protocol host server coordinator owning ContainerLifecycle,
+    /// SignalFdDrain, and per-connection HTTP/1.1 + HTTP/2 + HTTP/3 in-flight & GOAWAY state (CCS8461).
+    type HostServerCoordinator
+
+    // Core profile capabilities, invariants, and single-authority configuration
+    val capabilities () : HostServerIoUringCapabilities
+    val verifyProfileInvariants () : bool
+    val defaultConfig () : HostServerIoUringConfig
+    val createConfig
+        (reactorMode: HostServerReactorMode)
+        (workerCount: int)
+        (pbufRingSize: int)
+        (txSlabCount: int)
+        (pollMaxFds: int)
+        (pollMaxTimeoutMs: int)
+        (maxConnections: int)
+        (maxConcurrentH2Streams: int)
+        (maxConcurrentH3Streams: int)
+        (drainGraceWindowMs: int)
+        (maxUdpPayloadBytes: int)
+        (altSvcPort: int)
+        (altSvcMaxAgeSec: int)
+        (preferredGroup: PqGroup)
+        (preferredSigScheme: PqSigScheme)
+        (cipherSuite: TlsCipherSuite)
+        (verifyMode: TlsVerifyMode)
+        (allowHttp11Alpn: bool)
+        (allowHttp2Alpn: bool)
+        (allowHttp3Alpn: bool)
+        (txSliceCapBytes: int)
+        (txHighWatermarkBytes: int)
+        (txLowWatermarkBytes: int)
+        (perRequestArenaBytes: int) : Result<HostServerIoUringConfig, FaultKind>
+    val createConfigFromMask
+        (reactorMode: HostServerReactorMode)
+        (workerCount: int)
+        (pbufRingSize: int)
+        (txSlabCount: int)
+        (pollMaxFds: int)
+        (pollMaxTimeoutMs: int)
+        (maxConnections: int)
+        (maxConcurrentH2Streams: int)
+        (maxConcurrentH3Streams: int)
+        (drainGraceWindowMs: int)
+        (maxUdpPayloadBytes: int)
+        (altSvcPort: int)
+        (altSvcMaxAgeSec: int)
+        (preferredGroup: PqGroup)
+        (preferredSigScheme: PqSigScheme)
+        (cipherSuite: TlsCipherSuite)
+        (verifyMode: TlsVerifyMode)
+        (enabledAlpnMask: int)
+        (txSliceCapBytes: int)
+        (txHighWatermarkBytes: int)
+        (txLowWatermarkBytes: int)
+        (perRequestArenaBytes: int) : Result<HostServerIoUringConfig, FaultKind>
+    val validateConfig (cfg: HostServerIoUringConfig) : Result<HostServerIoUringConfig, FaultKind>
+    val withReactorMode (cfg: HostServerIoUringConfig) (mode: HostServerReactorMode) : Result<HostServerIoUringConfig, FaultKind>
+    val allowsHttp11Alpn (cfg: HostServerIoUringConfig) : bool
+    val allowsHttp2Alpn (cfg: HostServerIoUringConfig) : bool
+    val allowsHttp3Alpn (cfg: HostServerIoUringConfig) : bool
+    val validateAlpnMaskConsistency
+        (allowHttp11Alpn: bool)
+        (allowHttp2Alpn: bool)
+        (allowHttp3Alpn: bool)
+        (enabledAlpnMask: int) : Result<int, FaultKind>
+    val validateNegotiatedAlpn (cfg: HostServerIoUringConfig) (alpn: TlsAlpn) : Result<TlsAlpn, FaultKind>
+    val validatePeerPqHandshake
+        (cfg: HostServerIoUringConfig)
+        (groupCode: int)
+        (sigSchemeCode: int)
+        (alpn: TlsAlpn) : Result<PqGroup * PqSigScheme * TlsAlpn, TlsError>
+    val buildServerAlpnPolicy (cfg: HostServerIoUringConfig) : Result<ServerAlpnPolicy, ServerError>
+    val dispatchNegotiatedAlpn (cfg: HostServerIoUringConfig) (alpn: TlsAlpn) : Result<TlsAlpn * HttpVersion, ServerError>
+
+    // Multi-ring IoUringReactor, explicit PollReactor, UDP socket, and Http/Server engine wiring
+    val createIoUringWorker (ops: IoUringOps) (cfg: HostServerIoUringConfig) (workerId: int) : Result<IoUringReactor, HostServerSetupError>
+    val createIoUringWorkerPool (ops: IoUringOps) (cfg: HostServerIoUringConfig) : Result<IoUringReactor array, HostServerSetupError>
+    val createPollWorker (cfg: HostServerIoUringConfig) : Result<PollReactor, HostServerSetupError>
+    val openServerUdpIoUring
+        (ops: IoUringOps)
+        (r: IoUringReactor)
+        (bindAddr: SocketAddr)
+        (reusePort: bool)
+        (gsoSegSize: int) : Result<OwnedFd * IoUringReactor, SocketError>
+    val createServerEngineResources (cfg: HostServerIoUringConfig) : Result<ConnectionTable * TxSlab * PerRequestArena, ServerError>
+    val buildHttpServerConfig
+        (cfg: HostServerIoUringConfig)
+        (bindAddr: SocketAddr)
+        (securityMode: ServerSecurityMode) : Result<HttpServerConfig, HttpRuntimeError>
+    val createIoUringHttp1Server
+        (uOps: IoUringOps)
+        (sOps: SignalFdOps)
+        (cfg: HostServerIoUringConfig)
+        (workerId: int)
+        (bindAddr: SocketAddr)
+        (securityMode: ServerSecurityMode)
+        (tlsOps: PqTlsServerOps) : Result<IoUringHttpServer, HostServerSetupError>
+    val createPollHttp1Server
+        (pOps: PollOps)
+        (sOps: SignalFdOps)
+        (cfg: HostServerIoUringConfig)
+        (bindAddr: SocketAddr)
+        (securityMode: ServerSecurityMode)
+        (tlsOps: PqTlsServerOps) : Result<PollHttpServer, HostServerSetupError>
+
+    // Multi-protocol coordinator: ContainerLifecycle (/healthz, /readyz, 503 during drain),
+    // SignalFdDrain SIGTERM graceful drain, and per-connection HTTP/2 & HTTP/3 GOAWAY emission
+    val createCoordinator (sOps: SignalFdOps) (cfg: HostServerIoUringConfig) : Result<HostServerCoordinator, HostServerSetupError>
+    val markCoordinatorReady (coord: HostServerCoordinator) : Result<HostServerCoordinator, ServerError>
+    val handleCoordinatorProbe
+        (coord: HostServerCoordinator)
+        (path: ReadOnlyView<int>)
+        (off: int)
+        (len: int)
+        (dst: View<int>)
+        (cur: Cursor)
+        (epochSec: int)
+        (dateCache: HttpDateCache) : int * RespSpan * Cursor
+    val admitHttp11Request (coord: HostServerCoordinator) : Result<HostServerCoordinator, ServerError>
+    val completeHttp11Request (coord: HostServerCoordinator) (nowMs: int) : Result<HostServerCoordinator, ServerError>
+    val admitH2Stream (coord: HostServerCoordinator) (connId: int) (streamId: int) : Result<HostServerCoordinator, ServerError>
+    val completeH2Stream (coord: HostServerCoordinator) (nowMs: int) : Result<HostServerCoordinator, ServerError>
+    val admitH3Stream (coord: HostServerCoordinator) (connId: int) (streamId: int) : Result<HostServerCoordinator, ServerError>
+    val completeH3Stream (coord: HostServerCoordinator) (nowMs: int) : Result<HostServerCoordinator, ServerError>
+    val pollSignalsAndDrain
+        (sOps: SignalFdOps)
+        (coord: HostServerCoordinator)
+        (nowMs: int) : Result<HostServerCoordinator, HostServerSetupError * HostServerCoordinator>
+    val pollSignalsAndEmitH2Goaway
+        (sOps: SignalFdOps)
+        (coord: HostServerCoordinator)
+        (connId: int)
+        (h2Conn: H2ConnectionState)
+        (txDst: View<int>)
+        (txCur: Cursor)
+        (nowMs: int) : Result<HostServerCoordinator * H2ConnectionState * Cursor * bool, HostServerSetupError * HostServerCoordinator>
+    val pollSignalsAndEmitH3Goaway
+        (sOps: SignalFdOps)
+        (coord: HostServerCoordinator)
+        (connId: int)
+        (h3Conn: H3Connection)
+        (ctrlDst: View<int>)
+        (ctrlCur: Cursor)
+        (nowMs: int) : Result<HostServerCoordinator * H3Connection * Cursor * bool, HostServerSetupError * HostServerCoordinator>
+    val coordinatorH2GoawayLastStreamId (coord: HostServerCoordinator) (connId: int) : int
+    val coordinatorH3GoawayId (coord: HostServerCoordinator) (connId: int) : int
+    val closeCoordinator (sOps: SignalFdOps) (coord: HostServerCoordinator) : HostServerCoordinator
+    val coordinatorDrainStatus (coord: HostServerCoordinator) : HostServerDrainStatus
+    val verifyCleanDrainReclamation
+        (coord: HostServerCoordinator)
+        (reactorClosed: bool)
+        (appOwnedPbufs: int)
+        (txActiveSlabs: int)
+        (trackedFds: int)
+        (liveConnSlots: int) : bool
+
+    // Strict PQ TLS 1.3 sessions bound to cfg.VerifyMode, cfg.PreferredSigScheme, and cfg.EnabledAlpnMask
+    val validateServerIdentityForProfile (cfg: HostServerIoUringConfig) (identity: TlsServerIdentity) : Result<unit, TlsError>
+    val validatePeerVerifyConfigForProfile (cfg: HostServerIoUringConfig) (peerVerify: TlsPeerVerifyConfig) : Result<unit, TlsError>
+    val createPqTlsServerSession
+        (cfg: HostServerIoUringConfig)
+        (alpn: TlsAlpn)
+        (identity: TlsServerIdentity) : Result<TlsSession, TlsError>
+    val createPqTlsClientSession
+        (cfg: HostServerIoUringConfig)
+        (alpn: TlsAlpn)
+        (sniHost: ReadOnlyView<int>)
+        (peerVerify: TlsPeerVerifyConfig) : Result<TlsSession, TlsError>
+
+    // HTTP/2 endpoint constructors gated by EnabledAlpnMask
+    val createH2ServerEndpoint (cfg: HostServerIoUringConfig) (enableConnectProtocol: bool) : Result<H2ConnectionState * H2StreamTable, H2ErrorCode>
+    val createH2ClientEndpoint (cfg: HostServerIoUringConfig) (enableConnectProtocol: bool) : Result<H2ConnectionState * H2StreamTable, H2ErrorCode>
+
+    // Strict PQ QUIC v1 (Quic/Native) and HTTP/3 (Http/Http3) endpoint constructors gated by EnabledAlpnMask
+    val buildQuicH3Config
+        (cfg: HostServerIoUringConfig)
+        (role: QuicRole)
+        (localCid: QuicConnectionId)
+        (origDcid: QuicConnectionId) : Result<QuicConnectionConfig, FaultKind>
+    val createQuicH3Server
+        (cfg: HostServerIoUringConfig)
+        (localCid: QuicConnectionId)
+        (origDcid: QuicConnectionId)
+        (peerAddr: EndpointAddr)
+        (serverIdentity: TlsServerIdentity)
+        (serverRand32: ReadOnlyView<int>)
+        (serverKexEntropy: ReadOnlyView<int>)
+        (congestionMode: CongestionMode)
+        (nowNs: int) : Result<QuicConnection, QuicError>
+    val createQuicH3Client
+        (cfg: HostServerIoUringConfig)
+        (localCid: QuicConnectionId)
+        (origDcid: QuicConnectionId)
+        (peerAddr: EndpointAddr)
+        (sniHost: ReadOnlyView<int>)
+        (peerVerify: TlsPeerVerifyConfig)
+        (clientRand32: ReadOnlyView<int>)
+        (kexEntropy: View<int>)
+        (congestionMode: CongestionMode)
+        (nowNs: int) : Result<QuicConnection, QuicError>
+    val createH3Settings (cfg: HostServerIoUringConfig) : Result<H3Settings, H3ErrorCode>
+    val createH3ServerConnection (cfg: HostServerIoUringConfig) (quicCfg: QuicConnectionConfig) : Result<H3Connection, H3ErrorCode>
+    val createH3ClientConnection (cfg: HostServerIoUringConfig) (quicCfg: QuicConnectionConfig) : Result<H3Connection, H3ErrorCode>
+end
+
+module HostServerIoUringProfile : gradeZero =
+    type HostServerCoordinator = {
+        Config: HostServerIoUringConfig
+        Lifecycle: ContainerState
+        SignalDrain: SignalFdDrain
+        Http11InFlight: int
+        H2InFlight: int
+        H3InFlight: int
+        LastAdmittedH2StreamId: int
+        GoawayEmittedH2LastStreamId: int
+        LastAdmittedH3StreamId: int
+        GoawayEmittedH3Id: int
+        ConnH2LastAdmitted: int array
+        ConnH2GoawaySid: int array
+        ConnH2GoawayEmitted: bool array
+        ConnH3LastAdmitted: int array
+        ConnH3GoawayId: int array
+        ConnH3GoawayEmitted: bool array
+    }
+
+    let capabilities () : HostServerIoUringCapabilities =
+        ensure (fun c ->
+            c.ProfileId = 702
+            && c.StratumLayer = 7
+            && c.StrictPqOnly = true
+            && c.AllowsHostTls = false
+            && c.AllowsExternalQuic = false
+            && c.AllowsUnikernelIp = false
+            && c.AllowsMoq = false
+            && c.AllowsGrpc = false
+            && c.AllowsProtobuf = false
+            && c.AllowsHttpClient = false
+            && c.AllowsLocalIpc = false
+            && c.AllowsLinkSerialRadio = false
+            && c.SupportsIoUring = true
+            && c.SupportsPoll = true
+            && c.SupportsSignalFdDrain = true
+            && c.SupportsHttp11 = true
+            && c.SupportsWebSocket = true
+            && c.SupportsHttp2 = true
+            && c.SupportsQuicNative = true
+            && c.SupportsHttp3 = true
+            && c.SupportsAltSvcH3 = true
+            && c.MaxWorkersLimit = 256
+            && c.MaxConnectionsLimit = 4096
+            && c.MaxConcurrentH2StreamsLimit = 128
+            && c.MaxConcurrentH3StreamsLimit = 64
+            && c.MaxDrainWindowMsLimit = 300000
+            && c.MinQuicUdpPayloadBytes = 1200)
+        {
+            ProfileId = 702
+            StratumLayer = 7
+            StrictPqOnly = true
+            AllowsHostTls = false
+            AllowsExternalQuic = false
+            AllowsUnikernelIp = false
+            AllowsMoq = false
+            AllowsGrpc = false
+            AllowsProtobuf = false
+            AllowsHttpClient = false
+            AllowsLocalIpc = false
+            AllowsLinkSerialRadio = false
+            SupportsIoUring = true
+            SupportsPoll = true
+            SupportsSignalFdDrain = true
+            SupportsHttp11 = true
+            SupportsWebSocket = true
+            SupportsHttp2 = true
+            SupportsQuicNative = true
+            SupportsHttp3 = true
+            SupportsAltSvcH3 = true
+            MaxWorkersLimit = 256
+            MaxConnectionsLimit = 4096
+            MaxConcurrentH2StreamsLimit = 128
+            MaxConcurrentH3StreamsLimit = 64
+            MaxDrainWindowMsLimit = HOST_SERVER_MAX_DRAIN_WINDOW_MS
+            MinQuicUdpPayloadBytes = HOST_SERVER_MIN_UDP_PAYLOAD
+        }
+
+    let verifyProfileInvariants () : bool =
+        let caps = capabilities ()
+        let grpPol = TlsContracts.defaultPqGroupPolicy ()
+        let sigPol = TlsContracts.defaultPqSigPolicy ()
+        caps.StrictPqOnly
+        && not caps.AllowsHostTls
+        && not caps.AllowsExternalQuic
+        && not caps.AllowsUnikernelIp
+        && not caps.AllowsMoq
+        && not caps.AllowsGrpc
+        && not caps.AllowsProtobuf
+        && not caps.AllowsHttpClient
+        && not caps.AllowsLocalIpc
+        && not caps.AllowsLinkSerialRadio
+        && TlsContracts.isPqGroupPolicyValid grpPol
+        && TlsContracts.isPqSigPolicyValid sigPol
+        && TlsContracts.isGroupAdmitted grpPol PqGroup.GroupX25519MlKem768
+        && TlsContracts.isGroupAdmitted grpPol PqGroup.GroupMlKem768
+        && TlsContracts.isSigSchemeAdmitted sigPol PqSigScheme.SigMlDsa65
+        && TlsContracts.isSigSchemeAdmitted sigPol PqSigScheme.SigFnDsa512
+        && TlsContracts.isClassicalGroupCode 0x001D
+        && TlsContracts.isClassicalSigSchemeCode 0x0804
+        && SocketTypes.hasRequiredDrainSignals SIGMASK_REQUIRED_DRAIN
+        && ServerAlpn.isServerHttpAlpn TlsAlpn.AlpnHttp11
+        && ServerAlpn.isServerHttpAlpn TlsAlpn.AlpnH2
+        && ServerAlpn.isServerHttpAlpn TlsAlpn.AlpnH3
+
+    let defaultConfig () : HostServerIoUringConfig =
+        ensure (fun cfg ->
+            cfg.ReactorMode = HostServerReactorMode.ReactorIoUring
+            && cfg.WorkerCount = 4
+            && cfg.PbufRingSize = 64
+            && cfg.TxSlabCount = 64
+            && cfg.PollMaxFds = 1024
+            && cfg.PollMaxTimeoutMs = 50
+            && cfg.MaxConnections = 1024
+            && cfg.MaxConcurrentH2Streams = 64
+            && cfg.MaxConcurrentH3Streams = 64
+            && cfg.DrainGraceWindowMs = 15000
+            && cfg.MaxUdpPayloadBytes = 1200
+            && cfg.AltSvcPort = 443
+            && cfg.AltSvcMaxAgeSec = 86400
+            && cfg.PreferredGroup = PqGroup.GroupX25519MlKem768
+            && cfg.PreferredSigScheme = PqSigScheme.SigMlDsa65
+            && cfg.CipherSuite = TlsCipherSuite.TlsAes256GcmSha384
+            && cfg.VerifyMode = TlsVerifyMode.VerifyPinnedPqRoot
+            && cfg.EnabledAlpnMask = 7
+            && cfg.TxSliceCapBytes = 32768
+            && cfg.TxHighWatermarkBytes = 24576
+            && cfg.TxLowWatermarkBytes = 8192
+            && cfg.PerRequestArenaBytes = 16384)
+        {
+            ReactorMode = HostServerReactorMode.ReactorIoUring
+            WorkerCount = HOST_SERVER_DEFAULT_WORKERS
+            PbufRingSize = HOST_SERVER_DEFAULT_PBUF_RING
+            TxSlabCount = HOST_SERVER_DEFAULT_TX_SLABS
+            PollMaxFds = HOST_SERVER_DEFAULT_POLL_MAX_FDS
+            PollMaxTimeoutMs = HOST_SERVER_DEFAULT_POLL_TIMEOUT_MS
+            MaxConnections = HOST_SERVER_DEFAULT_MAX_CONNS
+            MaxConcurrentH2Streams = HOST_SERVER_DEFAULT_MAX_H2_STREAMS
+            MaxConcurrentH3Streams = HOST_SERVER_DEFAULT_MAX_H3_STREAMS
+            DrainGraceWindowMs = HOST_SERVER_DEFAULT_DRAIN_WINDOW_MS
+            MaxUdpPayloadBytes = HOST_SERVER_DEFAULT_UDP_PAYLOAD
+            AltSvcPort = HOST_SERVER_DEFAULT_ALT_SVC_PORT
+            AltSvcMaxAgeSec = HOST_SERVER_DEFAULT_ALT_SVC_MAX_AGE
+            PreferredGroup = PqGroup.GroupX25519MlKem768
+            PreferredSigScheme = PqSigScheme.SigMlDsa65
+            CipherSuite = TlsCipherSuite.TlsAes256GcmSha384
+            VerifyMode = TlsVerifyMode.VerifyPinnedPqRoot
+            EnabledAlpnMask = 7
+            TxSliceCapBytes = HOST_SERVER_DEFAULT_TX_SLICE_CAP
+            TxHighWatermarkBytes = HOST_SERVER_DEFAULT_TX_HIGH_WM
+            TxLowWatermarkBytes = HOST_SERVER_DEFAULT_TX_LOW_WM
+            PerRequestArenaBytes = HOST_SERVER_DEFAULT_PER_REQ_ARENA
+        }
+
+    let checkReactorMode (mode: HostServerReactorMode) : Result<HostServerReactorMode, FaultKind> =
+        ensure (fun res ->
+            match res with
+            | Ok m ->
+                m = mode
+                && (m = HostServerReactorMode.ReactorIoUring || m = HostServerReactorMode.ReactorPoll)
+            | Error e ->
+                e = FaultKind.FaultInvalidSyntax
+                && mode <> HostServerReactorMode.ReactorIoUring
+                && mode <> HostServerReactorMode.ReactorPoll)
+        if mode = HostServerReactorMode.ReactorIoUring then Ok HostServerReactorMode.ReactorIoUring
+        elif mode = HostServerReactorMode.ReactorPoll then Ok HostServerReactorMode.ReactorPoll
+        else Error FaultKind.FaultInvalidSyntax
+
+    let checkPbufRingSize (n: int) : Result<int, FaultKind> =
+        ensure (fun res ->
+            match res with
+            | Ok v ->
+                v = n
+                && (v = 16 || v = 32 || v = 64 || v = 128
+                    || v = 256 || v = 512 || v = 1024
+                    || v = 2048 || v = 4096)
+            | Error e ->
+                e = FaultKind.FaultBoundsExceeded
+                && n <> 16 && n <> 32 && n <> 64 && n <> 128
+                && n <> 256 && n <> 512 && n <> 1024
+                && n <> 2048 && n <> 4096)
+        if n = 16 then Ok 16
+        elif n = 32 then Ok 32
+        elif n = 64 then Ok 64
+        elif n = 128 then Ok 128
+        elif n = 256 then Ok 256
+        elif n = 512 then Ok 512
+        elif n = 1024 then Ok 1024
+        elif n = 2048 then Ok 2048
+        elif n = 4096 then Ok 4096
+        else Error FaultKind.FaultBoundsExceeded
+
+    let checkHostServerPqGroup (g: PqGroup) : Result<PqGroup, FaultKind> =
+        ensure (fun res ->
+            match res with
+            | Ok v ->
+                v = g
+                && (v = PqGroup.GroupX25519MlKem768
+                    || v = PqGroup.GroupMlKem768
+                    || v = PqGroup.GroupMlKem1024)
+            | Error e ->
+                e = FaultKind.FaultProtocolViolation
+                && g <> PqGroup.GroupX25519MlKem768
+                && g <> PqGroup.GroupMlKem768
+                && g <> PqGroup.GroupMlKem1024)
+        if g = PqGroup.GroupX25519MlKem768 then Ok PqGroup.GroupX25519MlKem768
+        elif g = PqGroup.GroupMlKem768 then Ok PqGroup.GroupMlKem768
+        elif g = PqGroup.GroupMlKem1024 then Ok PqGroup.GroupMlKem1024
+        else Error FaultKind.FaultProtocolViolation
+
+    let checkHostServerPqSigScheme (s: PqSigScheme) : Result<PqSigScheme, FaultKind> =
+        ensure (fun res ->
+            match res with
+            | Ok v ->
+                v = s
+                && (v = PqSigScheme.SigMlDsa65
+                    || v = PqSigScheme.SigMlDsa87
+                    || v = PqSigScheme.SigFnDsa512
+                    || v = PqSigScheme.SigFnDsa1024)
+            | Error e ->
+                e = FaultKind.FaultProtocolViolation
+                && s <> PqSigScheme.SigMlDsa65
+                && s <> PqSigScheme.SigMlDsa87
+                && s <> PqSigScheme.SigFnDsa512
+                && s <> PqSigScheme.SigFnDsa1024)
+        if s = PqSigScheme.SigMlDsa65 then Ok PqSigScheme.SigMlDsa65
+        elif s = PqSigScheme.SigMlDsa87 then Ok PqSigScheme.SigMlDsa87
+        elif s = PqSigScheme.SigFnDsa512 then Ok PqSigScheme.SigFnDsa512
+        elif s = PqSigScheme.SigFnDsa1024 then Ok PqSigScheme.SigFnDsa1024
+        else Error FaultKind.FaultProtocolViolation
+
+    let checkHostServerCipherSuite (c: TlsCipherSuite) : Result<TlsCipherSuite, FaultKind> =
+        ensure (fun res ->
+            match res with
+            | Ok v ->
+                v = c
+                && (v = TlsCipherSuite.TlsAes256GcmSha384
+                    || v = TlsCipherSuite.TlsAes128GcmSha256
+                    || v = TlsCipherSuite.TlsChaCha20Poly1305Sha256)
+            | Error e ->
+                e = FaultKind.FaultProtocolViolation
+                && c <> TlsCipherSuite.TlsAes256GcmSha384
+                && c <> TlsCipherSuite.TlsAes128GcmSha256
+                && c <> TlsCipherSuite.TlsChaCha20Poly1305Sha256)
+        if c = TlsCipherSuite.TlsAes256GcmSha384 then Ok TlsCipherSuite.TlsAes256GcmSha384
+        elif c = TlsCipherSuite.TlsAes128GcmSha256 then Ok TlsCipherSuite.TlsAes128GcmSha256
+        elif c = TlsCipherSuite.TlsChaCha20Poly1305Sha256 then Ok TlsCipherSuite.TlsChaCha20Poly1305Sha256
+        else Error FaultKind.FaultProtocolViolation
+
+    let encodeAlpnMask (allow11: bool) (allow2: bool) (allow3: bool) : Result<int, FaultKind> =
+        ensure (fun res ->
+            match res with
+            | Ok m ->
+                1 <= m && m <= 7
+                && ((allow11 = true && allow2 = false && allow3 = false && m = 1)
+                    || (allow11 = false && allow2 = true && allow3 = false && m = 2)
+                    || (allow11 = true && allow2 = true && allow3 = false && m = 3)
+                    || (allow11 = false && allow2 = false && allow3 = true && m = 4)
+                    || (allow11 = true && allow2 = false && allow3 = true && m = 5)
+                    || (allow11 = false && allow2 = true && allow3 = true && m = 6)
+                    || (allow11 = true && allow2 = true && allow3 = true && m = 7))
+            | Error e ->
+                e = FaultKind.FaultProtocolViolation
+                && allow11 = false && allow2 = false && allow3 = false)
+        match allow11 with
+        | true ->
+            match allow2 with
+            | true ->
+                match allow3 with
+                | true -> Ok 7
+                | false -> Ok 3
+            | false ->
+                match allow3 with
+                | true -> Ok 5
+                | false -> Ok 1
+        | false ->
+            match allow2 with
+            | true ->
+                match allow3 with
+                | true -> Ok 6
+                | false -> Ok 2
+            | false ->
+                match allow3 with
+                | true -> Ok 4
+                | false -> Error FaultKind.FaultProtocolViolation
+
+    let createConfigFromMask
+        (reactorMode: HostServerReactorMode)
+        (workerCount: int)
+        (pbufRingSize: int)
+        (txSlabCount: int)
+        (pollMaxFds: int)
+        (pollMaxTimeoutMs: int)
+        (maxConnections: int)
+        (maxConcurrentH2Streams: int)
+        (maxConcurrentH3Streams: int)
+        (drainGraceWindowMs: int)
+        (maxUdpPayloadBytes: int)
+        (altSvcPort: int)
+        (altSvcMaxAgeSec: int)
+        (preferredGroup: PqGroup)
+        (preferredSigScheme: PqSigScheme)
+        (cipherSuite: TlsCipherSuite)
+        (verifyMode: TlsVerifyMode)
+        (enabledAlpnMask: int)
+        (txSliceCapBytes: int)
+        (txHighWatermarkBytes: int)
+        (txLowWatermarkBytes: int)
+        (perRequestArenaBytes: int) : Result<HostServerIoUringConfig, FaultKind> =
+        ensure (fun res ->
+            match res with
+            | Ok cfg ->
+                cfg.ReactorMode = reactorMode
+                && cfg.WorkerCount = workerCount
+                && 1 <= cfg.WorkerCount && cfg.WorkerCount <= 256
+                && cfg.PbufRingSize = pbufRingSize
+                && cfg.TxSlabCount = txSlabCount
+                && cfg.PollMaxFds = pollMaxFds
+                && cfg.PollMaxTimeoutMs = pollMaxTimeoutMs
+                && cfg.MaxConnections = maxConnections
+                && cfg.MaxConcurrentH2Streams = maxConcurrentH2Streams
+                && cfg.MaxConcurrentH3Streams = maxConcurrentH3Streams
+                && cfg.DrainGraceWindowMs = drainGraceWindowMs
+                && cfg.MaxUdpPayloadBytes = maxUdpPayloadBytes
+                && cfg.AltSvcPort = altSvcPort
+                && cfg.AltSvcMaxAgeSec = altSvcMaxAgeSec
+            | Error _ -> true)
+        ensure (fun res ->
+            match res with
+            | Ok cfg ->
+                cfg.PreferredGroup = preferredGroup
+                && cfg.PreferredSigScheme = preferredSigScheme
+                && cfg.CipherSuite = cipherSuite
+                && cfg.VerifyMode = verifyMode
+                && cfg.EnabledAlpnMask = enabledAlpnMask
+                && 1 <= cfg.EnabledAlpnMask && cfg.EnabledAlpnMask <= 7
+                && cfg.TxSliceCapBytes = txSliceCapBytes
+                && cfg.TxHighWatermarkBytes = txHighWatermarkBytes
+                && cfg.TxLowWatermarkBytes = txLowWatermarkBytes
+                && cfg.PerRequestArenaBytes = perRequestArenaBytes
+            | Error e ->
+                e = FaultKind.FaultBoundsExceeded
+                || e = FaultKind.FaultProtocolViolation
+                || e = FaultKind.FaultInvalidSyntax)
+        if workerCount < 1 || workerCount > 256 then Error FaultKind.FaultBoundsExceeded
+        elif txSlabCount < 1 || txSlabCount > 1024 then Error FaultKind.FaultBoundsExceeded
+        elif pollMaxFds < 1 || pollMaxFds > 4096 then Error FaultKind.FaultBoundsExceeded
+        elif pollMaxTimeoutMs < 0 || pollMaxTimeoutMs > 3600000 then Error FaultKind.FaultBoundsExceeded
+        elif maxConnections < 1 || maxConnections > 4096 then Error FaultKind.FaultBoundsExceeded
+        elif maxConcurrentH2Streams < 1 || maxConcurrentH2Streams > 128 then Error FaultKind.FaultBoundsExceeded
+        elif maxConcurrentH3Streams < 1 || maxConcurrentH3Streams > 64 then Error FaultKind.FaultBoundsExceeded
+        elif drainGraceWindowMs < 1 || drainGraceWindowMs > 300000 then Error FaultKind.FaultBoundsExceeded
+        elif maxUdpPayloadBytes < 1200 || maxUdpPayloadBytes > 1472 then Error FaultKind.FaultBoundsExceeded
+        elif altSvcPort < 1 || altSvcPort > 65535 then Error FaultKind.FaultBoundsExceeded
+        elif altSvcMaxAgeSec < 0 || altSvcMaxAgeSec > 31536000 then Error FaultKind.FaultBoundsExceeded
+        elif enabledAlpnMask < 1 || enabledAlpnMask > 7 then Error FaultKind.FaultProtocolViolation
+        elif txSliceCapBytes < 4096 || txSliceCapBytes > 1048576 then Error FaultKind.FaultBoundsExceeded
+        elif txLowWatermarkBytes < 512 then Error FaultKind.FaultBoundsExceeded
+        elif txLowWatermarkBytes >= txHighWatermarkBytes then Error FaultKind.FaultBoundsExceeded
+        elif txHighWatermarkBytes > txSliceCapBytes then Error FaultKind.FaultBoundsExceeded
+        elif perRequestArenaBytes < 1024 || perRequestArenaBytes > 1048576 then Error FaultKind.FaultBoundsExceeded
+        elif reactorMode <> HostServerReactorMode.ReactorIoUring && reactorMode <> HostServerReactorMode.ReactorPoll then
+            Error FaultKind.FaultInvalidSyntax
+        elif pbufRingSize <> 16 && pbufRingSize <> 32 && pbufRingSize <> 64 && pbufRingSize <> 128
+             && pbufRingSize <> 256 && pbufRingSize <> 512 && pbufRingSize <> 1024
+             && pbufRingSize <> 2048 && pbufRingSize <> 4096 then
+            Error FaultKind.FaultBoundsExceeded
+        elif preferredGroup <> PqGroup.GroupX25519MlKem768
+             && preferredGroup <> PqGroup.GroupMlKem768
+             && preferredGroup <> PqGroup.GroupMlKem1024 then
+            Error FaultKind.FaultProtocolViolation
+        elif preferredSigScheme <> PqSigScheme.SigMlDsa65
+             && preferredSigScheme <> PqSigScheme.SigMlDsa87
+             && preferredSigScheme <> PqSigScheme.SigFnDsa512
+             && preferredSigScheme <> PqSigScheme.SigFnDsa1024 then
+            Error FaultKind.FaultProtocolViolation
+        elif cipherSuite <> TlsCipherSuite.TlsAes256GcmSha384
+             && cipherSuite <> TlsCipherSuite.TlsAes128GcmSha256
+             && cipherSuite <> TlsCipherSuite.TlsChaCha20Poly1305Sha256 then
+            Error FaultKind.FaultProtocolViolation
+        else
+            Ok {
+                ReactorMode = reactorMode
+                WorkerCount = workerCount
+                PbufRingSize = pbufRingSize
+                TxSlabCount = txSlabCount
+                PollMaxFds = pollMaxFds
+                PollMaxTimeoutMs = pollMaxTimeoutMs
+                MaxConnections = maxConnections
+                MaxConcurrentH2Streams = maxConcurrentH2Streams
+                MaxConcurrentH3Streams = maxConcurrentH3Streams
+                DrainGraceWindowMs = drainGraceWindowMs
+                MaxUdpPayloadBytes = maxUdpPayloadBytes
+                AltSvcPort = altSvcPort
+                AltSvcMaxAgeSec = altSvcMaxAgeSec
+                PreferredGroup = preferredGroup
+                PreferredSigScheme = preferredSigScheme
+                CipherSuite = cipherSuite
+                VerifyMode = verifyMode
+                EnabledAlpnMask = enabledAlpnMask
+                TxSliceCapBytes = txSliceCapBytes
+                TxHighWatermarkBytes = txHighWatermarkBytes
+                TxLowWatermarkBytes = txLowWatermarkBytes
+                PerRequestArenaBytes = perRequestArenaBytes
+            }
+
+    let createConfig
+        (reactorMode: HostServerReactorMode)
+        (workerCount: int)
+        (pbufRingSize: int)
+        (txSlabCount: int)
+        (pollMaxFds: int)
+        (pollMaxTimeoutMs: int)
+        (maxConnections: int)
+        (maxConcurrentH2Streams: int)
+        (maxConcurrentH3Streams: int)
+        (drainGraceWindowMs: int)
+        (maxUdpPayloadBytes: int)
+        (altSvcPort: int)
+        (altSvcMaxAgeSec: int)
+        (preferredGroup: PqGroup)
+        (preferredSigScheme: PqSigScheme)
+        (cipherSuite: TlsCipherSuite)
+        (verifyMode: TlsVerifyMode)
+        (allowHttp11Alpn: bool)
+        (allowHttp2Alpn: bool)
+        (allowHttp3Alpn: bool)
+        (txSliceCapBytes: int)
+        (txHighWatermarkBytes: int)
+        (txLowWatermarkBytes: int)
+        (perRequestArenaBytes: int) : Result<HostServerIoUringConfig, FaultKind> =
+        match encodeAlpnMask allowHttp11Alpn allowHttp2Alpn allowHttp3Alpn with
+        | Error e -> Error e
+        | Ok mask ->
+            createConfigFromMask
+                reactorMode workerCount pbufRingSize txSlabCount
+                pollMaxFds pollMaxTimeoutMs maxConnections
+                maxConcurrentH2Streams maxConcurrentH3Streams drainGraceWindowMs
+                maxUdpPayloadBytes altSvcPort altSvcMaxAgeSec
+                preferredGroup preferredSigScheme cipherSuite verifyMode
+                mask txSliceCapBytes txHighWatermarkBytes txLowWatermarkBytes perRequestArenaBytes
+
+    let validateConfig (cfg: HostServerIoUringConfig) : Result<HostServerIoUringConfig, FaultKind> =
+        createConfigFromMask
+            cfg.ReactorMode cfg.WorkerCount cfg.PbufRingSize cfg.TxSlabCount
+            cfg.PollMaxFds cfg.PollMaxTimeoutMs cfg.MaxConnections
+            cfg.MaxConcurrentH2Streams cfg.MaxConcurrentH3Streams cfg.DrainGraceWindowMs
+            cfg.MaxUdpPayloadBytes cfg.AltSvcPort cfg.AltSvcMaxAgeSec
+            cfg.PreferredGroup cfg.PreferredSigScheme cfg.CipherSuite cfg.VerifyMode
+            cfg.EnabledAlpnMask cfg.TxSliceCapBytes cfg.TxHighWatermarkBytes
+            cfg.TxLowWatermarkBytes cfg.PerRequestArenaBytes
+
+    let withReactorMode (cfg: HostServerIoUringConfig) (mode: HostServerReactorMode) : Result<HostServerIoUringConfig, FaultKind> =
+        ensure (fun res ->
+            match res with
+            | Ok c ->
+                c.ReactorMode = mode
+                && (c.ReactorMode = HostServerReactorMode.ReactorIoUring
+                    || c.ReactorMode = HostServerReactorMode.ReactorPoll)
+            | Error e ->
+                e = FaultKind.FaultInvalidSyntax
+                && mode <> HostServerReactorMode.ReactorIoUring
+                && mode <> HostServerReactorMode.ReactorPoll)
+        if mode = HostServerReactorMode.ReactorIoUring || mode = HostServerReactorMode.ReactorPoll then
+            Ok {
+                ReactorMode = mode
+                WorkerCount = cfg.WorkerCount
+                PbufRingSize = cfg.PbufRingSize
+                TxSlabCount = cfg.TxSlabCount
+                PollMaxFds = cfg.PollMaxFds
+                PollMaxTimeoutMs = cfg.PollMaxTimeoutMs
+                MaxConnections = cfg.MaxConnections
+                MaxConcurrentH2Streams = cfg.MaxConcurrentH2Streams
+                MaxConcurrentH3Streams = cfg.MaxConcurrentH3Streams
+                DrainGraceWindowMs = cfg.DrainGraceWindowMs
+                MaxUdpPayloadBytes = cfg.MaxUdpPayloadBytes
+                AltSvcPort = cfg.AltSvcPort
+                AltSvcMaxAgeSec = cfg.AltSvcMaxAgeSec
+                PreferredGroup = cfg.PreferredGroup
+                PreferredSigScheme = cfg.PreferredSigScheme
+                CipherSuite = cfg.CipherSuite
+                VerifyMode = cfg.VerifyMode
+                EnabledAlpnMask = cfg.EnabledAlpnMask
+                TxSliceCapBytes = cfg.TxSliceCapBytes
+                TxHighWatermarkBytes = cfg.TxHighWatermarkBytes
+                TxLowWatermarkBytes = cfg.TxLowWatermarkBytes
+                PerRequestArenaBytes = cfg.PerRequestArenaBytes
+            }
+        else
+            Error FaultKind.FaultInvalidSyntax
+
+    let allowsHttp11Alpn (cfg: HostServerIoUringConfig) : bool =
+        ensure (fun ok ->
+            (ok = true && (cfg.EnabledAlpnMask = 1 || cfg.EnabledAlpnMask = 3 || cfg.EnabledAlpnMask = 5 || cfg.EnabledAlpnMask = 7))
+            || (ok = false && (cfg.EnabledAlpnMask = 2 || cfg.EnabledAlpnMask = 4 || cfg.EnabledAlpnMask = 6)))
+        if cfg.EnabledAlpnMask = 1 then true
+        elif cfg.EnabledAlpnMask = 2 then false
+        elif cfg.EnabledAlpnMask = 3 then true
+        elif cfg.EnabledAlpnMask = 4 then false
+        elif cfg.EnabledAlpnMask = 5 then true
+        elif cfg.EnabledAlpnMask = 6 then false
+        else true
+
+    let allowsHttp2Alpn (cfg: HostServerIoUringConfig) : bool =
+        ensure (fun ok ->
+            (ok = true && (cfg.EnabledAlpnMask = 2 || cfg.EnabledAlpnMask = 3 || cfg.EnabledAlpnMask = 6 || cfg.EnabledAlpnMask = 7))
+            || (ok = false && (cfg.EnabledAlpnMask = 1 || cfg.EnabledAlpnMask = 4 || cfg.EnabledAlpnMask = 5)))
+        if cfg.EnabledAlpnMask = 1 then false
+        elif cfg.EnabledAlpnMask = 2 then true
+        elif cfg.EnabledAlpnMask = 3 then true
+        elif cfg.EnabledAlpnMask = 4 then false
+        elif cfg.EnabledAlpnMask = 5 then false
+        elif cfg.EnabledAlpnMask = 6 then true
+        else true
+
+    let allowsHttp3Alpn (cfg: HostServerIoUringConfig) : bool =
+        ensure (fun ok ->
+            (ok = true && (cfg.EnabledAlpnMask = 4 || cfg.EnabledAlpnMask = 5 || cfg.EnabledAlpnMask = 6 || cfg.EnabledAlpnMask = 7))
+            || (ok = false && (cfg.EnabledAlpnMask = 1 || cfg.EnabledAlpnMask = 2 || cfg.EnabledAlpnMask = 3)))
+        if cfg.EnabledAlpnMask = 1 then false
+        elif cfg.EnabledAlpnMask = 2 then false
+        elif cfg.EnabledAlpnMask = 3 then false
+        elif cfg.EnabledAlpnMask = 4 then true
+        elif cfg.EnabledAlpnMask = 5 then true
+        elif cfg.EnabledAlpnMask = 6 then true
+        else true
+
+    let validateAlpnMaskConsistency
+        (allowHttp11Alpn: bool)
+        (allowHttp2Alpn: bool)
+        (allowHttp3Alpn: bool)
+        (enabledAlpnMask: int) : Result<int, FaultKind> =
+        ensure (fun res ->
+            match res with
+            | Ok m ->
+                m = enabledAlpnMask
+                && 1 <= m && m <= 7
+                && ((allowHttp11Alpn = true && allowHttp2Alpn = false && allowHttp3Alpn = false && m = 1)
+                    || (allowHttp11Alpn = false && allowHttp2Alpn = true && allowHttp3Alpn = false && m = 2)
+                    || (allowHttp11Alpn = true && allowHttp2Alpn = true && allowHttp3Alpn = false && m = 3)
+                    || (allowHttp11Alpn = false && allowHttp2Alpn = false && allowHttp3Alpn = true && m = 4)
+                    || (allowHttp11Alpn = true && allowHttp2Alpn = false && allowHttp3Alpn = true && m = 5)
+                    || (allowHttp11Alpn = false && allowHttp2Alpn = true && allowHttp3Alpn = true && m = 6)
+                    || (allowHttp11Alpn = true && allowHttp2Alpn = true && allowHttp3Alpn = true && m = 7))
+            | Error e ->
+                e = FaultKind.FaultProtocolViolation)
+        match allowHttp11Alpn with
+        | true ->
+            match allowHttp2Alpn with
+            | true ->
+                match allowHttp3Alpn with
+                | true -> if enabledAlpnMask = 7 then Ok 7 else Error FaultKind.FaultProtocolViolation
+                | false -> if enabledAlpnMask = 3 then Ok 3 else Error FaultKind.FaultProtocolViolation
+            | false ->
+                match allowHttp3Alpn with
+                | true -> if enabledAlpnMask = 5 then Ok 5 else Error FaultKind.FaultProtocolViolation
+                | false -> if enabledAlpnMask = 1 then Ok 1 else Error FaultKind.FaultProtocolViolation
+        | false ->
+            match allowHttp2Alpn with
+            | true ->
+                match allowHttp3Alpn with
+                | true -> if enabledAlpnMask = 6 then Ok 6 else Error FaultKind.FaultProtocolViolation
+                | false -> if enabledAlpnMask = 2 then Ok 2 else Error FaultKind.FaultProtocolViolation
+            | false ->
+                match allowHttp3Alpn with
+                | true -> if enabledAlpnMask = 4 then Ok 4 else Error FaultKind.FaultProtocolViolation
+                | false -> Error FaultKind.FaultProtocolViolation
+
+    let validateNegotiatedAlpn (cfg: HostServerIoUringConfig) (alpn: TlsAlpn) : Result<TlsAlpn, FaultKind> =
+        ensure (fun res ->
+            match res with
+            | Ok a ->
+                a = alpn
+                && ((a = TlsAlpn.AlpnHttp11 && (cfg.EnabledAlpnMask = 1 || cfg.EnabledAlpnMask = 3 || cfg.EnabledAlpnMask = 5 || cfg.EnabledAlpnMask = 7))
+                    || (a = TlsAlpn.AlpnH2 && (cfg.EnabledAlpnMask = 2 || cfg.EnabledAlpnMask = 3 || cfg.EnabledAlpnMask = 6 || cfg.EnabledAlpnMask = 7))
+                    || (a = TlsAlpn.AlpnH3 && (cfg.EnabledAlpnMask = 4 || cfg.EnabledAlpnMask = 5 || cfg.EnabledAlpnMask = 6 || cfg.EnabledAlpnMask = 7)))
+            | Error e ->
+                e = FaultKind.FaultProtocolViolation
+                && (alpn <> TlsAlpn.AlpnHttp11 || cfg.EnabledAlpnMask = 2 || cfg.EnabledAlpnMask = 4 || cfg.EnabledAlpnMask = 6)
+                && (alpn <> TlsAlpn.AlpnH2 || cfg.EnabledAlpnMask = 1 || cfg.EnabledAlpnMask = 4 || cfg.EnabledAlpnMask = 5)
+                && (alpn <> TlsAlpn.AlpnH3 || cfg.EnabledAlpnMask = 1 || cfg.EnabledAlpnMask = 2 || cfg.EnabledAlpnMask = 3))
+        if alpn = TlsAlpn.AlpnHttp11 then
+            if cfg.EnabledAlpnMask = 1 then Ok TlsAlpn.AlpnHttp11
+            elif cfg.EnabledAlpnMask = 2 then Error FaultKind.FaultProtocolViolation
+            elif cfg.EnabledAlpnMask = 3 then Ok TlsAlpn.AlpnHttp11
+            elif cfg.EnabledAlpnMask = 4 then Error FaultKind.FaultProtocolViolation
+            elif cfg.EnabledAlpnMask = 5 then Ok TlsAlpn.AlpnHttp11
+            elif cfg.EnabledAlpnMask = 6 then Error FaultKind.FaultProtocolViolation
+            else Ok TlsAlpn.AlpnHttp11
+        elif alpn = TlsAlpn.AlpnH2 then
+            if cfg.EnabledAlpnMask = 1 then Error FaultKind.FaultProtocolViolation
+            elif cfg.EnabledAlpnMask = 2 then Ok TlsAlpn.AlpnH2
+            elif cfg.EnabledAlpnMask = 3 then Ok TlsAlpn.AlpnH2
+            elif cfg.EnabledAlpnMask = 4 then Error FaultKind.FaultProtocolViolation
+            elif cfg.EnabledAlpnMask = 5 then Error FaultKind.FaultProtocolViolation
+            elif cfg.EnabledAlpnMask = 6 then Ok TlsAlpn.AlpnH2
+            else Ok TlsAlpn.AlpnH2
+        elif alpn = TlsAlpn.AlpnH3 then
+            if cfg.EnabledAlpnMask = 1 then Error FaultKind.FaultProtocolViolation
+            elif cfg.EnabledAlpnMask = 2 then Error FaultKind.FaultProtocolViolation
+            elif cfg.EnabledAlpnMask = 3 then Error FaultKind.FaultProtocolViolation
+            elif cfg.EnabledAlpnMask = 4 then Ok TlsAlpn.AlpnH3
+            elif cfg.EnabledAlpnMask = 5 then Ok TlsAlpn.AlpnH3
+            elif cfg.EnabledAlpnMask = 6 then Ok TlsAlpn.AlpnH3
+            else Ok TlsAlpn.AlpnH3
+        else
+            Error FaultKind.FaultProtocolViolation
+
+    let resolveAllowedHostServerPqGroup (groupCode: int) : Result<PqGroup, TlsError> =
+        ensure (fun res ->
+            match res with
+            | Ok g ->
+                (groupCode = 0x11EC && g = PqGroup.GroupX25519MlKem768)
+                || (groupCode = 0x0201 && g = PqGroup.GroupMlKem768)
+                || (groupCode = 0x0202 && g = PqGroup.GroupMlKem1024)
+            | Error e ->
+                (e = TlsError.ClassicalGroupRejected || e = TlsError.NoMutualGroup)
+                && groupCode <> 0x11EC && groupCode <> 0x0201 && groupCode <> 0x0202)
+        if groupCode = 0x11EC then Ok PqGroup.GroupX25519MlKem768
+        elif groupCode = 0x0201 then Ok PqGroup.GroupMlKem768
+        elif groupCode = 0x0202 then Ok PqGroup.GroupMlKem1024
+        elif TlsContracts.isClassicalGroupCode groupCode then Error TlsError.ClassicalGroupRejected
+        else Error TlsError.NoMutualGroup
+
+    let resolveAllowedHostServerPqSigScheme (sigSchemeCode: int) : Result<PqSigScheme, TlsError> =
+        ensure (fun res ->
+            match res with
+            | Ok s ->
+                (sigSchemeCode = 0x0905 && s = PqSigScheme.SigMlDsa65)
+                || (sigSchemeCode = 0x0906 && s = PqSigScheme.SigMlDsa87)
+                || (sigSchemeCode = 0xFE01 && s = PqSigScheme.SigFnDsa512)
+                || (sigSchemeCode = 0xFE02 && s = PqSigScheme.SigFnDsa1024)
+            | Error e ->
+                (e = TlsError.ClassicalSignatureRejected || e = TlsError.NoMutualSignatureScheme)
+                && sigSchemeCode <> 0x0905 && sigSchemeCode <> 0x0906 && sigSchemeCode <> 0xFE01 && sigSchemeCode <> 0xFE02)
+        if sigSchemeCode = 0x0905 then Ok PqSigScheme.SigMlDsa65
+        elif sigSchemeCode = 0x0906 then Ok PqSigScheme.SigMlDsa87
+        elif sigSchemeCode = 0xFE01 then Ok PqSigScheme.SigFnDsa512
+        elif sigSchemeCode = 0xFE02 then Ok PqSigScheme.SigFnDsa1024
+        elif TlsContracts.isClassicalSigSchemeCode sigSchemeCode then Error TlsError.ClassicalSignatureRejected
+        else Error TlsError.NoMutualSignatureScheme
+
+    let validatePeerPqHandshake
+        (cfg: HostServerIoUringConfig)
+        (groupCode: int)
+        (sigSchemeCode: int)
+        (alpn: TlsAlpn) : Result<PqGroup * PqSigScheme * TlsAlpn, TlsError> =
+        ensure (fun res ->
+            match res with
+            | Ok (g, _, _) ->
+                (groupCode = 0x11EC && g = PqGroup.GroupX25519MlKem768)
+                || (groupCode = 0x0201 && g = PqGroup.GroupMlKem768)
+                || (groupCode = 0x0202 && g = PqGroup.GroupMlKem1024)
+            | Error e ->
+                e = TlsError.ClassicalGroupRejected
+                || e = TlsError.ClassicalSignatureRejected
+                || e = TlsError.NoMutualGroup
+                || e = TlsError.NoMutualSignatureScheme
+                || e = TlsError.NoApplicationProtocol)
+        ensure (fun res ->
+            match res with
+            | Ok (_, s, _) ->
+                (sigSchemeCode = 0x0905 && s = PqSigScheme.SigMlDsa65)
+                || (sigSchemeCode = 0x0906 && s = PqSigScheme.SigMlDsa87)
+                || (sigSchemeCode = 0xFE01 && s = PqSigScheme.SigFnDsa512)
+                || (sigSchemeCode = 0xFE02 && s = PqSigScheme.SigFnDsa1024)
+            | Error _ -> true)
+        ensure (fun res ->
+            match res with
+            | Ok (_, _, a) ->
+                a = alpn
+                && ((a = TlsAlpn.AlpnHttp11 && (cfg.EnabledAlpnMask = 1 || cfg.EnabledAlpnMask = 3 || cfg.EnabledAlpnMask = 5 || cfg.EnabledAlpnMask = 7))
+                    || (a = TlsAlpn.AlpnH2 && (cfg.EnabledAlpnMask = 2 || cfg.EnabledAlpnMask = 3 || cfg.EnabledAlpnMask = 6 || cfg.EnabledAlpnMask = 7))
+                    || (a = TlsAlpn.AlpnH3 && (cfg.EnabledAlpnMask = 4 || cfg.EnabledAlpnMask = 5 || cfg.EnabledAlpnMask = 6 || cfg.EnabledAlpnMask = 7)))
+            | Error _ -> true)
+        ensure (fun res ->
+            match res with
+            | Ok _ -> true
+            | Error _ ->
+                (groupCode <> 0x11EC && groupCode <> 0x0201 && groupCode <> 0x0202)
+                || (sigSchemeCode <> 0x0905 && sigSchemeCode <> 0x0906 && sigSchemeCode <> 0xFE01 && sigSchemeCode <> 0xFE02)
+                || ((alpn <> TlsAlpn.AlpnHttp11 || (cfg.EnabledAlpnMask <> 1 && cfg.EnabledAlpnMask <> 3 && cfg.EnabledAlpnMask <> 5 && cfg.EnabledAlpnMask <> 7))
+                    && (alpn <> TlsAlpn.AlpnH2 || (cfg.EnabledAlpnMask <> 2 && cfg.EnabledAlpnMask <> 3 && cfg.EnabledAlpnMask <> 6 && cfg.EnabledAlpnMask <> 7))
+                    && (alpn <> TlsAlpn.AlpnH3 || (cfg.EnabledAlpnMask <> 4 && cfg.EnabledAlpnMask <> 5 && cfg.EnabledAlpnMask <> 6 && cfg.EnabledAlpnMask <> 7))))
+        if groupCode <> 0x11EC && groupCode <> 0x0201 && groupCode <> 0x0202 then
+            if TlsContracts.isClassicalGroupCode groupCode then Error TlsError.ClassicalGroupRejected
+            else Error TlsError.NoMutualGroup
+        elif sigSchemeCode <> 0x0905 && sigSchemeCode <> 0x0906 && sigSchemeCode <> 0xFE01 && sigSchemeCode <> 0xFE02 then
+            if TlsContracts.isClassicalSigSchemeCode sigSchemeCode then Error TlsError.ClassicalSignatureRejected
+            else Error TlsError.NoMutualSignatureScheme
+        elif (alpn = TlsAlpn.AlpnHttp11 && (cfg.EnabledAlpnMask = 1 || cfg.EnabledAlpnMask = 3 || cfg.EnabledAlpnMask = 5 || cfg.EnabledAlpnMask = 7))
+             || (alpn = TlsAlpn.AlpnH2 && (cfg.EnabledAlpnMask = 2 || cfg.EnabledAlpnMask = 3 || cfg.EnabledAlpnMask = 6 || cfg.EnabledAlpnMask = 7))
+             || (alpn = TlsAlpn.AlpnH3 && (cfg.EnabledAlpnMask = 4 || cfg.EnabledAlpnMask = 5 || cfg.EnabledAlpnMask = 6 || cfg.EnabledAlpnMask = 7)) then
+            if groupCode = 0x11EC then
+                if sigSchemeCode = 0x0905 then Ok (PqGroup.GroupX25519MlKem768, PqSigScheme.SigMlDsa65, alpn)
+                elif sigSchemeCode = 0x0906 then Ok (PqGroup.GroupX25519MlKem768, PqSigScheme.SigMlDsa87, alpn)
+                elif sigSchemeCode = 0xFE01 then Ok (PqGroup.GroupX25519MlKem768, PqSigScheme.SigFnDsa512, alpn)
+                else Ok (PqGroup.GroupX25519MlKem768, PqSigScheme.SigFnDsa1024, alpn)
+            elif groupCode = 0x0201 then
+                if sigSchemeCode = 0x0905 then Ok (PqGroup.GroupMlKem768, PqSigScheme.SigMlDsa65, alpn)
+                elif sigSchemeCode = 0x0906 then Ok (PqGroup.GroupMlKem768, PqSigScheme.SigMlDsa87, alpn)
+                elif sigSchemeCode = 0xFE01 then Ok (PqGroup.GroupMlKem768, PqSigScheme.SigFnDsa512, alpn)
+                else Ok (PqGroup.GroupMlKem768, PqSigScheme.SigFnDsa1024, alpn)
+            else
+                if sigSchemeCode = 0x0905 then Ok (PqGroup.GroupMlKem1024, PqSigScheme.SigMlDsa65, alpn)
+                elif sigSchemeCode = 0x0906 then Ok (PqGroup.GroupMlKem1024, PqSigScheme.SigMlDsa87, alpn)
+                elif sigSchemeCode = 0xFE01 then Ok (PqGroup.GroupMlKem1024, PqSigScheme.SigFnDsa512, alpn)
+                else Ok (PqGroup.GroupMlKem1024, PqSigScheme.SigFnDsa1024, alpn)
+        else
+            Error TlsError.NoApplicationProtocol
+
+    let buildServerAlpnPolicy (cfg: HostServerIoUringConfig) : Result<ServerAlpnPolicy, ServerError> =
+        let allow11 = allowsHttp11Alpn cfg
+        let allow2 = allowsHttp2Alpn cfg
+        let allow3 = allowsHttp3Alpn cfg
+        let preferred =
+            if allow3 then TlsAlpn.AlpnH3
+            elif allow2 then TlsAlpn.AlpnH2
+            else TlsAlpn.AlpnHttp11
+        let pol : ServerAlpnPolicy = {
+            AllowHttp11 = allow11
+            AllowH2 = allow2
+            AllowH3 = allow3
+            PreferredAlpn = preferred
+            AltSvcPort = cfg.AltSvcPort
+            AltSvcMaxAgeSec = cfg.AltSvcMaxAgeSec
+        }
+        ServerAlpn.validateAlpnPolicy pol
+
+    let dispatchNegotiatedAlpn (cfg: HostServerIoUringConfig) (alpn: TlsAlpn) : Result<TlsAlpn * HttpVersion, ServerError> =
+        match buildServerAlpnPolicy cfg with
+        | Error e -> Error e
+        | Ok pol -> ServerAlpn.selectAlpn pol alpn
+
+    // =========================================================================
+    // Multi-ring IoUringReactor, explicit PollReactor, and Http/Server wiring
+    // =========================================================================
+
+    let createIoUringWorker (ops: IoUringOps) (cfg: HostServerIoUringConfig) (workerId: int) : Result<IoUringReactor, HostServerSetupError> =
+        if cfg.ReactorMode <> HostServerReactorMode.ReactorIoUring then
+            Error HostServerSetupError.ReactorModeMismatch
+        elif workerId < 0 || workerId >= cfg.WorkerCount then
+            Error (HostServerSetupError.ConfigInvalid FaultKind.FaultBoundsExceeded)
+        else
+            match IoUringReactor.defaultWorkerConfig workerId cfg.WorkerCount cfg.PbufRingSize cfg.TxSlabCount with
+            | Error e -> Error (HostServerSetupError.ReactorSocketFailure e)
+            | Ok ringCfg ->
+                match IoUringReactor.createWorkerRing ops ringCfg with
+                | Ok r -> Ok r
+                | Error SocketError.IoUringUnavailable -> Error HostServerSetupError.SeccompIoUringRestricted
+                | Error e -> Error (HostServerSetupError.ReactorSocketFailure e)
+
+    let createIoUringWorkerPool (ops: IoUringOps) (cfg: HostServerIoUringConfig) : Result<IoUringReactor array, HostServerSetupError> =
+        let nWorkers = cfg.WorkerCount
+        if cfg.ReactorMode <> HostServerReactorMode.ReactorIoUring then
+            Error HostServerSetupError.ReactorModeMismatch
+        elif nWorkers < 1 then
+            Error (HostServerSetupError.ConfigInvalid FaultKind.FaultBoundsExceeded)
+        else
+            match createIoUringWorker ops cfg 0 with
+            | Error e -> Error e
+            | Ok firstRing ->
+                let pool : IoUringReactor array = Array.create nWorkers firstRing
+                let mutable idx = 1
+                let mutable created = 1
+                let mutable setupErr : Option<HostServerSetupError> = None
+                while idx < nWorkers do
+                    invariant (1 <= idx && idx <= nWorkers)
+                    decreases (nWorkers - idx)
+                    if Option.isNone setupErr then
+                        match createIoUringWorker ops cfg idx with
+                        | Ok r ->
+                            pool.[idx] <- r
+                            created <- created + 1
+                        | Error e ->
+                            setupErr <- Some e
+                    idx <- idx + 1
+                match setupErr with
+                | None -> Ok pool
+                | Some err ->
+                    // Clean partial-failure teardown of every already-created ring
+                    let toClose = if created < 0 then 0 elif created > nWorkers then nWorkers else created
+                    let mutable j = 0
+                    let mutable closedOk = 0
+                    while j < toClose do
+                        invariant (0 <= j && j <= toClose)
+                        decreases (toClose - j)
+                        match IoUringReactor.closeReactor ops pool.[j] with
+                        | Ok closedR ->
+                            pool.[j] <- closedR
+                            closedOk <- closedOk + 1
+                        | Error (_, partialR) ->
+                            pool.[j] <- partialR
+                        j <- j + 1
+                    if closedOk >= 0 then Error err else Error err
+
+    let createPollWorker (cfg: HostServerIoUringConfig) : Result<PollReactor, HostServerSetupError> =
+        if cfg.ReactorMode <> HostServerReactorMode.ReactorPoll then
+            Error HostServerSetupError.ReactorModeMismatch
+        else
+            match PollReactor.create cfg.PollMaxFds cfg.PollMaxTimeoutMs with
+            | Ok r -> Ok r
+            | Error e -> Error (HostServerSetupError.ReactorSocketFailure e)
+
+    let openServerUdpIoUring
+        (ops: IoUringOps)
+        (r: IoUringReactor)
+        (bindAddr: SocketAddr)
+        (reusePort: bool)
+        (gsoSegSize: int) : Result<OwnedFd * IoUringReactor, SocketError> =
+        match SocketTypes.defaultUdpOptions reusePort gsoSegSize true with
+        | Error e -> Error e
+        | Ok udpOpts -> IoUringReactor.openUdpSocket ops r bindAddr udpOpts
+
+    let createServerEngineResources (cfg: HostServerIoUringConfig) : Result<ConnectionTable * TxSlab * PerRequestArena, ServerError> =
+        match ConnectionTableSoA.createTable cfg.MaxConnections with
+        | Error e -> Error e
+        | Ok tbl ->
+            match TxArenaCoalescer.createTxSlab cfg.MaxConnections cfg.TxSliceCapBytes with
+            | Error e -> Error e
+            | Ok slab ->
+                match PerRequestArena.createPerRequestArena cfg.PerRequestArenaBytes with
+                | Error e -> Error e
+                | Ok arena -> Ok (tbl, slab, arena)
+
+    let sigPolicyForScheme (scheme: PqSigScheme) : PqSigPolicy =
+        {
+            AllowMlDsa44 = (scheme = PqSigScheme.SigMlDsa44)
+            AllowMlDsa65 = (scheme = PqSigScheme.SigMlDsa65)
+            AllowMlDsa87 = (scheme = PqSigScheme.SigMlDsa87)
+            AllowSlhDsaSha2_128s = (scheme = PqSigScheme.SigSlhDsaSha2_128s)
+            AllowSlhDsaExtended = TlsContracts.isSlhDsaScheme scheme && scheme <> PqSigScheme.SigSlhDsaSha2_128s
+            AllowFnDsa512 = (scheme = PqSigScheme.SigFnDsa512)
+            AllowFnDsa1024 = (scheme = PqSigScheme.SigFnDsa1024)
+        }
+
+    let buildHttpServerConfig
+        (cfg: HostServerIoUringConfig)
+        (bindAddr: SocketAddr)
+        (securityMode: ServerSecurityMode) : Result<HttpServerConfig, HttpRuntimeError> =
+        match buildServerAlpnPolicy cfg with
+        | Error se -> Error (HttpRuntimeError.EngineError se)
+        | Ok alpnPol ->
+            match HttpServerFiber.defaultServerConfig bindAddr securityMode with
+            | Error e -> Error e
+            | Ok baseCfg ->
+                let pqPol : PqTlsPolicy = {
+                    GroupPolicy = TlsContracts.defaultPqGroupPolicy ()
+                    SigPolicy = sigPolicyForScheme cfg.PreferredSigScheme
+                    RequirePqKeyExchange = true
+                    RequirePqSignature = true
+                    AlpnPolicy = alpnPol
+                }
+                let nextCfg : HttpServerConfig = {
+                    BindAddr = baseCfg.BindAddr
+                    SecurityMode = securityMode
+                    PqTls = pqPol
+                    MaxConnections = cfg.MaxConnections
+                    MaxConcurrentStreams = cfg.MaxConnections
+                    HeaderReadTimeoutMs = baseCfg.HeaderReadTimeoutMs
+                    IdleKeepAliveTimeoutMs = baseCfg.IdleKeepAliveTimeoutMs
+                    WriteDeadlineMs = baseCfg.WriteDeadlineMs
+                    DrainWindowMs = cfg.DrainGraceWindowMs
+                    MaxRequestLineBytes = baseCfg.MaxRequestLineBytes
+                    MaxHeaders = baseCfg.MaxHeaders
+                    MaxHeaderBytes = baseCfg.MaxHeaderBytes
+                    MaxBodyBytes = baseCfg.MaxBodyBytes
+                    PerRequestArenaBytes = cfg.PerRequestArenaBytes
+                    RxBufferBytes = baseCfg.RxBufferBytes
+                    TxSliceCapBytes = cfg.TxSliceCapBytes
+                    TxHighWatermarkBytes = cfg.TxHighWatermarkBytes
+                    TxLowWatermarkBytes = cfg.TxLowWatermarkBytes
+                    WsMaxFrameBytes = baseCfg.WsMaxFrameBytes
+                    WsMaxMessageBytes = baseCfg.WsMaxMessageBytes
+                }
+                HttpServerFiber.validateServerConfig nextCfg
+
+    let createIoUringHttp1Server
+        (uOps: IoUringOps)
+        (sOps: SignalFdOps)
+        (cfg: HostServerIoUringConfig)
+        (workerId: int)
+        (bindAddr: SocketAddr)
+        (securityMode: ServerSecurityMode)
+        (tlsOps: PqTlsServerOps) : Result<IoUringHttpServer, HostServerSetupError> =
+        if cfg.ReactorMode <> HostServerReactorMode.ReactorIoUring then
+            Error HostServerSetupError.ReactorModeMismatch
+        elif not (allowsHttp11Alpn cfg) then
+            Error (HostServerSetupError.ConfigInvalid FaultKind.FaultProtocolViolation)
+        elif workerId < 0 || workerId >= cfg.WorkerCount then
+            Error (HostServerSetupError.ConfigInvalid FaultKind.FaultBoundsExceeded)
+        else
+            match IoUringReactor.defaultWorkerConfig workerId cfg.WorkerCount cfg.PbufRingSize cfg.TxSlabCount with
+            | Error e -> Error (HostServerSetupError.ReactorSocketFailure e)
+            | Ok baseUCfg ->
+                let uCfg = { baseUCfg with PbufBytes = 16384; TxSlabBytes = 16384 }
+                match buildHttpServerConfig cfg bindAddr securityMode with
+                | Error re -> Error (HostServerSetupError.HttpRuntimeFailure re)
+                | Ok srvCfg ->
+                    match HttpServerLoop.createIoUringServer uOps sOps uCfg srvCfg tlsOps SIGMASK_REQUIRED_DRAIN with
+                    | Ok srv -> Ok srv
+                    | Error (HttpRuntimeError.SocketFailure SocketError.IoUringUnavailable) ->
+                        Error HostServerSetupError.SeccompIoUringRestricted
+                    | Error re -> Error (HostServerSetupError.HttpRuntimeFailure re)
+
+    let createPollHttp1Server
+        (pOps: PollOps)
+        (sOps: SignalFdOps)
+        (cfg: HostServerIoUringConfig)
+        (bindAddr: SocketAddr)
+        (securityMode: ServerSecurityMode)
+        (tlsOps: PqTlsServerOps) : Result<PollHttpServer, HostServerSetupError> =
+        if cfg.ReactorMode <> HostServerReactorMode.ReactorPoll then
+            Error HostServerSetupError.ReactorModeMismatch
+        elif not (allowsHttp11Alpn cfg) then
+            Error (HostServerSetupError.ConfigInvalid FaultKind.FaultProtocolViolation)
+        else
+            match buildHttpServerConfig cfg bindAddr securityMode with
+            | Error re -> Error (HostServerSetupError.HttpRuntimeFailure re)
+            | Ok srvCfg ->
+                match HttpServerLoop.createPollServer pOps sOps srvCfg tlsOps SIGMASK_REQUIRED_DRAIN cfg.PollMaxTimeoutMs with
+                | Ok srv -> Ok srv
+                | Error re -> Error (HostServerSetupError.HttpRuntimeFailure re)
+
+    // =========================================================================
+    // Multi-Protocol Coordinator: Lifecycle, SignalFdDrain, HTTP/2 & HTTP/3 GOAWAY
+    // =========================================================================
+
+    let createCoordinator (sOps: SignalFdOps) (cfg: HostServerIoUringConfig) : Result<HostServerCoordinator, HostServerSetupError> =
+        match validateConfig cfg with
+        | Error fk -> Error (HostServerSetupError.ConfigInvalid fk)
+        | Ok validCfg ->
+            match ContainerLifecycle.createContainer validCfg.MaxConnections with
+            | Error se -> Error (HostServerSetupError.ServerEngineError se)
+            | Ok lc ->
+                let graceNs = validCfg.DrainGraceWindowMs * NS_PER_MS
+                match SignalFdDrain.create sOps SIGMASK_REQUIRED_DRAIN graceNs with
+                | Error se -> Error (HostServerSetupError.ReactorSocketFailure se)
+                | Ok sd ->
+                    Ok {
+                        Config = validCfg
+                        Lifecycle = lc
+                        SignalDrain = sd
+                        Http11InFlight = 0
+                        H2InFlight = 0
+                        H3InFlight = 0
+                        LastAdmittedH2StreamId = 0
+                        GoawayEmittedH2LastStreamId = 0
+                        LastAdmittedH3StreamId = 0
+                        GoawayEmittedH3Id = 0
+                        ConnH2LastAdmitted = Array.zeroCreate MAX_COORDINATED_H2_CONNS
+                        ConnH2GoawaySid = Array.zeroCreate MAX_COORDINATED_H2_CONNS
+                        ConnH2GoawayEmitted = Array.create MAX_COORDINATED_H2_CONNS false
+                        ConnH3LastAdmitted = Array.zeroCreate MAX_COORDINATED_H3_CONNS
+                        ConnH3GoawayId = Array.zeroCreate MAX_COORDINATED_H3_CONNS
+                        ConnH3GoawayEmitted = Array.create MAX_COORDINATED_H3_CONNS false
+                    }
+
+    let markCoordinatorReady (coord: HostServerCoordinator) : Result<HostServerCoordinator, ServerError> =
+        match ContainerLifecycle.markReady coord.Lifecycle with
+        | Error e -> Error e
+        | Ok nextLc ->
+            Ok {
+                Config = coord.Config
+                Lifecycle = nextLc
+                SignalDrain = coord.SignalDrain
+                Http11InFlight = coord.Http11InFlight
+                H2InFlight = coord.H2InFlight
+                H3InFlight = coord.H3InFlight
+                LastAdmittedH2StreamId = coord.LastAdmittedH2StreamId
+                GoawayEmittedH2LastStreamId = coord.GoawayEmittedH2LastStreamId
+                LastAdmittedH3StreamId = coord.LastAdmittedH3StreamId
+                GoawayEmittedH3Id = coord.GoawayEmittedH3Id
+                ConnH2LastAdmitted = coord.ConnH2LastAdmitted
+                ConnH2GoawaySid = coord.ConnH2GoawaySid
+                ConnH2GoawayEmitted = coord.ConnH2GoawayEmitted
+                ConnH3LastAdmitted = coord.ConnH3LastAdmitted
+                ConnH3GoawayId = coord.ConnH3GoawayId
+                ConnH3GoawayEmitted = coord.ConnH3GoawayEmitted
+            }
+
+    let handleCoordinatorProbe
+        (coord: HostServerCoordinator)
+        (path: ReadOnlyView<int>)
+        (off: int)
+        (len: int)
+        (dst: View<int>)
+        (cur: Cursor)
+        (epochSec: int)
+        (dateCache: HttpDateCache) : int * RespSpan * Cursor =
+        let kind = ContainerLifecycle.classifyProbePath path off len
+        ContainerLifecycle.handleProbe coord.Lifecycle kind dst cur epochSec dateCache
+
+    let checkedInFlightInc (cur: int) (limit: int) : int =
+        require (0 <= cur && cur < limit)
+        ensure (fun r -> r = cur + 1 && 0 < r && r <= limit)
+        cur + 1
+
+    let checkedInFlightDec (cur: int) : int =
+        require (0 < cur)
+        ensure (fun r -> r = cur - 1 && 0 <= r)
+        cur - 1
+
+    let checkedMonotonicId (prevId: int) (nextId: int) : int =
+        require (0 <= prevId && prevId <= 2147483647 && 0 <= nextId && nextId <= 2147483647)
+        ensure (fun r -> r >= prevId && r >= nextId && 0 <= r && r <= 2147483647)
+        if nextId > prevId then nextId else prevId
+
+    let copyIntArrayWithUpdate (src: int array) (idx: int) (v: int) : int array =
+        let n = src.Length
+        let dst : int array = Array.zeroCreate n
+        let mutable i = 0
+        while i < n do
+            invariant (0 <= i && i <= n)
+            decreases (n - i)
+            dst.[i] <- if i = idx then v else src.[i]
+            i <- i + 1
+        dst
+
+    let copyBoolArrayWithUpdate (src: bool array) (idx: int) (v: bool) : bool array =
+        let n = src.Length
+        let dst : bool array = Array.create n false
+        let mutable i = 0
+        while i < n do
+            invariant (0 <= i && i <= n)
+            decreases (n - i)
+            dst.[i] <- if i = idx then v else src.[i]
+            i <- i + 1
+        dst
+
+    let admitHttp11Request (coord: HostServerCoordinator) : Result<HostServerCoordinator, ServerError> =
+        if not (allowsHttp11Alpn coord.Config) then
+            Error ServerError.UnsupportedAlpn
+        elif coord.Http11InFlight < 0 || coord.Http11InFlight >= coord.Config.MaxConnections then
+            Error ServerError.AdmissionLimitReached
+        else
+            match ContainerLifecycle.admitRequest coord.Lifecycle with
+            | Error e -> Error e
+            | Ok nextLc ->
+                match SignalFdDrain.admitWork coord.SignalDrain with
+                | Error _ -> Error ServerError.ServerDraining
+                | Ok nextSd ->
+                    let next11 = checkedInFlightInc coord.Http11InFlight coord.Config.MaxConnections
+                    Ok {
+                        Config = coord.Config
+                        Lifecycle = nextLc
+                        SignalDrain = nextSd
+                        Http11InFlight = next11
+                        H2InFlight = coord.H2InFlight
+                        H3InFlight = coord.H3InFlight
+                        LastAdmittedH2StreamId = coord.LastAdmittedH2StreamId
+                        GoawayEmittedH2LastStreamId = coord.GoawayEmittedH2LastStreamId
+                        LastAdmittedH3StreamId = coord.LastAdmittedH3StreamId
+                        GoawayEmittedH3Id = coord.GoawayEmittedH3Id
+                        ConnH2LastAdmitted = coord.ConnH2LastAdmitted
+                        ConnH2GoawaySid = coord.ConnH2GoawaySid
+                        ConnH2GoawayEmitted = coord.ConnH2GoawayEmitted
+                        ConnH3LastAdmitted = coord.ConnH3LastAdmitted
+                        ConnH3GoawayId = coord.ConnH3GoawayId
+                        ConnH3GoawayEmitted = coord.ConnH3GoawayEmitted
+                    }
+
+    let completeHttp11Request (coord: HostServerCoordinator) (nowMs: int) : Result<HostServerCoordinator, ServerError> =
+        if coord.Http11InFlight <= 0 then
+            Error ServerError.InvalidLifecycleTransition
+        else
+            match ContainerLifecycle.completeRequest coord.Lifecycle nowMs with
+            | Error e -> Error e
+            | Ok nextLc ->
+                match SignalFdDrain.completeWork coord.SignalDrain with
+                | Error _ -> Error ServerError.InvalidLifecycleTransition
+                | Ok nextSd ->
+                    let next11 = checkedInFlightDec coord.Http11InFlight
+                    Ok {
+                        Config = coord.Config
+                        Lifecycle = nextLc
+                        SignalDrain = nextSd
+                        Http11InFlight = next11
+                        H2InFlight = coord.H2InFlight
+                        H3InFlight = coord.H3InFlight
+                        LastAdmittedH2StreamId = coord.LastAdmittedH2StreamId
+                        GoawayEmittedH2LastStreamId = coord.GoawayEmittedH2LastStreamId
+                        LastAdmittedH3StreamId = coord.LastAdmittedH3StreamId
+                        GoawayEmittedH3Id = coord.GoawayEmittedH3Id
+                        ConnH2LastAdmitted = coord.ConnH2LastAdmitted
+                        ConnH2GoawaySid = coord.ConnH2GoawaySid
+                        ConnH2GoawayEmitted = coord.ConnH2GoawayEmitted
+                        ConnH3LastAdmitted = coord.ConnH3LastAdmitted
+                        ConnH3GoawayId = coord.ConnH3GoawayId
+                        ConnH3GoawayEmitted = coord.ConnH3GoawayEmitted
+                    }
+
+    let admitH2Stream (coord: HostServerCoordinator) (connId: int) (streamId: int) : Result<HostServerCoordinator, ServerError> =
+        if not (allowsHttp2Alpn coord.Config) then
+            Error ServerError.UnsupportedAlpn
+        elif connId < 0 || connId >= MAX_COORDINATED_H2_CONNS
+             || connId >= coord.ConnH2GoawayEmitted.Length
+             || connId >= coord.ConnH2GoawaySid.Length
+             || connId >= coord.ConnH2LastAdmitted.Length then
+            Error ServerError.InvalidArgument
+        elif streamId <= 0 || streamId > 2147483647 then
+            Error ServerError.InvalidArgument
+        elif coord.ConnH2GoawayEmitted.[connId] && streamId > coord.ConnH2GoawaySid.[connId] then
+            Error ServerError.ServerDraining
+        elif coord.H2InFlight < 0 || coord.H2InFlight >= coord.Config.MaxConcurrentH2Streams then
+            Error ServerError.AdmissionLimitReached
+        else
+            match ContainerLifecycle.admitRequest coord.Lifecycle with
+            | Error e -> Error e
+            | Ok nextLc ->
+                match SignalFdDrain.admitWork coord.SignalDrain with
+                | Error _ -> Error ServerError.ServerDraining
+                | Ok nextSd ->
+                    let nextH2 = checkedInFlightInc coord.H2InFlight coord.Config.MaxConcurrentH2Streams
+                    let prevGlobal =
+                        if coord.LastAdmittedH2StreamId < 0 then 0
+                        elif coord.LastAdmittedH2StreamId > 2147483647 then 2147483647
+                        else coord.LastAdmittedH2StreamId
+                    let prevConnRaw = coord.ConnH2LastAdmitted.[connId]
+                    let prevConn =
+                        if prevConnRaw < 0 then 0
+                        elif prevConnRaw > 2147483647 then 2147483647
+                        else prevConnRaw
+                    let nextGlobal = checkedMonotonicId prevGlobal streamId
+                    let nextConn = checkedMonotonicId prevConn streamId
+                    let nextArr = copyIntArrayWithUpdate coord.ConnH2LastAdmitted connId nextConn
+                    Ok {
+                        Config = coord.Config
+                        Lifecycle = nextLc
+                        SignalDrain = nextSd
+                        Http11InFlight = coord.Http11InFlight
+                        H2InFlight = nextH2
+                        H3InFlight = coord.H3InFlight
+                        LastAdmittedH2StreamId = nextGlobal
+                        GoawayEmittedH2LastStreamId = coord.GoawayEmittedH2LastStreamId
+                        LastAdmittedH3StreamId = coord.LastAdmittedH3StreamId
+                        GoawayEmittedH3Id = coord.GoawayEmittedH3Id
+                        ConnH2LastAdmitted = nextArr
+                        ConnH2GoawaySid = coord.ConnH2GoawaySid
+                        ConnH2GoawayEmitted = coord.ConnH2GoawayEmitted
+                        ConnH3LastAdmitted = coord.ConnH3LastAdmitted
+                        ConnH3GoawayId = coord.ConnH3GoawayId
+                        ConnH3GoawayEmitted = coord.ConnH3GoawayEmitted
+                    }
+
+    let completeH2Stream (coord: HostServerCoordinator) (nowMs: int) : Result<HostServerCoordinator, ServerError> =
+        if coord.H2InFlight <= 0 then
+            Error ServerError.InvalidLifecycleTransition
+        else
+            match ContainerLifecycle.completeRequest coord.Lifecycle nowMs with
+            | Error e -> Error e
+            | Ok nextLc ->
+                match SignalFdDrain.completeWork coord.SignalDrain with
+                | Error _ -> Error ServerError.InvalidLifecycleTransition
+                | Ok nextSd ->
+                    let nextH2 = checkedInFlightDec coord.H2InFlight
+                    Ok {
+                        Config = coord.Config
+                        Lifecycle = nextLc
+                        SignalDrain = nextSd
+                        Http11InFlight = coord.Http11InFlight
+                        H2InFlight = nextH2
+                        H3InFlight = coord.H3InFlight
+                        LastAdmittedH2StreamId = coord.LastAdmittedH2StreamId
+                        GoawayEmittedH2LastStreamId = coord.GoawayEmittedH2LastStreamId
+                        LastAdmittedH3StreamId = coord.LastAdmittedH3StreamId
+                        GoawayEmittedH3Id = coord.GoawayEmittedH3Id
+                        ConnH2LastAdmitted = coord.ConnH2LastAdmitted
+                        ConnH2GoawaySid = coord.ConnH2GoawaySid
+                        ConnH2GoawayEmitted = coord.ConnH2GoawayEmitted
+                        ConnH3LastAdmitted = coord.ConnH3LastAdmitted
+                        ConnH3GoawayId = coord.ConnH3GoawayId
+                        ConnH3GoawayEmitted = coord.ConnH3GoawayEmitted
+                    }
+
+    let admitH3Stream (coord: HostServerCoordinator) (connId: int) (streamId: int) : Result<HostServerCoordinator, ServerError> =
+        if not (allowsHttp3Alpn coord.Config) then
+            Error ServerError.UnsupportedAlpn
+        elif connId < 0 || connId >= MAX_COORDINATED_H3_CONNS
+             || connId >= coord.ConnH3GoawayEmitted.Length
+             || connId >= coord.ConnH3GoawayId.Length
+             || connId >= coord.ConnH3LastAdmitted.Length then
+            Error ServerError.InvalidArgument
+        elif streamId < 0 || streamId > 2147483647 || (streamId % 4) <> 0 then
+            Error ServerError.InvalidArgument
+        elif coord.ConnH3GoawayEmitted.[connId] && streamId >= coord.ConnH3GoawayId.[connId] then
+            Error ServerError.ServerDraining
+        elif coord.H3InFlight < 0 || coord.H3InFlight >= coord.Config.MaxConcurrentH3Streams then
+            Error ServerError.AdmissionLimitReached
+        else
+            match ContainerLifecycle.admitRequest coord.Lifecycle with
+            | Error e -> Error e
+            | Ok nextLc ->
+                match SignalFdDrain.admitWork coord.SignalDrain with
+                | Error _ -> Error ServerError.ServerDraining
+                | Ok nextSd ->
+                    let nextH3 = checkedInFlightInc coord.H3InFlight coord.Config.MaxConcurrentH3Streams
+                    let prevGlobal =
+                        if coord.LastAdmittedH3StreamId < 0 then 0
+                        elif coord.LastAdmittedH3StreamId > 2147483647 then 2147483647
+                        else coord.LastAdmittedH3StreamId
+                    let prevConnRaw = coord.ConnH3LastAdmitted.[connId]
+                    let prevConn =
+                        if prevConnRaw < 0 then 0
+                        elif prevConnRaw > 2147483647 then 2147483647
+                        else prevConnRaw
+                    let nextGlobal = checkedMonotonicId prevGlobal streamId
+                    let nextConn = checkedMonotonicId prevConn streamId
+                    let nextArr = copyIntArrayWithUpdate coord.ConnH3LastAdmitted connId nextConn
+                    Ok {
+                        Config = coord.Config
+                        Lifecycle = nextLc
+                        SignalDrain = nextSd
+                        Http11InFlight = coord.Http11InFlight
+                        H2InFlight = coord.H2InFlight
+                        H3InFlight = nextH3
+                        LastAdmittedH2StreamId = coord.LastAdmittedH2StreamId
+                        GoawayEmittedH2LastStreamId = coord.GoawayEmittedH2LastStreamId
+                        LastAdmittedH3StreamId = nextGlobal
+                        GoawayEmittedH3Id = coord.GoawayEmittedH3Id
+                        ConnH2LastAdmitted = coord.ConnH2LastAdmitted
+                        ConnH2GoawaySid = coord.ConnH2GoawaySid
+                        ConnH2GoawayEmitted = coord.ConnH2GoawayEmitted
+                        ConnH3LastAdmitted = nextArr
+                        ConnH3GoawayId = coord.ConnH3GoawayId
+                        ConnH3GoawayEmitted = coord.ConnH3GoawayEmitted
+                    }
+
+    let completeH3Stream (coord: HostServerCoordinator) (nowMs: int) : Result<HostServerCoordinator, ServerError> =
+        if coord.H3InFlight <= 0 then
+            Error ServerError.InvalidLifecycleTransition
+        else
+            match ContainerLifecycle.completeRequest coord.Lifecycle nowMs with
+            | Error e -> Error e
+            | Ok nextLc ->
+                match SignalFdDrain.completeWork coord.SignalDrain with
+                | Error _ -> Error ServerError.InvalidLifecycleTransition
+                | Ok nextSd ->
+                    let nextH3 = checkedInFlightDec coord.H3InFlight
+                    Ok {
+                        Config = coord.Config
+                        Lifecycle = nextLc
+                        SignalDrain = nextSd
+                        Http11InFlight = coord.Http11InFlight
+                        H2InFlight = coord.H2InFlight
+                        H3InFlight = nextH3
+                        LastAdmittedH2StreamId = coord.LastAdmittedH2StreamId
+                        GoawayEmittedH2LastStreamId = coord.GoawayEmittedH2LastStreamId
+                        LastAdmittedH3StreamId = coord.LastAdmittedH3StreamId
+                        GoawayEmittedH3Id = coord.GoawayEmittedH3Id
+                        ConnH2LastAdmitted = coord.ConnH2LastAdmitted
+                        ConnH2GoawaySid = coord.ConnH2GoawaySid
+                        ConnH2GoawayEmitted = coord.ConnH2GoawayEmitted
+                        ConnH3LastAdmitted = coord.ConnH3LastAdmitted
+                        ConnH3GoawayId = coord.ConnH3GoawayId
+                        ConnH3GoawayEmitted = coord.ConnH3GoawayEmitted
+                    }
+
+    let pollSignalsAndDrain
+        (sOps: SignalFdOps)
+        (coord: HostServerCoordinator)
+        (nowMs: int) : Result<HostServerCoordinator, HostServerSetupError * HostServerCoordinator> =
+        if nowMs < 0 || nowMs > MAX_CONTAINER_MS then
+            Error (HostServerSetupError.ReactorSocketFailure SocketError.InvalidArgument, coord)
+        else
+            let nowNs = nowMs * NS_PER_MS
+            match SignalFdDrain.pollSignalAndAdvanceDrain sOps coord.SignalDrain nowNs with
+            | Error (se, nextSd) ->
+                let nextCoord : HostServerCoordinator = {
+                    Config = coord.Config
+                    Lifecycle = coord.Lifecycle
+                    SignalDrain = nextSd
+                    Http11InFlight = coord.Http11InFlight
+                    H2InFlight = coord.H2InFlight
+                    H3InFlight = coord.H3InFlight
+                    LastAdmittedH2StreamId = coord.LastAdmittedH2StreamId
+                    GoawayEmittedH2LastStreamId = coord.GoawayEmittedH2LastStreamId
+                    LastAdmittedH3StreamId = coord.LastAdmittedH3StreamId
+                    GoawayEmittedH3Id = coord.GoawayEmittedH3Id
+                    ConnH2LastAdmitted = coord.ConnH2LastAdmitted
+                    ConnH2GoawaySid = coord.ConnH2GoawaySid
+                    ConnH2GoawayEmitted = coord.ConnH2GoawayEmitted
+                    ConnH3LastAdmitted = coord.ConnH3LastAdmitted
+                    ConnH3GoawayId = coord.ConnH3GoawayId
+                    ConnH3GoawayEmitted = coord.ConnH3GoawayEmitted
+                }
+                Error (HostServerSetupError.ReactorSocketFailure se, nextCoord)
+            | Ok nextSd ->
+                if SignalFdDrain.isDrainingOrClosed nextSd
+                   && (ContainerLifecycle.phase coord.Lifecycle = ContainerPhase.Starting
+                       || ContainerLifecycle.phase coord.Lifecycle = ContainerPhase.Ready) then
+                    match ContainerLifecycle.onSigTerm coord.Lifecycle nowMs coord.Config.DrainGraceWindowMs with
+                    | Error srvErr ->
+                        let partialCoord : HostServerCoordinator = {
+                            Config = coord.Config
+                            Lifecycle = coord.Lifecycle
+                            SignalDrain = nextSd
+                            Http11InFlight = coord.Http11InFlight
+                            H2InFlight = coord.H2InFlight
+                            H3InFlight = coord.H3InFlight
+                            LastAdmittedH2StreamId = coord.LastAdmittedH2StreamId
+                            GoawayEmittedH2LastStreamId = coord.GoawayEmittedH2LastStreamId
+                            LastAdmittedH3StreamId = coord.LastAdmittedH3StreamId
+                            GoawayEmittedH3Id = coord.GoawayEmittedH3Id
+                            ConnH2LastAdmitted = coord.ConnH2LastAdmitted
+                            ConnH2GoawaySid = coord.ConnH2GoawaySid
+                            ConnH2GoawayEmitted = coord.ConnH2GoawayEmitted
+                            ConnH3LastAdmitted = coord.ConnH3LastAdmitted
+                            ConnH3GoawayId = coord.ConnH3GoawayId
+                            ConnH3GoawayEmitted = coord.ConnH3GoawayEmitted
+                        }
+                        Error (HostServerSetupError.ServerEngineError srvErr, partialCoord)
+                    | Ok dLc ->
+                        let polledLc = ContainerLifecycle.pollDrain dLc nowMs
+                        Ok {
+                            Config = coord.Config
+                            Lifecycle = polledLc
+                            SignalDrain = nextSd
+                            Http11InFlight = coord.Http11InFlight
+                            H2InFlight = coord.H2InFlight
+                            H3InFlight = coord.H3InFlight
+                            LastAdmittedH2StreamId = coord.LastAdmittedH2StreamId
+                            GoawayEmittedH2LastStreamId = coord.GoawayEmittedH2LastStreamId
+                            LastAdmittedH3StreamId = coord.LastAdmittedH3StreamId
+                            GoawayEmittedH3Id = coord.GoawayEmittedH3Id
+                            ConnH2LastAdmitted = coord.ConnH2LastAdmitted
+                            ConnH2GoawaySid = coord.ConnH2GoawaySid
+                            ConnH2GoawayEmitted = coord.ConnH2GoawayEmitted
+                            ConnH3LastAdmitted = coord.ConnH3LastAdmitted
+                            ConnH3GoawayId = coord.ConnH3GoawayId
+                            ConnH3GoawayEmitted = coord.ConnH3GoawayEmitted
+                        }
+                else
+                    let polledLc = ContainerLifecycle.pollDrain coord.Lifecycle nowMs
+                    Ok {
+                        Config = coord.Config
+                        Lifecycle = polledLc
+                        SignalDrain = nextSd
+                        Http11InFlight = coord.Http11InFlight
+                        H2InFlight = coord.H2InFlight
+                        H3InFlight = coord.H3InFlight
+                        LastAdmittedH2StreamId = coord.LastAdmittedH2StreamId
+                        GoawayEmittedH2LastStreamId = coord.GoawayEmittedH2LastStreamId
+                        LastAdmittedH3StreamId = coord.LastAdmittedH3StreamId
+                        GoawayEmittedH3Id = coord.GoawayEmittedH3Id
+                        ConnH2LastAdmitted = coord.ConnH2LastAdmitted
+                        ConnH2GoawaySid = coord.ConnH2GoawaySid
+                        ConnH2GoawayEmitted = coord.ConnH2GoawayEmitted
+                        ConnH3LastAdmitted = coord.ConnH3LastAdmitted
+                        ConnH3GoawayId = coord.ConnH3GoawayId
+                        ConnH3GoawayEmitted = coord.ConnH3GoawayEmitted
+                    }
+
+    let pollSignalsAndEmitH2Goaway
+        (sOps: SignalFdOps)
+        (coord: HostServerCoordinator)
+        (connId: int)
+        (h2Conn: H2ConnectionState)
+        (txDst: View<int>)
+        (txCur: Cursor)
+        (nowMs: int) : Result<HostServerCoordinator * H2ConnectionState * Cursor * bool, HostServerSetupError * HostServerCoordinator> =
+        if connId < 0 || connId >= MAX_COORDINATED_H2_CONNS
+           || connId >= coord.ConnH2GoawayEmitted.Length
+           || connId >= coord.ConnH2GoawaySid.Length then
+            Error (HostServerSetupError.ConfigInvalid FaultKind.FaultBoundsExceeded, coord)
+        else
+            match pollSignalsAndDrain sOps coord nowMs with
+            | Error (err, errCoord) -> Error (err, errCoord)
+            | Ok c1 ->
+                let lcPhase = ContainerLifecycle.phase c1.Lifecycle
+                if (lcPhase = ContainerPhase.Draining || lcPhase = ContainerPhase.Stopped)
+                   && not c1.ConnH2GoawayEmitted.[connId]
+                   && not h2Conn.GoawaySent then
+                    let (h2Err, h2Next, nextTxCur) = H2Connection.sendGoawayInto h2Conn H2ErrorCode.H2NoError txDst txCur
+                    if h2Err <> H2ErrorCode.H2NoError then
+                        Error (HostServerSetupError.H2GoawayFailed h2Err, c1)
+                    else
+                        let boundSid = h2Next.GoawayLastStreamId
+                        let nextGoSid = copyIntArrayWithUpdate c1.ConnH2GoawaySid connId boundSid
+                        let nextGoSent = copyBoolArrayWithUpdate c1.ConnH2GoawayEmitted connId true
+                        let aggGoSid =
+                            if boundSid > c1.GoawayEmittedH2LastStreamId then boundSid
+                            else c1.GoawayEmittedH2LastStreamId
+                        let cGo : HostServerCoordinator = {
+                            Config = c1.Config
+                            Lifecycle = c1.Lifecycle
+                            SignalDrain = c1.SignalDrain
+                            Http11InFlight = c1.Http11InFlight
+                            H2InFlight = c1.H2InFlight
+                            H3InFlight = c1.H3InFlight
+                            LastAdmittedH2StreamId = c1.LastAdmittedH2StreamId
+                            GoawayEmittedH2LastStreamId = aggGoSid
+                            LastAdmittedH3StreamId = c1.LastAdmittedH3StreamId
+                            GoawayEmittedH3Id = c1.GoawayEmittedH3Id
+                            ConnH2LastAdmitted = c1.ConnH2LastAdmitted
+                            ConnH2GoawaySid = nextGoSid
+                            ConnH2GoawayEmitted = nextGoSent
+                            ConnH3LastAdmitted = c1.ConnH3LastAdmitted
+                            ConnH3GoawayId = c1.ConnH3GoawayId
+                            ConnH3GoawayEmitted = c1.ConnH3GoawayEmitted
+                        }
+                        Ok (cGo, h2Next, nextTxCur, true)
+                else
+                    Ok (c1, h2Conn, txCur, false)
+
+    let pollSignalsAndEmitH3Goaway
+        (sOps: SignalFdOps)
+        (coord: HostServerCoordinator)
+        (connId: int)
+        (h3Conn: H3Connection)
+        (ctrlDst: View<int>)
+        (ctrlCur: Cursor)
+        (nowMs: int) : Result<HostServerCoordinator * H3Connection * Cursor * bool, HostServerSetupError * HostServerCoordinator> =
+        if connId < 0 || connId >= MAX_COORDINATED_H3_CONNS
+           || connId >= coord.ConnH3GoawayEmitted.Length
+           || connId >= coord.ConnH3GoawayId.Length
+           || connId >= coord.ConnH3LastAdmitted.Length then
+            Error (HostServerSetupError.ConfigInvalid FaultKind.FaultBoundsExceeded, coord)
+        else
+            match pollSignalsAndDrain sOps coord nowMs with
+            | Error (err, errCoord) -> Error (err, errCoord)
+            | Ok c1 ->
+                let lcPhase = ContainerLifecycle.phase c1.Lifecycle
+                if (lcPhase = ContainerPhase.Draining || lcPhase = ContainerPhase.Stopped)
+                   && not c1.ConnH3GoawayEmitted.[connId]
+                   && not h3Conn.HasLocalGoaway then
+                    // RFC 9114 section 5.2: server GOAWAY carries the first rejected client-initiated bidi stream ID (lastAdmitted + 4)
+                    let lastAdmitted = c1.ConnH3LastAdmitted.[connId]
+                    let goawayId = if lastAdmitted >= 0 then lastAdmitted + 4 else 0
+                    match H3Connection.emitGoaway h3Conn goawayId ctrlDst ctrlCur with
+                    | Error h3Err -> Error (HostServerSetupError.H3GoawayFailed h3Err, c1)
+                    | Ok (h3Next, nextCtrlCur) ->
+                        let nextGoId = copyIntArrayWithUpdate c1.ConnH3GoawayId connId goawayId
+                        let nextGoSent = copyBoolArrayWithUpdate c1.ConnH3GoawayEmitted connId true
+                        let aggGoId =
+                            if goawayId > c1.GoawayEmittedH3Id then goawayId
+                            else c1.GoawayEmittedH3Id
+                        let cGo : HostServerCoordinator = {
+                            Config = c1.Config
+                            Lifecycle = c1.Lifecycle
+                            SignalDrain = c1.SignalDrain
+                            Http11InFlight = c1.Http11InFlight
+                            H2InFlight = c1.H2InFlight
+                            H3InFlight = c1.H3InFlight
+                            LastAdmittedH2StreamId = c1.LastAdmittedH2StreamId
+                            GoawayEmittedH2LastStreamId = c1.GoawayEmittedH2LastStreamId
+                            LastAdmittedH3StreamId = c1.LastAdmittedH3StreamId
+                            GoawayEmittedH3Id = aggGoId
+                            ConnH2LastAdmitted = c1.ConnH2LastAdmitted
+                            ConnH2GoawaySid = c1.ConnH2GoawaySid
+                            ConnH2GoawayEmitted = c1.ConnH2GoawayEmitted
+                            ConnH3LastAdmitted = c1.ConnH3LastAdmitted
+                            ConnH3GoawayId = nextGoId
+                            ConnH3GoawayEmitted = nextGoSent
+                        }
+                        Ok (cGo, h3Next, nextCtrlCur, true)
+                else
+                    Ok (c1, h3Conn, ctrlCur, false)
+
+    let coordinatorH2GoawayLastStreamId (coord: HostServerCoordinator) (connId: int) : int =
+        if connId < 0 || connId >= coord.ConnH2GoawayEmitted.Length || connId >= coord.ConnH2GoawaySid.Length then
+            -1
+        elif not coord.ConnH2GoawayEmitted.[connId] then
+            -1
+        else
+            coord.ConnH2GoawaySid.[connId]
+
+    let coordinatorH3GoawayId (coord: HostServerCoordinator) (connId: int) : int =
+        if connId < 0 || connId >= coord.ConnH3GoawayEmitted.Length || connId >= coord.ConnH3GoawayId.Length then
+            -1
+        elif not coord.ConnH3GoawayEmitted.[connId] then
+            -1
+        else
+            coord.ConnH3GoawayId.[connId]
+
+    let closeCoordinator (sOps: SignalFdOps) (coord: HostServerCoordinator) : HostServerCoordinator =
+        let closedSd = SignalFdDrain.close sOps coord.SignalDrain
+        {
+            Config = coord.Config
+            Lifecycle = coord.Lifecycle
+            SignalDrain = closedSd
+            Http11InFlight = coord.Http11InFlight
+            H2InFlight = coord.H2InFlight
+            H3InFlight = coord.H3InFlight
+            LastAdmittedH2StreamId = coord.LastAdmittedH2StreamId
+            GoawayEmittedH2LastStreamId = coord.GoawayEmittedH2LastStreamId
+            LastAdmittedH3StreamId = coord.LastAdmittedH3StreamId
+            GoawayEmittedH3Id = coord.GoawayEmittedH3Id
+            ConnH2LastAdmitted = coord.ConnH2LastAdmitted
+            ConnH2GoawaySid = coord.ConnH2GoawaySid
+            ConnH2GoawayEmitted = coord.ConnH2GoawayEmitted
+            ConnH3LastAdmitted = coord.ConnH3LastAdmitted
+            ConnH3GoawayId = coord.ConnH3GoawayId
+            ConnH3GoawayEmitted = coord.ConnH3GoawayEmitted
+        }
+
+    let clampNonNeg (x: int) : int =
+        ensure (fun r -> 0 <= r && r <= 1048576)
+        if x < 0 then 0
+        elif x > 1048576 then 1048576
+        else x
+
+    let clampStreamId (x: int) : int =
+        ensure (fun r -> 0 <= r && r <= 2147483647)
+        if x < 0 then 0
+        elif x > 2147483647 then 2147483647
+        else x
+
+    let makeDrainStatus
+        (lcPhase: ContainerPhase)
+        (sdPhase: DrainPhase)
+        (h11Cnt: int)
+        (h2Cnt: int)
+        (h3Cnt: int)
+        (total: int)
+        (lastH2: int)
+        (goH2: int)
+        (lastH3: int)
+        (goH3: int)
+        (isTimeout: bool)
+        (clean: bool) : HostServerDrainStatus =
+        require (0 <= h11Cnt && h11Cnt <= 1048576
+                 && 0 <= h2Cnt && h2Cnt <= 1048576
+                 && 0 <= h3Cnt && h3Cnt <= 1048576
+                 && total = h11Cnt + h2Cnt + h3Cnt
+                 && 0 <= lastH2 && 0 <= goH2 && 0 <= lastH3 && 0 <= goH3)
+        ensure (fun s ->
+            s.Http11InFlight = h11Cnt && s.H2InFlight = h2Cnt && s.H3InFlight = h3Cnt
+            && s.TotalInFlight = total
+            && s.LastAdmittedH2StreamId = lastH2 && s.GoawayH2LastStreamId = goH2
+            && s.LastAdmittedH3StreamId = lastH3 && s.GoawayH3Id = goH3)
+        ensure (fun s ->
+            (isTimeout = true && s.ExitStatus = 124 && s.CleanlyDrained = false)
+            || (isTimeout = false && s.ExitStatus = 0 && s.CleanlyDrained = clean))
+        match isTimeout with
+        | true ->
+            {
+                LifecyclePhase = lcPhase
+                SignalDrainPhase = sdPhase
+                Http11InFlight = h11Cnt
+                H2InFlight = h2Cnt
+                H3InFlight = h3Cnt
+                TotalInFlight = total
+                LastAdmittedH2StreamId = lastH2
+                GoawayH2LastStreamId = goH2
+                LastAdmittedH3StreamId = lastH3
+                GoawayH3Id = goH3
+                ExitStatus = 124
+                CleanlyDrained = false
+            }
+        | false ->
+            {
+                LifecyclePhase = lcPhase
+                SignalDrainPhase = sdPhase
+                Http11InFlight = h11Cnt
+                H2InFlight = h2Cnt
+                H3InFlight = h3Cnt
+                TotalInFlight = total
+                LastAdmittedH2StreamId = lastH2
+                GoawayH2LastStreamId = goH2
+                LastAdmittedH3StreamId = lastH3
+                GoawayH3Id = goH3
+                ExitStatus = 0
+                CleanlyDrained = clean
+            }
+
+    let coordinatorDrainStatus (coord: HostServerCoordinator) : HostServerDrainStatus =
+        let lcPhase = ContainerLifecycle.phase coord.Lifecycle
+        let sdPhase = SignalFdDrain.drainPhase coord.SignalDrain
+        let rawExit = ContainerLifecycle.exitStatus coord.Lifecycle
+        let h11Cnt = clampNonNeg coord.Http11InFlight
+        let h2Cnt = clampNonNeg coord.H2InFlight
+        let h3Cnt = clampNonNeg coord.H3InFlight
+        let total = h11Cnt + h2Cnt + h3Cnt
+        let lastH2 = clampStreamId coord.LastAdmittedH2StreamId
+        let goH2 = clampStreamId coord.GoawayEmittedH2LastStreamId
+        let lastH3 = clampStreamId coord.LastAdmittedH3StreamId
+        let goH3 = clampStreamId coord.GoawayEmittedH3Id
+        if rawExit = EXIT_DRAIN_TIMEOUT then
+            makeDrainStatus lcPhase sdPhase h11Cnt h2Cnt h3Cnt total lastH2 goH2 lastH3 goH3 true false
+        else
+            let clean =
+                lcPhase = ContainerPhase.Stopped
+                && sdPhase = DrainPhase.DrainClosed
+                && h11Cnt = 0
+                && h2Cnt = 0
+                && h3Cnt = 0
+            makeDrainStatus lcPhase sdPhase h11Cnt h2Cnt h3Cnt total lastH2 goH2 lastH3 goH3 false clean
+
+    let verifyCleanDrainReclamation
+        (coord: HostServerCoordinator)
+        (reactorClosed: bool)
+        (appOwnedPbufs: int)
+        (txActiveSlabs: int)
+        (trackedFds: int)
+        (liveConnSlots: int) : bool =
+        ensure (fun ok ->
+            ok = false
+            || (reactorClosed = true
+                && appOwnedPbufs = 0
+                && txActiveSlabs = 0
+                && trackedFds = 0
+                && liveConnSlots = 0))
+        if reactorClosed = true
+           && appOwnedPbufs = 0
+           && txActiveSlabs = 0
+           && trackedFds = 0
+           && liveConnSlots = 0 then
+            let st = coordinatorDrainStatus coord
+            st.CleanlyDrained
+            && st.ExitStatus = 0
+            && st.TotalInFlight = 0
+            && SignalFdDrain.inFlightCount coord.SignalDrain = 0
+            && SignalFdDrain.isClosed coord.SignalDrain
+        else
+            false
+
+    // =========================================================================
+    // Strict PQ TLS 1.3 Sessions Bound to cfg.VerifyMode & cfg.PreferredSigScheme
+    // =========================================================================
+
+    let serverIdentitySigScheme (identity: TlsServerIdentity) : PqSigScheme =
+        match identity with
+        | ServerMlDsaIdentity (s, _, _, _, _, _) -> s
+        | ServerSlhDsaIdentity (s, _, _, _, _) -> s
+        | ServerFnDsaIdentity (s, _, _, _, _, _, _) -> s
+
+    let serverIdentityCredFormat (identity: TlsServerIdentity) : TlsCredentialFormat =
+        match identity with
+        | ServerMlDsaIdentity (_, fmt, _, _, _, _) -> fmt
+        | ServerSlhDsaIdentity (_, fmt, _, _, _) -> fmt
+        | ServerFnDsaIdentity (_, fmt, _, _, _, _, _) -> fmt
+
+    let isFnDsaServerIdentity (identity: TlsServerIdentity) : bool =
+        match identity with
+        | ServerFnDsaIdentity _ -> true
+        | _ -> false
+
+    let validateServerIdentityForProfile (cfg: HostServerIoUringConfig) (identity: TlsServerIdentity) : Result<unit, TlsError> =
+        let idScheme = serverIdentitySigScheme identity
+        let credFmt = serverIdentityCredFormat identity
+        if idScheme <> cfg.PreferredSigScheme then
+            Error TlsError.NoMutualSignatureScheme
+        else
+            match cfg.VerifyMode with
+            | TlsVerifyMode.VerifyFnDsaAnchor ->
+                if isFnDsaServerIdentity identity && credFmt = TlsCredentialFormat.CredentialRawPublicKeyOnly then Ok ()
+                else Error TlsError.UnknownTrustAnchor
+            | TlsVerifyMode.VerifyPlantsMtc ->
+                if credFmt = TlsCredentialFormat.CredentialX509Der then Ok ()
+                else Error TlsError.UnknownTrustAnchor
+            | TlsVerifyMode.VerifyHostPqStore ->
+                if credFmt = TlsCredentialFormat.CredentialX509Der then Ok ()
+                else Error TlsError.UnknownTrustAnchor
+            | TlsVerifyMode.VerifyPinnedPqRoot ->
+                if credFmt = TlsCredentialFormat.CredentialRawPublicKeyOnly then Ok ()
+                else Error TlsError.UnknownTrustAnchor
+            | _ -> Error TlsError.UnknownTrustAnchor
+
+    let validatePeerVerifyConfigForProfile (cfg: HostServerIoUringConfig) (peerVerify: TlsPeerVerifyConfig) : Result<unit, TlsError> =
+        match cfg.VerifyMode, peerVerify with
+        | TlsVerifyMode.VerifyFnDsaAnchor, PeerVerifyFnDsaAnchor (scheme, _, _, _, _) ->
+            if scheme = cfg.PreferredSigScheme then Ok ()
+            else Error TlsError.NoMutualSignatureScheme
+        | TlsVerifyMode.VerifyPlantsMtc, PeerVerifyPlantsMtc _ -> Ok ()
+        | TlsVerifyMode.VerifyPlantsMtc, PeerVerifyPlantsX509Mtc _ -> Ok ()
+        | TlsVerifyMode.VerifyPinnedPqRoot, PeerVerifyPinnedRawPq (scheme, _, _) ->
+            if scheme = cfg.PreferredSigScheme then Ok ()
+            else Error TlsError.NoMutualSignatureScheme
+        | TlsVerifyMode.VerifyHostPqStore, PeerVerifyPqX509Store _ -> Ok ()
+        | _ -> Error TlsError.UnknownTrustAnchor
+
+    let createPqTlsServerSession
+        (cfg: HostServerIoUringConfig)
+        (alpn: TlsAlpn)
+        (identity: TlsServerIdentity) : Result<TlsSession, TlsError> =
+        match validateNegotiatedAlpn cfg alpn with
+        | Error _ -> Error TlsError.NoApplicationProtocol
+        | Ok validAlpn ->
+            match validateServerIdentityForProfile cfg identity with
+            | Error e -> Error e
+            | Ok () ->
+                let grpPol = TlsContracts.defaultPqGroupPolicy ()
+                let sigPol = sigPolicyForScheme cfg.PreferredSigScheme
+                TlsHandshake.createServerSession grpPol sigPol cfg.CipherSuite validAlpn identity
+
+    let createPqTlsClientSession
+        (cfg: HostServerIoUringConfig)
+        (alpn: TlsAlpn)
+        (sniHost: ReadOnlyView<int>)
+        (peerVerify: TlsPeerVerifyConfig) : Result<TlsSession, TlsError> =
+        match validateNegotiatedAlpn cfg alpn with
+        | Error _ -> Error TlsError.NoApplicationProtocol
+        | Ok validAlpn ->
+            match validatePeerVerifyConfigForProfile cfg peerVerify with
+            | Error e -> Error e
+            | Ok () ->
+                let grpPol = TlsContracts.defaultPqGroupPolicy ()
+                let sigPol = sigPolicyForScheme cfg.PreferredSigScheme
+                TlsHandshake.createClientSession grpPol sigPol cfg.PreferredGroup cfg.CipherSuite validAlpn sniHost peerVerify
+
+    // =========================================================================
+    // HTTP/2 Endpoint Constructors
+    // =========================================================================
+
+    let createH2ServerEndpoint (cfg: HostServerIoUringConfig) (enableConnectProtocol: bool) : Result<H2ConnectionState * H2StreamTable, H2ErrorCode> =
+        if not (allowsHttp2Alpn cfg) then
+            Error H2ErrorCode.H2ProtocolError
+        else
+            let conn = H2Connection.createConnection H2Role.H2RoleServer cfg.MaxConcurrentH2Streams enableConnectProtocol
+            let tbl = H2Connection.createStreamTable cfg.MaxConcurrentH2Streams
+            Ok (conn, tbl)
+
+    let createH2ClientEndpoint (cfg: HostServerIoUringConfig) (enableConnectProtocol: bool) : Result<H2ConnectionState * H2StreamTable, H2ErrorCode> =
+        if not (allowsHttp2Alpn cfg) then
+            Error H2ErrorCode.H2ProtocolError
+        else
+            let conn = H2Connection.createConnection H2Role.H2RoleClient cfg.MaxConcurrentH2Streams enableConnectProtocol
+            let tbl = H2Connection.createStreamTable cfg.MaxConcurrentH2Streams
+            Ok (conn, tbl)
+
+    // =========================================================================
+    // Strict PQ QUIC v1 (Quic/Native) and HTTP/3 (Http/Http3) Constructors
+    // =========================================================================
+
+    let buildQuicH3Config
+        (cfg: HostServerIoUringConfig)
+        (role: QuicRole)
+        (localCid: QuicConnectionId)
+        (origDcid: QuicConnectionId) : Result<QuicConnectionConfig, FaultKind> =
+        match validateConfig cfg with
+        | Error e -> Error e
+        | Ok validCfg ->
+            match validateNegotiatedAlpn validCfg TlsAlpn.AlpnH3 with
+            | Error e -> Error e
+            | Ok admittedAlpn ->
+                let baseTp = QuicTypes.defaultTransportParams ()
+                let tp : QuicTransportParams = {
+                    InitialMaxData = 262144
+                    InitialMaxStreamDataBidiLocal = 65536
+                    InitialMaxStreamDataBidiRemote = 65536
+                    InitialMaxStreamDataUni = 65536
+                    InitialMaxStreamsBidi = validCfg.MaxConcurrentH3Streams
+                    InitialMaxStreamsUni = 64
+                    MaxIdleTimeoutMs = 30000
+                    MaxUdpPayloadSize = validCfg.MaxUdpPayloadBytes
+                    AckDelayExponent = 3
+                    MaxAckDelayMs = 25
+                    ActiveConnectionIdLimit = 4
+                    MaxDatagramFrameSize = 0
+                    DisableActiveMigration = false
+                    HasOriginalDestinationCid = (role = QuicRole.QuicRoleServer)
+                    OriginalDestinationCid = if role = QuicRole.QuicRoleServer then origDcid else baseTp.OriginalDestinationCid
+                    HasStatelessResetToken = false
+                    StatelessResetToken = baseTp.StatelessResetToken
+                    HasPreferredAddress = false
+                    PreferredAddress = baseTp.PreferredAddress
+                    HasInitialSourceCid = true
+                    InitialSourceCid = localCid
+                    HasRetrySourceCid = false
+                    RetrySourceCid = baseTp.RetrySourceCid
+                }
+                let tlsPol : TlsPolicyConfig = {
+                    GroupPolicy = TlsContracts.defaultPqGroupPolicy ()
+                    SigPolicy = sigPolicyForScheme validCfg.PreferredSigScheme
+                    PreferredGroup = validCfg.PreferredGroup
+                    PreferredSigScheme = validCfg.PreferredSigScheme
+                    CipherSuite = validCfg.CipherSuite
+                    VerifyMode = validCfg.VerifyMode
+                    RequireClientAuth = false
+                }
+                Ok {
+                    Role = role
+                    Version = QuicVersion.QuicV1
+                    TransportParams = tp
+                    Alpns = QuicTypes.singleAlpnList admittedAlpn
+                    TlsPolicy = tlsPol
+                }
+
+    let createQuicH3Server
+        (cfg: HostServerIoUringConfig)
+        (localCid: QuicConnectionId)
+        (origDcid: QuicConnectionId)
+        (peerAddr: EndpointAddr)
+        (serverIdentity: TlsServerIdentity)
+        (serverRand32: ReadOnlyView<int>)
+        (serverKexEntropy: ReadOnlyView<int>)
+        (congestionMode: CongestionMode)
+        (nowNs: int) : Result<QuicConnection, QuicError> =
+        match validateServerIdentityForProfile cfg serverIdentity with
+        | Error _ -> Error QuicError.QuicPqPolicyViolation
+        | Ok () ->
+            match buildQuicH3Config cfg QuicRole.QuicRoleServer localCid origDcid with
+            | Error _ -> Error QuicError.QuicProtocolViolation
+            | Ok qCfg ->
+                QuicNativeEngine.createServerConnection qCfg localCid peerAddr serverIdentity serverRand32 serverKexEntropy congestionMode nowNs
+
+    let createQuicH3Client
+        (cfg: HostServerIoUringConfig)
+        (localCid: QuicConnectionId)
+        (origDcid: QuicConnectionId)
+        (peerAddr: EndpointAddr)
+        (sniHost: ReadOnlyView<int>)
+        (peerVerify: TlsPeerVerifyConfig)
+        (clientRand32: ReadOnlyView<int>)
+        (kexEntropy: View<int>)
+        (congestionMode: CongestionMode)
+        (nowNs: int) : Result<QuicConnection, QuicError> =
+        match validatePeerVerifyConfigForProfile cfg peerVerify with
+        | Error _ -> Error QuicError.QuicPqPolicyViolation
+        | Ok () ->
+            match buildQuicH3Config cfg QuicRole.QuicRoleClient localCid origDcid with
+            | Error _ -> Error QuicError.QuicProtocolViolation
+            | Ok qCfg ->
+                QuicNativeEngine.createClientConnection qCfg localCid origDcid peerAddr sniHost peerVerify clientRand32 kexEntropy congestionMode nowNs
+
+    let createH3Settings (cfg: HostServerIoUringConfig) : Result<H3Settings, H3ErrorCode> =
+        if not (allowsHttp3Alpn cfg) then
+            Error H3ErrorCode.H3SettingsError
+        else
+            let s = H3Types.defaultSettings ()
+            H3Types.validateLocalSettings s
+
+    let createH3ServerConnection (cfg: HostServerIoUringConfig) (quicCfg: QuicConnectionConfig) : Result<H3Connection, H3ErrorCode> =
+        if quicCfg.Role <> QuicRole.QuicRoleServer then
+            Error H3ErrorCode.H3GeneralProtocolError
+        else
+            match createH3Settings cfg with
+            | Error e -> Error e
+            | Ok s -> H3Connection.createWithConfig quicCfg s
+
+    let createH3ClientConnection (cfg: HostServerIoUringConfig) (quicCfg: QuicConnectionConfig) : Result<H3Connection, H3ErrorCode> =
+        if quicCfg.Role <> QuicRole.QuicRoleClient then
+            Error H3ErrorCode.H3GeneralProtocolError
+        else
+            match createH3Settings cfg with
+            | Error e -> Error e
+            | Ok s -> H3Connection.createWithConfig quicCfg s

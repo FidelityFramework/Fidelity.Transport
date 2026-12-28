@@ -1,0 +1,1632 @@
+// SPDX-License-Identifier: Apache-2.0
+///{ Executable Pure-NTU end-to-end verification suite for Stratum 7 Profiles/Host_Server_IoUring
+     (Fidelity.Transport #39 slice 6/6, TR-002, TR-003, TR-005, TR-013, TR-023, TR-025).
+     Exercises all 6 positive, exact-reason negative, and fault-injection suites:
+       1. Capabilities, single-authority EnabledAlpnMask (1..7), config validation, ServerAlpn + Alt-Svc.
+       2. Multi-ring IoUringReactor pool (PBUF_RING + TxSlab + UDP), seccomp EPERM fail-closed
+          (zero silent fallback), explicit PollReactor, and Http/Server SoA/TxSlab/PerRequestArena.
+       3. Live strict PQ TLS 1.3 (X25519MLKEM768 + ML-DSA-65) HTTP/1.1 + RFC 6455 WebSocket upgrade
+          and frame echo on IoUringHttpServer + classical TLS rejection + mid-transfer disconnect reclaim.
+       4. Live strict PQ TLS 1.3 (h2 ALPN) HTTP/2 HPACK multiplexed streams (stream 1 + stream 3).
+       5. Live strict PQ QUIC v1 (Quic/Native) + HTTP/3 (QPACK HEADERS/DATA) round-trip (h3 ALPN).
+       6. Fault-injection SIGTERM graceful drain across concurrent active HTTP/1.1 + HTTP/2 + HTTP/3
+          work (per-connection H2 GOAWAY + H3 GOAWAY + /readyz 503 + clean exit 0 reclamation + timeout 124).
+     Zero Farscape, zero [<FidelityExtern>], zero [link], zero SafeSSL, zero discarded results.
+}///
+module Fidelity.Transport.HostServerIoUringProfileTests
+
+open Fidelity.Cryptography.Signature.VerifyContracts
+open Fidelity.Cryptography.Signature.MlDsa
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Contracts.Lifecycle
+open Fidelity.Transport.Net.Sockets.SocketTypes
+open Fidelity.Transport.Net.Sockets.IoUringReactor
+open Fidelity.Transport.Net.Sockets.PollReactor
+open Fidelity.Transport.Net.Sockets.SignalFdDrain
+open Fidelity.Transport.Net.Tls.Contracts.TlsContracts
+open Fidelity.Transport.Net.Tls.Native.TlsHandshake
+open Fidelity.Transport.Quic.Contracts.QuicTypes
+open Fidelity.Transport.Quic.Native.QuicLossRecovery
+open Fidelity.Transport.Quic.Native.QuicNativeEngine
+open Fidelity.Transport.Http.Core.HttpTypes
+open Fidelity.Transport.Http.Core.UtcClock
+open Fidelity.Transport.Http.Core.RespSpan
+open Fidelity.Transport.Http.Http2.HpackCodec
+open Fidelity.Transport.Http.Http2.H2FrameCodec
+open Fidelity.Transport.Http.Http2.H2Connection
+open Fidelity.Transport.Http.Http3.H3Types
+open Fidelity.Transport.Http.Http3.H3Connection
+open Fidelity.Transport.Http.WebSocket.WsTypes
+open Fidelity.Transport.Http.WebSocket.WsHandshake
+open Fidelity.Transport.Http.WebSocket.WsFrameCodec
+open Fidelity.Transport.Http.Server.ServerHandles
+open Fidelity.Transport.Http.Server.ServerAlpn
+open Fidelity.Transport.Http.Server.TxArenaCoalescer
+open Fidelity.Transport.Http.Server.ConnectionTableSoA
+open Fidelity.Transport.Http.Server.PerRequestArena
+open Fidelity.Transport.Http.Server.ContainerLifecycle
+open Fidelity.Transport.Http.Server.HttpServerFiber
+open Fidelity.Transport.Http.Server.HttpServerLoop
+open Fidelity.Transport.Profile.HostServerIoUring.Profile
+
+// =========================================================================
+// Shared Helpers & Deterministic Fixtures
+// =========================================================================
+
+let checkCond (cond: bool) (label: string) (fails: int) : int =
+    if cond then fails
+    else
+        Console.writeln ("FAIL: " + label)
+        fails + 1
+
+let fillPattern (arr: int array) (seed: int) : unit =
+    let mutable i = 0
+    while i < arr.Length do
+        invariant (0 <= i && i <= arr.Length)
+        decreases (arr.Length - i)
+        arr.[i] <- (i * 37 + seed * 17 + 11) &&& 255
+        i <- i + 1
+
+let arraysEqualSlice (a: int array) (aOff: int) (b: int array) (bOff: int) (len: int) : bool =
+    if aOff < 0 || bOff < 0 || len < 0 || aOff + len > a.Length || bOff + len > b.Length then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while i < len && ok do
+            invariant (0 <= i && i <= len)
+            decreases (len - i)
+            if (a.[aOff + i] &&& 255) <> (b.[bOff + i] &&& 255) then ok <- false
+            i <- i + 1
+        ok
+
+let containsAscii (buf: int array) (len: int) (needle: string) : bool =
+    let nLen = needle.Length
+    if nLen = 0 then true
+    elif len < nLen || len > buf.Length then false
+    else
+        let lim = len - nLen + 1
+        let mutable found = false
+        let mutable i = 0
+        while i < lim && not found do
+            invariant (0 <= i && i <= lim)
+            decreases (lim - i)
+            let mutable eq = true
+            let mutable j = 0
+            while j < nLen && eq do
+                invariant (0 <= j && j <= nLen)
+                decreases (nLen - j)
+                if i + j >= buf.Length || (buf.[i + j] &&& 255) <> ((int needle.[j]) &&& 255) then eq <- false
+                j <- j + 1
+            if eq then found <- true
+            i <- i + 1
+        found
+
+let copyPrefix (src: int array) (len: int) : int array =
+    let safeLen = if len < 0 then 0 elif len > src.Length then src.Length else len
+    let out : int array = Array.zeroCreate safeLen
+    let mutable i = 0
+    while i < safeLen do
+        invariant (0 <= i && i <= safeLen)
+        decreases (safeLen - i)
+        out.[i] <- src.[i]
+        i <- i + 1
+    out
+
+let makeMlDsa65Fixture (seedTag: int) : Option<TlsServerIdentity * TlsPeerVerifyConfig * int array> =
+    let seed : int array = Array.zeroCreate 32
+    let rndSign : int array = Array.zeroCreate 32
+    fillPattern seed (100 + seedTag)
+    fillPattern rndSign (200 + seedTag)
+    let pk : int array = Array.zeroCreate 1952
+    let sk : int array = Array.zeroCreate 4032
+    match MlDsa.keygenInternal MlDsa65Param (View.asReadOnly (View.ofArray seed)) (View.ofArray pk) (View.ofArray sk) with
+    | Ok () ->
+        let pkRo = View.asReadOnly (View.ofArray pk)
+        let srvId =
+            ServerMlDsaIdentity (
+                PqSigScheme.SigMlDsa65,
+                TlsCredentialFormat.CredentialRawPublicKeyOnly,
+                pkRo,
+                pkRo,
+                View.asReadOnly (View.ofArray sk),
+                View.asReadOnly (View.ofArray rndSign))
+        let cliVerify = PeerVerifyPinnedRawPq (PqSigScheme.SigMlDsa65, pkRo, 1798000000)
+        Some (srvId, cliVerify, pk)
+    | Error _ -> None
+
+let makeTestCid (seed: int) (len: int) : QuicConnectionId =
+    let safeLen = if len < 1 then 1 elif len > 20 then 20 else len
+    let b : int array = Array.zeroCreate safeLen
+    fillPattern b seed
+    match QuicTypes.makeConnectionId (View.asReadOnly (View.ofArray b)) 0 safeLen with
+    | Ok cid -> cid
+    | Error _ -> QuicTypes.emptyConnectionId ()
+
+let makeEndpoint (port: int) : EndpointAddr =
+    let safePort = if port < 1 then 1 elif port > 65535 then 65535 else port
+    { Kind = EndpointKind.EndpointIpv4; PortOrChannel = safePort; CidOrNodeId = 0; AddrHi = 0; AddrLo = 0x7F000001 }
+
+// =========================================================================
+// Faithful Stateful In-Memory Multi-Ring io_uring + signalfd Harnesses
+// =========================================================================
+
+let literal MOCK_MAX_RINGS = 8
+let literal MOCK_PBUF_MAX = 64
+let literal MOCK_PBUF_BYTES = 16384
+let literal MOCK_CQE_CAP = 64
+let literal MOCK_MAX_FDS = 64
+let literal MOCK_TX_CAP = 65536
+
+type MockMultiUring = {
+    NextIncarnation: int array
+    NextRingIdx: int array
+    OpenRingCount: int array
+    OpenFdCount: int array
+    DoubleCloseCount: int array
+    RingDoubleReturnCount: int array
+    ForceSetupEperm: int array
+    FailOnRingOrdinal: int array
+    RingOpen: int array
+    RingPbufSize: int array
+    BufOwner: int array
+    BufData: int array
+    BufLen: int array
+    CqeHead: int array
+    CqeCount: int array
+    CqeUd: int array
+    CqeRes: int array
+    CqeFlags: int array
+    CqeOp: int array
+    CqeFd: int array
+    FdOpen: int array
+    FdMultishotArmed: int array
+    FdMultishotOp: int array
+    FdMultishotUd: int array
+    TxData: int array
+    TxLen: int array
+    UdpSentCount: int array
+}
+    invariant (NextIncarnation.Length >= 1 && NextRingIdx.Length >= 1 &&
+               OpenRingCount.Length >= 1 && OpenFdCount.Length >= 1 &&
+               DoubleCloseCount.Length >= 1 && RingDoubleReturnCount.Length >= 1 &&
+               ForceSetupEperm.Length >= 1 && FailOnRingOrdinal.Length >= 1 &&
+               RingOpen.Length >= MOCK_MAX_RINGS && RingPbufSize.Length >= MOCK_MAX_RINGS &&
+               BufOwner.Length >= MOCK_MAX_RINGS * MOCK_PBUF_MAX &&
+               BufData.Length >= MOCK_MAX_RINGS * MOCK_PBUF_MAX * MOCK_PBUF_BYTES &&
+               BufLen.Length >= MOCK_MAX_RINGS * MOCK_PBUF_MAX &&
+               CqeHead.Length >= MOCK_MAX_RINGS && CqeCount.Length >= MOCK_MAX_RINGS &&
+               CqeUd.Length >= MOCK_MAX_RINGS * MOCK_CQE_CAP &&
+               CqeRes.Length >= MOCK_MAX_RINGS * MOCK_CQE_CAP &&
+               CqeFlags.Length >= MOCK_MAX_RINGS * MOCK_CQE_CAP &&
+               CqeOp.Length >= MOCK_MAX_RINGS * MOCK_CQE_CAP &&
+               CqeFd.Length >= MOCK_MAX_RINGS * MOCK_CQE_CAP &&
+               FdOpen.Length >= MOCK_MAX_FDS && FdMultishotArmed.Length >= MOCK_MAX_FDS &&
+               FdMultishotOp.Length >= MOCK_MAX_FDS && FdMultishotUd.Length >= MOCK_MAX_FDS &&
+               TxData.Length >= MOCK_MAX_FDS * MOCK_TX_CAP && TxLen.Length >= MOCK_MAX_FDS &&
+               UdpSentCount.Length >= 1)
+
+let createMockMultiUring () : MockMultiUring =
+    let inc : int array = Array.zeroCreate 1
+    inc.[0] <- 1
+    let failOrd : int array = Array.zeroCreate 1
+    failOrd.[0] <- -1
+    {
+        NextIncarnation = inc
+        NextRingIdx = Array.zeroCreate 1
+        OpenRingCount = Array.zeroCreate 1
+        OpenFdCount = Array.zeroCreate 1
+        DoubleCloseCount = Array.zeroCreate 1
+        RingDoubleReturnCount = Array.zeroCreate 1
+        ForceSetupEperm = Array.zeroCreate 1
+        FailOnRingOrdinal = failOrd
+        RingOpen = Array.zeroCreate MOCK_MAX_RINGS
+        RingPbufSize = Array.zeroCreate MOCK_MAX_RINGS
+        BufOwner = Array.zeroCreate (MOCK_MAX_RINGS * MOCK_PBUF_MAX)
+        BufData = Array.zeroCreate (MOCK_MAX_RINGS * MOCK_PBUF_MAX * MOCK_PBUF_BYTES)
+        BufLen = Array.zeroCreate (MOCK_MAX_RINGS * MOCK_PBUF_MAX)
+        CqeHead = Array.zeroCreate MOCK_MAX_RINGS
+        CqeCount = Array.zeroCreate MOCK_MAX_RINGS
+        CqeUd = Array.zeroCreate (MOCK_MAX_RINGS * MOCK_CQE_CAP)
+        CqeRes = Array.zeroCreate (MOCK_MAX_RINGS * MOCK_CQE_CAP)
+        CqeFlags = Array.zeroCreate (MOCK_MAX_RINGS * MOCK_CQE_CAP)
+        CqeOp = Array.zeroCreate (MOCK_MAX_RINGS * MOCK_CQE_CAP)
+        CqeFd = Array.zeroCreate (MOCK_MAX_RINGS * MOCK_CQE_CAP)
+        FdOpen = Array.zeroCreate MOCK_MAX_FDS
+        FdMultishotArmed = Array.zeroCreate MOCK_MAX_FDS
+        FdMultishotOp = Array.zeroCreate MOCK_MAX_FDS
+        FdMultishotUd = Array.zeroCreate MOCK_MAX_FDS
+        TxData = Array.zeroCreate (MOCK_MAX_FDS * MOCK_TX_CAP)
+        TxLen = Array.zeroCreate MOCK_MAX_FDS
+        UdpSentCount = Array.zeroCreate 1
+    }
+
+let allocMockFd (uk: MockMultiUring) (startFd: int) : int =
+    let s = if startFd < 0 then 0 elif startFd > MOCK_MAX_FDS then MOCK_MAX_FDS else startFd
+    let mutable found = -1
+    let mutable i = s
+    while i < MOCK_MAX_FDS && found = -1 do
+        invariant (s <= i && i <= MOCK_MAX_FDS)
+        decreases (MOCK_MAX_FDS - i)
+        if uk.FdOpen.[i] = 0 && uk.TxLen.[i] = 0 then found <- i
+        i <- i + 1
+    if found = -1 then
+        let mutable j = s
+        while j < MOCK_MAX_FDS && found = -1 do
+            invariant (s <= j && j <= MOCK_MAX_FDS)
+            decreases (MOCK_MAX_FDS - j)
+            if uk.FdOpen.[j] = 0 then found <- j
+            j <- j + 1
+    found
+
+let mockPushCqe (uk: MockMultiUring) (ringIdx: int) (ud: int) (res: int) (flags: int) (op: int) (fd: int) : bool =
+    if ringIdx < 0 || ringIdx >= MOCK_MAX_RINGS then false
+    else
+        let cnt = uk.CqeCount.[ringIdx]
+        let head = uk.CqeHead.[ringIdx]
+        if cnt < 0 || cnt >= MOCK_CQE_CAP || head < 0 then false
+        else
+            let pos = (head + cnt) % MOCK_CQE_CAP
+            if pos < 0 || pos >= MOCK_CQE_CAP then false
+            else
+                let idx = ringIdx * MOCK_CQE_CAP + pos
+                uk.CqeUd.[idx] <- ud
+                uk.CqeRes.[idx] <- res
+                uk.CqeFlags.[idx] <- flags
+                uk.CqeOp.[idx] <- op
+                uk.CqeFd.[idx] <- fd
+                uk.CqeCount.[ringIdx] <- cnt + 1
+                true
+
+let mockInjectAccept (uk: MockMultiUring) (ringIdx: int) (listenFd: int) : int =
+    if listenFd < 0 || listenFd >= MOCK_MAX_FDS || uk.FdMultishotArmed.[listenFd] <> 1 then -1
+    else
+        let cfd = allocMockFd uk 20
+        if cfd < 0 || cfd >= MOCK_MAX_FDS then -1
+        else
+            uk.FdOpen.[cfd] <- 1
+            uk.TxLen.[cfd] <- 0
+            uk.OpenFdCount.[0] <- uk.OpenFdCount.[0] + 1
+            if mockPushCqe uk ringIdx uk.FdMultishotUd.[listenFd] cfd IORING_CQE_F_MORE IORING_OP_ACCEPT listenFd then cfd
+            else -1
+
+let mockInjectRecv (uk: MockMultiUring) (ringIdx: int) (clientFd: int) (data: int array) (off: int) (len: int) : bool =
+    if ringIdx < 0 || ringIdx >= MOCK_MAX_RINGS || clientFd < 0 || clientFd >= MOCK_MAX_FDS
+       || uk.FdOpen.[clientFd] = 0 || uk.FdMultishotArmed.[clientFd] <> 1
+       || off < 0 || len < 0 || len > MOCK_PBUF_BYTES || off > data.Length || len > data.Length - off then false
+    else
+        let rawSz = uk.RingPbufSize.[ringIdx]
+        let sz = if rawSz >= 0 && rawSz <= MOCK_PBUF_MAX then rawSz else 0
+        let baseIdx = ringIdx * MOCK_PBUF_MAX
+        let mutable bid = -1
+        let mutable i = 0
+        while i < sz && bid = -1 do
+            invariant (-1 <= bid && bid < sz && 0 <= i && i <= sz)
+            decreases (sz - i)
+            if uk.BufOwner.[baseIdx + i] = 0 then bid <- i
+            i <- i + 1
+        if bid < 0 || bid >= MOCK_PBUF_MAX then false
+        else
+            uk.BufOwner.[baseIdx + bid] <- 1
+            uk.BufLen.[baseIdx + bid] <- len
+            let dstBase = (baseIdx + bid) * MOCK_PBUF_BYTES
+            let mutable j = 0
+            while j < len do
+                invariant (0 <= j && j <= len)
+                decreases (len - j)
+                uk.BufData.[dstBase + j] <- data.[off + j] &&& 255
+                j <- j + 1
+            let flags = IORING_CQE_F_BUFFER ||| IORING_CQE_F_MORE ||| (bid <<< IORING_CQE_BUFFER_SHIFT)
+            mockPushCqe uk ringIdx uk.FdMultishotUd.[clientFd] len flags IORING_OP_RECV clientFd
+
+let mockInjectEof (uk: MockMultiUring) (ringIdx: int) (clientFd: int) : bool =
+    if clientFd < 0 || clientFd >= MOCK_MAX_FDS || uk.FdMultishotArmed.[clientFd] <> 1 then false
+    else
+        let ud = uk.FdMultishotUd.[clientFd]
+        uk.FdMultishotArmed.[clientFd] <- 0
+        mockPushCqe uk ringIdx ud 0 0 IORING_OP_RECV clientFd
+
+let mockReadClientTx (uk: MockMultiUring) (clientFd: int) (dst: int array) (dstOff: int) (maxLen: int) : int =
+    if clientFd < 0 || clientFd >= MOCK_MAX_FDS || dstOff < 0 || maxLen < 0 || dstOff > dst.Length || maxLen > dst.Length - dstOff then 0
+    else
+        let avail = uk.TxLen.[clientFd]
+        if avail <= 0 || avail > MOCK_TX_CAP then 0
+        else
+            let take = if avail < maxLen then avail else maxLen
+            if take <= 0 then 0
+            else
+                let baseOff = clientFd * MOCK_TX_CAP
+                let mutable i = 0
+                while i < take do
+                    invariant (0 <= i && i <= take)
+                    decreases (take - i)
+                    dst.[dstOff + i] <- uk.TxData.[baseOff + i]
+                    i <- i + 1
+                let rem = avail - take
+                if rem > 0 then
+                    let mutable j = 0
+                    while j < rem do
+                        invariant (0 <= j && j <= rem)
+                        decreases (rem - j)
+                        if baseOff + take + j < uk.TxData.Length then
+                            uk.TxData.[baseOff + j] <- uk.TxData.[baseOff + take + j]
+                        j <- j + 1
+                uk.TxLen.[clientFd] <- if rem > 0 then rem else 0
+                take
+
+let multiUringOpsOf (uk: MockMultiUring) : IoUringOps =
+    let peerAddr =
+        match SocketTypes.ipv4Loopback 45000 with
+        | Ok a -> a
+        | Error _ -> { Family = SocketFamily.AfInet; AddrHi = 0; AddrLo = 2130706433; Port = 45000; ScopeId = 0; FlowInfo = 0 }
+    {
+        AllocIncarnationId = fun () ->
+            let id = uk.NextIncarnation.[0]
+            uk.NextIncarnation.[0] <- id + 1
+            Ok id
+        IoUringSetup = fun _ _ _ ->
+            if uk.ForceSetupEperm.[0] = 1 then Error ERRNO_EPERM
+            else
+                let rIdx = uk.NextRingIdx.[0]
+                if uk.FailOnRingOrdinal.[0] >= 0 && rIdx = uk.FailOnRingOrdinal.[0] then
+                    Error ERRNO_EPERM
+                elif rIdx < 0 || rIdx >= MOCK_MAX_RINGS then
+                    Error ERRNO_EMFILE
+                else
+                    uk.NextRingIdx.[0] <- rIdx + 1
+                    uk.RingOpen.[rIdx] <- 1
+                    uk.OpenRingCount.[0] <- uk.OpenRingCount.[0] + 1
+                    Ok (100 + rIdx)
+        RegisterPbufRing = fun rfd _ ringSize _ ->
+            let rIdx = rfd - 100
+            if rIdx < 0 || rIdx >= MOCK_MAX_RINGS || uk.RingOpen.[rIdx] <> 1 then Error ERRNO_EBADF
+            else
+                uk.RingPbufSize.[rIdx] <- if ringSize <= MOCK_PBUF_MAX then ringSize else MOCK_PBUF_MAX
+                let baseIdx = rIdx * MOCK_PBUF_MAX
+                let mutable i = 0
+                while i < MOCK_PBUF_MAX do
+                    invariant (0 <= i && i <= MOCK_PBUF_MAX)
+                    decreases (MOCK_PBUF_MAX - i)
+                    uk.BufOwner.[baseIdx + i] <- 0
+                    i <- i + 1
+                Ok ()
+        ReadPbufBytes = fun rfd _ bufId relOff dst dstOff len ->
+            let rIdx = rfd - 100
+            if rIdx < 0 || rIdx >= MOCK_MAX_RINGS || bufId < 0 || bufId >= MOCK_PBUF_MAX || relOff < 0 || len < 0 || relOff > MOCK_PBUF_BYTES || len > MOCK_PBUF_BYTES - relOff || dstOff < 0 || dstOff > View.length dst || len > View.length dst - dstOff then Error ERRNO_EINVAL
+            elif uk.BufOwner.[rIdx * MOCK_PBUF_MAX + bufId] <> 1 then Error ERRNO_EINVAL
+            else
+                let baseOff = (rIdx * MOCK_PBUF_MAX + bufId) * MOCK_PBUF_BYTES + relOff
+                let mutable i = 0
+                while i < len do
+                    invariant (0 <= i && i <= len)
+                    decreases (len - i)
+                    if baseOff + i >= 0 && baseOff + i < uk.BufData.Length then
+                        dst.[dstOff + i] <- uk.BufData.[baseOff + i]
+                    i <- i + 1
+                Ok len
+        ReturnPbufId = fun rfd _ bufId ->
+            let rIdx = rfd - 100
+            if rIdx < 0 || rIdx >= MOCK_MAX_RINGS || bufId < 0 || bufId >= MOCK_PBUF_MAX then Error ERRNO_EINVAL
+            elif uk.BufOwner.[rIdx * MOCK_PBUF_MAX + bufId] <> 1 then
+                uk.RingDoubleReturnCount.[0] <- uk.RingDoubleReturnCount.[0] + 1
+                Error ERRNO_EINVAL
+            else
+                uk.BufOwner.[rIdx * MOCK_PBUF_MAX + bufId] <- 0
+                Ok ()
+        CreateSocket = fun _ _ _ _ ->
+            let fd = allocMockFd uk 10
+            if fd < 0 || fd >= MOCK_MAX_FDS then Error ERRNO_EMFILE
+            else
+                uk.FdOpen.[fd] <- 1
+                uk.OpenFdCount.[0] <- uk.OpenFdCount.[0] + 1
+                Ok fd
+        BindAndListen = fun _ _ _ -> Ok ()
+        BindDatagram = fun _ _ -> Ok ()
+        SubmitMultishotAccept = fun _ fd ud ->
+            if fd < 0 || fd >= MOCK_MAX_FDS then Error ERRNO_EBADF
+            else
+                uk.FdMultishotArmed.[fd] <- 1
+                uk.FdMultishotOp.[fd] <- IORING_OP_ACCEPT
+                uk.FdMultishotUd.[fd] <- ud
+                Ok 0
+        SubmitMultishotRecv = fun _ fd _ ud ->
+            if fd < 0 || fd >= MOCK_MAX_FDS then Error ERRNO_EBADF
+            else
+                uk.FdMultishotArmed.[fd] <- 1
+                uk.FdMultishotOp.[fd] <- IORING_OP_RECV
+                uk.FdMultishotUd.[fd] <- ud
+                Ok 0
+        SubmitSend = fun rfd fd src off len ud ->
+            let rIdx = rfd - 100
+            if rIdx < 0 || rIdx >= MOCK_MAX_RINGS || fd < 0 || fd >= MOCK_MAX_FDS || uk.FdOpen.[fd] = 0 then Error ERRNO_EBADF
+            elif off < 0 || len < 0 || off > View.length src || len > View.length src - off then Error ERRNO_EINVAL
+            else
+                let cur = uk.TxLen.[fd]
+                if cur < 0 || cur > MOCK_TX_CAP then Error ERRNO_EINVAL
+                else
+                    let take = if cur + len <= MOCK_TX_CAP then len else MOCK_TX_CAP - cur
+                    let safeTake = if take > 0 then take else 0
+                    let dstBase = fd * MOCK_TX_CAP + cur
+                    let mutable i = 0
+                    while i < safeTake do
+                        invariant (0 <= i && i <= safeTake)
+                        decreases (safeTake - i)
+                        if dstBase + i >= 0 && dstBase + i < uk.TxData.Length then
+                            uk.TxData.[dstBase + i] <- src.[off + i] &&& 255
+                        i <- i + 1
+                    uk.TxLen.[fd] <- cur + safeTake
+                    if mockPushCqe uk rIdx ud safeTake 0 IORING_OP_SEND fd then Ok safeTake
+                    else Error ERRNO_ENOMEM
+        SubmitSendMsgDatagram = fun rfd fd _ _ _ len _ ud ->
+            let rIdx = rfd - 100
+            uk.UdpSentCount.[0] <- uk.UdpSentCount.[0] + 1
+            if mockPushCqe uk rIdx ud len 0 IORING_OP_SENDMSG fd then Ok len
+            else Error ERRNO_ENOMEM
+        SubmitRecvMsgDatagram = fun _ fd _ _ _ ud ->
+            if fd < 0 || fd >= MOCK_MAX_FDS then Error ERRNO_EBADF
+            else
+                uk.FdMultishotArmed.[fd] <- 1
+                uk.FdMultishotOp.[fd] <- IORING_OP_RECVMSG
+                uk.FdMultishotUd.[fd] <- ud
+                Ok 0
+        SubmitAndWait = fun rfd _ _ ->
+            let rIdx = rfd - 100
+            if rIdx < 0 || rIdx >= MOCK_MAX_RINGS then Error ERRNO_EBADF
+            else Ok uk.CqeCount.[rIdx]
+        PopCqe = fun rfd ->
+            let rIdx = rfd - 100
+            if rIdx < 0 || rIdx >= MOCK_MAX_RINGS then Error ERRNO_EBADF
+            elif uk.CqeCount.[rIdx] <= 0 then Ok None
+            else
+                let h = uk.CqeHead.[rIdx]
+                if h < 0 || h >= MOCK_CQE_CAP then Error ERRNO_EINVAL
+                else
+                    let idx = rIdx * MOCK_CQE_CAP + h
+                    let cqe : IoUringCqe = {
+                        UserData = uk.CqeUd.[idx]
+                        Res = uk.CqeRes.[idx]
+                        Flags = uk.CqeFlags.[idx]
+                        Op = uk.CqeOp.[idx]
+                        Fd = uk.CqeFd.[idx]
+                        PeerAddr = peerAddr
+                    }
+                    uk.CqeHead.[rIdx] <- (h + 1) % MOCK_CQE_CAP
+                    uk.CqeCount.[rIdx] <- uk.CqeCount.[rIdx] - 1
+                    Ok (Some cqe)
+        CloseFd = fun fd ->
+            if fd >= 0 && fd < MOCK_MAX_FDS then
+                if uk.FdOpen.[fd] = 1 then
+                    uk.FdOpen.[fd] <- 0
+                    uk.FdMultishotArmed.[fd] <- 0
+                    if uk.OpenFdCount.[0] > 0 then
+                        uk.OpenFdCount.[0] <- uk.OpenFdCount.[0] - 1
+                else
+                    uk.DoubleCloseCount.[0] <- uk.DoubleCloseCount.[0] + 1
+        CloseRing = fun rfd ->
+            let rIdx = rfd - 100
+            if rIdx >= 0 && rIdx < MOCK_MAX_RINGS && uk.RingOpen.[rIdx] = 1 then
+                uk.RingOpen.[rIdx] <- 0
+                if uk.OpenRingCount.[0] > 0 then
+                    uk.OpenRingCount.[0] <- uk.OpenRingCount.[0] - 1
+            else
+                uk.DoubleCloseCount.[0] <- uk.DoubleCloseCount.[0] + 1
+    }
+
+type MockSignalKernel = {
+    PendingSig: int array
+    IsOpen: int array
+    CloseCount: int array
+}
+    invariant (PendingSig.Length >= 1 && IsOpen.Length >= 1 && CloseCount.Length >= 1)
+
+let createMockSignalKernel () : MockSignalKernel =
+    {
+        PendingSig = Array.zeroCreate 1
+        IsOpen = Array.zeroCreate 1
+        CloseCount = Array.zeroCreate 1
+    }
+
+let signalOpsOf (sk: MockSignalKernel) : SignalFdOps =
+    {
+        BlockSignals = fun mask -> Ok mask
+        CreateSignalFd = fun _ _ ->
+            sk.IsOpen.[0] <- 1
+            Ok 77
+        ReadSignalNonBlocking = fun _ ->
+            let s = sk.PendingSig.[0]
+            if s > 0 then
+                sk.PendingSig.[0] <- 0
+                Ok (Some s)
+            else
+                Ok None
+        CloseFd = fun _ ->
+            if sk.IsOpen.[0] = 1 then
+                sk.IsOpen.[0] <- 0
+                sk.CloseCount.[0] <- sk.CloseCount.[0] + 1
+    }
+
+// =========================================================================
+// Live Strict PQ TLS 1.3 Adapter for IoUringHttpServer (Suite 3)
+// =========================================================================
+
+let literal TLS_SLOTS = 8
+let literal TLS_WIRE_CAP = 32768
+
+type LiveServerTlsPool = {
+    Config: HostServerIoUringConfig
+    ServerId: TlsServerIdentity
+    Alpn: TlsAlpn
+    Sessions: Option<TlsSession> array
+    RxWireBuf: int array
+    RxWireLen: int array
+    ServerRand: int array
+    ServerEnt: int array
+    SeedBump: int array
+    ActiveCount: int array
+}
+
+let createLiveServerTlsPool (cfg: HostServerIoUringConfig) (srvId: TlsServerIdentity) (alpn: TlsAlpn) : LiveServerTlsPool =
+    let sRand : int array = Array.zeroCreate 32
+    let sEnt : int array = Array.zeroCreate 64
+    fillPattern sRand 71
+    fillPattern sEnt 82
+    {
+        Config = cfg
+        ServerId = srvId
+        Alpn = alpn
+        Sessions = Array.create TLS_SLOTS None
+        RxWireBuf = Array.zeroCreate (TLS_SLOTS * TLS_WIRE_CAP)
+        RxWireLen = Array.zeroCreate TLS_SLOTS
+        ServerRand = sRand
+        ServerEnt = sEnt
+        SeedBump = Array.zeroCreate 1
+        ActiveCount = Array.zeroCreate 1
+    }
+
+let serverTlsOpsOf (pool: LiveServerTlsPool) : PqTlsServerOps =
+    {
+        OpenSession = fun _ ->
+            if pool.Sessions.Length < TLS_SLOTS || pool.RxWireLen.Length < TLS_SLOTS || pool.ActiveCount.Length < 1 then
+                Error TlsError.BufferTooSmall
+            else
+                let mutable slot = -1
+                let mutable i = 0
+                while i < TLS_SLOTS && slot = -1 do
+                    invariant (-1 <= slot && slot < TLS_SLOTS && 0 <= i && i <= TLS_SLOTS)
+                    decreases (TLS_SLOTS - i)
+                    if Option.isNone pool.Sessions.[i] then slot <- i
+                    i <- i + 1
+                if slot < 0 then Error TlsError.BufferTooSmall
+                else
+                    match HostServerIoUringProfile.createPqTlsServerSession pool.Config pool.Alpn pool.ServerId with
+                    | Error e -> Error e
+                    | Ok sess ->
+                        pool.Sessions.[slot] <- Some sess
+                        pool.RxWireLen.[slot] <- 0
+                        pool.ActiveCount.[0] <- pool.ActiveCount.[0] + 1
+                        Ok slot
+        ProcessIncoming = fun sid wireRo wireLen outW outA ->
+            if sid < 0 || sid >= TLS_SLOTS || pool.Sessions.Length < TLS_SLOTS || pool.RxWireLen.Length < TLS_SLOTS || pool.RxWireBuf.Length < TLS_SLOTS * TLS_WIRE_CAP || pool.SeedBump.Length < 1 then
+                Error TlsError.InvalidStateTransition
+            else
+                match pool.Sessions.[sid] with
+                | None -> Error TlsError.InvalidStateTransition
+                | Some sess ->
+                    let rxBase = sid * TLS_WIRE_CAP
+                    let prevLen = pool.RxWireLen.[sid]
+                    let safeWireLen = if wireLen > 0 then wireLen else 0
+                    if prevLen < 0 || prevLen > TLS_WIRE_CAP || safeWireLen > View.length wireRo || safeWireLen > TLS_WIRE_CAP - prevLen then
+                        Error TlsError.BufferTooSmall
+                    else
+                        let mutable i = 0
+                        while i < safeWireLen do
+                            invariant (0 <= i && i <= safeWireLen)
+                            decreases (safeWireLen - i)
+                            pool.RxWireBuf.[rxBase + prevLen + i] <- wireRo.[i]
+                            i <- i + 1
+                        let totalRx = prevLen + safeWireLen
+                        pool.RxWireLen.[sid] <- totalRx
+                        let mutable scanPos = 0
+                        let mutable completeEnd = 0
+                        let mutable scanDone = false
+                        let mutable steps = 0
+                        while scanPos + 5 <= totalRx && not scanDone && steps < 256 do
+                            invariant (0 <= scanPos && scanPos <= totalRx && 0 <= completeEnd && completeEnd <= totalRx && 0 <= steps && steps <= 256)
+                            decreases (256 - steps)
+                            let fragLen = ((pool.RxWireBuf.[rxBase + scanPos + 3] &&& 255) <<< 8) ||| (pool.RxWireBuf.[rxBase + scanPos + 4] &&& 255)
+                            let nextPos = scanPos + 5 + fragLen
+                            if fragLen > TlsContracts.tlsMaxCiphertextLen then
+                                completeEnd <- totalRx
+                                scanDone <- true
+                            elif nextPos >= scanPos && nextPos <= totalRx then
+                                scanPos <- nextPos
+                                completeEnd <- nextPos
+                            else
+                                scanDone <- true
+                            steps <- steps + 1
+                        if completeEnd <= 0 then
+                            Ok {
+                                Phase = TlsHandshake.sessionPhase sess
+                                OutWireBytes = 0
+                                OutAppBytes = 0
+                                HandshakeCompleted = false
+                                KeyUpdateApplied = false
+                            }
+                        else
+                            let inSlice : int array = Array.zeroCreate completeEnd
+                            let mutable ci = 0
+                            while ci < completeEnd do
+                                invariant (0 <= ci && ci <= completeEnd)
+                                decreases (completeEnd - ci)
+                                inSlice.[ci] <- pool.RxWireBuf.[rxBase + ci]
+                                ci <- ci + 1
+                            let rem = totalRx - completeEnd
+                            if rem > 0 then
+                                let mutable ri = 0
+                                while ri < rem do
+                                    invariant (0 <= ri && ri <= rem)
+                                    decreases (rem - ri)
+                                    if rxBase + completeEnd + ri < pool.RxWireBuf.Length then
+                                        pool.RxWireBuf.[rxBase + ri] <- pool.RxWireBuf.[rxBase + completeEnd + ri]
+                                    ri <- ri + 1
+                            pool.RxWireLen.[sid] <- if rem > 0 then rem else 0
+                            let b = pool.SeedBump.[0]
+                            pool.SeedBump.[0] <- b + 1
+                            fillPattern pool.ServerRand (71 + b)
+                            fillPattern pool.ServerEnt (82 + b)
+                            match TlsHandshake.processIncomingInto sess (View.asReadOnly (View.ofArray inSlice)) (View.asReadOnly (View.ofArray pool.ServerRand)) (View.ofArray pool.ServerEnt) outW outA with
+                            | Error e -> Error e
+                            | Ok step ->
+                                Ok {
+                                    Phase = step.Phase
+                                    OutWireBytes = if step.OutWireBytes >= 0 then step.OutWireBytes else 0
+                                    OutAppBytes = if step.OutAppBytes >= 0 then step.OutAppBytes else 0
+                                    HandshakeCompleted = step.HandshakeCompleted
+                                    KeyUpdateApplied = step.KeyUpdateApplied
+                                }
+        EncryptAppData = fun sid plainRo plainLen outW ->
+            if sid < 0 || sid >= TLS_SLOTS || pool.Sessions.Length < TLS_SLOTS || plainLen < 0 || plainLen > View.length plainRo then
+                Error TlsError.InvalidStateTransition
+            else
+                match pool.Sessions.[sid] with
+                | None -> Error TlsError.InvalidStateTransition
+                | Some sess ->
+                    let pSlice : int array = Array.zeroCreate plainLen
+                    let mutable i = 0
+                    while i < plainLen do
+                        invariant (0 <= i && i <= plainLen)
+                        decreases (plainLen - i)
+                        pSlice.[i] <- plainRo.[i]
+                        i <- i + 1
+                    TlsHandshake.sendApplicationDataInto sess (View.asReadOnly (View.ofArray pSlice)) outW
+        SessionInfo = fun sid ->
+            if sid < 0 || sid >= TLS_SLOTS || pool.Sessions.Length < TLS_SLOTS then Error TlsError.InvalidStateTransition
+            else
+                match pool.Sessions.[sid] with
+                | None -> Error TlsError.InvalidStateTransition
+                | Some sess ->
+                    let phase = TlsHandshake.sessionPhase sess
+                    let connected = phase = TlsHandshakePhase.PhaseConnected
+                    let grpCode = int (TlsHandshake.sessionNegotiatedGroup sess)
+                    let sigCode = int pool.Config.PreferredSigScheme
+                    let negAlpn = TlsHandshake.sessionNegotiatedAlpn sess
+                    Ok {
+                        Connected = connected
+                        NegotiatedTlsVersion = 0x0304
+                        NegotiatedGroupCode = grpCode
+                        NegotiatedSigSchemeCode = sigCode
+                        NegotiatedAlpn = negAlpn
+                        PeerVerifiedPq = connected
+                    }
+        EncodeFatalAlert = fun _ err outW ->
+            Ok (HttpServerFiber.encodePlaintextFatalAlertInto err outW)
+        CloseSession = fun sid ->
+            if sid >= 0 && sid < TLS_SLOTS && pool.Sessions.Length >= TLS_SLOTS && pool.RxWireLen.Length >= TLS_SLOTS && pool.ActiveCount.Length >= 1 then
+                if Option.isSome pool.Sessions.[sid] then
+                    pool.Sessions.[sid] <- None
+                    pool.RxWireLen.[sid] <- 0
+                    if pool.ActiveCount.[0] > 0 then
+                        pool.ActiveCount.[0] <- pool.ActiveCount.[0] - 1
+    }
+
+let completeDirectPqTlsHandshake
+    (cli: TlsSession)
+    (srv: TlsSession)
+    (seed: int) : bool =
+    let cRand : int array = Array.zeroCreate 32
+    let sRand : int array = Array.zeroCreate 32
+    let cEnt : int array = Array.zeroCreate 96
+    let sEnt : int array = Array.zeroCreate 64
+    fillPattern cRand (seed + 1)
+    fillPattern sRand (seed + 2)
+    fillPattern cEnt (seed + 3)
+    fillPattern sEnt (seed + 4)
+    let wire1 : int array = Array.zeroCreate 16384
+    let wire2 : int array = Array.zeroCreate 16384
+    let wire3 : int array = Array.zeroCreate 16384
+    let appTmp : int array = Array.zeroCreate 4096
+    match TlsHandshake.clientBuildHelloInto cli (View.asReadOnly (View.ofArray cRand)) (View.ofArray cEnt) (View.ofArray wire1) with
+    | Error _ -> false
+    | Ok st1 ->
+        let chSlice = copyPrefix wire1 st1.OutWireBytes
+        match TlsHandshake.processIncomingInto srv (View.asReadOnly (View.ofArray chSlice)) (View.asReadOnly (View.ofArray sRand)) (View.ofArray sEnt) (View.ofArray wire2) (View.ofArray appTmp) with
+        | Error _ -> false
+        | Ok st2 ->
+            let shSlice = copyPrefix wire2 st2.OutWireBytes
+            match TlsHandshake.processIncomingInto cli (View.asReadOnly (View.ofArray shSlice)) (View.asReadOnly (View.ofArray cRand)) (View.ofArray cEnt) (View.ofArray wire3) (View.ofArray appTmp) with
+            | Error _ -> false
+            | Ok st3 ->
+                let cfSlice = copyPrefix wire3 st3.OutWireBytes
+                match TlsHandshake.processIncomingInto srv (View.asReadOnly (View.ofArray cfSlice)) (View.asReadOnly (View.ofArray sRand)) (View.ofArray sEnt) (View.ofArray wire2) (View.ofArray appTmp) with
+                | Error _ -> false
+                | Ok _ ->
+                    TlsHandshake.sessionPhase cli = TlsHandshakePhase.PhaseConnected
+                    && TlsHandshake.sessionPhase srv = TlsHandshakePhase.PhaseConnected
+
+let pumpDirectQuicPair
+    (cli: QuicConnection)
+    (srv: QuicConnection)
+    (cliAddr: EndpointAddr)
+    (srvAddr: EndpointAddr)
+    (t0: int)
+    (maxRounds: int) : int * int * int * int =
+    let pkt : int array = Array.zeroCreate 2048
+    let mutable t = t0
+    let mutable cliSent = 0
+    let mutable srvSent = 0
+    let mutable errs = 0
+    let mutable round = 0
+    let mutable active = true
+    while round < maxRounds && active && errs = 0 do
+        let mutable progressed = false
+        let mutable cBurst = 0
+        while cBurst < 12 && errs = 0 do
+            t <- t + 500000
+            match QuicNativeEngine.pollTransmit cli t (View.ofArray pkt) with
+            | Error _ -> errs <- errs + 1
+            | Ok 0 -> cBurst <- 12
+            | Ok n ->
+                progressed <- true
+                cliSent <- cliSent + 1
+                let safeT = if t >= 0 then t else 0
+                let safeN = if n >= 0 then n else 0
+                let dg : QuicRecvDatagram = { Peer = cliAddr; BufOffset = 0; Len = safeN; ReceivedAtNs = safeT; Ecn = QuicEcnCodepoint.EcnNotEct }
+                match QuicNativeEngine.handleInput srv (RecvUdpDatagram dg) (View.asReadOnly (View.ofArray pkt)) with
+                | Ok () -> ()
+                | Error _ -> errs <- errs + 1
+                cBurst <- cBurst + 1
+        let mutable sBurst = 0
+        while sBurst < 12 && errs = 0 do
+            t <- t + 500000
+            match QuicNativeEngine.pollTransmit srv t (View.ofArray pkt) with
+            | Error _ -> errs <- errs + 1
+            | Ok 0 -> sBurst <- 12
+            | Ok n ->
+                progressed <- true
+                srvSent <- srvSent + 1
+                let safeT = if t >= 0 then t else 0
+                let safeN = if n >= 0 then n else 0
+                let dg : QuicRecvDatagram = { Peer = srvAddr; BufOffset = 0; Len = safeN; ReceivedAtNs = safeT; Ecn = QuicEcnCodepoint.EcnNotEct }
+                match QuicNativeEngine.handleInput cli (RecvUdpDatagram dg) (View.asReadOnly (View.ofArray pkt)) with
+                | Ok () -> ()
+                | Error _ -> errs <- errs + 1
+                sBurst <- sBurst + 1
+        if not progressed then active <- false
+        round <- round + 1
+    (cliSent, srvSent, errs, t)
+
+let quicWriteAndDeliver
+    (sender: QuicConnection)
+    (receiver: QuicConnection)
+    (cli: QuicConnection)
+    (srv: QuicConnection)
+    (cliAddr: EndpointAddr)
+    (srvAddr: EndpointAddr)
+    (sid: QuicStreamId)
+    (src: int array)
+    (len: int)
+    (fin: bool)
+    (tNow: int)
+    (rxBuf: int array) : Result<int * bool * int, QuicError> =
+    match QuicNativeEngine.writeStream sender sid (View.asReadOnly (View.ofArray src)) 0 len fin with
+    | Error e -> Error e
+    | Ok w when w <> len -> Error QuicInternalError
+    | Ok _ ->
+        let (_, _, errs, tNext) = pumpDirectQuicPair cli srv cliAddr srvAddr tNow 16
+        if errs <> 0 then Error QuicProtocolViolation
+        else
+            let (got, sawFin) = QuicNativeEngine.readStreamInto receiver sid (View.ofArray rxBuf) 0
+            Ok (got, sawFin, tNext)
+
+// =========================================================================
+// Suite 1: Capabilities, Single-Authority EnabledAlpnMask, Config & ServerAlpn
+// =========================================================================
+
+let testSuite1ConfigAndAlpn () : int =
+    let mutable fails = 0
+    let caps = HostServerIoUringProfile.capabilities ()
+    fails <- checkCond (caps.ProfileId = 702 && caps.StratumLayer = 7 && caps.StrictPqOnly) "s1: profile capabilities identity & strict PQ" fails
+    fails <- checkCond (not caps.AllowsHostTls && not caps.AllowsExternalQuic && not caps.AllowsUnikernelIp && not caps.AllowsMoq && not caps.AllowsGrpc && not caps.AllowsProtobuf && not caps.AllowsHttpClient && not caps.AllowsLocalIpc && not caps.AllowsLinkSerialRadio) "s1: forbidden strata excluded in capabilities" fails
+    fails <- checkCond (caps.SupportsIoUring && caps.SupportsPoll && caps.SupportsSignalFdDrain && caps.SupportsHttp11 && caps.SupportsWebSocket && caps.SupportsHttp2 && caps.SupportsQuicNative && caps.SupportsHttp3 && caps.SupportsAltSvcH3) "s1: required strata enabled in capabilities" fails
+    fails <- checkCond (HostServerIoUringProfile.verifyProfileInvariants ()) "s1: verifyProfileInvariants" fails
+
+    let dCfg = HostServerIoUringProfile.defaultConfig ()
+    fails <- checkCond (dCfg.ReactorMode = HostServerReactorMode.ReactorIoUring && dCfg.EnabledAlpnMask = 7) "s1: defaultConfig ReactorIoUring & mask=7" fails
+    fails <- checkCond (HostServerIoUringProfile.allowsHttp11Alpn dCfg && HostServerIoUringProfile.allowsHttp2Alpn dCfg && HostServerIoUringProfile.allowsHttp3Alpn dCfg) "s1: mask=7 allows http/1.1, h2, h3" fails
+
+    // Bidirectional check across all 7 valid EnabledAlpnMask values (1..7)
+    let mutable m = 1
+    while m <= 7 do
+        let want11 = (m = 1 || m = 3 || m = 5 || m = 7)
+        let want2 = (m = 2 || m = 3 || m = 6 || m = 7)
+        let want3 = (m = 4 || m = 5 || m = 6 || m = 7)
+        match HostServerIoUringProfile.createConfigFromMask
+                HostServerReactorMode.ReactorIoUring 4 64 64 1024 50 512 64 64 15000 1200 443 86400
+                PqGroup.GroupX25519MlKem768 PqSigScheme.SigMlDsa65 TlsCipherSuite.TlsAes256GcmSha384
+                TlsVerifyMode.VerifyPinnedPqRoot m 32768 24576 8192 16384 with
+        | Error _ -> fails <- checkCond false "s1: valid mask 1..7 rejected" fails
+        | Ok cfg ->
+            fails <- checkCond (HostServerIoUringProfile.allowsHttp11Alpn cfg = want11) "s1: allowsHttp11Alpn matches mask" fails
+            fails <- checkCond (HostServerIoUringProfile.allowsHttp2Alpn cfg = want2) "s1: allowsHttp2Alpn matches mask" fails
+            fails <- checkCond (HostServerIoUringProfile.allowsHttp3Alpn cfg = want3) "s1: allowsHttp3Alpn matches mask" fails
+            let r11 = HostServerIoUringProfile.validateNegotiatedAlpn cfg TlsAlpn.AlpnHttp11
+            let r2 = HostServerIoUringProfile.validateNegotiatedAlpn cfg TlsAlpn.AlpnH2
+            let r3 = HostServerIoUringProfile.validateNegotiatedAlpn cfg TlsAlpn.AlpnH3
+            let rMoq = HostServerIoUringProfile.validateNegotiatedAlpn cfg TlsAlpn.AlpnMoq00
+            fails <- checkCond ((match r11 with | Ok TlsAlpn.AlpnHttp11 -> true | _ -> false) = want11) "s1: validateNegotiatedAlpn http/1.1" fails
+            fails <- checkCond ((match r2 with | Ok TlsAlpn.AlpnH2 -> true | _ -> false) = want2) "s1: validateNegotiatedAlpn h2" fails
+            fails <- checkCond ((match r3 with | Ok TlsAlpn.AlpnH3 -> true | _ -> false) = want3) "s1: validateNegotiatedAlpn h3" fails
+            fails <- checkCond (match rMoq with | Error FaultKind.FaultProtocolViolation -> true | _ -> false) "s1: AlpnMoq00 always rejected" fails
+            let cCons = HostServerIoUringProfile.validateAlpnMaskConsistency want11 want2 want3 m
+            fails <- checkCond (match cCons with | Ok v -> v = m | Error _ -> false) "s1: validateAlpnMaskConsistency positive" fails
+        m <- m + 1
+
+    // ServerAlpn + RFC 9114 Alt-Svc positive & negative controls
+    match HostServerIoUringProfile.buildServerAlpnPolicy dCfg with
+    | Error _ -> fails <- checkCond false "s1: buildServerAlpnPolicy default" fails
+    | Ok pol ->
+        fails <- checkCond (pol.AllowHttp11 && pol.AllowH2 && pol.AllowH3 && pol.PreferredAlpn = TlsAlpn.AlpnH3) "s1: ServerAlpnPolicy all 3 enabled" fails
+        let altBuf : int array = Array.zeroCreate 64
+        let (rAlt, cAlt) = ServerAlpn.formatAltSvcHeaderInto pol (View.ofArray altBuf) (Faults.create 64)
+        fails <- checkCond (match rAlt with | Ok _ -> containsAscii altBuf cAlt.Offset "h3=\":443\"; ma=86400" | Error _ -> false) "s1: RFC 9114 Alt-Svc formatted" fails
+
+    fails <- checkCond (match HostServerIoUringProfile.dispatchNegotiatedAlpn dCfg TlsAlpn.AlpnHttp11 with | Ok (TlsAlpn.AlpnHttp11, HttpVersion.Http11) -> true | _ -> false) "s1: dispatch http/1.1" fails
+    fails <- checkCond (match HostServerIoUringProfile.dispatchNegotiatedAlpn dCfg TlsAlpn.AlpnH2 with | Ok (TlsAlpn.AlpnH2, HttpVersion.Http20) -> true | _ -> false) "s1: dispatch h2" fails
+    fails <- checkCond (match HostServerIoUringProfile.dispatchNegotiatedAlpn dCfg TlsAlpn.AlpnH3 with | Ok (TlsAlpn.AlpnH3, HttpVersion.Http30) -> true | _ -> false) "s1: dispatch h3" fails
+    fails <- checkCond (match HostServerIoUringProfile.dispatchNegotiatedAlpn dCfg TlsAlpn.AlpnMoq00 with | Error ServerError.UnsupportedAlpn -> true | _ -> false) "s1: ServerAlpn rejects unauthorized AlpnMoq00" fails
+
+    // Exact-reason negative controls: invalid EnabledAlpnMask (0, 8), all-false booleans, non-power-of-two PbufRingSize, bad watermarks
+    let badMask0 = HostServerIoUringProfile.createConfigFromMask HostServerReactorMode.ReactorIoUring 4 64 64 1024 50 512 64 64 15000 1200 443 86400 PqGroup.GroupX25519MlKem768 PqSigScheme.SigMlDsa65 TlsCipherSuite.TlsAes256GcmSha384 TlsVerifyMode.VerifyPinnedPqRoot 0 32768 24576 8192 16384
+    let badMask8 = HostServerIoUringProfile.createConfigFromMask HostServerReactorMode.ReactorIoUring 4 64 64 1024 50 512 64 64 15000 1200 443 86400 PqGroup.GroupX25519MlKem768 PqSigScheme.SigMlDsa65 TlsCipherSuite.TlsAes256GcmSha384 TlsVerifyMode.VerifyPinnedPqRoot 8 32768 24576 8192 16384
+    let badAllFalse = HostServerIoUringProfile.createConfig HostServerReactorMode.ReactorIoUring 4 64 64 1024 50 512 64 64 15000 1200 443 86400 PqGroup.GroupX25519MlKem768 PqSigScheme.SigMlDsa65 TlsCipherSuite.TlsAes256GcmSha384 TlsVerifyMode.VerifyPinnedPqRoot false false false 32768 24576 8192 16384
+    let badPbuf48 = HostServerIoUringProfile.createConfigFromMask HostServerReactorMode.ReactorIoUring 4 48 64 1024 50 512 64 64 15000 1200 443 86400 PqGroup.GroupX25519MlKem768 PqSigScheme.SigMlDsa65 TlsCipherSuite.TlsAes256GcmSha384 TlsVerifyMode.VerifyPinnedPqRoot 7 32768 24576 8192 16384
+    let badWmInv = HostServerIoUringProfile.createConfigFromMask HostServerReactorMode.ReactorIoUring 4 64 64 1024 50 512 64 64 15000 1200 443 86400 PqGroup.GroupX25519MlKem768 PqSigScheme.SigMlDsa65 TlsCipherSuite.TlsAes256GcmSha384 TlsVerifyMode.VerifyPinnedPqRoot 7 32768 8192 8192 16384
+    fails <- checkCond (match badMask0 with | Error FaultKind.FaultProtocolViolation -> true | _ -> false) "s1: negative mask=0 rejected" fails
+    fails <- checkCond (match badMask8 with | Error FaultKind.FaultProtocolViolation -> true | _ -> false) "s1: negative mask=8 rejected" fails
+    fails <- checkCond (match badAllFalse with | Error FaultKind.FaultProtocolViolation -> true | _ -> false) "s1: negative all-false ALPN rejected" fails
+    fails <- checkCond (match badPbuf48 with | Error FaultKind.FaultBoundsExceeded -> true | _ -> false) "s1: negative non-pow2 PbufRingSize=48 rejected" fails
+    fails <- checkCond (match badWmInv with | Error FaultKind.FaultBoundsExceeded -> true | _ -> false) "s1: negative inverted TX watermark rejected" fails
+    fails <- checkCond (match HostServerIoUringProfile.validateAlpnMaskConsistency true false true 7 with | Error FaultKind.FaultProtocolViolation -> true | _ -> false) "s1: negative mask consistency mismatch rejected" fails
+    fails
+
+// =========================================================================
+// Suite 2: Multi-Ring IoUringReactor Pool, Seccomp EPERM Fail-Closed,
+//          Explicit PollReactor, and Http/Server Engine SoA/TxSlab/Arena
+// =========================================================================
+
+let testSuite2MultiRingAndEngine () : int =
+    let mutable fails = 0
+    let dCfg = HostServerIoUringProfile.defaultConfig ()
+    let uk = createMockMultiUring ()
+    let uOps = multiUringOpsOf uk
+
+    // Positive: 4-worker multi-ring io_uring pool with distinct ReactorIds + PBUF_RING + TxSlab + UDP
+    match HostServerIoUringProfile.createIoUringWorkerPool uOps dCfg with
+    | Error _ -> fails <- checkCond false "s2: createIoUringWorkerPool(4) succeeded" fails
+    | Ok pool ->
+        fails <- checkCond (pool.Length = 4 && uk.OpenRingCount.[0] = 4) "s2: 4 open worker rings" fails
+        let r0Id = IoUringReactor.reactorId pool.[0]
+        let r1Id = IoUringReactor.reactorId pool.[1]
+        let r2Id = IoUringReactor.reactorId pool.[2]
+        let r3Id = IoUringReactor.reactorId pool.[3]
+        fails <- checkCond (r0Id <> r1Id && r1Id <> r2Id && r2Id <> r3Id) "s2: distinct per-worker ReactorIds" fails
+
+        // Exercise PBUF_RING + TxSlabLease + UDP on worker 0
+        match SocketTypes.ipv4Loopback 8443 with
+        | Error _ -> fails <- checkCond false "s2: ipv4Loopback" fails
+        | Ok bindAddr ->
+            match HostServerIoUringProfile.openServerUdpIoUring uOps pool.[0] bindAddr true 1200 with
+            | Error _ -> fails <- checkCond false "s2: openServerUdpIoUring" fails
+            | Ok (udpFd, r0Udp) ->
+                pool.[0] <- r0Udp
+                match IoUringReactor.acquireTxSlab pool.[0] 64 with
+                | Error _ -> fails <- checkCond false "s2: acquireTxSlab" fails
+                | Ok (lease, r0Tx) ->
+                    pool.[0] <- r0Tx
+                    let dgPayload = String.toBytes "h3-quic-udp-datagram"
+                    match IoUringReactor.writeTxSlabBytes pool.[0] lease 0 (View.asReadOnly (View.ofArray dgPayload)) 0 dgPayload.Length with
+                    | Error _ -> fails <- checkCond false "s2: writeTxSlabBytes" fails
+                    | Ok wn ->
+                        fails <- checkCond (wn = dgPayload.Length) "s2: wrote exact UDP payload into TxSlab" fails
+                        match IoUringReactor.submitSendDatagramFromSlab uOps pool.[0] udpFd bindAddr lease 0 with
+                        | Error _ -> fails <- checkCond false "s2: submitSendDatagramFromSlab" fails
+                        | Ok (_, r0Sent) ->
+                            pool.[0] <- r0Sent
+                            match IoUringReactor.pollOneCqe uOps pool.[0] 0 1000 (Lifecycle.unarmedDeadline ()) 10 with
+                            | Ok (Some (SendCompleted (_, _, res)), r0Done) ->
+                                match IoUringReactor.releaseTxSlab r0Done lease with
+                                | Ok r0Rel ->
+                                    pool.[0] <- r0Rel
+                                    fails <- checkCond (res = 64 && IoUringReactor.txActiveCount pool.[0] = 0 && uk.UdpSentCount.[0] = 1) "s2: SENDMSG CQE released TxSlab" fails
+                                | Error _ ->
+                                    pool.[0] <- r0Done
+                                    fails <- checkCond false "s2: releaseTxSlab after SENDMSG" fails
+                            | _ -> fails <- checkCond false "s2: pollOneCqe SENDMSG completion" fails
+                match IoUringReactor.closeTrackedFd uOps pool.[0] udpFd with
+                | Ok r0ClosedFd -> pool.[0] <- r0ClosedFd
+                | Error _ -> fails <- checkCond false "s2: closeTrackedFd udpFd" fails
+
+        let mutable w = 0
+        while w < pool.Length do
+            match IoUringReactor.closeReactor uOps pool.[w] with
+            | Ok rc ->
+                pool.[w] <- rc
+                fails <- checkCond (IoUringReactor.isClosed rc && IoUringReactor.txActiveCount rc = 0 && IoUringReactor.appOwnedCount rc = 0) "s2: worker ring closed cleanly" fails
+            | Error _ -> fails <- checkCond false "s2: closeReactor worker" fails
+            w <- w + 1
+        fails <- checkCond (uk.OpenRingCount.[0] = 0 && uk.OpenFdCount.[0] = 0 && uk.DoubleCloseCount.[0] = 0) "s2: zero leaked rings/fds after pool teardown" fails
+
+    // Exact-reason negative: seccomp EPERM fails closed with SeccompIoUringRestricted (zero silent fallback!)
+    let ukEperm = createMockMultiUring ()
+    ukEperm.ForceSetupEperm.[0] <- 1
+    let uOpsEperm = multiUringOpsOf ukEperm
+    let rEperm = HostServerIoUringProfile.createIoUringWorker uOpsEperm dCfg 0
+    fails <- checkCond (match rEperm with | Error HostServerSetupError.SeccompIoUringRestricted -> true | _ -> false) "s2: seccomp EPERM fails closed with SeccompIoUringRestricted" fails
+
+    // Fault-injection negative: partial multi-ring pool failure on worker 2 closes workers 0..1 with zero leaks
+    let ukPartial = createMockMultiUring ()
+    ukPartial.FailOnRingOrdinal.[0] <- 2
+    let uOpsPartial = multiUringOpsOf ukPartial
+    let rPartial = HostServerIoUringProfile.createIoUringWorkerPool uOpsPartial dCfg
+    fails <- checkCond (match rPartial with | Error HostServerSetupError.SeccompIoUringRestricted -> true | _ -> false) "s2: partial pool failure returns SeccompIoUringRestricted" fails
+    fails <- checkCond (ukPartial.OpenRingCount.[0] = 0 && ukPartial.DoubleCloseCount.[0] = 0) "s2: partial pool failure closed workers 0..1 cleanly" fails
+
+    // Explicit PollReactor positive + ReactorModeMismatch negative controls
+    fails <- checkCond (match HostServerIoUringProfile.createPollWorker dCfg with | Error HostServerSetupError.ReactorModeMismatch -> true | _ -> false) "s2: createPollWorker rejects ReactorIoUring mode" fails
+    match HostServerIoUringProfile.withReactorMode dCfg HostServerReactorMode.ReactorPoll with
+    | Error _ -> fails <- checkCond false "s2: withReactorMode ReactorPoll" fails
+    | Ok pollCfg ->
+        fails <- checkCond (match HostServerIoUringProfile.createIoUringWorker uOps pollCfg 0 with | Error HostServerSetupError.ReactorModeMismatch -> true | _ -> false) "s2: createIoUringWorker rejects ReactorPoll mode" fails
+        fails <- checkCond (match HostServerIoUringProfile.createPollWorker pollCfg with | Ok _ -> true | Error _ -> false) "s2: explicit ReactorPoll worker created" fails
+
+    // Http/Server engine resources: ConnectionTableSoA + TxArenaCoalescer + PerRequestArena + O(1) epoch invalidation + capacity exhaustion
+    match HostServerIoUringProfile.createConfigFromMask HostServerReactorMode.ReactorIoUring 2 64 64 512 50 2 16 16 15000 1200 443 86400 PqGroup.GroupX25519MlKem768 PqSigScheme.SigMlDsa65 TlsCipherSuite.TlsAes256GcmSha384 TlsVerifyMode.VerifyPinnedPqRoot 7 8192 6144 2048 2048 with
+    | Error _ -> fails <- checkCond false "s2: small engine config" fails
+    | Ok smallCfg ->
+        match HostServerIoUringProfile.createServerEngineResources smallCfg with
+        | Error _ -> fails <- checkCond false "s2: createServerEngineResources" fails
+        | Ok (tbl, slab, arena) ->
+            match ConnectionTableSoA.allocSlot tbl 101 1000 5000, ConnectionTableSoA.allocSlot tbl 102 1000 5000 with
+            | Ok h1, Ok h2 ->
+                // 3rd connection rejected fail-closed at MaxConnections = 2
+                let h3 = ConnectionTableSoA.allocSlot tbl 103 1000 5000
+                fails <- checkCond (match h3 with | Error ServerError.AdmissionLimitReached -> true | _ -> false) "s2: ConnectionTableSoA enforces MaxConnections limit" fails
+                match TxArenaCoalescer.reserveSlice slab h1 with
+                | Error _ -> fails <- checkCond false "s2: reserveSlice" fails
+                | Ok slice0 ->
+                    let sample = String.toBytes "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"
+                    match TxArenaCoalescer.appendSpan slab h1 slice0 (View.asReadOnly (View.ofArray sample)) 0 sample.Length with
+                    | Error _ -> fails <- checkCond false "s2: TxArenaCoalescer appendSpan" fails
+                    | Ok slice1 ->
+                        fails <- checkCond (slice1.Len = sample.Length) "s2: TxArenaCoalescer coalesced response bytes" fails
+                        let rRel = TxArenaCoalescer.releaseSlice slab h1 slice1
+                        fails <- checkCond (match rRel with | Ok () -> TxArenaCoalescer.activeSlices slab = 0 | Error _ -> false) "s2: TxArenaCoalescer released slice" fails
+                let f1 = ConnectionTableSoA.freeSlot tbl h1
+                let f2 = ConnectionTableSoA.freeSlot tbl h2
+                fails <- checkCond (match f1, f2 with | Ok (), Ok () -> ConnectionTableSoA.activeCount tbl = 0 | _ -> false) "s2: ConnectionTableSoA freed both slots" fails
+            | _ -> fails <- checkCond false "s2: allocSlot 2 connections" fails
+
+            // PerRequestArena bump + O(1) epoch reset invalidating stale slice handle
+            let tok = String.toBytes "per-req-header-token"
+            match PerRequestArena.copyIntoArena arena (View.asReadOnly (View.ofArray tok)) 0 tok.Length with
+            | Error _ -> fails <- checkCond false "s2: PerRequestArena copyIntoArena" fails
+            | Ok handle ->
+                fails <- checkCond (match PerRequestArena.validateSlice arena handle with | Ok () -> true | Error _ -> false) "s2: PerRequestArena valid handle before reset" fails
+                match PerRequestArena.resetArena arena with
+                | Error _ -> fails <- checkCond false "s2: PerRequestArena resetArena" fails
+                | Ok () ->
+                    let stale = PerRequestArena.validateSlice arena handle
+                    fails <- checkCond (match stale with | Error ServerError.ArenaEpochExpired -> true | _ -> false) "s2: PerRequestArena rejects stale handle with ArenaEpochExpired" fails
+    fails
+
+// =========================================================================
+// Suite 3: End-to-End HTTP/1.1 + WebSocket (RFC 6455 Upgrade + Frame Echo)
+//          over Live Strict PQ TLS 1.3 on IoUringHttpServer + Negatives
+// =========================================================================
+
+let testSuite3LivePqHttp1AndWebSocket () : int =
+    let mutable fails = 0
+    match makeMlDsa65Fixture 3 with
+    | None -> checkCond false "s3: makeMlDsa65Fixture" fails
+    | Some (srvId, cliVerify, _) ->
+        let dCfg = HostServerIoUringProfile.defaultConfig ()
+        match SocketTypes.ipv4Loopback 8443 with
+        | Error _ -> fails <- checkCond false "s3: ipv4Loopback" fails
+        | Ok bindAddr ->
+            let uk = createMockMultiUring ()
+            let sk = createMockSignalKernel ()
+            let uOps = multiUringOpsOf uk
+            let sOps = signalOpsOf sk
+            let tlsPool = createLiveServerTlsPool dCfg srvId TlsAlpn.AlpnHttp11
+            let tlsOps = serverTlsOpsOf tlsPool
+
+            match HostServerIoUringProfile.createIoUringHttp1Server uOps sOps dCfg 0 bindAddr ServerSecurityMode.StrictPqTls tlsOps with
+            | Error _ -> fails <- checkCond false "s3: createIoUringHttp1Server StrictPqTls" fails
+            | Ok srv ->
+                let handlers : HttpServerHandlers = {
+                    OnHttpRequest = fun req rxBuf _ _ _ _ w ->
+                        if HttpServerFiber.requestTargetEquals &req rxBuf "/hello" then
+                            let body = String.toBytes "hello-host-iouring-pq"
+                            let hdrs : HttpHeader array = Array.zeroCreate 0
+                            match HttpServerFiber.writeResponse &w 200 "application/json" hdrs (View.asReadOnly (View.ofArray body)) 0 body.Length with
+                            | Error e -> Error e
+                            | Ok _ -> Ok { Handled = true; StartStreaming = false; StreamToken = 0; CloseConnection = false }
+                        else
+                            Ok { Handled = false; StartStreaming = false; StreamToken = 0; CloseConnection = false }
+                    OnBodyChunk = fun _ _ _ _ _ _ _ _ _ -> Ok ()
+                    OnStreamPull = fun _ _ _ -> Ok true
+                    OnWebSocketUpgrade = fun _ _ _ -> Ok "chat.v1"
+                    OnWebSocketFrame = fun _ frame payRo replyBuf ->
+                        if frame.Opcode = WsOpcode.Text then
+                            let n = frame.PayloadLen
+                            let mutable i = 0
+                            while i < n && i < View.length replyBuf do
+                                replyBuf.[i] <- payRo.[i]
+                                i <- i + 1
+                            Ok { SendReply = true; Opcode = WsOpcode.Text; PayloadLen = n; CloseCode = 0; CloseConnection = false }
+                        else
+                            Ok { SendReply = false; Opcode = WsOpcode.Close; PayloadLen = 0; CloseCode = 1000; CloseConnection = true }
+                    OnAlpnHook = fun _ _ -> Ok ()
+                }
+
+                let listenFd = IoUringReactor.ownedFdRaw (HttpServerLoop.ioUringListenFd srv)
+                let cfd = mockInjectAccept uk 0 listenFd
+                fails <- checkCond (cfd >= 0) "s3: accepted client connection on io_uring listen fd" fails
+                let stAcc = HttpServerLoop.stepIoUringServer uOps sOps srv handlers 1000 1798000000
+                fails <- checkCond (match stAcc with | Ok _ -> HttpServerLoop.ioUringLiveConnections srv = 1 | Error _ -> false) "s3: server accepted slot (LiveConnections=1)" fails
+
+                // Live PQ TLS 1.3 client session via profile API (X25519MLKEM768 + ML-DSA-65 + http/1.1)
+                let sni = String.toBytes "iouring.fidelity.dev"
+                match HostServerIoUringProfile.createPqTlsClientSession dCfg TlsAlpn.AlpnHttp11 (View.asReadOnly (View.ofArray sni)) cliVerify with
+                | Error _ -> fails <- checkCond false "s3: createPqTlsClientSession AlpnHttp11" fails
+                | Ok cliTls ->
+                    let cRand : int array = Array.zeroCreate 32
+                    let cEnt : int array = Array.zeroCreate 96
+                    fillPattern cRand 11
+                    fillPattern cEnt 22
+                    let wireOut : int array = Array.zeroCreate 16384
+                    let wireIn : int array = Array.zeroCreate 16384
+                    let appIn : int array = Array.zeroCreate 16384
+
+                    // Flight 1: ClientHello -> io_uring PBUF_RING -> ServerHello+Cert+CV+Finished
+                    match TlsHandshake.clientBuildHelloInto cliTls (View.asReadOnly (View.ofArray cRand)) (View.ofArray cEnt) (View.ofArray wireOut) with
+                    | Error _ -> fails <- checkCond false "s3: clientBuildHelloInto" fails
+                    | Ok chStep ->
+                        let inj1 = mockInjectRecv uk 0 cfd wireOut 0 chStep.OutWireBytes
+                        let st1 = HttpServerLoop.stepIoUringServer uOps sOps srv handlers 1010 1798000000
+                        let st1b = HttpServerLoop.stepIoUringServer uOps sOps srv handlers 1015 1798000000
+                        let gotSrvFlight = mockReadClientTx uk cfd wireIn 0 16384
+                        fails <- checkCond (inj1 && (match st1, st1b with | Ok _, Ok _ -> gotSrvFlight > 0 | _ -> false)) "s3: server emitted encrypted PQ ServerHello flight over io_uring" fails
+
+                        let shSlice = copyPrefix wireIn gotSrvFlight
+                        // Flight 2: Client verifies ML-DSA-65 signature + sends ClientFinished
+                        match TlsHandshake.processIncomingInto cliTls (View.asReadOnly (View.ofArray shSlice)) (View.asReadOnly (View.ofArray cRand)) (View.ofArray cEnt) (View.ofArray wireOut) (View.ofArray appIn) with
+                        | Error _ -> fails <- checkCond false "s3: client processed PQ ServerHello flight" fails
+                        | Ok cfStep ->
+                            fails <- checkCond (TlsHandshake.sessionPhase cliTls = TlsHandshakePhase.PhaseConnected && cfStep.OutWireBytes > 0) "s3: client PQ TLS 1.3 PhaseConnected" fails
+                            let inj2 = mockInjectRecv uk 0 cfd wireOut 0 cfStep.OutWireBytes
+                            let st2 = HttpServerLoop.stepIoUringServer uOps sOps srv handlers 1020 1798000000
+                            fails <- checkCond (inj2 && (match st2 with | Ok _ -> true | Error _ -> false)) "s3: server completed PQ TLS 1.3 handshake" fails
+
+                            // Encrypted HTTP/1.1 GET /hello over live PQ TLS 1.3 + io_uring PBUF_RING + TxArenaCoalescer
+                            let req1 = String.toBytes "GET /hello HTTP/1.1\r\nHost: iouring.fidelity.dev\r\nConnection: keep-alive\r\n\r\n"
+                            match TlsHandshake.sendApplicationDataInto cliTls (View.asReadOnly (View.ofArray req1)) (View.ofArray wireOut) with
+                            | Error _ -> fails <- checkCond false "s3: encrypt HTTP/1.1 GET /hello" fails
+                            | Ok encReqLen ->
+                                let inj3 = mockInjectRecv uk 0 cfd wireOut 0 encReqLen
+                                let st3a = HttpServerLoop.stepIoUringServer uOps sOps srv handlers 1030 1798000000
+                                let st3b = HttpServerLoop.stepIoUringServer uOps sOps srv handlers 1035 1798000000
+                                let gotRespWire = mockReadClientTx uk cfd wireIn 0 16384
+                                fails <- checkCond (inj3 && (match st3a, st3b with | Ok _, Ok _ -> gotRespWire > 0 | _ -> false)) "s3: server returned encrypted HTTP/1.1 response" fails
+                                let respSlice = copyPrefix wireIn gotRespWire
+                                match TlsHandshake.processIncomingInto cliTls (View.asReadOnly (View.ofArray respSlice)) (View.asReadOnly (View.ofArray cRand)) (View.ofArray cEnt) (View.ofArray wireOut) (View.ofArray appIn) with
+                                | Error _ -> fails <- checkCond false "s3: decrypt HTTP/1.1 response" fails
+                                | Ok decResp ->
+                                    fails <- checkCond (containsAscii appIn decResp.OutAppBytes "200 OK" && containsAscii appIn decResp.OutAppBytes "hello-host-iouring-pq") "s3: verified decrypted HTTP/1.1 200 OK body" fails
+
+                            // Encrypted RFC 6455 WebSocket Upgrade on the SAME live PQ TLS 1.3 keep-alive connection!
+                            let wsUpg = String.toBytes "GET /ws HTTP/1.1\r\nHost: iouring.fidelity.dev\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: chat.v1\r\n\r\n"
+                            match TlsHandshake.sendApplicationDataInto cliTls (View.asReadOnly (View.ofArray wsUpg)) (View.ofArray wireOut) with
+                            | Error _ -> fails <- checkCond false "s3: encrypt WS upgrade request" fails
+                            | Ok encUpgLen ->
+                                let inj4 = mockInjectRecv uk 0 cfd wireOut 0 encUpgLen
+                                let st4a = HttpServerLoop.stepIoUringServer uOps sOps srv handlers 1040 1798000000
+                                let st4b = HttpServerLoop.stepIoUringServer uOps sOps srv handlers 1045 1798000000
+                                let gotUpgWire = mockReadClientTx uk cfd wireIn 0 16384
+                                fails <- checkCond (inj4 && (match st4a, st4b with | Ok _, Ok _ -> gotUpgWire > 0 | _ -> false)) "s3: server returned encrypted 101 Switching Protocols" fails
+                                let upgSlice = copyPrefix wireIn gotUpgWire
+                                match TlsHandshake.processIncomingInto cliTls (View.asReadOnly (View.ofArray upgSlice)) (View.asReadOnly (View.ofArray cRand)) (View.ofArray cEnt) (View.ofArray wireOut) (View.ofArray appIn) with
+                                | Error _ -> fails <- checkCond false "s3: decrypt 101 Switching Protocols" fails
+                                | Ok decUpg ->
+                                    fails <- checkCond (containsAscii appIn decUpg.OutAppBytes "101 Switching Protocols" && containsAscii appIn decUpg.OutAppBytes "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") "s3: verified RFC 6455 101 + Sec-WebSocket-Accept" fails
+
+                            // Masked client RFC 6455 text frame -> encrypted -> server echo -> unmasked frame
+                            let wsMsg = String.toBytes "ws-pq-echo-payload"
+                            let wsFrameWire : int array = Array.zeroCreate 256
+                            let encSt0 = WsFrameCodec.createEncodeState WsRole.WsClient
+                            match WsFrameCodec.encodeFrameInto encSt0 true WsOpcode.Text 0x12345678 (View.asReadOnly (View.ofArray wsMsg)) 0 wsMsg.Length (View.ofArray wsFrameWire) (Faults.create 256) with
+                            | Error _ -> fails <- checkCond false "s3: encode masked client WS frame" fails
+                            | Ok (_, wsCur) ->
+                                let wsSlice = copyPrefix wsFrameWire wsCur.Offset
+                                match TlsHandshake.sendApplicationDataInto cliTls (View.asReadOnly (View.ofArray wsSlice)) (View.ofArray wireOut) with
+                                | Error _ -> fails <- checkCond false "s3: encrypt WS text frame" fails
+                                | Ok encWsLen ->
+                                    let inj5 = mockInjectRecv uk 0 cfd wireOut 0 encWsLen
+                                    let st5a = HttpServerLoop.stepIoUringServer uOps sOps srv handlers 1050 1798000000
+                                    let st5b = HttpServerLoop.stepIoUringServer uOps sOps srv handlers 1055 1798000000
+                                    let gotWsWire = mockReadClientTx uk cfd wireIn 0 16384
+                                    fails <- checkCond (inj5 && (match st5a, st5b with | Ok _, Ok _ -> gotWsWire > 0 | _ -> false)) "s3: server returned encrypted WS echo frame" fails
+                                    let echoSlice = copyPrefix wireIn gotWsWire
+                                    match TlsHandshake.processIncomingInto cliTls (View.asReadOnly (View.ofArray echoSlice)) (View.asReadOnly (View.ofArray cRand)) (View.ofArray cEnt) (View.ofArray wireOut) (View.ofArray appIn) with
+                                    | Error _ -> fails <- checkCond false "s3: decrypt WS echo frame" fails
+                                    | Ok decWs ->
+                                        match WsFrameCodec.createConfig WsRole.WsClient 4096 16384 with
+                                        | Error _ -> fails <- checkCond false "s3: createConfig WsClient" fails
+                                        | Ok wsDecCfg ->
+                                            let wsDecSt = WsFrameCodec.createDecodeState ()
+                                            let wsPayOut : int array = Array.zeroCreate 256
+                                            let (decOut, _, _) = WsFrameCodec.stepDecode wsDecCfg wsDecSt (View.asReadOnly (View.ofArray appIn)) (Faults.create decWs.OutAppBytes) (View.ofArray wsPayOut)
+                                            fails <- checkCond (match decOut with | WsFrame f -> f.Opcode = WsOpcode.Text && f.PayloadLen = wsMsg.Length && arraysEqualSlice wsPayOut 0 wsMsg 0 wsMsg.Length | _ -> false) "s3: verified unmasked RFC 6455 WS echo payload" fails
+
+                // Fault-injection negative: mid-transfer peer disconnect (EOF) reclaims all slots/slabs/PBUFs cleanly
+                let eofOk = mockInjectEof uk 0 cfd
+                let stEof = HttpServerLoop.stepIoUringServer uOps sOps srv handlers 1060 1798000000
+                fails <- checkCond (eofOk && (match stEof with | Ok _ -> true | Error _ -> false)) "s3: mid-transfer EOF processed" fails
+                fails <- checkCond (HttpServerLoop.ioUringLiveConnections srv = 0 && HttpServerLoop.ioUringActiveTxSlices srv = 0 && HttpServerLoop.ioUringAppOwnedPbufs srv = 0) "s3: mid-transfer drop reclaimed slot, TxSlice, and PBUFs" fails
+
+                let rClose = HttpServerLoop.closeIoUringServer uOps sOps srv
+                fails <- checkCond (match rClose with | Ok () -> uk.OpenRingCount.[0] = 0 && uk.OpenFdCount.[0] = 0 && tlsPool.ActiveCount.[0] = 0 | Error _ -> false) "s3: closeIoUringServer released all rings, fds, and TLS sessions" fails
+
+        // Exact-reason negative controls: classical TLS 1.3 group/sig, TLS 1.2 version, VerifyMode/SigScheme mismatch, non-loopback plaintext
+        let rejX25519 = HostServerIoUringProfile.validatePeerPqHandshake dCfg 0x001D 0x0905 TlsAlpn.AlpnHttp11
+        let rejRsaPss = HostServerIoUringProfile.validatePeerPqHandshake dCfg 0x11EC 0x0804 TlsAlpn.AlpnHttp11
+        let rejTls12 = HttpServerFiber.validatePqSessionInfo (HttpServerFiber.defaultPqTlsPolicy ()) { Connected = true; NegotiatedTlsVersion = 0x0303; NegotiatedGroupCode = 0x11EC; NegotiatedSigSchemeCode = 0x0905; NegotiatedAlpn = TlsAlpn.AlpnHttp11; PeerVerifiedPq = true }
+        fails <- checkCond (match rejX25519 with | Error TlsError.ClassicalGroupRejected -> true | _ -> false) "s3: classical X25519 rejected fail-closed" fails
+        fails <- checkCond (match rejRsaPss with | Error TlsError.ClassicalSignatureRejected -> true | _ -> false) "s3: classical RSA-PSS rejected fail-closed" fails
+        fails <- checkCond (match rejTls12 with | Error TlsError.Tls12DowngradeRejected -> true | _ -> false) "s3: TLS 1.2 (0x0303) rejected fail-closed" fails
+
+        // SigScheme mismatch against profile config (ML-DSA-87 config vs ML-DSA-65 identity)
+        match HostServerIoUringProfile.createConfigFromMask HostServerReactorMode.ReactorIoUring 2 64 64 512 50 64 32 32 15000 1200 443 86400 PqGroup.GroupX25519MlKem768 PqSigScheme.SigMlDsa87 TlsCipherSuite.TlsAes256GcmSha384 TlsVerifyMode.VerifyPinnedPqRoot 7 32768 24576 8192 16384 with
+        | Error _ -> fails <- checkCond false "s3: create ML-DSA-87 config" fails
+        | Ok cfg87 ->
+            let rejId = HostServerIoUringProfile.createPqTlsServerSession cfg87 TlsAlpn.AlpnHttp11 srvId
+            fails <- checkCond (match rejId with | Error TlsError.NoMutualSignatureScheme -> true | _ -> false) "s3: mismatched server sig scheme rejected" fails
+
+        // Non-loopback plaintext rejected fail-closed
+        let nonLoop : SocketAddr = { Family = SocketFamily.AfInet; AddrHi = 0; AddrLo = 167772161; Port = 8080; ScopeId = 0; FlowInfo = 0 }
+        let rejPlain = HostServerIoUringProfile.buildHttpServerConfig dCfg nonLoop ServerSecurityMode.PlaintextLoopbackOnly
+        fails <- checkCond (match rejPlain with | Error HttpRuntimeError.NonLoopbackPlaintextRejected -> true | _ -> false) "s3: non-loopback plaintext rejected fail-closed" fails
+        fails
+
+// =========================================================================
+// Suite 4: End-to-End HTTP/2 (HPACK + H2Connection) over Live Strict PQ TLS 1.3 (h2)
+// =========================================================================
+
+let testSuite4LivePqHttp2 () : int =
+    let mutable fails = 0
+    match makeMlDsa65Fixture 4 with
+    | None -> checkCond false "s4: makeMlDsa65Fixture" fails
+    | Some (srvId, cliVerify, _) ->
+        let dCfg = HostServerIoUringProfile.defaultConfig ()
+        let sni = String.toBytes "h2.fidelity.dev"
+        match HostServerIoUringProfile.createPqTlsClientSession dCfg TlsAlpn.AlpnH2 (View.asReadOnly (View.ofArray sni)) cliVerify,
+              HostServerIoUringProfile.createPqTlsServerSession dCfg TlsAlpn.AlpnH2 srvId with
+        | Ok cliTls, Ok srvTls ->
+            let hsOk = completeDirectPqTlsHandshake cliTls srvTls 40
+            fails <- checkCond (hsOk && TlsHandshake.sessionNegotiatedAlpn cliTls = TlsAlpn.AlpnH2 && TlsHandshake.sessionNegotiatedAlpn srvTls = TlsAlpn.AlpnH2) "s4: live PQ TLS 1.3 h2 ALPN handshake" fails
+
+            match HostServerIoUringProfile.createH2ClientEndpoint dCfg false,
+                  HostServerIoUringProfile.createH2ServerEndpoint dCfg false with
+            | Ok (cH2_0, cTbl), Ok (sH2_0, sTbl) ->
+                let txBuf : int array = Array.zeroCreate 8192
+                let encBuf : int array = Array.zeroCreate 16384
+                let decBuf : int array = Array.zeroCreate 8192
+                let hdrScratch : int array = Array.zeroCreate 1024
+                let sHdrBlk : int array = Array.zeroCreate 4096
+                let sDecArena : int array = Array.zeroCreate 4096
+                let sDecTbl = HpackCodec.createHeaderTable 32
+                let sTxReply : int array = Array.zeroCreate 4096
+                let cEncStg = HpackCodec.createDynamicStorage 128 4096
+                let sHpackStg = HpackCodec.createDynamicStorage 128 4096
+                let dosLim = H2Connection.defaultDosLimits ()
+                let hpackLim = HpackCodec.defaultDecodeLimits ()
+
+                match HpackCodec.createDynamicTable 4096 4096 cEncStg,
+                      HpackCodec.createDynamicTable 4096 4096 sHpackStg with
+                | Ok cEncTbl, Ok sHpackSt0 ->
+                    let (eInit, cH2_1, txCur1) = H2Connection.writeClientInitInto cH2_0 (View.ofArray txBuf) (Faults.create 8192)
+                    fails <- checkCond (eInit = H2ErrorCode.H2NoError && txCur1.Offset > 24) "s4: wrote HTTP/2 client preface + SETTINGS" fails
+
+                    // Stream 1: GET /api/v1/status (END_STREAM)
+                    match H2Connection.openLocalStream cH2_1 cTbl with
+                    | Error _ -> fails <- checkCond false "s4: openLocalStream 1" fails
+                    | Ok (sid1, cH2_2) ->
+                        let encPair (blk: HpackEncodeBlockState) (tbl: HpackDynamicTableState) (cur: Cursor) (k: string) (v: string) =
+                            let kb = String.toBytes k
+                            let vb = String.toBytes v
+                            HpackCodec.encodeBlockHeaderInto blk tbl cEncStg (View.ofArray hdrScratch) cur (View.asReadOnly (View.ofArray kb)) 0 kb.Length (View.asReadOnly (View.ofArray vb)) 0 vb.Length HpackIndexMode.HpackWithoutIndexing false
+                        let (he1, b1, t1, hc1) = encPair (HpackCodec.beginEncodeBlock ()) cEncTbl (Faults.create 1024) ":method" "GET"
+                        let (he2, b2, t2, hc2) = encPair b1 t1 hc1 ":scheme" "https"
+                        let (he3, b3, t3, hc3) = encPair b2 t2 hc2 ":authority" "h2.fidelity.dev"
+                        let (he4, _, t4, hc4) = encPair b3 t3 hc3 ":path" "/api/v1/status"
+                        fails <- checkCond (he1 = HpackError.HpackErrNone && he2 = HpackError.HpackErrNone && he3 = HpackError.HpackErrNone && he4 = HpackError.HpackErrNone) "s4: HPACK encoded stream 1 headers" fails
+                        let (eS1, cH2_3, txCur2) = H2Connection.sendRequestHeadersInto cH2_2 cTbl t4 cEncStg sid1 true false false false (View.asReadOnly (View.ofArray hdrScratch)) 0 hc4.Offset (View.ofArray txBuf) txCur1
+                        fails <- checkCond (eS1 = H2ErrorCode.H2NoError && sid1 = 1) "s4: queued stream 1 HEADERS" fails
+
+                        // Stream 3: POST /api/v1/echo with body
+                        match H2Connection.openLocalStream cH2_3 cTbl with
+                        | Error _ -> fails <- checkCond false "s4: openLocalStream 3" fails
+                        | Ok (sid3, cH2_4) ->
+                            let (pe1, pb1, pt1, phc1) = encPair (HpackCodec.beginEncodeBlock ()) t4 (Faults.create 1024) ":method" "POST"
+                            let (pe2, pb2, pt2, phc2) = encPair pb1 pt1 phc1 ":scheme" "https"
+                            let (pe3, pb3, pt3, phc3) = encPair pb2 pt2 phc2 ":authority" "h2.fidelity.dev"
+                            let (pe4, _, pt4, phc4) = encPair pb3 pt3 phc3 ":path" "/api/v1/echo"
+                            fails <- checkCond (pe1 = HpackError.HpackErrNone && pe2 = HpackError.HpackErrNone && pe3 = HpackError.HpackErrNone && pe4 = HpackError.HpackErrNone) "s4: HPACK encoded stream 3 headers" fails
+                            let (eS3h, cH2_5, txCur3) = H2Connection.sendRequestHeadersInto cH2_4 cTbl pt4 cEncStg sid3 false false false false (View.asReadOnly (View.ofArray hdrScratch)) 0 phc4.Offset (View.ofArray txBuf) txCur2
+                            let body3 = String.toBytes "multiplexed-h2-pq-body"
+                            let (eS3d, _, txCur4) = H2Connection.sendDataFrameInto cH2_5 cTbl sid3 true (View.asReadOnly (View.ofArray body3)) 0 body3.Length (View.ofArray txBuf) txCur3
+                            fails <- checkCond (eS3h = H2ErrorCode.H2NoError && eS3d = H2ErrorCode.H2NoError && sid3 = 3) "s4: queued stream 3 HEADERS + DATA" fails
+
+                            // Encrypt entire HTTP/2 flight over live PQ TLS 1.3 and decrypt on server
+                            let plainFlight = copyPrefix txBuf txCur4.Offset
+                            match TlsHandshake.sendApplicationDataInto cliTls (View.asReadOnly (View.ofArray plainFlight)) (View.ofArray encBuf) with
+                            | Error _ -> fails <- checkCond false "s4: PQ TLS encrypt H2 flight" fails
+                            | Ok encLen ->
+                                let wireSlice = copyPrefix encBuf encLen
+                                let sRand : int array = Array.zeroCreate 32
+                                let sEnt : int array = Array.zeroCreate 64
+                                let dummyOut : int array = Array.zeroCreate 256
+                                match TlsHandshake.processIncomingInto srvTls (View.asReadOnly (View.ofArray wireSlice)) (View.asReadOnly (View.ofArray sRand)) (View.ofArray sEnt) (View.ofArray dummyOut) (View.ofArray decBuf) with
+                                | Error _ -> fails <- checkCond false "s4: PQ TLS decrypt H2 flight on server" fails
+                                | Ok decSt ->
+                                    let mutable sH2 = sH2_0
+                                    let mutable sHp = sHpackSt0
+                                    let mutable rCur = Faults.create decSt.OutAppBytes
+                                    let mutable tCur = Faults.create 4096
+                                    let mutable sawPref = false
+                                    let mutable sawS1 = false
+                                    let mutable sawS3Hdr = false
+                                    let mutable sawS3Data = false
+                                    let mutable steps = 0
+                                    while steps < 16 && Faults.remaining rCur > 0 do
+                                        let (ev, nextH2, nextHp, nextR, nextT) =
+                                            H2Connection.stepRecv sH2 sTbl dosLim hpackLim sHp sHpackStg (View.ofArray sHdrBlk) (View.ofArray sDecArena) sDecTbl (View.asReadOnly (View.ofArray decBuf)) rCur (View.ofArray sTxReply) tCur 2000
+                                        sH2 <- nextH2
+                                        sHp <- nextHp
+                                        rCur <- nextR
+                                        tCur <- nextT
+                                        match ev with
+                                        | H2EventPrefaceOk -> sawPref <- true
+                                        | H2EventHeaders (sid, _, es) when sid = 1 && es -> sawS1 <- true
+                                        | H2EventHeaders (sid, _, es) when sid = 3 && not es -> sawS3Hdr <- true
+                                        | H2EventData (sid, dOff, dLen, es) when sid = 3 && es ->
+                                            sawS3Data <- (dLen = body3.Length && arraysEqualSlice decBuf dOff body3 0 body3.Length)
+                                        | _ -> ()
+                                        steps <- steps + 1
+                                    fails <- checkCond (sawPref && sawS1 && sawS3Hdr && sawS3Data) "s4: server decoded PQ-encrypted H2 preface + stream 1 + stream 3 DATA" fails
+                | _ -> fails <- checkCond false "s4: createDynamicTable" fails
+            | _ -> fails <- checkCond false "s4: createH2ServerEndpoint / createH2ClientEndpoint" fails
+        | _ -> fails <- checkCond false "s4: createPqTls sessions for h2" fails
+
+        // Exact-reason negative: H2 disabled in EnabledAlpnMask = 5 (http/1.1 + h3 only)
+        match HostServerIoUringProfile.createConfigFromMask HostServerReactorMode.ReactorIoUring 2 64 64 512 50 64 32 32 15000 1200 443 86400 PqGroup.GroupX25519MlKem768 PqSigScheme.SigMlDsa65 TlsCipherSuite.TlsAes256GcmSha384 TlsVerifyMode.VerifyPinnedPqRoot 5 32768 24576 8192 16384 with
+        | Error _ -> fails <- checkCond false "s4: create mask=5 config" fails
+        | Ok cfgNoH2 ->
+            fails <- checkCond (match HostServerIoUringProfile.createH2ServerEndpoint cfgNoH2 false with | Error H2ErrorCode.H2ProtocolError -> true | _ -> false) "s4: H2 server endpoint rejected when h2 disabled" fails
+            fails <- checkCond (match HostServerIoUringProfile.createPqTlsServerSession cfgNoH2 TlsAlpn.AlpnH2 srvId with | Error TlsError.NoApplicationProtocol -> true | _ -> false) "s4: PQ TLS h2 rejected when h2 disabled" fails
+        fails
+
+// =========================================================================
+// Suite 5: End-to-End PQ QUIC v1 (Quic/Native) + HTTP/3 (QPACK/HEADERS/DATA)
+// =========================================================================
+
+let testSuite5LivePqQuicAndHttp3 () : int =
+    let mutable fails = 0
+    match makeMlDsa65Fixture 5 with
+    | None -> checkCond false "s5: makeMlDsa65Fixture" fails
+    | Some (srvId, cliVerify, _) ->
+        let dCfg = HostServerIoUringProfile.defaultConfig ()
+        let cliCid = makeTestCid 50 8
+        let origDcid = makeTestCid 51 8
+        let srvCid = makeTestCid 52 8
+        let cliAddr = makeEndpoint 55100
+        let srvAddr = makeEndpoint 4433
+        let sni = String.toBytes "h3.fidelity.dev"
+        let cliRand : int array = Array.zeroCreate 32
+        let srvRand : int array = Array.zeroCreate 32
+        let cliEnt : int array = Array.zeroCreate 96
+        let srvEnt : int array = Array.zeroCreate 64
+        fillPattern cliRand 53
+        fillPattern srvRand 54
+        fillPattern cliEnt 55
+        fillPattern srvEnt 56
+
+        match HostServerIoUringProfile.buildQuicH3Config dCfg QuicRole.QuicRoleClient cliCid origDcid,
+              HostServerIoUringProfile.buildQuicH3Config dCfg QuicRole.QuicRoleServer srvCid origDcid,
+              HostServerIoUringProfile.createQuicH3Client dCfg cliCid origDcid srvAddr (View.asReadOnly (View.ofArray sni)) cliVerify (View.asReadOnly (View.ofArray cliRand)) (View.ofArray cliEnt) CongestionMode.CongestionNewReno 1000000,
+              HostServerIoUringProfile.createQuicH3Server dCfg srvCid origDcid cliAddr srvId (View.asReadOnly (View.ofArray srvRand)) (View.asReadOnly (View.ofArray srvEnt)) CongestionMode.CongestionNewReno 1000000 with
+        | Ok qCliCfg, Ok qSrvCfg, Ok qCli, Ok qSrv ->
+            let (cPkts, sPkts, errs, t1) = pumpDirectQuicPair qCli qSrv cliAddr srvAddr 2000000 32
+            let mutable tNow = t1
+            fails <- checkCond (errs = 0 && cPkts > 0 && sPkts > 0) "s5: PQ QUIC v1 handshake packets exchanged" fails
+            fails <- checkCond (QuicNativeEngine.isHandshakeConfirmed qCli && QuicNativeEngine.isHandshakeConfirmed qSrv) "s5: both QUIC endpoints handshake confirmed" fails
+            fails <- checkCond (QuicNativeEngine.negotiatedAlpn qCli = TlsAlpn.AlpnH3 && QuicNativeEngine.negotiatedAlpn qSrv = TlsAlpn.AlpnH3) "s5: negotiated QUIC ALPN is h3" fails
+            fails <- checkCond (QuicNativeEngine.negotiatedGroup qCli = PqGroup.GroupX25519MlKem768 && QuicNativeEngine.negotiatedGroup qSrv = PqGroup.GroupX25519MlKem768) "s5: negotiated QUIC KEM is X25519MLKEM768" fails
+
+            match HostServerIoUringProfile.createH3ClientConnection dCfg qCliCfg,
+                  HostServerIoUringProfile.createH3ServerConnection dCfg qSrvCfg with
+            | Ok h3Cli0, Ok h3Srv0 ->
+                let cCtrlBuf : int array = Array.zeroCreate 512
+                let sCtrlBuf : int array = Array.zeroCreate 512
+                let rxBuf : int array = Array.zeroCreate 4096
+                let encBuf : int array = Array.zeroCreate 512
+                let decBuf : int array = Array.zeroCreate 512
+                let reqBuf : int array = Array.zeroCreate 2048
+                let respBuf : int array = Array.zeroCreate 2048
+                let arenaBuf : int array = Array.zeroCreate 4096
+
+                // Exchange HTTP/3 initial Control Streams (SETTINGS) over live encrypted 1-RTT QUIC uni streams
+                match QuicNativeEngine.openLocalStream qCli true,
+                      QuicNativeEngine.openLocalStream qSrv true,
+                      H3Connection.emitInitialControlStream h3Cli0 (View.ofArray cCtrlBuf) (Faults.create 512),
+                      H3Connection.emitInitialControlStream h3Srv0 (View.ofArray sCtrlBuf) (Faults.create 512) with
+                | Ok qCliCtrlSid, Ok qSrvCtrlSid, Ok (h3Cli1, cCtrlSid, cCtrlCur), Ok (h3Srv1, sCtrlSid, sCtrlCur) ->
+                    fails <- checkCond (qCliCtrlSid = cCtrlSid && qSrvCtrlSid = sCtrlSid) "s5: QUIC uni control stream IDs match H3" fails
+                    match quicWriteAndDeliver qCli qSrv qCli qSrv cliAddr srvAddr cCtrlSid cCtrlBuf cCtrlCur.Offset false tNow rxBuf with
+                    | Error _ -> fails <- checkCond false "s5: deliver client H3 control stream" fails
+                    | Ok (gotC, _, t2) ->
+                        tNow <- t2
+                        match H3Connection.onUniStreamOpen h3Srv1 cCtrlSid (View.asReadOnly (View.ofArray rxBuf)) (Faults.create gotC) with
+                        | Error _ -> fails <- checkCond false "s5: server open client H3 control stream" fails
+                        | Ok (H3UniControl, h3Srv2, curAfterType) ->
+                            match H3Connection.onControlFrame h3Srv2 (View.asReadOnly (View.ofArray rxBuf)) curAfterType with
+                            | Ok (H3EventSettingsReceived _, h3Srv3, _) ->
+                                match quicWriteAndDeliver qSrv qCli qCli qSrv cliAddr srvAddr sCtrlSid sCtrlBuf sCtrlCur.Offset false tNow rxBuf with
+                                | Error _ -> fails <- checkCond false "s5: deliver server H3 control stream" fails
+                                | Ok (gotS, _, t3) ->
+                                    tNow <- t3
+                                    match H3Connection.onUniStreamOpen h3Cli1 sCtrlSid (View.asReadOnly (View.ofArray rxBuf)) (Faults.create gotS) with
+                                    | Ok (H3UniControl, h3Cli2, curSrvType) ->
+                                        match H3Connection.onControlFrame h3Cli2 (View.asReadOnly (View.ofArray rxBuf)) curSrvType with
+                                        | Ok (H3EventSettingsReceived _, h3Cli3, _) ->
+                                            // Request/Response round-trip on bidi stream 0: POST /h3-echo + DATA -> 200 + DATA
+                                            match QuicNativeEngine.openLocalStream qCli false,
+                                                  H3Connection.openRequestStream h3Cli3 with
+                                            | Ok qReqSid, Ok (reqSid, h3Cli4) ->
+                                                fails <- checkCond (qReqSid = reqSid) "s5: QUIC bidi stream ID matches H3 request stream" fails
+                                                let reqHdrs : HttpHeader array = [
+                                                    { Name = ":method"; Value = "POST" }
+                                                    { Name = ":scheme"; Value = "https" }
+                                                    { Name = ":authority"; Value = "h3.fidelity.dev" }
+                                                    { Name = ":path"; Value = "/h3-echo" }
+                                                ]
+                                                let reqBody = String.toBytes "pq-quic-h3-request-body"
+                                                match H3Connection.encodeRequestHeaders h3Cli4 reqSid reqHdrs false false (View.ofArray encBuf) (Faults.create 512) (View.ofArray reqBuf) (Faults.create 2048) with
+                                                | Error _ -> fails <- checkCond false "s5: encodeRequestHeaders" fails
+                                                | Ok (h3Cli5, _, reqCur1) ->
+                                                    let (rData, reqCur2) = H3Connection.encodeData reqSid (View.asReadOnly (View.ofArray reqBody)) 0 reqBody.Length (View.ofArray reqBuf) reqCur1
+                                                    fails <- checkCond (match rData with | Ok _ -> true | Error _ -> false) "s5: encoded H3 DATA frame" fails
+                                                    match quicWriteAndDeliver qCli qSrv qCli qSrv cliAddr srvAddr reqSid reqBuf reqCur2.Offset true tNow rxBuf with
+                                                    | Error _ -> fails <- checkCond false "s5: deliver H3 request stream" fails
+                                                    | Ok (gotReq, sawFinReq, t4) ->
+                                                        tNow <- t4
+                                                        fails <- checkCond (sawFinReq && gotReq > 0) "s5: server received H3 request + FIN over QUIC" fails
+                                                        match H3Connection.onRequestStreamFrame h3Srv3 reqSid (View.asReadOnly (View.ofArray rxBuf)) (Faults.create gotReq) false (View.ofArray arenaBuf) (View.ofArray decBuf) (Faults.create 512) with
+                                                        | Ok (H3EventHeadersReceived (_, pHdrs, _), h3Srv4, afterHdrCur, _) ->
+                                                            fails <- checkCond (pHdrs.IsRequest && pHdrs.Method = HttpMethod.Post) "s5: server decoded H3 POST HEADERS" fails
+                                                            match H3Connection.onRequestStreamFrame h3Srv4 reqSid (View.asReadOnly (View.ofArray rxBuf)) afterHdrCur true (View.ofArray arenaBuf) (View.ofArray decBuf) (Faults.create 512) with
+                                                            | Ok (H3EventDataReceived (_, dOff, dLen, dFin), h3Srv5, _, _) ->
+                                                                fails <- checkCond (dFin && dLen = reqBody.Length && arraysEqualSlice rxBuf dOff reqBody 0 reqBody.Length) "s5: server verified exact H3 DATA payload" fails
+                                                                let respHdrs : HttpHeader array = [ { Name = ":status"; Value = "200" } ]
+                                                                let respBody = String.toBytes "pq-quic-h3-response-ok"
+                                                                match H3Connection.encodeResponseHeaders h3Srv5 reqSid respHdrs false false (View.ofArray encBuf) (Faults.create 512) (View.ofArray respBuf) (Faults.create 2048) with
+                                                                | Error _ -> fails <- checkCond false "s5: encodeResponseHeaders" fails
+                                                                | Ok (_, _, respCur1) ->
+                                                                    let (rRespD, respCur2) = H3Connection.encodeData reqSid (View.asReadOnly (View.ofArray respBody)) 0 respBody.Length (View.ofArray respBuf) respCur1
+                                                                    fails <- checkCond (match rRespD with | Ok _ -> true | Error _ -> false) "s5: encoded H3 response DATA" fails
+                                                                    match quicWriteAndDeliver qSrv qCli qCli qSrv cliAddr srvAddr reqSid respBuf respCur2.Offset true tNow rxBuf with
+                                                                    | Error _ -> fails <- checkCond false "s5: deliver H3 response stream" fails
+                                                                    | Ok (gotResp, sawFinResp, _) ->
+                                                                        fails <- checkCond (sawFinResp && gotResp > 0) "s5: client received H3 response + FIN" fails
+                                                                        match H3Connection.onRequestStreamFrame h3Cli5 reqSid (View.asReadOnly (View.ofArray rxBuf)) (Faults.create gotResp) false (View.ofArray arenaBuf) (View.ofArray decBuf) (Faults.create 512) with
+                                                                        | Ok (H3EventHeadersReceived (_, pResp, _), h3Cli6, afterRespHdr, _) ->
+                                                                            fails <- checkCond (pResp.IsResponse && pResp.StatusCode = 200) "s5: client decoded H3 200 response HEADERS" fails
+                                                                            match H3Connection.onRequestStreamFrame h3Cli6 reqSid (View.asReadOnly (View.ofArray rxBuf)) afterRespHdr true (View.ofArray arenaBuf) (View.ofArray decBuf) (Faults.create 512) with
+                                                                            | Ok (H3EventDataReceived (_, rOff, rLen, rFin), _, _, _) ->
+                                                                                fails <- checkCond (rFin && rLen = respBody.Length && arraysEqualSlice rxBuf rOff respBody 0 respBody.Length) "s5: client verified exact H3 response DATA" fails
+                                                                            | _ -> fails <- checkCond false "s5: client decode H3 response DATA" fails
+                                                                        | _ -> fails <- checkCond false "s5: client decode H3 response HEADERS" fails
+                                                            | _ -> fails <- checkCond false "s5: server decode H3 request DATA" fails
+                                                        | _ -> fails <- checkCond false "s5: server decode H3 request HEADERS" fails
+                                            | _ -> fails <- checkCond false "s5: openRequestStream" fails
+                                        | _ -> fails <- checkCond false "s5: client decode server H3 SETTINGS" fails
+                                    | _ -> fails <- checkCond false "s5: client open server H3 control stream" fails
+                            | _ -> fails <- checkCond false "s5: server decode client H3 SETTINGS" fails
+                        | _ -> fails <- checkCond false "s5: server H3 control stream kind" fails
+                | _ -> fails <- checkCond false "s5: emitInitialControlStream" fails
+            | _ -> fails <- checkCond false "s5: createH3ClientConnection / createH3ServerConnection" fails
+        | _ -> fails <- checkCond false "s5: createQuicH3Client / createQuicH3Server" fails
+
+        // Exact-reason negatives: H3 disabled in EnabledAlpnMask = 3 (http/1.1 + h2 only), mismatched sig scheme
+        match HostServerIoUringProfile.createConfigFromMask HostServerReactorMode.ReactorIoUring 2 64 64 512 50 64 32 32 15000 1200 443 86400 PqGroup.GroupX25519MlKem768 PqSigScheme.SigMlDsa65 TlsCipherSuite.TlsAes256GcmSha384 TlsVerifyMode.VerifyPinnedPqRoot 3 32768 24576 8192 16384 with
+        | Error _ -> fails <- checkCond false "s5: create mask=3 config" fails
+        | Ok cfgNoH3 ->
+            fails <- checkCond (match HostServerIoUringProfile.buildQuicH3Config cfgNoH3 QuicRole.QuicRoleServer srvCid origDcid with | Error FaultKind.FaultProtocolViolation -> true | _ -> false) "s5: buildQuicH3Config rejected when h3 disabled" fails
+            fails <- checkCond (match HostServerIoUringProfile.createH3Settings cfgNoH3 with | Error H3ErrorCode.H3SettingsError -> true | _ -> false) "s5: createH3Settings rejected when h3 disabled" fails
+        fails
+
+// =========================================================================
+// Suite 6: Fault-Injection SIGTERM Graceful Drain Across Concurrent Active
+//          HTTP/1.1 + HTTP/2 (2 conns) + HTTP/3 + 503 Rejection + Reclamation
+// =========================================================================
+
+let testSuite6SigtermGracefulDrain () : int =
+    let mutable fails = 0
+    let dCfg = HostServerIoUringProfile.defaultConfig ()
+    let sk = createMockSignalKernel ()
+    let sOps = signalOpsOf sk
+    let uk = createMockMultiUring ()
+    let uOps = multiUringOpsOf uk
+
+    match HostServerIoUringProfile.createCoordinator sOps dCfg,
+          HostServerIoUringProfile.createIoUringWorker uOps dCfg 0 with
+    | Ok coord0, Ok worker0 ->
+        let probeBuf : int array = Array.zeroCreate 512
+        let dateCache = UtcClock.createHttpDateCache ()
+        let healthz = String.toBytes "/healthz"
+        let readyz = String.toBytes "/readyz"
+
+        // Starting phase: /healthz -> 503, /readyz -> 503 (ContainerLifecycle fail-closed until Ready)
+        let (stH0, _, _) = HostServerIoUringProfile.handleCoordinatorProbe coord0 (View.asReadOnly (View.ofArray healthz)) 0 healthz.Length (View.ofArray probeBuf) (Faults.create 512) 1798000000 dateCache
+        let (stR0, _, _) = HostServerIoUringProfile.handleCoordinatorProbe coord0 (View.asReadOnly (View.ofArray readyz)) 0 readyz.Length (View.ofArray probeBuf) (Faults.create 512) 1798000000 dateCache
+        fails <- checkCond (stH0 = 503 && stR0 = 503) "s6: Starting phase /healthz=503 /readyz=503" fails
+
+        match HostServerIoUringProfile.markCoordinatorReady coord0 with
+        | Error _ -> fails <- checkCond false "s6: markCoordinatorReady" fails
+        | Ok coord1 ->
+            let (stR1, _, _) = HostServerIoUringProfile.handleCoordinatorProbe coord1 (View.asReadOnly (View.ofArray readyz)) 0 readyz.Length (View.ofArray probeBuf) (Faults.create 512) 1798000000 dateCache
+            fails <- checkCond (stR1 = 200) "s6: Ready phase /readyz=200" fails
+
+            // Admit active concurrent work across ALL 3 protocols: HTTP/1.1 + HTTP/2 (conn 0 stream 1, conn 1 stream 3) + HTTP/3 (conn 0 stream 0)
+            match HostServerIoUringProfile.admitHttp11Request coord1 with
+            | Error _ -> fails <- checkCond false "s6: admitHttp11Request" fails
+            | Ok coord2 ->
+                match HostServerIoUringProfile.admitH2Stream coord2 0 1 with
+                | Error _ -> fails <- checkCond false "s6: admitH2Stream conn0 sid1" fails
+                | Ok coord3 ->
+                    match HostServerIoUringProfile.admitH2Stream coord3 1 3 with
+                    | Error _ -> fails <- checkCond false "s6: admitH2Stream conn1 sid3" fails
+                    | Ok coord4 ->
+                        match HostServerIoUringProfile.admitH3Stream coord4 0 0 with
+                        | Error _ -> fails <- checkCond false "s6: admitH3Stream conn0 sid0" fails
+                        | Ok coord5 ->
+                            let stActive = HostServerIoUringProfile.coordinatorDrainStatus coord5
+                            fails <- checkCond (stActive.Http11InFlight = 1 && stActive.H2InFlight = 2 && stActive.H3InFlight = 1 && stActive.TotalInFlight = 4) "s6: active in-flight = 1 HTTP/1.1 + 2 H2 + 1 H3 = 4" fails
+
+                            // Inject SIGTERM while all 4 requests/streams are active!
+                            sk.PendingSig.[0] <- SIGTERM
+
+                            // Prepare live H2 (2 connections) and H3 server endpoints for GOAWAY emission
+                            match HostServerIoUringProfile.createH2ServerEndpoint dCfg false,
+                                  HostServerIoUringProfile.createH2ServerEndpoint dCfg false,
+                                  HostServerIoUringProfile.buildQuicH3Config dCfg QuicRole.QuicRoleServer (makeTestCid 61 8) (makeTestCid 62 8) with
+                            | Ok (h2A, _), Ok (h2B, _), Ok qSrvCfg ->
+                                match HostServerIoUringProfile.createH3ServerConnection dCfg qSrvCfg with
+                                | Error _ -> fails <- checkCond false "s6: createH3ServerConnection for GOAWAY" fails
+                                | Ok h3Srv ->
+                                    let goBufA : int array = Array.zeroCreate 256
+                                    let goBufB : int array = Array.zeroCreate 256
+                                    let goBuf3 : int array = Array.zeroCreate 256
+                                    match HostServerIoUringProfile.pollSignalsAndEmitH2Goaway sOps coord5 0 h2A (View.ofArray goBufA) (Faults.create 256) 10000 with
+                                    | Error _ -> fails <- checkCond false "s6: pollSignalsAndEmitH2Goaway conn0" fails
+                                    | Ok (coord6, h2A1, curA, emittedA) ->
+                                        fails <- checkCond (emittedA && h2A1.GoawaySent && curA.Offset > 0 && HostServerIoUringProfile.coordinatorH2GoawayLastStreamId coord6 0 >= 0) "s6: emitted RFC 9113 GOAWAY on H2 conn 0" fails
+                                        match HostServerIoUringProfile.pollSignalsAndEmitH2Goaway sOps coord6 1 h2B (View.ofArray goBufB) (Faults.create 256) 10005 with
+                                        | Error _ -> fails <- checkCond false "s6: pollSignalsAndEmitH2Goaway conn1" fails
+                                        | Ok (coord7, h2B1, curB, emittedB) ->
+                                            fails <- checkCond (emittedB && h2B1.GoawaySent && curB.Offset > 0) "s6: emitted RFC 9113 GOAWAY on H2 conn 1 independently" fails
+                                            match HostServerIoUringProfile.pollSignalsAndEmitH3Goaway sOps coord7 0 h3Srv (View.ofArray goBuf3) (Faults.create 256) 10010 with
+                                            | Error _ -> fails <- checkCond false "s6: pollSignalsAndEmitH3Goaway conn0" fails
+                                            | Ok (coord8, h3Srv1, cur3, emitted3) ->
+                                                fails <- checkCond (emitted3 && h3Srv1.HasLocalGoaway && h3Srv1.LocalGoawayId = 4 && cur3.Offset > 0 && HostServerIoUringProfile.coordinatorH3GoawayId coord8 0 = 4) "s6: emitted RFC 9114 GOAWAY(id=4) on H3 conn 0" fails
+
+                                                // Immediately after SIGTERM: /readyz -> 503 AND new admissions rejected fail-closed!
+                                                let (stRDrain, _, _) = HostServerIoUringProfile.handleCoordinatorProbe coord8 (View.asReadOnly (View.ofArray readyz)) 0 readyz.Length (View.ofArray probeBuf) (Faults.create 512) 1798000010 dateCache
+                                                let rejNew11 = HostServerIoUringProfile.admitHttp11Request coord8
+                                                let rejNewH2 = HostServerIoUringProfile.admitH2Stream coord8 0 5
+                                                let rejNewH3 = HostServerIoUringProfile.admitH3Stream coord8 0 4
+                                                fails <- checkCond (stRDrain = 503) "s6: /readyz flipped to 503 on SIGTERM" fails
+                                                fails <- checkCond (match rejNew11 with | Error ServerError.ServerDraining -> true | _ -> false) "s6: new HTTP/1.1 admission rejected during drain" fails
+                                                fails <- checkCond (match rejNewH2 with | Error ServerError.ServerDraining -> true | _ -> false) "s6: new H2 stream 5 rejected during drain" fails
+                                                fails <- checkCond (match rejNewH3 with | Error ServerError.ServerDraining -> true | _ -> false) "s6: new H3 stream 4 rejected during drain" fails
+
+                                                // Complete all 4 active in-flight operations within DrainGraceWindowMs
+                                                match HostServerIoUringProfile.completeHttp11Request coord8 11000 with
+                                                | Error _ -> fails <- checkCond false "s6: completeHttp11Request" fails
+                                                | Ok c9 ->
+                                                    match HostServerIoUringProfile.completeH2Stream c9 11100 with
+                                                    | Error _ -> fails <- checkCond false "s6: completeH2Stream #1" fails
+                                                    | Ok c10 ->
+                                                        match HostServerIoUringProfile.completeH2Stream c10 11200 with
+                                                        | Error _ -> fails <- checkCond false "s6: completeH2Stream #2" fails
+                                                        | Ok c11 ->
+                                                            match HostServerIoUringProfile.completeH3Stream c11 11300 with
+                                                            | Error _ -> fails <- checkCond false "s6: completeH3Stream" fails
+                                                            | Ok c12 ->
+                                                                match HostServerIoUringProfile.pollSignalsAndDrain sOps c12 11400 with
+                                                                | Error _ -> fails <- checkCond false "s6: pollSignalsAndDrain final" fails
+                                                                | Ok c13 ->
+                                                                    let cClosed = HostServerIoUringProfile.closeCoordinator sOps c13
+                                                                    match IoUringReactor.closeReactor uOps worker0 with
+                                                                    | Error _ -> fails <- checkCond false "s6: closeReactor after drain" fails
+                                                                    | Ok wClosed ->
+                                                                        let stFinal = HostServerIoUringProfile.coordinatorDrainStatus cClosed
+                                                                        let reclaimed = HostServerIoUringProfile.verifyCleanDrainReclamation cClosed (IoUringReactor.isClosed wClosed) (IoUringReactor.appOwnedCount wClosed) (IoUringReactor.txActiveCount wClosed) (IoUringReactor.trackedFdCount wClosed) 0
+                                                                        fails <- checkCond (stFinal.LifecyclePhase = ContainerPhase.Stopped && stFinal.ExitStatus = 0 && stFinal.TotalInFlight = 0 && stFinal.CleanlyDrained) "s6: drained cleanly to Stopped exit 0" fails
+                                                                        fails <- checkCond (reclaimed && uk.OpenRingCount.[0] = 0 && uk.OpenFdCount.[0] = 0 && sk.IsOpen.[0] = 0 && sk.CloseCount.[0] = 1) "s6: zero leaked rings, fds, PBUFs, slabs, signalfd" fails
+                            | _ -> fails <- checkCond false "s6: prepare H2/H3 endpoints for GOAWAY" fails
+    | _ -> fails <- checkCond false "s6: createCoordinator / createIoUringWorker" fails
+
+    // Fault-injection negative: hard-deadline drain timeout -> ExitStatus = 124 (CleanlyDrained = false)
+    let skTo = createMockSignalKernel ()
+    let sOpsTo = signalOpsOf skTo
+    match HostServerIoUringProfile.createCoordinator sOpsTo dCfg with
+    | Error _ -> fails <- checkCond false "s6: timeout coordinator create" fails
+    | Ok ct0 ->
+        match HostServerIoUringProfile.markCoordinatorReady ct0 with
+        | Error _ -> fails <- checkCond false "s6: timeout markReady" fails
+        | Ok ct1 ->
+            match HostServerIoUringProfile.admitHttp11Request ct1 with
+            | Error _ -> fails <- checkCond false "s6: timeout admit stuck request" fails
+            | Ok ct2 ->
+                skTo.PendingSig.[0] <- SIGTERM
+                match HostServerIoUringProfile.pollSignalsAndDrain sOpsTo ct2 1000 with
+                | Error _ -> fails <- checkCond false "s6: timeout SIGTERM enter draining" fails
+                | Ok ct3 ->
+                    // Advance past DrainGraceWindowMs (15000ms) while request is still stuck in-flight
+                    match HostServerIoUringProfile.pollSignalsAndDrain sOpsTo ct3 20000 with
+                    | Error _ -> fails <- checkCond false "s6: timeout poll past deadline" fails
+                    | Ok ct4 ->
+                        let ctClosed = HostServerIoUringProfile.closeCoordinator sOpsTo ct4
+                        let stTo = HostServerIoUringProfile.coordinatorDrainStatus ctClosed
+                        fails <- checkCond (stTo.LifecyclePhase = ContainerPhase.Stopped && stTo.ExitStatus = 124 && not stTo.CleanlyDrained) "s6: stuck work past deadline stops deterministically with exit 124" fails
+    fails
+
+// =========================================================================
+// Main Entry Point
+// =========================================================================
+
+[<EntryPoint>]
+let main (_args: string array) : int =
+    let f1 = testSuite1ConfigAndAlpn ()
+    let f2 = testSuite2MultiRingAndEngine ()
+    let f3 = testSuite3LivePqHttp1AndWebSocket ()
+    let f4 = testSuite4LivePqHttp2 ()
+    let f5 = testSuite5LivePqQuicAndHttp3 ()
+    let f6 = testSuite6SigtermGracefulDrain ()
+    let totalFails = f1 + f2 + f3 + f4 + f5 + f6
+    if totalFails = 0 then
+        Console.writeln "HostServerIoUringProfileTests: ALL PASSED (6 suites: config/ALPN, multi-ring io_uring/seccomp/engine, live PQ TLS HTTP/1.1+WS, live PQ TLS HTTP/2, live PQ QUIC+HTTP/3, SIGTERM graceful drain)"
+        0
+    else
+        Console.writeln "HostServerIoUringProfileTests: FAILED"
+        1
