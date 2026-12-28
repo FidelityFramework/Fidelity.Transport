@@ -1,0 +1,2526 @@
+///{ Stratum 6: Pure sans-IO bounded RFC 9204 QPACK encoder, decoder, dynamic ring table,
+     encoder/decoder instruction streams, blocked-stream enforcement, and QPACK bomb protection
+     (Fidelity.Transport #35, TR-002, TR-003, TR-004, TR-005, TR-020, TR-025).
+     Zero heap allocation on hot paths; strict ProofKernel contracts on dynamic table capacity,
+     entry counts, slice bounds, RequiredInsertCount/KnownReceivedCount synchronization,
+     blocked-stream bounds, and pre-copy MaxDecodedHeaderListSize bomb ceiling.
+}///
+module Fidelity.Transport.Http.Http3.QpackCodec
+
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Http.Core.HttpTypes
+open Fidelity.Transport.Quic.Contracts.QuicVarInt
+open Fidelity.Transport.Http.Http3.H3Types
+open Fidelity.Transport.Http.Http3.QpackHuffman
+open Fidelity.Transport.Http.Http3.QpackStaticTable
+
+/// ProofKernel-verified QPACK dynamic table invariants (RFC 9204 section 3.2).
+type QpackTableMetrics : struct = {
+    MaxTableCapacity: int
+    Capacity: int
+    UsedBytes: int
+    MaxEntries: int
+    EntryCount: int
+    InsertCount: int
+    DroppedCount: int
+    KnownReceivedCount: int
+}
+    invariant (
+        0 <= MaxTableCapacity && MaxTableCapacity <= 65536
+        && 0 <= Capacity && Capacity <= MaxTableCapacity
+        && 0 <= UsedBytes && UsedBytes <= Capacity
+        && 0 <= MaxEntries && MaxEntries <= 2048
+        && 0 <= EntryCount && EntryCount <= MaxEntries
+        && 0 <= DroppedCount && DroppedCount <= InsertCount
+        && EntryCount = InsertCount - DroppedCount
+        && 0 <= KnownReceivedCount && KnownReceivedCount <= InsertCount)
+
+/// ProofKernel-verified QPACK blocked-stream count bound (SETTINGS_QPACK_BLOCKED_STREAMS).
+type QpackBlockedMetrics : struct = {
+    MaxBlockedStreams: int
+    BlockedStreamCount: int
+}
+    invariant (
+        0 <= MaxBlockedStreams && MaxBlockedStreams <= 64
+        && 0 <= BlockedStreamCount && BlockedStreamCount <= MaxBlockedStreams)
+
+/// Zero-copy decoded header field slice inside a caller-supplied arena buffer.
+type QpackHeaderField : struct = {
+    NameOff: int
+    NameLen: int
+    ValOff: int
+    ValLen: int
+    NeverIndexed: bool
+}
+    invariant (0 <= NameOff && 0 <= NameLen && 0 <= ValOff && 0 <= ValLen)
+
+/// Decoded QPACK field section header list and RFC 9114 section 4.2.2 accounted size.
+type QpackDecodedSection = {
+    Headers: QpackHeaderField array
+    HeaderCount: int
+    RequiredInsertCount: int
+    TotalFieldSectionSize: int
+    ArenaUsed: int
+}
+
+/// Outcome of decoding a QPACK field section for a request stream.
+type QpackDecodeOutcome =
+    | QpackDecoded of QpackDecodedSection
+    | QpackBlocked of int
+    | QpackDecodeError of H3ErrorCode
+
+/// Bounded FIFO dynamic ring table (RFC 9204 section 3.2) backed by fixed-size storage.
+type QpackDynamicTable = {
+    Metrics: QpackTableMetrics
+    SlotNameOff: int array
+    SlotNameLen: int array
+    SlotValOff: int array
+    SlotValLen: int array
+    SlotAbsIdx: int array
+    Arena: int array
+    ArenaTail: int
+}
+
+/// Pure sans-IO QPACK encoder with bounded dynamic table, FIFO pending section acknowledgment
+/// tracker, per-entry reference counts, and pre-allocated scratch buffers (zero per-frame allocation).
+type QpackEncoder = {
+    Table: QpackDynamicTable
+    NegotiatedPeerMaxTableCapacity: int
+    PeerMaxBlockedStreams: int
+    PendingAckStreamIds: int array
+    PendingAckRics: int array
+    PendingAckSeqs: int array
+    PendingAckActive: bool array
+    PendingAckRefs: int array
+    PendingAckRefCounts: int array
+    NextPendingAckSeq: int
+    SlotRefCount: int array
+    CurSectionRefs: int array
+    PreflightInsHdrIdx: int array
+    PreflightInsAbsIdx: int array
+    ScratchName: int array
+    ScratchVal: int array
+    ScratchLineBuf: int array
+}
+
+/// Pure sans-IO QPACK decoder with bounded dynamic table, distinct blocked-stream FIFO buffer,
+/// pre-copy bomb ceiling, and pre-allocated scratch buffers (zero per-frame allocation).
+type QpackDecoder = {
+    Table: QpackDynamicTable
+    Blocked: QpackBlockedMetrics
+    MaxDecodedHeaderListSize: int
+    BlockedActive: bool array
+    BlockedStreamIds: int array
+    BlockedRics: int array
+    BlockedSeqs: int array
+    BlockedKinds: int array
+    BlockedPushIds: int array
+    BlockedPayloads: int array
+    BlockedPayloadLens: int array
+    NextBlockedSeq: int
+    ScratchName: int array
+    ScratchVal: int array
+    DecodedHeadersScratch: QpackHeaderField array
+}
+
+signature
+    val isValidSliceCode (srcLen: int) (off: int) (len: int) : int
+    val entryOverheadSize (nameLen: int) (valLen: int) : int
+    val computeMaxEntries (maxTableCap: int) : int
+    val encodeRequiredInsertCount (ric: int) (maxEntries: int) : int
+    val decodeRequiredInsertCount (encodedRic: int) (totalInserts: int) (maxEntries: int) : int
+    val computeBaseFromDelta (ric: int) (signBit: int) (deltaBase: int) : int
+    val resolveRelativeIndex (baseIdx: int) (relIdx: int) (ric: int) (dropped: int) (insertCount: int) : int
+    val resolvePostBaseIndex (baseIdx: int) (postBaseIdx: int) (ric: int) (dropped: int) (insertCount: int) : int
+    val resolveEncoderRelativeIndex (insertCount: int) (dropped: int) (relIdx: int) : int
+    val canDecodeAtInsertCountCode (requiredInsertCount: int) (insertCount: int) : int
+    val canDecodeAtInsertCount (requiredInsertCount: int) (insertCount: int) : bool
+    val canDecodeWithoutBlockingCode (requiredInsertCount: int) (insertCount: int) : int
+    val canDecodeWithoutBlocking (requiredInsertCount: int) (insertCount: int) : bool
+    val canEncoderBlockStreamCode (isAlreadyBlockedFlag: int) (blockedStreamsCount: int) (peerMaxBlockedStreams: int) : int
+    val canEncoderReferenceAbsIdxCode (canBlockFlag: int) (absIdx: int) (dropped: int) (insertCount: int) (knownReceivedCount: int) : int
+    val verifyEncoderSectionRicCode (canBlockFlag: int) (ric: int) (knownReceivedCount: int) (insertCount: int) : int
+    val checkedAdvanceKnownReceivedCode (curKnown: int) (newKnown: int) (insertCount: int) : int
+    val canEvictEntryCode (refCount: int) (absIdx: int) (knownReceivedCount: int) : int
+    val checkedHeaderListSizeAccum (curSize: int) (entrySize: int) (maxHeaderListSize: int) : int
+    val canAcceptBlockedStreamCode (blockedCount: int) (maxBlocked: int) : int
+    val canAcceptBlockedStream (blockedCount: int) (maxBlocked: int) : bool
+
+    val encodePrefixInt (firstByteHigh: int) (prefixBits: int) (value: int) (dst: View<int>) (cur: Cursor) : Result<Cursor, H3ErrorCode> * Cursor
+    val decodePrefixInt (firstByte: int) (prefixBits: int) (src: ReadOnlyView<int>) (curAfterFirst: Cursor) : Result<int, H3ErrorCode> * Cursor
+    val encodeFieldSectionPrefix (maxTableCap: int) (ric: int) (baseIdx: int) (dst: View<int>) (cur: Cursor) : Result<Cursor, H3ErrorCode> * Cursor
+    val encodeSectionAck (streamId: int) (dst: View<int>) (cur: Cursor) : Result<Cursor, H3ErrorCode> * Cursor
+    val encodeStreamCancellation (streamId: int) (dst: View<int>) (cur: Cursor) : Result<Cursor, H3ErrorCode> * Cursor
+    val encodeInsertCountIncrement (inc: int) (dst: View<int>) (cur: Cursor) : Result<Cursor, H3ErrorCode> * Cursor
+
+    val createEncoder (peerMaxTableCap: int) (peerMaxBlocked: int) : Result<QpackEncoder, H3ErrorCode>
+    val configurePeerSettings (enc: QpackEncoder) (peerMaxTableCap: int) (peerMaxBlocked: int) : Result<QpackEncoder, H3ErrorCode>
+    val countPotentiallyBlockedStreams (enc: QpackEncoder) : int
+    val encodeSetCapacity (enc: QpackEncoder) (capacity: int) (dst: View<int>) (cur: Cursor) : Result<QpackEncoder * Cursor, H3ErrorCode> * Cursor
+    val encodeInsertWithNameRef (enc: QpackEncoder) (isStatic: bool) (index: int) (value: ReadOnlyView<int>) (valOff: int) (valLen: int) (useHuffman: bool) (dst: View<int>) (cur: Cursor) : Result<QpackEncoder * Cursor, H3ErrorCode> * Cursor
+    val encodeInsertWithLiteralName (enc: QpackEncoder) (name: ReadOnlyView<int>) (nameOff: int) (nameLen: int) (nameHuff: bool) (value: ReadOnlyView<int>) (valOff: int) (valLen: int) (valHuff: bool) (dst: View<int>) (cur: Cursor) : Result<QpackEncoder * Cursor, H3ErrorCode> * Cursor
+    val encodeDuplicate (enc: QpackEncoder) (relIndex: int) (dst: View<int>) (cur: Cursor) : Result<QpackEncoder * Cursor, H3ErrorCode> * Cursor
+    val recordPendingAck (enc: QpackEncoder) (streamId: int) (ric: int) : Result<QpackEncoder, H3ErrorCode>
+    val encodeHeaders (enc: QpackEncoder) (streamId: int) (headers: HttpHeader array) (useHuffman: bool) (allowDynamic: bool) (encDst: View<int>) (encCur: Cursor) (hdrDst: View<int>) (hdrCur: Cursor) : Result<QpackEncoder * Cursor * Cursor, H3ErrorCode>
+    val processDecoderStream (enc: QpackEncoder) (src: ReadOnlyView<int>) (cur: Cursor) : Result<QpackEncoder * Cursor, H3ErrorCode> * Cursor
+
+    val createDecoder (maxTableCap: int) (maxBlocked: int) (maxHeaderListSize: int) : Result<QpackDecoder, H3ErrorCode>
+    val processEncoderStream (dec: QpackDecoder) (src: ReadOnlyView<int>) (cur: Cursor) : Result<QpackDecoder * Cursor, H3ErrorCode> * Cursor
+    val decodeFieldSectionAtWithContext (dec: QpackDecoder) (streamId: int) (blockedKind: int) (blockedPushId: int) (src: ReadOnlyView<int>) (cur: Cursor) (outArena: View<int>) (arenaOff: int) (decStreamDst: View<int>) (decStreamCur: Cursor) : Result<QpackDecodeOutcome * QpackDecoder * Cursor * Cursor, H3ErrorCode>
+    val decodeFieldSectionAt (dec: QpackDecoder) (streamId: int) (src: ReadOnlyView<int>) (cur: Cursor) (outArena: View<int>) (arenaOff: int) (decStreamDst: View<int>) (decStreamCur: Cursor) : Result<QpackDecodeOutcome * QpackDecoder * Cursor * Cursor, H3ErrorCode>
+    val decodeFieldSection (dec: QpackDecoder) (streamId: int) (src: ReadOnlyView<int>) (cur: Cursor) (outArena: View<int>) (decStreamDst: View<int>) (decStreamCur: Cursor) : Result<QpackDecodeOutcome * QpackDecoder * Cursor * Cursor, H3ErrorCode>
+    val tryUnblockNextStreamWithContextAt (dec: QpackDecoder) (outArena: View<int>) (arenaOff: int) (decStreamDst: View<int>) (decStreamCur: Cursor) : Result<Option<int * int * int * QpackDecodedSection> * QpackDecoder * Cursor, H3ErrorCode>
+    val tryUnblockNextStreamAt (dec: QpackDecoder) (outArena: View<int>) (arenaOff: int) (decStreamDst: View<int>) (decStreamCur: Cursor) : Result<Option<int * QpackDecodedSection> * QpackDecoder * Cursor, H3ErrorCode>
+    val tryUnblockNextStream (dec: QpackDecoder) (outArena: View<int>) (decStreamDst: View<int>) (decStreamCur: Cursor) : Result<Option<int * QpackDecodedSection> * QpackDecoder * Cursor, H3ErrorCode>
+    val hasActiveBlockedSlotForStream (dec: QpackDecoder) (streamId: int) : bool
+    val cancelBlockedStream (dec: QpackDecoder) (streamId: int) (decStreamDst: View<int>) (decStreamCur: Cursor) : Result<QpackDecoder * Cursor, H3ErrorCode>
+end
+
+module QpackCodec : gradeZero =
+    /// ProofKernel-verified slice bounds check preventing out-of-bounds source reads (TR-004, TR-025).
+    let isValidSliceCode (srcLen: int) (off: int) (len: int) : int =
+        require (0 <= srcLen)
+        ensure (fun r ->
+            ((off < 0 || len < 0 || off > srcLen || len > srcLen - off) && r = 0)
+            || (0 <= off && 0 <= len && off + len <= srcLen && r = 1))
+        if off < 0 || len < 0 || off > srcLen || len > srcLen - off then 0
+        else 1
+
+    /// ProofKernel-verified RFC 9204 section 3.2.1 / RFC 9114 section 4.2.2 field entry overhead size.
+    let entryOverheadSize (nameLen: int) (valLen: int) : int =
+        require (0 <= nameLen && 0 <= valLen && nameLen <= 1048576 && valLen <= 1048576)
+        ensure (fun r -> r = nameLen + valLen + 32 && r >= 32)
+        nameLen + valLen + 32
+
+    /// ProofKernel-verified RFC 9204 section 4.5.1.1 MaxEntries = floor(MaxTableCapacity / 32)
+    /// over the full QUIC varint capacity range (never clamped before computing RIC modulus).
+    let computeMaxEntries (maxTableCap: int) : int =
+        require (0 <= maxTableCap && maxTableCap <= 4611686018427387903)
+        ensure (fun r -> 0 <= r && r <= 144115188075855871 && r = maxTableCap / 32)
+        maxTableCap / 32
+
+    /// ProofKernel-verified RFC 9204 section 4.5.1.1 EncodedInsertCount calculation.
+    let encodeRequiredInsertCount (ric: int) (maxEntries: int) : int =
+        require (0 <= ric && 0 <= maxEntries && maxEntries <= 1048576)
+        ensure (fun r ->
+            (ric = 0 && r = 0)
+            || (ric > 0 && maxEntries = 0 && r = -1)
+            || (ric > 0 && maxEntries > 0 && (r = -1 || (1 <= r && r <= 2 * maxEntries))))
+        if ric = 0 then 0
+        elif maxEntries = 0 then -1
+        else
+            let fullRange = 2 * maxEntries
+            let rem = ric % fullRange
+            if rem < 0 || rem >= fullRange then -1
+            else rem + 1
+
+    /// ProofKernel-verified RFC 9204 section 4.5.1.1 RequiredInsertCount decoder.
+    /// Returns -1 on invalid EncodedInsertCount or when maxEntries = 0 with non-zero encodedRic.
+    let decodeRequiredInsertCount (encodedRic: int) (totalInserts: int) (maxEntries: int) : int =
+        require (0 <= totalInserts && totalInserts <= 1073741823 && 0 <= maxEntries && maxEntries <= 144115188075855871)
+        ensure (fun r -> r = -1 || r >= 0)
+        if encodedRic < 0 then
+            -1
+        elif encodedRic = 0 then
+            0
+        elif maxEntries = 0 then
+            -1
+        else
+            let fullRange = 2 * maxEntries
+            if encodedRic > fullRange then
+                -1
+            else
+                let maxValue = totalInserts + maxEntries
+                let maxWrapped = (maxValue / fullRange) * fullRange
+                let candidate = maxWrapped + encodedRic - 1
+                if candidate > maxValue then
+                    if candidate <= fullRange then -1
+                    else
+                        let unwrapped = candidate - fullRange
+                        if unwrapped <= 0 then -1 else unwrapped
+                elif candidate <= 0 then
+                    -1
+                else
+                    candidate
+
+    /// ProofKernel-verified RFC 9204 section 4.5.1.2 Base computation for Sign=0 (Base = RIC + DeltaBase).
+    let computeBasePositive (ric: int) (deltaBase: int) (maxBase: int) : int =
+        require (0 <= maxBase && 0 <= ric && ric <= maxBase && 0 <= deltaBase && deltaBase <= maxBase)
+        ensure (fun r ->
+            (deltaBase > maxBase - ric && r = -1)
+            || (deltaBase <= maxBase - ric && r = ric + deltaBase && ric <= r && r <= maxBase))
+        if deltaBase > maxBase - ric then -1
+        else ric + deltaBase
+
+    /// ProofKernel-verified RFC 9204 section 4.5.1.2 Base computation for Sign=1 (Base = RIC - DeltaBase - 1).
+    let computeBaseNegative (ric: int) (deltaBase: int) : int =
+        require (0 <= ric && ric <= 4611686018427387903 && 0 <= deltaBase && deltaBase <= 4611686018427387903)
+        ensure (fun r ->
+            (deltaBase >= ric && r = -1)
+            || (deltaBase < ric && r = ric - 1 - deltaBase && 0 <= r && r < ric))
+        if deltaBase >= ric then -1
+        else ric - 1 - deltaBase
+
+    /// ProofKernel-verified RFC 9204 section 4.5.1.2 Base computation from (RequiredInsertCount, Sign, DeltaBase).
+    let computeBaseFromDelta (ric: int) (signBit: int) (deltaBase: int) : int =
+        require (0 <= ric && ric <= 4611686018427387903 && (signBit = 0 || signBit = 1) && 0 <= deltaBase && deltaBase <= 4611686018427387903)
+        ensure (fun r -> r = -1 || (0 <= r && r <= 4611686018427387903))
+        if signBit = 0 then computeBasePositive ric deltaBase 4611686018427387903
+        else computeBaseNegative ric deltaBase
+
+    /// ProofKernel-verified RFC 9204 section 3.2.5 relative-to-absolute index resolution for field lines.
+    /// Guarantees any admitted absolute index strictly satisfies `dropped <= absIdx < ric` and `absIdx < insertCount`.
+    let resolveRelativeIndex (baseIdx: int) (relIdx: int) (ric: int) (dropped: int) (insertCount: int) : int =
+        require (0 <= dropped && dropped <= insertCount && 0 <= ric && ric <= insertCount && 0 <= baseIdx && 0 <= relIdx)
+        ensure (fun r ->
+            r = -1 || (dropped <= r && r < ric && r < insertCount && r = baseIdx - 1 - relIdx))
+        if relIdx >= baseIdx then
+            -1
+        else
+            let absIdx = baseIdx - 1 - relIdx
+            if absIdx < dropped || absIdx >= ric then -1
+            else absIdx
+
+    /// ProofKernel-verified RFC 9204 section 3.2.6 post-base-to-absolute index resolution for field lines.
+    /// Guarantees any admitted absolute index strictly satisfies `dropped <= absIdx < ric` and `absIdx < insertCount`.
+    let resolvePostBaseIndex (baseIdx: int) (postBaseIdx: int) (ric: int) (dropped: int) (insertCount: int) : int =
+        require (0 <= dropped && dropped <= insertCount && 0 <= ric && ric <= insertCount && 0 <= baseIdx && 0 <= postBaseIdx)
+        ensure (fun r ->
+            r = -1 || (dropped <= r && r < ric && r < insertCount && r = baseIdx + postBaseIdx))
+        if postBaseIdx >= ric || baseIdx >= ric then
+            -1
+        elif postBaseIdx > ric - 1 - baseIdx then
+            -1
+        else
+            let absIdx = baseIdx + postBaseIdx
+            if absIdx < dropped || absIdx >= ric then -1
+            else absIdx
+
+    /// ProofKernel-verified RFC 9204 section 3.2.4 encoder-stream relative index resolution.
+    let resolveEncoderRelativeIndex (insertCount: int) (dropped: int) (relIdx: int) : int =
+        require (0 <= dropped && dropped <= insertCount && 0 <= relIdx)
+        ensure (fun r ->
+            r = -1 || (dropped <= r && r < insertCount && r = insertCount - 1 - relIdx))
+        if relIdx >= insertCount then
+            -1
+        else
+            let absIdx = insertCount - 1 - relIdx
+            if absIdx < dropped then -1
+            else absIdx
+
+    /// ProofKernel-verified decoder readiness guard: unblocked decode requires `requiredInsertCount <= insertCount` (RFC 9204 section 2.2.1).
+    let canDecodeAtInsertCountCode (requiredInsertCount: int) (insertCount: int) : int =
+        require (0 <= requiredInsertCount && 0 <= insertCount)
+        ensure (fun r ->
+            (r = 1 && requiredInsertCount <= insertCount)
+            || (r = 0 && requiredInsertCount > insertCount))
+        if requiredInsertCount <= insertCount then 1 else 0
+
+    let canDecodeAtInsertCount (requiredInsertCount: int) (insertCount: int) : bool =
+        if requiredInsertCount < 0 || insertCount < 0 then false
+        else canDecodeAtInsertCountCode requiredInsertCount insertCount = 1
+
+    let canDecodeWithoutBlockingCode (requiredInsertCount: int) (insertCount: int) : int =
+        require (0 <= requiredInsertCount && 0 <= insertCount)
+        ensure (fun r ->
+            (r = 1 && requiredInsertCount <= insertCount)
+            || (r = 0 && requiredInsertCount > insertCount))
+        canDecodeAtInsertCountCode requiredInsertCount insertCount
+
+    let canDecodeWithoutBlocking (requiredInsertCount: int) (insertCount: int) : bool =
+        canDecodeAtInsertCount requiredInsertCount insertCount
+
+    /// ProofKernel-verified RFC 9204 section 2.1.2 encoder blocked-stream admission guard.
+    /// Permits a stream to become potentially blocked iff PeerMaxBlockedStreams > 0 and either
+    /// the stream is already potentially blocked or distinct blockedStreamsCount < PeerMaxBlockedStreams.
+    let canEncoderBlockStreamCode (isAlreadyBlockedFlag: int) (blockedStreamsCount: int) (peerMaxBlockedStreams: int) : int =
+        require ((isAlreadyBlockedFlag = 0 || isAlreadyBlockedFlag = 1) && 0 <= blockedStreamsCount && 0 <= peerMaxBlockedStreams)
+        ensure (fun r ->
+            (r = 1 && peerMaxBlockedStreams > 0 && (isAlreadyBlockedFlag = 1 || blockedStreamsCount < peerMaxBlockedStreams))
+            || (r = 0 && (peerMaxBlockedStreams = 0 || (isAlreadyBlockedFlag = 0 && blockedStreamsCount >= peerMaxBlockedStreams))))
+        if peerMaxBlockedStreams = 0 then 0
+        elif isAlreadyBlockedFlag = 1 then 1
+        elif blockedStreamsCount < peerMaxBlockedStreams then 1
+        else 0
+
+    /// ProofKernel-verified RFC 9204 section 2.1.2 encoder dynamic reference admission guard.
+    /// Guarantees that when a stream cannot block (`canBlockFlag = 0`), every admitted dynamic
+    /// entry `absIdx` satisfies `absIdx + 1 <= knownReceivedCount` (zero blocking).
+    let canEncoderReferenceAbsIdxCode
+        (canBlockFlag: int)
+        (absIdx: int)
+        (dropped: int)
+        (insertCount: int)
+        (knownReceivedCount: int) : int =
+        require (
+            (canBlockFlag = 0 || canBlockFlag = 1)
+            && 0 <= dropped && dropped <= insertCount
+            && 0 <= knownReceivedCount && knownReceivedCount <= insertCount)
+        ensure (fun r ->
+            (r = 1 && dropped <= absIdx && absIdx < insertCount && (canBlockFlag = 1 || absIdx + 1 <= knownReceivedCount))
+            || (r = 0 && (absIdx < dropped || absIdx >= insertCount || (canBlockFlag = 0 && absIdx + 1 > knownReceivedCount))))
+        if absIdx < dropped then 0
+        elif absIdx >= insertCount then 0
+        elif canBlockFlag = 0 then
+            if absIdx + 1 > knownReceivedCount then 0 else 1
+        else 1
+
+    /// ProofKernel-verified RFC 9204 section 2.1.2 section RequiredInsertCount guard.
+    /// Proves: whenever `canBlockFlag = 0`, the emitted field section strictly satisfies `ric <= knownReceivedCount`.
+    let verifyEncoderSectionRicCode
+        (canBlockFlag: int)
+        (ric: int)
+        (knownReceivedCount: int)
+        (insertCount: int) : int =
+        require (
+            (canBlockFlag = 0 || canBlockFlag = 1)
+            && 0 <= ric
+            && 0 <= knownReceivedCount && knownReceivedCount <= insertCount)
+        ensure (fun r ->
+            (r = 1 && ric <= insertCount && (canBlockFlag = 1 || ric <= knownReceivedCount))
+            || (r = 0 && (ric > insertCount || (canBlockFlag = 0 && ric > knownReceivedCount))))
+        if ric > insertCount then 0
+        elif canBlockFlag = 0 then
+            if ric > knownReceivedCount then 0 else 1
+        else 1
+
+    /// ProofKernel-verified RFC 9204 section 2.1.4 monotonic KnownReceivedCount transition guard.
+    /// Proves `0 <= curKnown <= r <= insertCount` on every SectionAck and InsertCountIncrement update.
+    let checkedAdvanceKnownReceivedCode (curKnown: int) (newKnown: int) (insertCount: int) : int =
+        require (0 <= curKnown && curKnown <= insertCount)
+        ensure (fun r ->
+            ((newKnown < curKnown || newKnown > insertCount) && r = -1)
+            || (curKnown <= newKnown && newKnown <= insertCount && r = newKnown && 0 <= r && r <= insertCount))
+        if newKnown < curKnown || newKnown > insertCount then -1
+        else newKnown
+
+    /// ProofKernel-verified RFC 9204 section 2.1.1 dynamic table eviction eligibility guard.
+    /// An entry at `absIdx` may be evicted iff BOTH `refCount = 0` AND `absIdx < knownReceivedCount`
+    /// (unacknowledged entries MUST NOT be evicted even after stream cancellation drops refCount to 0).
+    let canEvictEntryCode (refCount: int) (absIdx: int) (knownReceivedCount: int) : int =
+        require (0 <= refCount && 0 <= absIdx && 0 <= knownReceivedCount)
+        ensure (fun r ->
+            (r = 1 && refCount = 0 && absIdx < knownReceivedCount)
+            || (r = 0 && (refCount > 0 || absIdx >= knownReceivedCount)))
+        if refCount > 0 || absIdx >= knownReceivedCount then 0 else 1
+
+    /// ProofKernel-verified RFC 9114 section 4.2.2 QPACK bomb upper bound accumulator.
+    /// Returns -1 iff adding `entrySize` would exceed `maxHeaderListSize`; otherwise returns exact sum `<= maxHeaderListSize`.
+    let checkedHeaderListSizeAccum (curSize: int) (entrySize: int) (maxHeaderListSize: int) : int =
+        require (0 <= curSize && curSize <= maxHeaderListSize && 32 <= entrySize && 0 <= maxHeaderListSize && maxHeaderListSize <= 1073741823)
+        ensure (fun r ->
+            (entrySize > maxHeaderListSize - curSize && r = -1)
+            || (entrySize <= maxHeaderListSize - curSize && r = curSize + entrySize && curSize < r && r <= maxHeaderListSize))
+        if entrySize > maxHeaderListSize - curSize then -1
+        else curSize + entrySize
+
+    /// ProofKernel-verified blocked-stream admission guard against SETTINGS_QPACK_BLOCKED_STREAMS (1 iff admitted, else 0).
+    let canAcceptBlockedStreamCode (blockedCount: int) (maxBlocked: int) : int =
+        require (0 <= blockedCount && 0 <= maxBlocked && maxBlocked <= 64)
+        ensure (fun r ->
+            (r = 1 && blockedCount < maxBlocked)
+            || (r = 0 && blockedCount >= maxBlocked))
+        if blockedCount < maxBlocked then 1 else 0
+
+    let canAcceptBlockedStream (blockedCount: int) (maxBlocked: int) : bool =
+        if blockedCount < 0 || maxBlocked < 0 || maxBlocked > 64 then false
+        else canAcceptBlockedStreamCode blockedCount maxBlocked = 1
+
+    let incrementBlockedMetrics (m: QpackBlockedMetrics) : Result<QpackBlockedMetrics, H3ErrorCode> =
+        if m.BlockedStreamCount >= m.MaxBlockedStreams || canAcceptBlockedStreamCode m.BlockedStreamCount m.MaxBlockedStreams = 0 then
+            Error H3ErrorCode.QpackDecompressionFailed
+        else
+            Ok {
+                MaxBlockedStreams = m.MaxBlockedStreams
+                BlockedStreamCount = m.BlockedStreamCount + 1
+            }
+
+    let decrementBlockedMetrics (m: QpackBlockedMetrics) : QpackBlockedMetrics =
+        if m.BlockedStreamCount <= 0 then m
+        else
+            {
+                MaxBlockedStreams = m.MaxBlockedStreams
+                BlockedStreamCount = m.BlockedStreamCount - 1
+            }
+
+    let makeInitialTableMetrics (maxTableCap: int) : Result<QpackTableMetrics, H3ErrorCode> =
+        if maxTableCap < 0 || maxTableCap > H3_MAX_QPACK_TABLE_BYTES_CAP then
+            Error H3ErrorCode.H3SettingsError
+        else
+            let maxEntries = computeMaxEntries maxTableCap
+            if maxEntries > H3_MAX_QPACK_ENTRIES_CAP then
+                Error H3ErrorCode.H3SettingsError
+            else
+                Ok {
+                    MaxTableCapacity = maxTableCap
+                    Capacity = 0
+                    UsedBytes = 0
+                    MaxEntries = maxEntries
+                    EntryCount = 0
+                    InsertCount = 0
+                    DroppedCount = 0
+                    KnownReceivedCount = 0
+                }
+
+    let checkedTableEntryCount (insertCount: int) (droppedCount: int) (maxEntries: int) : int =
+        require (0 <= insertCount && insertCount <= 1073741823 && 0 <= droppedCount && droppedCount <= insertCount && 0 <= maxEntries && maxEntries <= 2048)
+        ensure (fun r -> r = -1 || (0 <= r && r <= maxEntries && r = insertCount - droppedCount))
+        let cnt = insertCount - droppedCount
+        if cnt < 0 || cnt > maxEntries then -1
+        else cnt
+
+    let makeUpdatedTableMetrics
+        (maxTableCap: int)
+        (cap: int)
+        (usedBytes: int)
+        (maxEntries: int)
+        (insertCount: int)
+        (droppedCount: int)
+        (knownReceivedCount: int) : Result<QpackTableMetrics, H3ErrorCode> =
+        if maxTableCap < 0 || maxTableCap > 65536 then
+            Error H3ErrorCode.QpackEncoderStreamError
+        elif cap < 0 || cap > maxTableCap then
+            Error H3ErrorCode.QpackEncoderStreamError
+        elif usedBytes < 0 || usedBytes > cap then
+            Error H3ErrorCode.QpackEncoderStreamError
+        elif maxEntries < 0 || maxEntries > 2048 then
+            Error H3ErrorCode.QpackEncoderStreamError
+        elif insertCount < 0 || insertCount > 1073741823 then
+            Error H3ErrorCode.QpackEncoderStreamError
+        elif droppedCount < 0 || droppedCount > insertCount then
+            Error H3ErrorCode.QpackEncoderStreamError
+        elif knownReceivedCount < 0 || knownReceivedCount > insertCount then
+            Error H3ErrorCode.QpackEncoderStreamError
+        else
+            let entryCount = checkedTableEntryCount insertCount droppedCount maxEntries
+            if entryCount < 0 then
+                Error H3ErrorCode.QpackEncoderStreamError
+            else
+                Ok {
+                    MaxTableCapacity = maxTableCap
+                    Capacity = cap
+                    UsedBytes = usedBytes
+                    MaxEntries = maxEntries
+                    EntryCount = entryCount
+                    InsertCount = insertCount
+                    DroppedCount = droppedCount
+                    KnownReceivedCount = knownReceivedCount
+                }
+
+    let advanceKnownReceivedCount (m: QpackTableMetrics) (newKnown: int) : Result<QpackTableMetrics, H3ErrorCode> =
+        let checkedKnown = checkedAdvanceKnownReceivedCode m.KnownReceivedCount newKnown m.InsertCount
+        if checkedKnown < 0 then
+            Error H3ErrorCode.QpackDecoderStreamError
+        else
+            match makeUpdatedTableMetrics m.MaxTableCapacity m.Capacity m.UsedBytes m.MaxEntries m.InsertCount m.DroppedCount checkedKnown with
+            | Error _ -> Error H3ErrorCode.QpackDecoderStreamError
+            | Ok nextM -> Ok nextM
+
+    let createDynamicTable (maxTableCap: int) : Result<QpackDynamicTable, H3ErrorCode> =
+        match makeInitialTableMetrics maxTableCap with
+        | Error e -> Error e
+        | Ok metrics ->
+            Ok {
+                Metrics = metrics
+                SlotNameOff = Array.zeroCreate H3_MAX_QPACK_ENTRIES_CAP
+                SlotNameLen = Array.zeroCreate H3_MAX_QPACK_ENTRIES_CAP
+                SlotValOff = Array.zeroCreate H3_MAX_QPACK_ENTRIES_CAP
+                SlotValLen = Array.zeroCreate H3_MAX_QPACK_ENTRIES_CAP
+                SlotAbsIdx = Array.zeroCreate H3_MAX_QPACK_ENTRIES_CAP
+                Arena = Array.zeroCreate H3_MAX_QPACK_TABLE_BYTES_CAP
+                ArenaTail = 0
+            }
+
+    /// Compacts live dynamic table entries in-place to index 0 of the fixed byte arena.
+    /// Live entries are strictly ordered by ascending Arena offset due to FIFO eviction,
+    /// so forward copy never overwrites unread live octets.
+    let compactTableArena (tbl: QpackDynamicTable) (dropped: int) (insertCount: int) : int =
+        let mutable writePos = 0
+        let mutable absIdx = dropped
+        while absIdx < insertCount do
+            let slot = absIdx % H3_MAX_QPACK_ENTRIES_CAP
+            let nOff = tbl.SlotNameOff.[slot]
+            let nLen = tbl.SlotNameLen.[slot]
+            let vOff = tbl.SlotValOff.[slot]
+            let vLen = tbl.SlotValLen.[slot]
+            let newNameOff = writePos
+            let mutable i = 0
+            while i < nLen do
+                tbl.Arena.[writePos] <- tbl.Arena.[nOff + i]
+                writePos <- writePos + 1
+                i <- i + 1
+            let newValOff = writePos
+            let mutable j = 0
+            while j < vLen do
+                tbl.Arena.[writePos] <- tbl.Arena.[vOff + j]
+                writePos <- writePos + 1
+                j <- j + 1
+            tbl.SlotNameOff.[slot] <- newNameOff
+            tbl.SlotValOff.[slot] <- newValOff
+            absIdx <- absIdx + 1
+        writePos
+
+    let tableSetCapacity (tbl: QpackDynamicTable) (newCap: int) : Result<QpackDynamicTable, H3ErrorCode> =
+        let m = tbl.Metrics
+        if newCap < 0 || newCap > m.MaxTableCapacity then
+            Error H3ErrorCode.QpackEncoderStreamError
+        else
+            let mutable used = m.UsedBytes
+            let mutable dropped = m.DroppedCount
+            while used > newCap && dropped < m.InsertCount do
+                let evSlot = dropped % H3_MAX_QPACK_ENTRIES_CAP
+                let evSize = tbl.SlotNameLen.[evSlot] + tbl.SlotValLen.[evSlot] + 32
+                used <- used - evSize
+                dropped <- dropped + 1
+            if used > newCap || used < 0 then
+                Error H3ErrorCode.QpackEncoderStreamError
+            else
+                let nextTail = if dropped = m.InsertCount then 0 else tbl.ArenaTail
+                match makeUpdatedTableMetrics m.MaxTableCapacity newCap used m.MaxEntries m.InsertCount dropped m.KnownReceivedCount with
+                | Error e -> Error e
+                | Ok nextM ->
+                    Ok {
+                        Metrics = nextM
+                        SlotNameOff = tbl.SlotNameOff
+                        SlotNameLen = tbl.SlotNameLen
+                        SlotValOff = tbl.SlotValOff
+                        SlotValLen = tbl.SlotValLen
+                        SlotAbsIdx = tbl.SlotAbsIdx
+                        Arena = tbl.Arena
+                        ArenaTail = nextTail
+                    }
+
+    let tableInsert
+        (tbl: QpackDynamicTable)
+        (nameSrc: ReadOnlyView<int>)
+        (nameOff: int)
+        (nameLen: int)
+        (valSrc: ReadOnlyView<int>)
+        (valOff: int)
+        (valLen: int) : Result<QpackDynamicTable, H3ErrorCode> =
+        let m = tbl.Metrics
+        let nameSrcLen = View.length nameSrc
+        let valSrcLen = View.length valSrc
+        if nameOff < 0 || nameLen < 0 || nameLen > 65536 || nameOff > nameSrcLen || nameLen > nameSrcLen - nameOff
+            || valOff < 0 || valLen < 0 || valLen > 65536 || valOff > valSrcLen || valLen > valSrcLen - valOff
+            || isValidSliceCode nameSrcLen nameOff nameLen = 0
+            || isValidSliceCode valSrcLen valOff valLen = 0 then
+            Error H3ErrorCode.QpackEncoderStreamError
+        elif m.InsertCount >= 1073741823 then
+            Error H3ErrorCode.QpackEncoderStreamError
+        else
+            let entrySize = entryOverheadSize nameLen valLen
+            if entrySize > m.Capacity then
+                // RFC 9204 section 3.2.2: inserting an entry larger than current capacity is QPACK_ENCODER_STREAM_ERROR.
+                Error H3ErrorCode.QpackEncoderStreamError
+            else
+                let mutable used = m.UsedBytes
+                let mutable dropped = m.DroppedCount
+                while (used + entrySize > m.Capacity || (m.InsertCount - dropped) >= m.MaxEntries) && dropped < m.InsertCount do
+                    let evSlot = dropped % H3_MAX_QPACK_ENTRIES_CAP
+                    let evSize = tbl.SlotNameLen.[evSlot] + tbl.SlotValLen.[evSlot] + 32
+                    used <- used - evSize
+                    dropped <- dropped + 1
+                if used < 0 || used + entrySize > m.Capacity || (m.InsertCount - dropped) >= m.MaxEntries then
+                    Error H3ErrorCode.QpackEncoderStreamError
+                else
+                    let mutable tail = if dropped = m.InsertCount then 0 else tbl.ArenaTail
+                    let totalBytes = nameLen + valLen
+                    if totalBytes > tbl.Arena.Length - tail then
+                        tail <- compactTableArena tbl dropped m.InsertCount
+                    if totalBytes > tbl.Arena.Length - tail then
+                        Error H3ErrorCode.QpackEncoderStreamError
+                    else
+                        let dstNameOff = tail
+                        let mutable i = 0
+                        while i < nameLen do
+                            let srcIdx = nameOff + i
+                            if srcIdx >= 0 && srcIdx < nameSrcLen then
+                                tbl.Arena.[tail + i] <- nameSrc.[srcIdx]
+                            i <- i + 1
+                        tail <- tail + nameLen
+                        let dstValOff = tail
+                        let mutable j = 0
+                        while j < valLen do
+                            let srcIdx = valOff + j
+                            if srcIdx >= 0 && srcIdx < valSrcLen then
+                                tbl.Arena.[tail + j] <- valSrc.[srcIdx]
+                            j <- j + 1
+                        tail <- tail + valLen
+
+                        let newAbsIdx = m.InsertCount
+                        let newSlot = newAbsIdx % H3_MAX_QPACK_ENTRIES_CAP
+                        tbl.SlotNameOff.[newSlot] <- dstNameOff
+                        tbl.SlotNameLen.[newSlot] <- nameLen
+                        tbl.SlotValOff.[newSlot] <- dstValOff
+                        tbl.SlotValLen.[newSlot] <- valLen
+                        tbl.SlotAbsIdx.[newSlot] <- newAbsIdx
+
+                        match makeUpdatedTableMetrics m.MaxTableCapacity m.Capacity (used + entrySize) m.MaxEntries (m.InsertCount + 1) dropped m.KnownReceivedCount with
+                        | Error e -> Error e
+                        | Ok nextM ->
+                            Ok {
+                                Metrics = nextM
+                                SlotNameOff = tbl.SlotNameOff
+                                SlotNameLen = tbl.SlotNameLen
+                                SlotValOff = tbl.SlotValOff
+                                SlotValLen = tbl.SlotValLen
+                                SlotAbsIdx = tbl.SlotAbsIdx
+                                Arena = tbl.Arena
+                                ArenaTail = tail
+                            }
+
+    let copyDynamicNameInto (tbl: QpackDynamicTable) (absIdx: int) (dst: View<int>) (cur: Cursor) : Result<int, H3ErrorCode> * Cursor =
+        let m = tbl.Metrics
+        if absIdx < m.DroppedCount || absIdx >= m.InsertCount then
+            (Error H3ErrorCode.QpackDecompressionFailed, Faults.fail cur FaultKind.FaultInvalidSyntax)
+        else
+            let slot = absIdx % H3_MAX_QPACK_ENTRIES_CAP
+            let off = tbl.SlotNameOff.[slot]
+            let len = tbl.SlotNameLen.[slot]
+            let ro = View.asReadOnly (View.ofArray tbl.Arena)
+            let cNext = Faults.writeFrom dst cur ro off len
+            if Faults.isFaulted cNext then
+                (Error H3ErrorCode.QpackDecompressionFailed, cNext)
+            else
+                (Ok len, cNext)
+
+    let copyDynamicValueInto (tbl: QpackDynamicTable) (absIdx: int) (dst: View<int>) (cur: Cursor) : Result<int, H3ErrorCode> * Cursor =
+        let m = tbl.Metrics
+        if absIdx < m.DroppedCount || absIdx >= m.InsertCount then
+            (Error H3ErrorCode.QpackDecompressionFailed, Faults.fail cur FaultKind.FaultInvalidSyntax)
+        else
+            let slot = absIdx % H3_MAX_QPACK_ENTRIES_CAP
+            let off = tbl.SlotValOff.[slot]
+            let len = tbl.SlotValLen.[slot]
+            let ro = View.asReadOnly (View.ofArray tbl.Arena)
+            let cNext = Faults.writeFrom dst cur ro off len
+            if Faults.isFaulted cNext then
+                (Error H3ErrorCode.QpackDecompressionFailed, cNext)
+            else
+                (Ok len, cNext)
+
+    /// ProofKernel-verified RFC 7541 section 5.1 / RFC 9204 section 4.1.1 prefix mask for 1..8 bit prefixes.
+    let prefixMask (prefixBits: int) : int =
+        require (1 <= prefixBits && prefixBits <= 8)
+        ensure (fun r -> 1 <= r && r <= 255)
+        match prefixBits with
+        | 1 -> 1
+        | 2 -> 3
+        | 3 -> 7
+        | 4 -> 15
+        | 5 -> 31
+        | 6 -> 63
+        | 7 -> 127
+        | _ -> 255
+
+    let encodePrefixInt
+        (firstByteHigh: int)
+        (prefixBits: int)
+        (value: int)
+        (dst: View<int>)
+        (cur: Cursor) : Result<Cursor, H3ErrorCode> * Cursor =
+        if Faults.isFaulted cur then
+            (Error H3ErrorCode.QpackDecompressionFailed, cur)
+        elif prefixBits < 1 || prefixBits > 8 || value < 0 || value > QUIC_VARINT_MAX_8 then
+            let fc = Faults.fail cur FaultKind.FaultLengthOverflow
+            (Error H3ErrorCode.QpackDecompressionFailed, fc)
+        else
+            let mask = prefixMask prefixBits
+            let hi = firstByteHigh &&& (255 - mask)
+            if value < mask then
+                let c1 = Faults.writeOctet dst cur (hi ||| value)
+                if Faults.isFaulted c1 then (Error H3ErrorCode.QpackDecompressionFailed, c1)
+                else (Ok c1, c1)
+            else
+                let mutable c = Faults.writeOctet dst cur (hi ||| mask)
+                let mutable rem = value - mask
+                while rem >= 128 && Faults.isOk c do
+                    c <- Faults.writeOctet dst c ((rem &&& 0x7F) ||| 0x80)
+                    rem <- rem >>> 7
+                if Faults.isOk c then
+                    c <- Faults.writeOctet dst c rem
+                if Faults.isFaulted c then
+                    (Error H3ErrorCode.QpackDecompressionFailed, c)
+                else
+                    (Ok c, c)
+
+    let decodePrefixInt
+        (firstByte: int)
+        (prefixBits: int)
+        (src: ReadOnlyView<int>)
+        (curAfterFirst: Cursor) : Result<int, H3ErrorCode> * Cursor =
+        if Faults.isFaulted curAfterFirst then
+            (Error H3ErrorCode.QpackDecompressionFailed, curAfterFirst)
+        elif prefixBits < 1 || prefixBits > 8 then
+            let fc = Faults.fail curAfterFirst FaultKind.FaultInvalidSyntax
+            (Error H3ErrorCode.QpackDecompressionFailed, fc)
+        else
+            let mask = prefixMask prefixBits
+            let v0 = firstByte &&& mask
+            if v0 < mask then
+                (Ok v0, curAfterFirst)
+            else
+                let mutable v = v0
+                let mutable shift = 0
+                let mutable c = curAfterFirst
+                let mutable doneLoop = false
+                let mutable failed = false
+                let mutable reason = FaultKind.FaultNone
+                while not doneLoop && not failed do
+                    let (b, cNext) = Faults.tryReadOctet src c
+                    c <- cNext
+                    if Faults.isFaulted c then
+                        failed <- true
+                        reason <- c.Fault
+                    elif shift > 56 then
+                        failed <- true
+                        reason <- FaultKind.FaultLengthOverflow
+                    else
+                        let part = b &&& 0x7F
+                        if shift = 56 && part > 63 then
+                            failed <- true
+                            reason <- FaultKind.FaultLengthOverflow
+                        else
+                            let add = part <<< shift
+                            if add > QUIC_VARINT_MAX_8 - v then
+                                failed <- true
+                                reason <- FaultKind.FaultLengthOverflow
+                            else
+                                v <- v + add
+                                shift <- shift + 7
+                                if (b &&& 0x80) = 0 then
+                                    doneLoop <- true
+                if failed then
+                    (Error H3ErrorCode.QpackDecompressionFailed, Faults.fail c reason)
+                else
+                    (Ok v, c)
+
+    let encodeStringLiteral
+        (firstByteHigh: int)
+        (hBitMask: int)
+        (lenPrefixBits: int)
+        (src: ReadOnlyView<int>)
+        (off: int)
+        (len: int)
+        (useHuffman: bool)
+        (dst: View<int>)
+        (cur: Cursor) : Result<Cursor, H3ErrorCode> * Cursor =
+        if Faults.isFaulted cur then
+            (Error H3ErrorCode.QpackDecompressionFailed, cur)
+        elif isValidSliceCode (View.length src) off len = 0 then
+            (Error H3ErrorCode.QpackDecompressionFailed, Faults.fail cur FaultKind.FaultBoundsExceeded)
+        elif useHuffman then
+            let huffLen = QpackHuffman.encodedByteLength src off len
+            if huffLen < 0 then
+                (Error H3ErrorCode.QpackDecompressionFailed, Faults.fail cur FaultKind.FaultInvalidOctet)
+            else
+                match encodePrefixInt (firstByteHigh ||| hBitMask) lenPrefixBits huffLen dst cur with
+                | (Error e, cErr) -> (Error e, cErr)
+                | (Ok c1, _) ->
+                    let (herr, c2) = QpackHuffman.encodeInto src off len dst c1
+                    if herr <> H3ErrorCode.H3NoError then (Error herr, c2)
+                    else (Ok c2, c2)
+        else
+            match encodePrefixInt firstByteHigh lenPrefixBits len dst cur with
+            | (Error e, cErr) -> (Error e, cErr)
+            | (Ok c1, _) ->
+                let c2 = Faults.writeFrom dst c1 src off len
+                if Faults.isFaulted c2 then (Error H3ErrorCode.QpackDecompressionFailed, c2)
+                else (Ok c2, c2)
+
+    let decodeStringLiteralWithFirstByte
+        (firstByte: int)
+        (isHuffman: bool)
+        (lenPrefixBits: int)
+        (src: ReadOnlyView<int>)
+        (curAfterFirst: Cursor)
+        (dst: View<int>)
+        (dstCur: Cursor)
+        (maxOutBytes: int) : Result<int, H3ErrorCode> * Cursor * Cursor =
+        if maxOutBytes < 0 then
+            (Error H3ErrorCode.QpackDecompressionFailed, Faults.fail curAfterFirst FaultKind.FaultDecompressionLimit, Faults.fail dstCur FaultKind.FaultDecompressionLimit)
+        else
+            match decodePrefixInt firstByte lenPrefixBits src curAfterFirst with
+            | (Error e, cErr) -> (Error e, cErr, dstCur)
+            | (Ok wireLen, c1) ->
+                if wireLen < 0 || wireLen > Faults.remaining c1 then
+                    (Error H3ErrorCode.QpackDecompressionFailed, Faults.fail c1 FaultKind.FaultTruncated, dstCur)
+                elif isHuffman then
+                    let startDst = dstCur.Offset
+                    let (herr, c2, d2) = QpackHuffman.decodeInto src c1 wireLen dst dstCur maxOutBytes
+                    if herr <> H3ErrorCode.H3NoError then
+                        (Error herr, c2, d2)
+                    else
+                        (Ok (d2.Offset - startDst), c2, d2)
+                else
+                    if wireLen > maxOutBytes then
+                        (Error H3ErrorCode.QpackDecompressionFailed, Faults.fail c1 FaultKind.FaultDecompressionLimit, Faults.fail dstCur FaultKind.FaultDecompressionLimit)
+                    elif wireLen > Faults.remaining dstCur then
+                        (Error H3ErrorCode.QpackDecompressionFailed, Faults.fail c1 FaultKind.FaultBoundsExceeded, Faults.fail dstCur FaultKind.FaultBoundsExceeded)
+                    else
+                        let d2 = Faults.writeFrom dst dstCur src c1.Offset wireLen
+                        let c2 = Faults.advance c1 wireLen
+                        if Faults.isFaulted d2 || Faults.isFaulted c2 then
+                            (Error H3ErrorCode.QpackDecompressionFailed, Faults.fail c2 FaultKind.FaultInvalidOctet, Faults.fail d2 FaultKind.FaultInvalidOctet)
+                        else
+                            (Ok wireLen, c2, d2)
+
+    let decodeStandardStringLiteral
+        (src: ReadOnlyView<int>)
+        (cur: Cursor)
+        (dst: View<int>)
+        (dstCur: Cursor)
+        (maxOutBytes: int) : Result<int, H3ErrorCode> * Cursor * Cursor =
+        let (b0, c1) = Faults.tryReadOctet src cur
+        if Faults.isFaulted c1 then
+            (Error H3ErrorCode.QpackDecompressionFailed, c1, dstCur)
+        else
+            let isHuff = (b0 &&& 0x80) <> 0
+            decodeStringLiteralWithFirstByte b0 isHuff 7 src c1 dst dstCur maxOutBytes
+
+    /// Encodes an RFC 9204 section 4.5.1 Encoded Field Section Prefix (EncodedInsertCount + Sign + DeltaBase).
+    /// Preserves the peer's exact negotiated `maxTableCap` across the full QUIC varint range (RFC 9204 section 4.5.1.1).
+    let encodeFieldSectionPrefix
+        (maxTableCap: int)
+        (ric: int)
+        (baseIdx: int)
+        (dst: View<int>)
+        (cur: Cursor) : Result<Cursor, H3ErrorCode> * Cursor =
+        if Faults.isFaulted cur then
+            (Error H3ErrorCode.QpackDecompressionFailed, cur)
+        elif maxTableCap < 0 || maxTableCap > QUIC_VARINT_MAX_8 || ric < 0 || baseIdx < 0 then
+            (Error H3ErrorCode.QpackDecompressionFailed, Faults.fail cur FaultKind.FaultProtocolViolation)
+        else
+            let maxEntries = computeMaxEntries maxTableCap
+            let encRic =
+                if maxEntries <= 1048576 then
+                    encodeRequiredInsertCount ric maxEntries
+                elif ric = 0 then 0
+                elif ric < maxEntries then ric + 1
+                else
+                    let fullRange = 2 * maxEntries
+                    (ric % fullRange) + 1
+            if encRic < 0 then
+                (Error H3ErrorCode.QpackDecompressionFailed, Faults.fail cur FaultKind.FaultProtocolViolation)
+            else
+                match encodePrefixInt 0x00 8 encRic dst cur with
+                | (Error e, cErr) -> (Error e, cErr)
+                | (Ok c1, _) ->
+                    if baseIdx >= ric then
+                        encodePrefixInt 0x00 7 (baseIdx - ric) dst c1
+                    else
+                        encodePrefixInt 0x80 7 (ric - baseIdx - 1) dst c1
+
+    let encodeSectionAck (streamId: int) (dst: View<int>) (cur: Cursor) : Result<Cursor, H3ErrorCode> * Cursor =
+        encodePrefixInt 0x80 7 streamId dst cur
+
+    let encodeStreamCancellation (streamId: int) (dst: View<int>) (cur: Cursor) : Result<Cursor, H3ErrorCode> * Cursor =
+        encodePrefixInt 0x40 6 streamId dst cur
+
+    let encodeInsertCountIncrement (inc: int) (dst: View<int>) (cur: Cursor) : Result<Cursor, H3ErrorCode> * Cursor =
+        if inc <= 0 then
+            (Error H3ErrorCode.QpackDecoderStreamError, Faults.fail cur FaultKind.FaultProtocolViolation)
+        else
+            encodePrefixInt 0x00 6 inc dst cur
+
+    // =========================================================================
+    // QPACK Encoder (RFC 9204 sections 2.1, 4.3, 4.4, 4.5)
+    // =========================================================================
+
+    let withEncoderTable (enc: QpackEncoder) (nextTbl: QpackDynamicTable) : QpackEncoder =
+        {
+            Table = nextTbl
+            NegotiatedPeerMaxTableCapacity = enc.NegotiatedPeerMaxTableCapacity
+            PeerMaxBlockedStreams = enc.PeerMaxBlockedStreams
+            PendingAckStreamIds = enc.PendingAckStreamIds
+            PendingAckRics = enc.PendingAckRics
+            PendingAckSeqs = enc.PendingAckSeqs
+            PendingAckActive = enc.PendingAckActive
+            PendingAckRefs = enc.PendingAckRefs
+            PendingAckRefCounts = enc.PendingAckRefCounts
+            NextPendingAckSeq = enc.NextPendingAckSeq
+            SlotRefCount = enc.SlotRefCount
+            CurSectionRefs = enc.CurSectionRefs
+            PreflightInsHdrIdx = enc.PreflightInsHdrIdx
+            PreflightInsAbsIdx = enc.PreflightInsAbsIdx
+            ScratchName = enc.ScratchName
+            ScratchVal = enc.ScratchVal
+            ScratchLineBuf = enc.ScratchLineBuf
+        }
+
+    let createEncoder (peerMaxTableCap: int) (peerMaxBlocked: int) : Result<QpackEncoder, H3ErrorCode> =
+        if peerMaxTableCap < 0 || peerMaxTableCap > QUIC_VARINT_MAX_8
+            || peerMaxBlocked < 0 || peerMaxBlocked > QUIC_VARINT_MAX_8 then
+            Error H3ErrorCode.H3SettingsError
+        else
+            // Keep peer's exact negotiated MaxTableCapacity for RIC modulus while bounding our
+            // encoder's active dynamic table storage to compiled backing capacity (<= peerMaxTableCap).
+            let backingCap =
+                if peerMaxTableCap > H3_MAX_QPACK_TABLE_BYTES_CAP then H3_MAX_QPACK_TABLE_BYTES_CAP
+                else peerMaxTableCap
+            match createDynamicTable backingCap with
+            | Error e -> Error e
+            | Ok tbl ->
+                Ok {
+                    Table = tbl
+                    NegotiatedPeerMaxTableCapacity = peerMaxTableCap
+                    PeerMaxBlockedStreams = peerMaxBlocked
+                    PendingAckStreamIds = Array.zeroCreate H3_MAX_PENDING_ACKS
+                    PendingAckRics = Array.zeroCreate H3_MAX_PENDING_ACKS
+                    PendingAckSeqs = Array.zeroCreate H3_MAX_PENDING_ACKS
+                    PendingAckActive = Array.zeroCreate H3_MAX_PENDING_ACKS
+                    PendingAckRefs = Array.zeroCreate (H3_MAX_PENDING_ACKS * H3_MAX_DECODED_HEADERS)
+                    PendingAckRefCounts = Array.zeroCreate H3_MAX_PENDING_ACKS
+                    NextPendingAckSeq = 0
+                    SlotRefCount = Array.zeroCreate H3_MAX_QPACK_ENTRIES_CAP
+                    CurSectionRefs = Array.zeroCreate H3_MAX_DECODED_HEADERS
+                    PreflightInsHdrIdx = Array.zeroCreate H3_MAX_DECODED_HEADERS
+                    PreflightInsAbsIdx = Array.zeroCreate H3_MAX_DECODED_HEADERS
+                    ScratchName = Array.zeroCreate H3_MAX_QPACK_TABLE_BYTES_CAP
+                    ScratchVal = Array.zeroCreate H3_MAX_QPACK_TABLE_BYTES_CAP
+                    ScratchLineBuf = Array.zeroCreate 16384
+                }
+
+    /// Updates an existing pre-allocated QpackEncoder in place upon receiving peer SETTINGS
+    /// (zero heap/array allocation on SETTINGS receipt). Preserves exact negotiated peer max capacity.
+    let configurePeerSettings (enc: QpackEncoder) (peerMaxTableCap: int) (peerMaxBlocked: int) : Result<QpackEncoder, H3ErrorCode> =
+        if peerMaxTableCap < 0 || peerMaxTableCap > QUIC_VARINT_MAX_8
+            || peerMaxBlocked < 0 || peerMaxBlocked > QUIC_VARINT_MAX_8 then
+            Error H3ErrorCode.H3SettingsError
+        else
+            let backingCap =
+                if peerMaxTableCap > H3_MAX_QPACK_TABLE_BYTES_CAP then H3_MAX_QPACK_TABLE_BYTES_CAP
+                else peerMaxTableCap
+            let maxEntries = computeMaxEntries backingCap
+            let m = enc.Table.Metrics
+            if maxEntries > H3_MAX_QPACK_ENTRIES_CAP || m.Capacity > backingCap || m.UsedBytes > backingCap then
+                Error H3ErrorCode.H3SettingsError
+            else
+                match makeUpdatedTableMetrics backingCap m.Capacity m.UsedBytes maxEntries m.InsertCount m.DroppedCount m.KnownReceivedCount with
+                | Error _ -> Error H3ErrorCode.H3SettingsError
+                | Ok nextM ->
+                    let nextTbl = {
+                        Metrics = nextM
+                        SlotNameOff = enc.Table.SlotNameOff
+                        SlotNameLen = enc.Table.SlotNameLen
+                        SlotValOff = enc.Table.SlotValOff
+                        SlotValLen = enc.Table.SlotValLen
+                        SlotAbsIdx = enc.Table.SlotAbsIdx
+                        Arena = enc.Table.Arena
+                        ArenaTail = enc.Table.ArenaTail
+                    }
+                    Ok {
+                        Table = nextTbl
+                        NegotiatedPeerMaxTableCapacity = peerMaxTableCap
+                        PeerMaxBlockedStreams = peerMaxBlocked
+                        PendingAckStreamIds = enc.PendingAckStreamIds
+                        PendingAckRics = enc.PendingAckRics
+                        PendingAckSeqs = enc.PendingAckSeqs
+                        PendingAckActive = enc.PendingAckActive
+                        PendingAckRefs = enc.PendingAckRefs
+                        PendingAckRefCounts = enc.PendingAckRefCounts
+                        NextPendingAckSeq = enc.NextPendingAckSeq
+                        SlotRefCount = enc.SlotRefCount
+                        CurSectionRefs = enc.CurSectionRefs
+                        PreflightInsHdrIdx = enc.PreflightInsHdrIdx
+                        PreflightInsAbsIdx = enc.PreflightInsAbsIdx
+                        ScratchName = enc.ScratchName
+                        ScratchVal = enc.ScratchVal
+                        ScratchLineBuf = enc.ScratchLineBuf
+                    }
+
+    /// Counts distinct streams currently potentially blocked (`PendingAckRic > KnownReceivedCount`) per RFC 9204 section 2.1.2.
+    let countPotentiallyBlockedStreams (enc: QpackEncoder) : int =
+        let known = enc.Table.Metrics.KnownReceivedCount
+        let mutable distinctCount = 0
+        let mutable i = 0
+        while i < H3_MAX_PENDING_ACKS do
+            if enc.PendingAckActive.[i] && enc.PendingAckRics.[i] > known then
+                let sid = enc.PendingAckStreamIds.[i]
+                let mutable seenBefore = false
+                let mutable j = 0
+                while j < i && not seenBefore do
+                    if enc.PendingAckActive.[j] && enc.PendingAckRics.[j] > known && enc.PendingAckStreamIds.[j] = sid then
+                        seenBefore <- true
+                    j <- j + 1
+                if not seenBefore then
+                    distinctCount <- distinctCount + 1
+            i <- i + 1
+        distinctCount
+
+    let isStreamAlreadyPotentiallyBlocked (enc: QpackEncoder) (streamId: int) : bool =
+        let known = enc.Table.Metrics.KnownReceivedCount
+        let mutable found = false
+        let mutable i = 0
+        while i < H3_MAX_PENDING_ACKS && not found do
+            if enc.PendingAckActive.[i] && enc.PendingAckStreamIds.[i] = streamId && enc.PendingAckRics.[i] > known then
+                found <- true
+            i <- i + 1
+        found
+
+    /// Checks without mutating table state whether setting capacity or inserting `neededBytes`
+    /// can succeed WITHOUT evicting any entry that is EITHER referenced (`SlotRefCount > 0`)
+    /// OR unacknowledged (`absIdx >= KnownReceivedCount`) per RFC 9204 section 2.1.1.
+    let canEvictToFit (enc: QpackEncoder) (targetCapacity: int) (neededBytes: int) (needOneEntrySlot: bool) : bool =
+        let tbl = enc.Table
+        let m = tbl.Metrics
+        if targetCapacity < 0 || targetCapacity > m.MaxTableCapacity || neededBytes < 0 || neededBytes > targetCapacity then
+            false
+        elif needOneEntrySlot && m.InsertCount >= 1073741823 then
+            false
+        else
+            let maxLiveAfter = if needOneEntrySlot then m.MaxEntries - 1 else m.MaxEntries
+            if maxLiveAfter < 0 then
+                false
+            else
+                let mutable used = m.UsedBytes
+                let mutable dropped = m.DroppedCount
+                let mutable ok = true
+                while ok && (used + neededBytes > targetCapacity || (m.InsertCount - dropped) > maxLiveAfter) && dropped < m.InsertCount do
+                    let evSlot = dropped % H3_MAX_QPACK_ENTRIES_CAP
+                    let refCnt = enc.SlotRefCount.[evSlot]
+                    if refCnt < 0 || canEvictEntryCode refCnt dropped m.KnownReceivedCount = 0 then
+                        ok <- false
+                    else
+                        let evSize = tbl.SlotNameLen.[evSlot] + tbl.SlotValLen.[evSlot] + 32
+                        used <- used - evSize
+                        dropped <- dropped + 1
+                ok && used >= 0 && used + neededBytes <= targetCapacity && (m.InsertCount - dropped) <= maxLiveAfter
+
+    /// Atomically encodes Set Dynamic Table Capacity: validates refcounts and writes to `dst`
+    /// BEFORE mutating table state so failed output writes leave table state untouched.
+    let encodeSetCapacity
+        (enc: QpackEncoder)
+        (capacity: int)
+        (dst: View<int>)
+        (cur: Cursor) : Result<QpackEncoder * Cursor, H3ErrorCode> * Cursor =
+        if Faults.isFaulted cur then
+            (Error H3ErrorCode.QpackEncoderStreamError, cur)
+        elif not (canEvictToFit enc capacity 0 false) then
+            (Error H3ErrorCode.QpackEncoderStreamError, Faults.fail cur FaultKind.FaultProtocolViolation)
+        else
+            match encodePrefixInt 0x20 5 capacity dst cur with
+            | (Error _, cErr) -> (Error H3ErrorCode.QpackEncoderStreamError, cErr)
+            | (Ok c1, _) ->
+                match tableSetCapacity enc.Table capacity with
+                | Error e -> (Error e, Faults.fail c1 FaultKind.FaultProtocolViolation)
+                | Ok nextTbl -> (Ok (withEncoderTable enc nextTbl, c1), c1)
+
+    /// Atomically encodes Insert With Name Reference: validates source slice, eviction refcounts,
+    /// and writes wire instruction to `dst` BEFORE mutating table state.
+    let encodeInsertWithNameRef
+        (enc: QpackEncoder)
+        (isStatic: bool)
+        (index: int)
+        (value: ReadOnlyView<int>)
+        (valOff: int)
+        (valLen: int)
+        (useHuffman: bool)
+        (dst: View<int>)
+        (cur: Cursor) : Result<QpackEncoder * Cursor, H3ErrorCode> * Cursor =
+        if Faults.isFaulted cur then
+            (Error H3ErrorCode.QpackEncoderStreamError, cur)
+        elif index < 0 || valLen < 0 || valLen > 65536 || isValidSliceCode (View.length value) valOff valLen = 0 then
+            (Error H3ErrorCode.QpackEncoderStreamError, Faults.fail cur FaultKind.FaultBoundsExceeded)
+        else
+            let scratchV = View.ofArray enc.ScratchName
+            let nameRes =
+                if isStatic then
+                    QpackStaticTable.copyStaticNameInto index scratchV (Faults.create H3_MAX_QPACK_TABLE_BYTES_CAP)
+                else
+                    let m = enc.Table.Metrics
+                    let absIdx = resolveEncoderRelativeIndex m.InsertCount m.DroppedCount index
+                    if absIdx < 0 then
+                        (Error H3ErrorCode.QpackEncoderStreamError, Faults.fail (Faults.create H3_MAX_QPACK_TABLE_BYTES_CAP) FaultKind.FaultInvalidSyntax)
+                    else
+                        copyDynamicNameInto enc.Table absIdx scratchV (Faults.create H3_MAX_QPACK_TABLE_BYTES_CAP)
+            match nameRes with
+            | (Error _, _) -> (Error H3ErrorCode.QpackEncoderStreamError, Faults.fail cur FaultKind.FaultInvalidSyntax)
+            | (Ok nameLen, _) ->
+                if nameLen < 0 || nameLen > 65536 then
+                    (Error H3ErrorCode.QpackEncoderStreamError, Faults.fail cur FaultKind.FaultProtocolViolation)
+                else
+                    let entrySize = entryOverheadSize nameLen valLen
+                    if not (canEvictToFit enc enc.Table.Metrics.Capacity entrySize true) then
+                        (Error H3ErrorCode.QpackEncoderStreamError, Faults.fail cur FaultKind.FaultProtocolViolation)
+                    else
+                        let firstHigh = if isStatic then 0xC0 else 0x80
+                        match encodePrefixInt firstHigh 6 index dst cur with
+                        | (Error _, cErr) -> (Error H3ErrorCode.QpackEncoderStreamError, cErr)
+                        | (Ok c1, _) ->
+                            match encodeStringLiteral 0x00 0x80 7 value valOff valLen useHuffman dst c1 with
+                            | (Error _, cErr) -> (Error H3ErrorCode.QpackEncoderStreamError, cErr)
+                            | (Ok c2, _) ->
+                                let nameRo = View.asReadOnly scratchV
+                                match tableInsert enc.Table nameRo 0 nameLen value valOff valLen with
+                                | Error e -> (Error e, Faults.fail c2 FaultKind.FaultProtocolViolation)
+                                | Ok nextTbl -> (Ok (withEncoderTable enc nextTbl, c2), c2)
+
+    /// Atomically encodes Insert With Literal Name: validates both source slices, eviction refcounts,
+    /// and writes wire instruction to `dst` BEFORE mutating table state.
+    let encodeInsertWithLiteralName
+        (enc: QpackEncoder)
+        (name: ReadOnlyView<int>)
+        (nameOff: int)
+        (nameLen: int)
+        (nameHuff: bool)
+        (value: ReadOnlyView<int>)
+        (valOff: int)
+        (valLen: int)
+        (valHuff: bool)
+        (dst: View<int>)
+        (cur: Cursor) : Result<QpackEncoder * Cursor, H3ErrorCode> * Cursor =
+        if Faults.isFaulted cur then
+            (Error H3ErrorCode.QpackEncoderStreamError, cur)
+        elif nameLen < 0 || valLen < 0 || nameLen > 65536 || valLen > 65536
+            || isValidSliceCode (View.length name) nameOff nameLen = 0
+            || isValidSliceCode (View.length value) valOff valLen = 0 then
+            (Error H3ErrorCode.QpackEncoderStreamError, Faults.fail cur FaultKind.FaultBoundsExceeded)
+        else
+            let entrySize = entryOverheadSize nameLen valLen
+            if not (canEvictToFit enc enc.Table.Metrics.Capacity entrySize true) then
+                (Error H3ErrorCode.QpackEncoderStreamError, Faults.fail cur FaultKind.FaultProtocolViolation)
+            else
+                match encodeStringLiteral 0x40 0x20 5 name nameOff nameLen nameHuff dst cur with
+                | (Error _, cErr) -> (Error H3ErrorCode.QpackEncoderStreamError, cErr)
+                | (Ok c1, _) ->
+                    match encodeStringLiteral 0x00 0x80 7 value valOff valLen valHuff dst c1 with
+                    | (Error _, cErr) -> (Error H3ErrorCode.QpackEncoderStreamError, cErr)
+                    | (Ok c2, _) ->
+                        match tableInsert enc.Table name nameOff nameLen value valOff valLen with
+                        | Error e -> (Error e, Faults.fail c2 FaultKind.FaultProtocolViolation)
+                        | Ok nextTbl -> (Ok (withEncoderTable enc nextTbl, c2), c2)
+
+    /// Atomically encodes Duplicate: validates relative index, eviction refcounts, and writes
+    /// wire instruction to `dst` BEFORE mutating table state.
+    let encodeDuplicate
+        (enc: QpackEncoder)
+        (relIndex: int)
+        (dst: View<int>)
+        (cur: Cursor) : Result<QpackEncoder * Cursor, H3ErrorCode> * Cursor =
+        if Faults.isFaulted cur then
+            (Error H3ErrorCode.QpackEncoderStreamError, cur)
+        elif relIndex < 0 then
+            (Error H3ErrorCode.QpackEncoderStreamError, Faults.fail cur FaultKind.FaultInvalidSyntax)
+        else
+            let m = enc.Table.Metrics
+            let absIdx = resolveEncoderRelativeIndex m.InsertCount m.DroppedCount relIndex
+            if absIdx < 0 then
+                (Error H3ErrorCode.QpackEncoderStreamError, Faults.fail cur FaultKind.FaultInvalidSyntax)
+            else
+                let snV = View.ofArray enc.ScratchName
+                let svV = View.ofArray enc.ScratchVal
+                match copyDynamicNameInto enc.Table absIdx snV (Faults.create H3_MAX_QPACK_TABLE_BYTES_CAP) with
+                | (Error _, _) -> (Error H3ErrorCode.QpackEncoderStreamError, Faults.fail cur FaultKind.FaultInvalidSyntax)
+                | (Ok nLen, _) ->
+                    match copyDynamicValueInto enc.Table absIdx svV (Faults.create H3_MAX_QPACK_TABLE_BYTES_CAP) with
+                    | (Error _, _) -> (Error H3ErrorCode.QpackEncoderStreamError, Faults.fail cur FaultKind.FaultInvalidSyntax)
+                    | (Ok vLen, _) ->
+                        if nLen < 0 || vLen < 0 || nLen > 65536 || vLen > 65536 then
+                            (Error H3ErrorCode.QpackEncoderStreamError, Faults.fail cur FaultKind.FaultProtocolViolation)
+                        else
+                            let entrySize = entryOverheadSize nLen vLen
+                            if not (canEvictToFit enc enc.Table.Metrics.Capacity entrySize true) then
+                                (Error H3ErrorCode.QpackEncoderStreamError, Faults.fail cur FaultKind.FaultProtocolViolation)
+                            else
+                                match encodePrefixInt 0x00 5 relIndex dst cur with
+                                | (Error _, cErr) -> (Error H3ErrorCode.QpackEncoderStreamError, cErr)
+                                | (Ok c1, _) ->
+                                    match tableInsert enc.Table (View.asReadOnly snV) 0 nLen (View.asReadOnly svV) 0 vLen with
+                                    | Error e -> (Error e, Faults.fail c1 FaultKind.FaultProtocolViolation)
+                                    | Ok nextTbl -> (Ok (withEncoderTable enc nextTbl, c1), c1)
+
+    let recordPendingAckWithRefs
+        (enc: QpackEncoder)
+        (streamId: int)
+        (ric: int)
+        (refCount: int) : Result<QpackEncoder, H3ErrorCode> =
+        if ric <= 0 then
+            Ok enc
+        else
+            let mutable slot = -1
+            let mutable i = 0
+            while i < H3_MAX_PENDING_ACKS && slot = -1 do
+                if not enc.PendingAckActive.[i] then
+                    slot <- i
+                i <- i + 1
+            if slot = -1 then
+                Error H3ErrorCode.H3ExcessiveLoad
+            else
+                enc.PendingAckActive.[slot] <- true
+                enc.PendingAckStreamIds.[slot] <- streamId
+                enc.PendingAckRics.[slot] <- ric
+                enc.PendingAckSeqs.[slot] <- enc.NextPendingAckSeq
+                let safeRefCount = if refCount < 0 then 0 elif refCount > H3_MAX_DECODED_HEADERS then H3_MAX_DECODED_HEADERS else refCount
+                enc.PendingAckRefCounts.[slot] <- safeRefCount
+                let refBase = slot * H3_MAX_DECODED_HEADERS
+                let mutable r = 0
+                while r < safeRefCount do
+                    enc.PendingAckRefs.[refBase + r] <- enc.CurSectionRefs.[r]
+                    r <- r + 1
+                Ok {
+                    Table = enc.Table
+                    NegotiatedPeerMaxTableCapacity = enc.NegotiatedPeerMaxTableCapacity
+                    PeerMaxBlockedStreams = enc.PeerMaxBlockedStreams
+                    PendingAckStreamIds = enc.PendingAckStreamIds
+                    PendingAckRics = enc.PendingAckRics
+                    PendingAckSeqs = enc.PendingAckSeqs
+                    PendingAckActive = enc.PendingAckActive
+                    PendingAckRefs = enc.PendingAckRefs
+                    PendingAckRefCounts = enc.PendingAckRefCounts
+                    NextPendingAckSeq = enc.NextPendingAckSeq + 1
+                    SlotRefCount = enc.SlotRefCount
+                    CurSectionRefs = enc.CurSectionRefs
+                    PreflightInsHdrIdx = enc.PreflightInsHdrIdx
+                    PreflightInsAbsIdx = enc.PreflightInsAbsIdx
+                    ScratchName = enc.ScratchName
+                    ScratchVal = enc.ScratchVal
+                    ScratchLineBuf = enc.ScratchLineBuf
+                }
+
+    let recordPendingAck (enc: QpackEncoder) (streamId: int) (ric: int) : Result<QpackEncoder, H3ErrorCode> =
+        recordPendingAckWithRefs enc streamId ric 0
+
+    let releasePendingSlotRefs (enc: QpackEncoder) (slot: int) : unit =
+        let refCount = enc.PendingAckRefCounts.[slot]
+        let refBase = slot * H3_MAX_DECODED_HEADERS
+        let mutable r = 0
+        while r < refCount do
+            let absIdx = enc.PendingAckRefs.[refBase + r]
+            if absIdx >= 0 then
+                let ringSlot = absIdx % H3_MAX_QPACK_ENTRIES_CAP
+                if enc.SlotRefCount.[ringSlot] > 0 then
+                    enc.SlotRefCount.[ringSlot] <- enc.SlotRefCount.[ringSlot] - 1
+            r <- r + 1
+        enc.PendingAckRefCounts.[slot] <- 0
+        enc.PendingAckActive.[slot] <- false
+
+    let rollbackCurSectionRefs (enc: QpackEncoder) (curRefCount: int) : unit =
+        let mutable r = 0
+        while r < curRefCount do
+            let absIdx = enc.CurSectionRefs.[r]
+            if absIdx >= 0 then
+                let ringSlot = absIdx % H3_MAX_QPACK_ENTRIES_CAP
+                if enc.SlotRefCount.[ringSlot] > 0 then
+                    enc.SlotRefCount.[ringSlot] <- enc.SlotRefCount.[ringSlot] - 1
+            r <- r + 1
+
+    let bytesEqualSlice (a: ReadOnlyView<int>) (aOff: int) (aLen: int) (b: ReadOnlyView<int>) (bOff: int) (bLen: int) : bool =
+        let nA = View.length a
+        let nB = View.length b
+        if aLen <> bLen || aLen < 0 || aOff < 0 || bOff < 0
+            || aOff > nA || aLen > nA - aOff
+            || bOff > nB || bLen > nB - bOff then
+            false
+        else
+            let mutable eq = true
+            let mutable i = 0
+            while i < aLen && eq do
+                let idxA = aOff + i
+                let idxB = bOff + i
+                if idxA >= 0 && idxA < nA && idxB >= 0 && idxB < nB then
+                    if a.[idxA] <> b.[idxB] then
+                        eq <- false
+                else
+                    eq <- false
+                i <- i + 1
+            eq
+
+    let findDynamicExactInRange
+        (tbl: QpackDynamicTable)
+        (minAbsInclusive: int)
+        (maxAbsExclusive: int)
+        (name: ReadOnlyView<int>)
+        (nLen: int)
+        (value: ReadOnlyView<int>)
+        (vLen: int) : int =
+        let arenaRo = View.asReadOnly (View.ofArray tbl.Arena)
+        let m = tbl.Metrics
+        let lo = if minAbsInclusive > m.DroppedCount then minAbsInclusive else m.DroppedCount
+        let limit = if maxAbsExclusive < m.InsertCount then maxAbsExclusive else m.InsertCount
+        let mutable found = -1
+        let mutable absIdx = limit - 1
+        while absIdx >= lo && found = -1 do
+            let slot = absIdx % H3_MAX_QPACK_ENTRIES_CAP
+            if bytesEqualSlice arenaRo tbl.SlotNameOff.[slot] tbl.SlotNameLen.[slot] name 0 nLen
+                && bytesEqualSlice arenaRo tbl.SlotValOff.[slot] tbl.SlotValLen.[slot] value 0 vLen then
+                found <- absIdx
+            absIdx <- absIdx - 1
+        found
+
+    let findDynamicExact (tbl: QpackDynamicTable) (name: ReadOnlyView<int>) (nLen: int) (value: ReadOnlyView<int>) (vLen: int) (maxAbsExclusive: int) : int =
+        findDynamicExactInRange tbl tbl.Metrics.DroppedCount maxAbsExclusive name nLen value vLen
+
+    let prefixIntEncodedLen (prefixBits: int) (value: int) : int =
+        if prefixBits < 1 || prefixBits > 8 || value < 0 || value > QUIC_VARINT_MAX_8 then -1
+        else
+            let mask = prefixMask prefixBits
+            if value < mask then 1
+            else
+                let mutable count = 1
+                let mutable rem = value - mask
+                while rem >= 128 do
+                    count <- count + 1
+                    rem <- rem >>> 7
+                count + 1
+
+    let stringLiteralEncodedLen (lenPrefixBits: int) (src: ReadOnlyView<int>) (off: int) (len: int) (useHuffman: bool) : int =
+        if isValidSliceCode (View.length src) off len = 0 then -1
+        elif useHuffman then
+            let huffLen = QpackHuffman.encodedByteLength src off len
+            if huffLen < 0 then -1
+            else
+                let pLen = prefixIntEncodedLen lenPrefixBits huffLen
+                if pLen < 0 then -1 else pLen + huffLen
+        else
+            if Faults.findInvalidOctetInRange src off len <> -1 then -1
+            else
+                let pLen = prefixIntEncodedLen lenPrefixBits len
+                if pLen < 0 then -1 else pLen + len
+
+    let fieldSectionPrefixEncodedLen (maxTableCap: int) (ric: int) (baseIdx: int) : int =
+        if maxTableCap < 0 || maxTableCap > QUIC_VARINT_MAX_8 || ric < 0 || baseIdx < 0 then -1
+        else
+            let maxEntries = computeMaxEntries maxTableCap
+            let encRic =
+                if maxEntries <= 1048576 then encodeRequiredInsertCount ric maxEntries
+                elif ric = 0 then 0
+                elif ric < maxEntries then ric + 1
+                else
+                    let fullRange = 2 * maxEntries
+                    (ric % fullRange) + 1
+            if encRic < 0 then -1
+            else
+                let deltaBase = if baseIdx >= ric then baseIdx - ric else ric - baseIdx - 1
+                let l1 = prefixIntEncodedLen 8 encRic
+                let l2 = prefixIntEncodedLen 7 deltaBase
+                if l1 < 0 || l2 < 0 then -1 else l1 + l2
+
+    let hasFreePendingAckSlot (enc: QpackEncoder) : bool =
+        let mutable found = false
+        let mutable i = 0
+        while i < H3_MAX_PENDING_ACKS && not found do
+            if not enc.PendingAckActive.[i] then found <- true
+            i <- i + 1
+        found
+
+    /// Transactionally encodes an HTTP/3 field section (RFC 9204 sections 2.1 & 4.5).
+    /// Runs a pure non-mutating preflight pass verifying eviction eligibility (B2), exact encoder-stream
+    /// space, exact field-section space, scratch capacity, and pending-ack availability BEFORE
+    /// committing any dynamic-table mutation or cursor advance (zero partial state on failure).
+    let encodeHeaders
+        (enc: QpackEncoder)
+        (streamId: int)
+        (headers: HttpHeader array)
+        (useHuffman: bool)
+        (allowDynamic: bool)
+        (encDst: View<int>)
+        (encCur: Cursor)
+        (hdrDst: View<int>)
+        (hdrCur: Cursor) : Result<QpackEncoder * Cursor * Cursor, H3ErrorCode> =
+        if Faults.isFaulted encCur || Faults.isFaulted hdrCur then
+            Error H3ErrorCode.QpackDecompressionFailed
+        else
+            let m0 = enc.Table.Metrics
+            let baseIdx = m0.InsertCount
+
+            // RFC 9204 section 2.1.2: check whether this stream is permitted to become potentially blocked.
+            let alreadyBlockedFlag = if isStreamAlreadyPotentiallyBlocked enc streamId then 1 else 0
+            let blockedCount = countPotentiallyBlockedStreams enc
+            let rawCanBlock =
+                if allowDynamic && blockedCount >= 0 && enc.PeerMaxBlockedStreams >= 0 then
+                    canEncoderBlockStreamCode alreadyBlockedFlag blockedCount enc.PeerMaxBlockedStreams
+                else
+                    0
+            let canBlockFlag = if rawCanBlock = 1 then 1 else 0
+
+            // -----------------------------------------------------------------
+            // Phase 1: Pure transactional preflight (ZERO table/cursor writes)
+            // -----------------------------------------------------------------
+            let mutable simUsed = m0.UsedBytes
+            let mutable simDropped = m0.DroppedCount
+            let mutable simInsertCount = m0.InsertCount
+            let mutable simRic = 0
+            let mutable simRefCount = 0
+            let mutable simPlannedCount = 0
+            let mutable simEncBytes = 0
+            let mutable simLineBytes = 0
+            let mutable simErr = H3ErrorCode.H3NoError
+
+            let mutable pi = 0
+            while pi < headers.Length && simErr = H3ErrorCode.H3NoError do
+                let h = headers.[pi]
+                let nBytes = String.toBytes h.Name
+                let vBytes = String.toBytes h.Value
+                let nRo = View.asReadOnly (View.ofArray nBytes)
+                let vRo = View.asReadOnly (View.ofArray vBytes)
+                let staticExact = QpackStaticTable.findStaticExact nRo 0 nBytes.Length vRo 0 vBytes.Length
+                if staticExact >= 0 then
+                    let l = prefixIntEncodedLen 6 staticExact
+                    if l < 0 then simErr <- H3ErrorCode.QpackDecompressionFailed
+                    else simLineBytes <- simLineBytes + l
+                else
+                    let mutable dynExact = -1
+                    if m0.Capacity > 0 && simRefCount < H3_MAX_DECODED_HEADERS then
+                        if canBlockFlag = 1 then
+                            let mutable p = simPlannedCount - 1
+                            while p >= 0 && dynExact = -1 do
+                                let ph = headers.[enc.PreflightInsHdrIdx.[p]]
+                                if ph.Name = h.Name && ph.Value = h.Value then
+                                    dynExact <- enc.PreflightInsAbsIdx.[p]
+                                p <- p - 1
+                        if dynExact = -1 then
+                            let existingLimit = if canBlockFlag = 1 then m0.InsertCount else m0.KnownReceivedCount
+                            dynExact <- findDynamicExactInRange enc.Table simDropped existingLimit nRo nBytes.Length vRo vBytes.Length
+                    if dynExact >= 0
+                        && 0 <= simDropped && simDropped <= simInsertCount
+                        && 0 <= m0.KnownReceivedCount && m0.KnownReceivedCount <= simInsertCount
+                        && canEncoderReferenceAbsIdxCode canBlockFlag dynExact simDropped simInsertCount m0.KnownReceivedCount = 1 then
+                        let neededRic = dynExact + 1
+                        if neededRic > simRic then simRic <- neededRic
+                        let ringSlot = dynExact % H3_MAX_QPACK_ENTRIES_CAP
+                        enc.SlotRefCount.[ringSlot] <- enc.SlotRefCount.[ringSlot] + 1
+                        enc.CurSectionRefs.[simRefCount] <- dynExact
+                        simRefCount <- simRefCount + 1
+                        let l =
+                            if dynExact < baseIdx then prefixIntEncodedLen 6 (baseIdx - 1 - dynExact)
+                            else prefixIntEncodedLen 4 (dynExact - baseIdx)
+                        if l < 0 then simErr <- H3ErrorCode.QpackDecompressionFailed
+                        else simLineBytes <- simLineBytes + l
+                    else
+                        let staticNameIdx = QpackStaticTable.findStaticName nRo 0 nBytes.Length
+                        let entrySize = nBytes.Length + vBytes.Length + 32
+                        let fitsEntry =
+                            nBytes.Length <= 4096
+                            && vBytes.Length <= 4096
+                            && entrySize <= m0.Capacity
+                        let mutable tryUsed = simUsed
+                        let mutable tryDropped = simDropped
+                        let mutable evictOk = true
+                        if canBlockFlag = 1 && m0.Capacity > 0 && simRefCount < H3_MAX_DECODED_HEADERS && fitsEntry && simInsertCount < 1073741823 then
+                            while evictOk && (tryUsed + entrySize > m0.Capacity || (simInsertCount - tryDropped) >= m0.MaxEntries) && tryDropped < simInsertCount do
+                                if tryDropped >= m0.InsertCount then
+                                    evictOk <- false
+                                else
+                                    let evSlot = tryDropped % H3_MAX_QPACK_ENTRIES_CAP
+                                    let refCnt = enc.SlotRefCount.[evSlot]
+                                    if refCnt < 0 || tryDropped < 0 || canEvictEntryCode refCnt tryDropped m0.KnownReceivedCount = 0 then
+                                        evictOk <- false
+                                    else
+                                        let evSize = enc.Table.SlotNameLen.[evSlot] + enc.Table.SlotValLen.[evSlot] + 32
+                                        tryUsed <- tryUsed - evSize
+                                        tryDropped <- tryDropped + 1
+                        else
+                            evictOk <- false
+                        let canInsert =
+                            evictOk
+                            && tryUsed >= 0
+                            && tryUsed + entrySize <= m0.Capacity
+                            && (simInsertCount - tryDropped) < m0.MaxEntries
+                        if canInsert then
+                            let insLen =
+                                if staticNameIdx >= 0 then
+                                    let l1 = prefixIntEncodedLen 6 staticNameIdx
+                                    let l2 = stringLiteralEncodedLen 7 vRo 0 vBytes.Length useHuffman
+                                    if l1 < 0 || l2 < 0 then -1 else l1 + l2
+                                else
+                                    let l1 = stringLiteralEncodedLen 5 nRo 0 nBytes.Length useHuffman
+                                    let l2 = stringLiteralEncodedLen 7 vRo 0 vBytes.Length useHuffman
+                                    if l1 < 0 || l2 < 0 then -1 else l1 + l2
+                            if insLen < 0 then
+                                simErr <- H3ErrorCode.QpackEncoderStreamError
+                            else
+                                let newAbs = simInsertCount
+                                simUsed <- tryUsed + entrySize
+                                simDropped <- tryDropped
+                                simInsertCount <- simInsertCount + 1
+                                enc.PreflightInsHdrIdx.[simPlannedCount] <- pi
+                                enc.PreflightInsAbsIdx.[simPlannedCount] <- newAbs
+                                simPlannedCount <- simPlannedCount + 1
+                                let neededRic = newAbs + 1
+                                if neededRic > simRic then simRic <- neededRic
+                                let ringSlot = newAbs % H3_MAX_QPACK_ENTRIES_CAP
+                                enc.SlotRefCount.[ringSlot] <- enc.SlotRefCount.[ringSlot] + 1
+                                enc.CurSectionRefs.[simRefCount] <- newAbs
+                                simRefCount <- simRefCount + 1
+                                simEncBytes <- simEncBytes + insLen
+                                let lLine = prefixIntEncodedLen 4 (newAbs - baseIdx)
+                                if lLine < 0 then simErr <- H3ErrorCode.QpackDecompressionFailed
+                                else simLineBytes <- simLineBytes + lLine
+                        elif staticNameIdx >= 0 then
+                            let l1 = prefixIntEncodedLen 4 staticNameIdx
+                            let l2 = stringLiteralEncodedLen 7 vRo 0 vBytes.Length useHuffman
+                            if l1 < 0 || l2 < 0 then simErr <- H3ErrorCode.QpackDecompressionFailed
+                            else simLineBytes <- simLineBytes + l1 + l2
+                        else
+                            let l1 = stringLiteralEncodedLen 3 nRo 0 nBytes.Length useHuffman
+                            let l2 = stringLiteralEncodedLen 7 vRo 0 vBytes.Length useHuffman
+                            if l1 < 0 || l2 < 0 then simErr <- H3ErrorCode.QpackDecompressionFailed
+                            else simLineBytes <- simLineBytes + l1 + l2
+                pi <- pi + 1
+
+            // Release temporary preflight pins BEFORE validating preflight result.
+            rollbackCurSectionRefs enc simRefCount
+
+            let prefixLen = fieldSectionPrefixEncodedLen enc.NegotiatedPeerMaxTableCapacity simRic baseIdx
+            if simErr <> H3ErrorCode.H3NoError then
+                Error simErr
+            elif simRic < 0 || simInsertCount < m0.KnownReceivedCount || verifyEncoderSectionRicCode canBlockFlag simRic m0.KnownReceivedCount simInsertCount = 0 then
+                Error H3ErrorCode.QpackEncoderStreamError
+            elif simEncBytes > Faults.remaining encCur then
+                Error H3ErrorCode.QpackEncoderStreamError
+            elif simLineBytes > enc.ScratchLineBuf.Length then
+                Error H3ErrorCode.QpackDecompressionFailed
+            elif prefixLen < 0 || prefixLen + simLineBytes > Faults.remaining hdrCur then
+                Error H3ErrorCode.QpackDecompressionFailed
+            elif simRic > 0 && not (hasFreePendingAckSlot enc) then
+                Error H3ErrorCode.H3ExcessiveLoad
+            else
+                // -----------------------------------------------------------------
+                // Phase 2: Commit (all space, eviction, and ack checks passed)
+                // -----------------------------------------------------------------
+                let mutable curEnc = enc
+                let mutable eCur = encCur
+                let mutable ric = 0
+                let mutable curSecRefCount = 0
+                let lineV = View.ofArray curEnc.ScratchLineBuf
+                let mutable lCur = Faults.create curEnc.ScratchLineBuf.Length
+                let mutable err = H3ErrorCode.H3NoError
+
+                let mutable i = 0
+                while i < headers.Length && err = H3ErrorCode.H3NoError do
+                    let h = headers.[i]
+                    let nBytes = String.toBytes h.Name
+                    let vBytes = String.toBytes h.Value
+                    let nRo = View.asReadOnly (View.ofArray nBytes)
+                    let vRo = View.asReadOnly (View.ofArray vBytes)
+                    let staticExact = QpackStaticTable.findStaticExact nRo 0 nBytes.Length vRo 0 vBytes.Length
+                    if staticExact >= 0 then
+                        match encodePrefixInt 0xC0 6 staticExact lineV lCur with
+                        | (Error e, _) -> err <- e
+                        | (Ok cNext, _) -> lCur <- cNext
+                    else
+                        let mCur = curEnc.Table.Metrics
+                        let dynLimit =
+                            if canBlockFlag = 1 then mCur.InsertCount
+                            else mCur.KnownReceivedCount
+                        let dynExact =
+                            if mCur.Capacity > 0 && curSecRefCount < H3_MAX_DECODED_HEADERS then
+                                findDynamicExact curEnc.Table nRo nBytes.Length vRo vBytes.Length dynLimit
+                            else
+                                -1
+                        if dynExact >= 0
+                            && canEncoderReferenceAbsIdxCode canBlockFlag dynExact mCur.DroppedCount mCur.InsertCount mCur.KnownReceivedCount = 1 then
+                            let neededRic = dynExact + 1
+                            if neededRic > ric then ric <- neededRic
+                            let ringSlot = dynExact % H3_MAX_QPACK_ENTRIES_CAP
+                            curEnc.SlotRefCount.[ringSlot] <- curEnc.SlotRefCount.[ringSlot] + 1
+                            curEnc.CurSectionRefs.[curSecRefCount] <- dynExact
+                            curSecRefCount <- curSecRefCount + 1
+                            if dynExact < baseIdx then
+                                let relIdx = baseIdx - 1 - dynExact
+                                match encodePrefixInt 0x80 6 relIdx lineV lCur with
+                                | (Error e, _) -> err <- e
+                                | (Ok cNext, _) -> lCur <- cNext
+                            else
+                                let pbIdx = dynExact - baseIdx
+                                match encodePrefixInt 0x10 4 pbIdx lineV lCur with
+                                | (Error e, _) -> err <- e
+                                | (Ok cNext, _) -> lCur <- cNext
+                        else
+                            let staticNameIdx = QpackStaticTable.findStaticName nRo 0 nBytes.Length
+                            let fitsEntry =
+                                nBytes.Length <= 4096
+                                && vBytes.Length <= 4096
+                                && (nBytes.Length + vBytes.Length + 32) <= mCur.Capacity
+                            let canInsert =
+                                canBlockFlag = 1
+                                && mCur.Capacity > 0
+                                && curSecRefCount < H3_MAX_DECODED_HEADERS
+                                && fitsEntry
+                                && canEvictToFit curEnc mCur.Capacity (nBytes.Length + vBytes.Length + 32) true
+                            if canInsert then
+                                let insRes =
+                                    if staticNameIdx >= 0 then
+                                        encodeInsertWithNameRef curEnc true staticNameIdx vRo 0 vBytes.Length useHuffman encDst eCur
+                                    else
+                                        encodeInsertWithLiteralName curEnc nRo 0 nBytes.Length useHuffman vRo 0 vBytes.Length useHuffman encDst eCur
+                                match insRes with
+                                | (Error e, _) -> err <- e
+                                | (Ok (nextEnc, nextECur), _) ->
+                                    curEnc <- nextEnc
+                                    eCur <- nextECur
+                                    let newAbs = curEnc.Table.Metrics.InsertCount - 1
+                                    let neededRic = newAbs + 1
+                                    if neededRic > ric then ric <- neededRic
+                                    let ringSlot = newAbs % H3_MAX_QPACK_ENTRIES_CAP
+                                    curEnc.SlotRefCount.[ringSlot] <- curEnc.SlotRefCount.[ringSlot] + 1
+                                    curEnc.CurSectionRefs.[curSecRefCount] <- newAbs
+                                    curSecRefCount <- curSecRefCount + 1
+                                    let pbIdx = newAbs - baseIdx
+                                    match encodePrefixInt 0x10 4 pbIdx lineV lCur with
+                                    | (Error e, _) -> err <- e
+                                    | (Ok cNext, _) -> lCur <- cNext
+                            elif staticNameIdx >= 0 then
+                                match encodePrefixInt 0x50 4 staticNameIdx lineV lCur with
+                                | (Error e, _) -> err <- e
+                                | (Ok c1, _) ->
+                                    match encodeStringLiteral 0x00 0x80 7 vRo 0 vBytes.Length useHuffman lineV c1 with
+                                    | (Error e, _) -> err <- e
+                                    | (Ok c2, _) -> lCur <- c2
+                            else
+                                match encodeStringLiteral 0x20 0x08 3 nRo 0 nBytes.Length useHuffman lineV lCur with
+                                | (Error e, _) -> err <- e
+                                | (Ok c1, _) ->
+                                    match encodeStringLiteral 0x00 0x80 7 vRo 0 vBytes.Length useHuffman lineV c1 with
+                                    | (Error e, _) -> err <- e
+                                    | (Ok c2, _) -> lCur <- c2
+                    i <- i + 1
+
+                if err <> H3ErrorCode.H3NoError then
+                    rollbackCurSectionRefs curEnc curSecRefCount
+                    Error err
+                else
+                    let mEnd = curEnc.Table.Metrics
+                    if ric < 0 || verifyEncoderSectionRicCode canBlockFlag ric mEnd.KnownReceivedCount mEnd.InsertCount = 0 then
+                        rollbackCurSectionRefs curEnc curSecRefCount
+                        Error H3ErrorCode.QpackEncoderStreamError
+                    else
+                        match encodeFieldSectionPrefix curEnc.NegotiatedPeerMaxTableCapacity ric baseIdx hdrDst hdrCur with
+                        | (Error e, _) ->
+                            rollbackCurSectionRefs curEnc curSecRefCount
+                            Error e
+                        | (Ok h1, _) ->
+                            let lineRo = View.asReadOnly lineV
+                            let h2 = Faults.writeFrom hdrDst h1 lineRo 0 lCur.Offset
+                            if Faults.isFaulted h2 then
+                                rollbackCurSectionRefs curEnc curSecRefCount
+                                Error H3ErrorCode.QpackDecompressionFailed
+                            else
+                                match recordPendingAckWithRefs curEnc streamId ric curSecRefCount with
+                                | Error e ->
+                                    rollbackCurSectionRefs curEnc curSecRefCount
+                                    Error e
+                                | Ok finalEnc -> Ok (finalEnc, eCur, h2)
+
+    /// Processes RFC 9204 section 4.4 decoder stream instructions on the encoder side.
+    /// Maintains strict per-stream FIFO Section Acknowledgment ordering (RFC 9204 section 2.2.2.1),
+    /// releases pinned dynamic table references on acknowledgment/cancellation, and rejects
+    /// 0-increment, overflow past InsertCount, and unmatched Section Ack with QPACK_DECODER_STREAM_ERROR.
+    let processDecoderStream
+        (enc: QpackEncoder)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor) : Result<QpackEncoder * Cursor, H3ErrorCode> * Cursor =
+        if Faults.isFaulted cur then
+            (Error H3ErrorCode.QpackDecoderStreamError, cur)
+        else
+            let mutable curEnc = enc
+            let mutable c = cur
+            let mutable err = H3ErrorCode.H3NoError
+            while err = H3ErrorCode.H3NoError && Faults.isOk c && Faults.remaining c > 0 do
+                let (b0, c1) = Faults.tryReadOctet src c
+                if Faults.isFaulted c1 then
+                    c <- c1
+                    err <- H3ErrorCode.QpackDecoderStreamError
+                elif (b0 &&& 0x80) = 0x80 then
+                    // Section Acknowledgment (1xxxxxxx, 7-bit prefix Stream ID)
+                    // RFC 9204 section 2.2.2.1: MUST acknowledge oldest unacknowledged section (min SectionSeq) for streamId.
+                    match decodePrefixInt b0 7 src c1 with
+                    | (Error _, cErr) ->
+                        c <- cErr
+                        err <- H3ErrorCode.QpackDecoderStreamError
+                    | (Ok streamId, c2) ->
+                        let mutable foundSlot = -1
+                        let mutable minSeq = 0
+                        let mutable i = 0
+                        while i < H3_MAX_PENDING_ACKS do
+                            if curEnc.PendingAckActive.[i] && curEnc.PendingAckStreamIds.[i] = streamId then
+                                if foundSlot = -1 || curEnc.PendingAckSeqs.[i] < minSeq then
+                                    foundSlot <- i
+                                    minSeq <- curEnc.PendingAckSeqs.[i]
+                            i <- i + 1
+                        if foundSlot = -1 then
+                            c <- Faults.fail c2 FaultKind.FaultProtocolViolation
+                            err <- H3ErrorCode.QpackDecoderStreamError
+                        else
+                            let ackRic = curEnc.PendingAckRics.[foundSlot]
+                            let m = curEnc.Table.Metrics
+                            let targetKnown = if ackRic > m.KnownReceivedCount then ackRic else m.KnownReceivedCount
+                            match advanceKnownReceivedCount m targetKnown with
+                            | Error e ->
+                                c <- Faults.fail c2 FaultKind.FaultProtocolViolation
+                                err <- e
+                            | Ok nextM ->
+                                releasePendingSlotRefs curEnc foundSlot
+                                let nextTbl = {
+                                    Metrics = nextM
+                                    SlotNameOff = curEnc.Table.SlotNameOff
+                                    SlotNameLen = curEnc.Table.SlotNameLen
+                                    SlotValOff = curEnc.Table.SlotValOff
+                                    SlotValLen = curEnc.Table.SlotValLen
+                                    SlotAbsIdx = curEnc.Table.SlotAbsIdx
+                                    Arena = curEnc.Table.Arena
+                                    ArenaTail = curEnc.Table.ArenaTail
+                                }
+                                curEnc <- withEncoderTable curEnc nextTbl
+                                c <- c2
+                elif (b0 &&& 0xC0) = 0x40 then
+                    // Stream Cancellation (01xxxxxx, 6-bit prefix Stream ID)
+                    match decodePrefixInt b0 6 src c1 with
+                    | (Error _, cErr) ->
+                        c <- cErr
+                        err <- H3ErrorCode.QpackDecoderStreamError
+                    | (Ok streamId, c2) ->
+                        let mutable i = 0
+                        while i < H3_MAX_PENDING_ACKS do
+                            if curEnc.PendingAckActive.[i] && curEnc.PendingAckStreamIds.[i] = streamId then
+                                releasePendingSlotRefs curEnc i
+                            i <- i + 1
+                        c <- c2
+                else
+                    // Insert Count Increment (00xxxxxx, 6-bit prefix Increment)
+                    match decodePrefixInt b0 6 src c1 with
+                    | (Error _, cErr) ->
+                        c <- cErr
+                        err <- H3ErrorCode.QpackDecoderStreamError
+                    | (Ok inc, c2) ->
+                        let m = curEnc.Table.Metrics
+                        if inc <= 0 || inc > m.InsertCount - m.KnownReceivedCount then
+                            c <- Faults.fail c2 FaultKind.FaultProtocolViolation
+                            err <- H3ErrorCode.QpackDecoderStreamError
+                        else
+                            match advanceKnownReceivedCount m (m.KnownReceivedCount + inc) with
+                            | Error e ->
+                                c <- Faults.fail c2 FaultKind.FaultProtocolViolation
+                                err <- e
+                            | Ok nextM ->
+                                let nextTbl = {
+                                    Metrics = nextM
+                                    SlotNameOff = curEnc.Table.SlotNameOff
+                                    SlotNameLen = curEnc.Table.SlotNameLen
+                                    SlotValOff = curEnc.Table.SlotValOff
+                                    SlotValLen = curEnc.Table.SlotValLen
+                                    SlotAbsIdx = curEnc.Table.SlotAbsIdx
+                                    Arena = curEnc.Table.Arena
+                                    ArenaTail = curEnc.Table.ArenaTail
+                                }
+                                curEnc <- withEncoderTable curEnc nextTbl
+                                c <- c2
+            if err <> H3ErrorCode.H3NoError then
+                (Error err, c)
+            else
+                (Ok (curEnc, c), c)
+
+    // =========================================================================
+    // QPACK Decoder (RFC 9204 sections 2.2, 4.3, 4.4, 4.5)
+    // =========================================================================
+
+    let createDecoder (maxTableCap: int) (maxBlocked: int) (maxHeaderListSize: int) : Result<QpackDecoder, H3ErrorCode> =
+        if maxTableCap < 0 || maxTableCap > H3_MAX_QPACK_TABLE_BYTES_CAP
+            || maxBlocked < 0 || maxBlocked > H3_MAX_BLOCKED_STREAMS_CAP
+            || maxHeaderListSize < 0 || maxHeaderListSize > 1073741823 then
+            Error H3ErrorCode.H3SettingsError
+        else
+            match createDynamicTable maxTableCap with
+            | Error e -> Error e
+            | Ok tbl ->
+                let emptyField : QpackHeaderField = { NameOff = 0; NameLen = 0; ValOff = 0; ValLen = 0; NeverIndexed = false }
+                Ok {
+                    Table = tbl
+                    Blocked = { MaxBlockedStreams = maxBlocked; BlockedStreamCount = 0 }
+                    MaxDecodedHeaderListSize = maxHeaderListSize
+                    BlockedActive = Array.zeroCreate H3_MAX_BLOCKED_STREAMS_CAP
+                    BlockedStreamIds = Array.zeroCreate H3_MAX_BLOCKED_STREAMS_CAP
+                    BlockedRics = Array.zeroCreate H3_MAX_BLOCKED_STREAMS_CAP
+                    BlockedSeqs = Array.zeroCreate H3_MAX_BLOCKED_STREAMS_CAP
+                    BlockedKinds = Array.zeroCreate H3_MAX_BLOCKED_STREAMS_CAP
+                    BlockedPushIds = Array.create H3_MAX_BLOCKED_STREAMS_CAP (-1)
+                    BlockedPayloads = Array.zeroCreate (H3_MAX_BLOCKED_STREAMS_CAP * H3_MAX_QUEUED_BLOCKED_PAYLOAD)
+                    BlockedPayloadLens = Array.zeroCreate H3_MAX_BLOCKED_STREAMS_CAP
+                    NextBlockedSeq = 0
+                    ScratchName = Array.zeroCreate H3_MAX_QPACK_TABLE_BYTES_CAP
+                    ScratchVal = Array.zeroCreate H3_MAX_QPACK_TABLE_BYTES_CAP
+                    DecodedHeadersScratch = Array.create H3_MAX_DECODED_HEADERS emptyField
+                }
+
+    let withDecoderState (dec: QpackDecoder) (tbl: QpackDynamicTable) (blocked: QpackBlockedMetrics) (nextSeq: int) : QpackDecoder =
+        {
+            Table = tbl
+            Blocked = blocked
+            MaxDecodedHeaderListSize = dec.MaxDecodedHeaderListSize
+            BlockedActive = dec.BlockedActive
+            BlockedStreamIds = dec.BlockedStreamIds
+            BlockedRics = dec.BlockedRics
+            BlockedSeqs = dec.BlockedSeqs
+            BlockedKinds = dec.BlockedKinds
+            BlockedPushIds = dec.BlockedPushIds
+            BlockedPayloads = dec.BlockedPayloads
+            BlockedPayloadLens = dec.BlockedPayloadLens
+            NextBlockedSeq = nextSeq
+            ScratchName = dec.ScratchName
+            ScratchVal = dec.ScratchVal
+            DecodedHeadersScratch = dec.DecodedHeadersScratch
+        }
+
+    /// Processes RFC 9204 section 4.3 encoder stream instructions on the decoder side.
+    /// Zero per-call heap allocation; temporary entry scratch supports the full 65,536-byte backing capacity.
+    let processEncoderStream
+        (dec: QpackDecoder)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor) : Result<QpackDecoder * Cursor, H3ErrorCode> * Cursor =
+        if Faults.isFaulted cur then
+            (Error H3ErrorCode.QpackEncoderStreamError, cur)
+        else
+            let mutable curTbl = dec.Table
+            let mutable c = cur
+            let mutable err = H3ErrorCode.H3NoError
+            let snV = View.ofArray dec.ScratchName
+            let svV = View.ofArray dec.ScratchVal
+            let scratchCap = H3_MAX_QPACK_TABLE_BYTES_CAP
+
+            while err = H3ErrorCode.H3NoError && Faults.isOk c && Faults.remaining c > 0 do
+                let (b0, c1) = Faults.tryReadOctet src c
+                if Faults.isFaulted c1 then
+                    c <- c1
+                    err <- H3ErrorCode.QpackEncoderStreamError
+                elif (b0 &&& 0x80) = 0x80 then
+                    // Insert With Name Reference (1Txxxxxx, 6-bit prefix index)
+                    let isStatic = (b0 &&& 0x40) <> 0
+                    match decodePrefixInt b0 6 src c1 with
+                    | (Error _, cErr) ->
+                        c <- cErr
+                        err <- H3ErrorCode.QpackEncoderStreamError
+                    | (Ok idx, c2) ->
+                        let nameRes =
+                            if isStatic then
+                                QpackStaticTable.copyStaticNameInto idx snV (Faults.create scratchCap)
+                            else
+                                let m = curTbl.Metrics
+                                let absIdx =
+                                    if idx < 0 then -1
+                                    else resolveEncoderRelativeIndex m.InsertCount m.DroppedCount idx
+                                if absIdx < 0 then
+                                    (Error H3ErrorCode.QpackEncoderStreamError, Faults.fail (Faults.create scratchCap) FaultKind.FaultInvalidSyntax)
+                                else
+                                    copyDynamicNameInto curTbl absIdx snV (Faults.create scratchCap)
+                        match nameRes with
+                        | (Error _, _) ->
+                            c <- Faults.fail c2 FaultKind.FaultInvalidSyntax
+                            err <- H3ErrorCode.QpackEncoderStreamError
+                        | (Ok nLen, _) ->
+                            let maxValBytes = if curTbl.Metrics.Capacity >= 32 + nLen then curTbl.Metrics.Capacity - 32 - nLen else 0
+                            match decodeStandardStringLiteral src c2 svV (Faults.create scratchCap) maxValBytes with
+                            | (Error _, cErr, _) ->
+                                c <- cErr
+                                err <- H3ErrorCode.QpackEncoderStreamError
+                            | (Ok vLen, c3, _) ->
+                                match tableInsert curTbl (View.asReadOnly snV) 0 nLen (View.asReadOnly svV) 0 vLen with
+                                | Error e ->
+                                    c <- Faults.fail c3 FaultKind.FaultProtocolViolation
+                                    err <- e
+                                | Ok nextTbl ->
+                                    curTbl <- nextTbl
+                                    c <- c3
+                elif (b0 &&& 0xC0) = 0x40 then
+                    // Insert With Literal Name (01Hxxxxx, 5-bit prefix name length)
+                    let isNameHuff = (b0 &&& 0x20) <> 0
+                    let maxNameBytes = if curTbl.Metrics.Capacity >= 32 then curTbl.Metrics.Capacity - 32 else 0
+                    match decodeStringLiteralWithFirstByte b0 isNameHuff 5 src c1 snV (Faults.create scratchCap) maxNameBytes with
+                    | (Error _, cErr, _) ->
+                        c <- cErr
+                        err <- H3ErrorCode.QpackEncoderStreamError
+                    | (Ok nLen, c2, _) ->
+                        let maxValBytes = if curTbl.Metrics.Capacity >= 32 + nLen then curTbl.Metrics.Capacity - 32 - nLen else 0
+                        match decodeStandardStringLiteral src c2 svV (Faults.create scratchCap) maxValBytes with
+                        | (Error _, cErr, _) ->
+                            c <- cErr
+                            err <- H3ErrorCode.QpackEncoderStreamError
+                        | (Ok vLen, c3, _) ->
+                            match tableInsert curTbl (View.asReadOnly snV) 0 nLen (View.asReadOnly svV) 0 vLen with
+                            | Error e ->
+                                c <- Faults.fail c3 FaultKind.FaultProtocolViolation
+                                err <- e
+                            | Ok nextTbl ->
+                                curTbl <- nextTbl
+                                c <- c3
+                elif (b0 &&& 0xE0) = 0x20 then
+                    // Set Dynamic Table Capacity (001xxxxx, 5-bit prefix capacity)
+                    match decodePrefixInt b0 5 src c1 with
+                    | (Error _, cErr) ->
+                        c <- cErr
+                        err <- H3ErrorCode.QpackEncoderStreamError
+                    | (Ok newCap, c2) ->
+                        match tableSetCapacity curTbl newCap with
+                        | Error e ->
+                            c <- Faults.fail c2 FaultKind.FaultProtocolViolation
+                            err <- e
+                        | Ok nextTbl ->
+                            curTbl <- nextTbl
+                            c <- c2
+                else
+                    // Duplicate (000xxxxx, 5-bit prefix relative index)
+                    match decodePrefixInt b0 5 src c1 with
+                    | (Error _, cErr) ->
+                        c <- cErr
+                        err <- H3ErrorCode.QpackEncoderStreamError
+                    | (Ok relIdx, c2) ->
+                        let m = curTbl.Metrics
+                        let absIdx =
+                            if relIdx < 0 then -1
+                            else resolveEncoderRelativeIndex m.InsertCount m.DroppedCount relIdx
+                        if absIdx < 0 then
+                            c <- Faults.fail c2 FaultKind.FaultInvalidSyntax
+                            err <- H3ErrorCode.QpackEncoderStreamError
+                        else
+                            match copyDynamicNameInto curTbl absIdx snV (Faults.create scratchCap) with
+                            | (Error _, _) ->
+                                c <- Faults.fail c2 FaultKind.FaultInvalidSyntax
+                                err <- H3ErrorCode.QpackEncoderStreamError
+                            | (Ok nLen, _) ->
+                                match copyDynamicValueInto curTbl absIdx svV (Faults.create scratchCap) with
+                                | (Error _, _) ->
+                                    c <- Faults.fail c2 FaultKind.FaultInvalidSyntax
+                                    err <- H3ErrorCode.QpackEncoderStreamError
+                                | (Ok vLen, _) ->
+                                    match tableInsert curTbl (View.asReadOnly snV) 0 nLen (View.asReadOnly svV) 0 vLen with
+                                    | Error e ->
+                                        c <- Faults.fail c2 FaultKind.FaultProtocolViolation
+                                        err <- e
+                                    | Ok nextTbl ->
+                                        curTbl <- nextTbl
+                                        c <- c2
+
+            if err <> H3ErrorCode.H3NoError then
+                (Error err, c)
+            else
+                (Ok (withDecoderState dec curTbl dec.Blocked dec.NextBlockedSeq, c), c)
+
+    /// Pre-copy QPACK bomb ceiling check: validates that adding `(nLen, vLen)` stays within
+    /// `maxHeaderListSize` BEFORE copying either name or value bytes into `outArena`.
+    let precheckEntryBudget (totalSize: int) (nLen: int) (vLen: int) (maxHeaderListSize: int) : int =
+        if maxHeaderListSize < 0 || maxHeaderListSize > 1073741823
+            || totalSize < 0 || totalSize > maxHeaderListSize
+            || nLen < 0 || vLen < 0 || nLen > 1048576 || vLen > 1048576 then
+            -1
+        else
+            let entrySize = entryOverheadSize nLen vLen
+            checkedHeaderListSizeAccum totalSize entrySize maxHeaderListSize
+
+    let tryAppendDecodedHeader
+        (headers: QpackHeaderField array)
+        (headerCount: int)
+        (totalSize: int)
+        (maxHeaderListSize: int)
+        (nameOff: int)
+        (nLen: int)
+        (valOff: int)
+        (vLen: int)
+        (neverIdx: bool) : int =
+        if headerCount < 0 || headerCount >= headers.Length
+            || nameOff < 0 || valOff < 0 || nLen < 0 || vLen < 0 then
+            -1
+        else
+            let nextTotal = precheckEntryBudget totalSize nLen vLen maxHeaderListSize
+            if nextTotal < 0 then -1
+            else
+                headers.[headerCount] <- { NameOff = nameOff; NameLen = nLen; ValOff = valOff; ValLen = vLen; NeverIndexed = neverIdx }
+                nextTotal
+
+    /// Internal unblocked QPACK field line decoder enforcing ProofKernel synchronization guard
+    /// `requiredInsertCount <= tbl.Metrics.InsertCount`, pre-copy RFC 9114 section 4.2.2
+    /// `MaxDecodedHeaderListSize` bomb ceiling, and zero per-frame array allocation.
+    let decodeFieldLinesUnblocked
+        (dec: QpackDecoder)
+        (ric: int)
+        (baseIdx: int)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor)
+        (outArena: View<int>)
+        (arenaOff: int) : Result<QpackDecodedSection * Cursor, H3ErrorCode> =
+        let tbl = dec.Table
+        let m = tbl.Metrics
+        let maxHeaderListSize = dec.MaxDecodedHeaderListSize
+        let arenaLen = View.length outArena
+        if ric < 0 || baseIdx < 0 || ric > m.InsertCount || not (canDecodeAtInsertCount ric m.InsertCount) then
+            Error H3ErrorCode.QpackDecompressionFailed
+        elif maxHeaderListSize < 0 || maxHeaderListSize > 1073741823 || arenaOff < 0 || arenaOff > arenaLen then
+            Error H3ErrorCode.QpackDecompressionFailed
+        else
+            let headers = dec.DecodedHeadersScratch
+            let snV = View.ofArray dec.ScratchName
+            let svV = View.ofArray dec.ScratchVal
+            let scratchCap = H3_MAX_QPACK_TABLE_BYTES_CAP
+            let mutable headerCount = 0
+            let mutable totalSize = 0
+            let mutable aCur = Faults.createAt arenaOff arenaLen
+            let mutable c = cur
+            let mutable err = H3ErrorCode.H3NoError
+
+            while err = H3ErrorCode.H3NoError && Faults.isOk c && Faults.remaining c > 0 do
+                if headerCount >= H3_MAX_DECODED_HEADERS then
+                    err <- H3ErrorCode.QpackDecompressionFailed
+                else
+                    let (b0, c1) = Faults.tryReadOctet src c
+                    if Faults.isFaulted c1 then
+                        err <- H3ErrorCode.QpackDecompressionFailed
+                    elif (b0 &&& 0x80) = 0x80 then
+                        // Indexed Field Line (1Txxxxxx, 6-bit index)
+                        let isStatic = (b0 &&& 0x40) <> 0
+                        match decodePrefixInt b0 6 src c1 with
+                        | (Error e, _) -> err <- e
+                        | (Ok idx, c2) ->
+                            if isStatic then
+                                // Pre-copy QPACK bomb ceiling check BEFORE writing any byte to outArena.
+                                let snLen = QpackStaticTable.staticNameLen idx
+                                let svLen = QpackStaticTable.staticValueLen idx
+                                if snLen < 0 || svLen < 0
+                                    || precheckEntryBudget totalSize snLen svLen maxHeaderListSize < 0
+                                    || snLen + svLen > Faults.remaining aCur then
+                                    err <- H3ErrorCode.QpackDecompressionFailed
+                                else
+                                    let nameOff = aCur.Offset
+                                    match QpackStaticTable.copyStaticNameInto idx outArena aCur with
+                                    | (Error e, _) -> err <- e
+                                    | (Ok nLen, a1) ->
+                                        let valOff = a1.Offset
+                                        match QpackStaticTable.copyStaticValueInto idx outArena a1 with
+                                        | (Error e, _) -> err <- e
+                                        | (Ok vLen, a2) ->
+                                            let nextTotal = tryAppendDecodedHeader headers headerCount totalSize maxHeaderListSize nameOff nLen valOff vLen false
+                                            if nextTotal < 0 then err <- H3ErrorCode.QpackDecompressionFailed
+                                            else
+                                                totalSize <- nextTotal
+                                                headerCount <- headerCount + 1
+                                                aCur <- a2
+                                                c <- c2
+                            else
+                                let absIdx =
+                                    if idx < 0 then -1
+                                    else resolveRelativeIndex baseIdx idx ric m.DroppedCount m.InsertCount
+                                if absIdx < 0 then err <- H3ErrorCode.QpackDecompressionFailed
+                                else
+                                    // Pre-copy QPACK bomb ceiling check BEFORE writing any byte to outArena.
+                                    let ringSlot = absIdx % H3_MAX_QPACK_ENTRIES_CAP
+                                    let dnLen = tbl.SlotNameLen.[ringSlot]
+                                    let dvLen = tbl.SlotValLen.[ringSlot]
+                                    if precheckEntryBudget totalSize dnLen dvLen maxHeaderListSize < 0
+                                        || dnLen + dvLen > Faults.remaining aCur then
+                                        err <- H3ErrorCode.QpackDecompressionFailed
+                                    else
+                                        let nameOff = aCur.Offset
+                                        match copyDynamicNameInto tbl absIdx outArena aCur with
+                                        | (Error e, _) -> err <- e
+                                        | (Ok nLen, a1) ->
+                                            let valOff = a1.Offset
+                                            match copyDynamicValueInto tbl absIdx outArena a1 with
+                                            | (Error e, _) -> err <- e
+                                            | (Ok vLen, a2) ->
+                                                let nextTotal = tryAppendDecodedHeader headers headerCount totalSize maxHeaderListSize nameOff nLen valOff vLen false
+                                                if nextTotal < 0 then err <- H3ErrorCode.QpackDecompressionFailed
+                                                else
+                                                    totalSize <- nextTotal
+                                                    headerCount <- headerCount + 1
+                                                    aCur <- a2
+                                                    c <- c2
+                    elif (b0 &&& 0xF0) = 0x10 then
+                        // Indexed Field Line With Post-Base Index (0001xxxx, 4-bit post-base index)
+                        match decodePrefixInt b0 4 src c1 with
+                        | (Error e, _) -> err <- e
+                        | (Ok pbIdx, c2) ->
+                            let absIdx =
+                                if pbIdx < 0 then -1
+                                else resolvePostBaseIndex baseIdx pbIdx ric m.DroppedCount m.InsertCount
+                            if absIdx < 0 then err <- H3ErrorCode.QpackDecompressionFailed
+                            else
+                                // Pre-copy QPACK bomb ceiling check BEFORE writing any byte to outArena.
+                                let ringSlot = absIdx % H3_MAX_QPACK_ENTRIES_CAP
+                                let dnLen = tbl.SlotNameLen.[ringSlot]
+                                let dvLen = tbl.SlotValLen.[ringSlot]
+                                if precheckEntryBudget totalSize dnLen dvLen maxHeaderListSize < 0
+                                    || dnLen + dvLen > Faults.remaining aCur then
+                                    err <- H3ErrorCode.QpackDecompressionFailed
+                                else
+                                    let nameOff = aCur.Offset
+                                    match copyDynamicNameInto tbl absIdx outArena aCur with
+                                    | (Error e, _) -> err <- e
+                                    | (Ok nLen, a1) ->
+                                        let valOff = a1.Offset
+                                        match copyDynamicValueInto tbl absIdx outArena a1 with
+                                        | (Error e, _) -> err <- e
+                                        | (Ok vLen, a2) ->
+                                            let nextTotal = tryAppendDecodedHeader headers headerCount totalSize maxHeaderListSize nameOff nLen valOff vLen false
+                                            if nextTotal < 0 then err <- H3ErrorCode.QpackDecompressionFailed
+                                            else
+                                                totalSize <- nextTotal
+                                                headerCount <- headerCount + 1
+                                                aCur <- a2
+                                                c <- c2
+                    elif (b0 &&& 0xC0) = 0x40 then
+                        // Literal Field Line With Name Reference (01NTxxxx, 4-bit index)
+                        // Whole-entry pre-copy check: decode value into ScratchVal & verify full budget BEFORE writing ANY byte to outArena.
+                        let neverIdx = (b0 &&& 0x20) <> 0
+                        let isStatic = (b0 &&& 0x10) <> 0
+                        match decodePrefixInt b0 4 src c1 with
+                        | (Error e, _) -> err <- e
+                        | (Ok idx, c2) ->
+                            let dynAbsIdx =
+                                if isStatic || idx < 0 then -1
+                                else resolveRelativeIndex baseIdx idx ric m.DroppedCount m.InsertCount
+                            let preNameLen =
+                                if isStatic then QpackStaticTable.staticNameLen idx
+                                elif dynAbsIdx < 0 then -1
+                                else tbl.SlotNameLen.[dynAbsIdx % H3_MAX_QPACK_ENTRIES_CAP]
+                            if preNameLen < 0 || precheckEntryBudget totalSize preNameLen 0 maxHeaderListSize < 0 then
+                                err <- H3ErrorCode.QpackDecompressionFailed
+                            else
+                                let valBudget = maxHeaderListSize - totalSize - 32 - preNameLen
+                                if valBudget < 0 then err <- H3ErrorCode.QpackDecompressionFailed
+                                else
+                                    match decodeStandardStringLiteral src c2 svV (Faults.create scratchCap) valBudget with
+                                    | (Error e, _, _) -> err <- e
+                                    | (Ok vLen, c3, _) ->
+                                        if precheckEntryBudget totalSize preNameLen vLen maxHeaderListSize < 0
+                                            || preNameLen + vLen > Faults.remaining aCur then
+                                            err <- H3ErrorCode.QpackDecompressionFailed
+                                        else
+                                            let nameOff = aCur.Offset
+                                            let nameCopyRes =
+                                                if isStatic then
+                                                    QpackStaticTable.copyStaticNameInto idx outArena aCur
+                                                else
+                                                    copyDynamicNameInto tbl dynAbsIdx outArena aCur
+                                            match nameCopyRes with
+                                            | (Error e, _) -> err <- e
+                                            | (Ok nLen, a1) ->
+                                                let valOff = a1.Offset
+                                                let a2 = Faults.writeFrom outArena a1 (View.asReadOnly svV) 0 vLen
+                                                if Faults.isFaulted a2 then err <- H3ErrorCode.QpackDecompressionFailed
+                                                else
+                                                    let nextTotal = tryAppendDecodedHeader headers headerCount totalSize maxHeaderListSize nameOff nLen valOff vLen neverIdx
+                                                    if nextTotal < 0 then err <- H3ErrorCode.QpackDecompressionFailed
+                                                    else
+                                                        totalSize <- nextTotal
+                                                        headerCount <- headerCount + 1
+                                                        aCur <- a2
+                                                        c <- c3
+                    elif (b0 &&& 0xF0) = 0x00 then
+                        // Literal Field Line With Post-Base Name Reference (0000Nxxx, 3-bit post-base index)
+                        // Whole-entry pre-copy check: decode value into ScratchVal & verify full budget BEFORE writing ANY byte to outArena.
+                        let neverIdx = (b0 &&& 0x08) <> 0
+                        match decodePrefixInt b0 3 src c1 with
+                        | (Error e, _) -> err <- e
+                        | (Ok pbIdx, c2) ->
+                            let absIdx =
+                                if pbIdx < 0 then -1
+                                else resolvePostBaseIndex baseIdx pbIdx ric m.DroppedCount m.InsertCount
+                            if absIdx < 0 then err <- H3ErrorCode.QpackDecompressionFailed
+                            else
+                                let preNameLen = tbl.SlotNameLen.[absIdx % H3_MAX_QPACK_ENTRIES_CAP]
+                                if preNameLen < 0 || precheckEntryBudget totalSize preNameLen 0 maxHeaderListSize < 0 then
+                                    err <- H3ErrorCode.QpackDecompressionFailed
+                                else
+                                    let valBudget = maxHeaderListSize - totalSize - 32 - preNameLen
+                                    if valBudget < 0 then err <- H3ErrorCode.QpackDecompressionFailed
+                                    else
+                                        match decodeStandardStringLiteral src c2 svV (Faults.create scratchCap) valBudget with
+                                        | (Error e, _, _) -> err <- e
+                                        | (Ok vLen, c3, _) ->
+                                            if precheckEntryBudget totalSize preNameLen vLen maxHeaderListSize < 0
+                                                || preNameLen + vLen > Faults.remaining aCur then
+                                                err <- H3ErrorCode.QpackDecompressionFailed
+                                            else
+                                                let nameOff = aCur.Offset
+                                                match copyDynamicNameInto tbl absIdx outArena aCur with
+                                                | (Error e, _) -> err <- e
+                                                | (Ok nLen, a1) ->
+                                                    let valOff = a1.Offset
+                                                    let a2 = Faults.writeFrom outArena a1 (View.asReadOnly svV) 0 vLen
+                                                    if Faults.isFaulted a2 then err <- H3ErrorCode.QpackDecompressionFailed
+                                                    else
+                                                        let nextTotal = tryAppendDecodedHeader headers headerCount totalSize maxHeaderListSize nameOff nLen valOff vLen neverIdx
+                                                        if nextTotal < 0 then err <- H3ErrorCode.QpackDecompressionFailed
+                                                        else
+                                                            totalSize <- nextTotal
+                                                            headerCount <- headerCount + 1
+                                                            aCur <- a2
+                                                            c <- c3
+                    else
+                        // Literal Field Line With Literal Name (001NHxxx, 3-bit name length)
+                        // Whole-entry pre-copy check: decode BOTH name & value into ScratchName/ScratchVal
+                        // and verify full budget BEFORE writing ANY byte to outArena.
+                        let neverIdx = (b0 &&& 0x10) <> 0
+                        let isNameHuff = (b0 &&& 0x08) <> 0
+                        let nameBudget = maxHeaderListSize - totalSize - 32
+                        if nameBudget < 0 then err <- H3ErrorCode.QpackDecompressionFailed
+                        else
+                            match decodeStringLiteralWithFirstByte b0 isNameHuff 3 src c1 snV (Faults.create scratchCap) nameBudget with
+                            | (Error e, _, _) -> err <- e
+                            | (Ok nLen, c2, _) ->
+                                let valBudget = maxHeaderListSize - totalSize - 32 - nLen
+                                if valBudget < 0 then err <- H3ErrorCode.QpackDecompressionFailed
+                                else
+                                    match decodeStandardStringLiteral src c2 svV (Faults.create scratchCap) valBudget with
+                                    | (Error e, _, _) -> err <- e
+                                    | (Ok vLen, c3, _) ->
+                                        if precheckEntryBudget totalSize nLen vLen maxHeaderListSize < 0
+                                            || nLen + vLen > Faults.remaining aCur then
+                                            err <- H3ErrorCode.QpackDecompressionFailed
+                                        else
+                                            let nameOff = aCur.Offset
+                                            let a1 = Faults.writeFrom outArena aCur (View.asReadOnly snV) 0 nLen
+                                            if Faults.isFaulted a1 then err <- H3ErrorCode.QpackDecompressionFailed
+                                            else
+                                                let valOff = a1.Offset
+                                                let a2 = Faults.writeFrom outArena a1 (View.asReadOnly svV) 0 vLen
+                                                if Faults.isFaulted a2 then err <- H3ErrorCode.QpackDecompressionFailed
+                                                else
+                                                    let nextTotal = tryAppendDecodedHeader headers headerCount totalSize maxHeaderListSize nameOff nLen valOff vLen neverIdx
+                                                    if nextTotal < 0 then err <- H3ErrorCode.QpackDecompressionFailed
+                                                    else
+                                                        totalSize <- nextTotal
+                                                        headerCount <- headerCount + 1
+                                                        aCur <- a2
+                                                        c <- c3
+
+            if err <> H3ErrorCode.H3NoError then
+                Error err
+            else
+                Ok ({
+                    Headers = headers
+                    HeaderCount = headerCount
+                    RequiredInsertCount = ric
+                    TotalFieldSectionSize = totalSize
+                    ArenaUsed = aCur.Offset
+                }, c)
+
+    let hasActiveBlockedSlotForStream (dec: QpackDecoder) (streamId: int) : bool =
+        let mutable found = false
+        let mutable i = 0
+        while i < H3_MAX_BLOCKED_STREAMS_CAP && not found do
+            if dec.BlockedActive.[i] && dec.BlockedStreamIds.[i] = streamId then
+                found <- true
+            i <- i + 1
+        found
+
+    /// Decodes a QPACK field section on `streamId` with explicit blocked-section context
+    /// (`blockedKind`: HEADERS/TRAILERS/PUSH_PROMISE and `blockedPushId`), writing decoded slices
+    /// into `outArena` starting at `arenaOff`.
+    let decodeFieldSectionAtWithContext
+        (dec: QpackDecoder)
+        (streamId: int)
+        (blockedKind: int)
+        (blockedPushId: int)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor)
+        (outArena: View<int>)
+        (arenaOff: int)
+        (decStreamDst: View<int>)
+        (decStreamCur: Cursor) : Result<QpackDecodeOutcome * QpackDecoder * Cursor * Cursor, H3ErrorCode> =
+        if Faults.isFaulted cur || Faults.isFaulted decStreamCur then
+            Error H3ErrorCode.QpackDecompressionFailed
+        elif streamId < 0 then
+            Error H3ErrorCode.QpackDecompressionFailed
+        else
+            let startOff = cur.Offset
+            let sectionLen = Faults.remaining cur
+            let (b0, c1) = Faults.tryReadOctet src cur
+            if Faults.isFaulted c1 then
+                Error H3ErrorCode.QpackDecompressionFailed
+            else
+                match decodePrefixInt b0 8 src c1 with
+                | (Error e, _) -> Error e
+                | (Ok encRic, c2) ->
+                    let m = dec.Table.Metrics
+                    let ric =
+                        if m.InsertCount > 1073741823 then -1
+                        else decodeRequiredInsertCount encRic m.InsertCount m.MaxEntries
+                    if ric < 0 || ric > 4611686018427387903 then
+                        Error H3ErrorCode.QpackDecompressionFailed
+                    else
+                        let (b1, c3) = Faults.tryReadOctet src c2
+                        if Faults.isFaulted c3 then
+                            Error H3ErrorCode.QpackDecompressionFailed
+                        else
+                            let signBit = if (b1 &&& 0x80) <> 0 then 1 else 0
+                            match decodePrefixInt b1 7 src c3 with
+                            | (Error e, _) -> Error e
+                            | (Ok deltaBase, c4) ->
+                                let baseIdx =
+                                    if deltaBase < 0 || deltaBase > 4611686018427387903 then -1
+                                    else computeBaseFromDelta ric signBit deltaBase
+                                if baseIdx < 0 then
+                                    Error H3ErrorCode.QpackDecompressionFailed
+                                elif not (canDecodeAtInsertCount ric m.InsertCount) then
+                                    // Out-of-order QUIC arrival: hold section if within SETTINGS_QPACK_BLOCKED_STREAMS.
+                                    // RFC 9204 section 2.2.1: count DISTINCT blocked streams, not individual sections.
+                                    if sectionLen > H3_MAX_QUEUED_BLOCKED_PAYLOAD then
+                                        Error H3ErrorCode.QpackDecompressionFailed
+                                    else
+                                        let alreadyBlocked = hasActiveBlockedSlotForStream dec streamId
+                                        let nextBlockedRes : Result<QpackBlockedMetrics, H3ErrorCode> =
+                                            if alreadyBlocked then Ok dec.Blocked
+                                            else incrementBlockedMetrics dec.Blocked
+                                        match nextBlockedRes with
+                                        | Error e -> Error e
+                                        | Ok nextBlocked ->
+                                            let mutable slot = -1
+                                            let mutable si = 0
+                                            while si < H3_MAX_BLOCKED_STREAMS_CAP && slot = -1 do
+                                                if not dec.BlockedActive.[si] then slot <- si
+                                                si <- si + 1
+                                            if slot = -1 then
+                                                Error H3ErrorCode.QpackDecompressionFailed
+                                            else
+                                                let baseOff = slot * H3_MAX_QUEUED_BLOCKED_PAYLOAD
+                                                let mutable k = 0
+                                                while k < sectionLen do
+                                                    dec.BlockedPayloads.[baseOff + k] <- src.[startOff + k]
+                                                    k <- k + 1
+                                                dec.BlockedActive.[slot] <- true
+                                                dec.BlockedStreamIds.[slot] <- streamId
+                                                dec.BlockedRics.[slot] <- ric
+                                                dec.BlockedSeqs.[slot] <- dec.NextBlockedSeq
+                                                dec.BlockedKinds.[slot] <- blockedKind
+                                                dec.BlockedPushIds.[slot] <- blockedPushId
+                                                dec.BlockedPayloadLens.[slot] <- sectionLen
+                                                let nextDec = withDecoderState dec dec.Table nextBlocked (dec.NextBlockedSeq + 1)
+                                                let cEnd = Faults.advance cur sectionLen
+                                                Ok (QpackBlocked ric, nextDec, cEnd, decStreamCur)
+                                else
+                                    match decodeFieldLinesUnblocked dec ric baseIdx src c4 outArena arenaOff with
+                                    | Error e -> Error e
+                                    | Ok (section, cAfter) ->
+                                        if ric > 0 then
+                                            match encodeSectionAck streamId decStreamDst decStreamCur with
+                                            | (Error e, _) -> Error e
+                                            | (Ok nextDecStreamCur, _) ->
+                                                let targetKnown = if ric > m.KnownReceivedCount then ric else m.KnownReceivedCount
+                                                match advanceKnownReceivedCount m targetKnown with
+                                                | Error e -> Error e
+                                                | Ok nextM ->
+                                                    let nextTbl = {
+                                                        Metrics = nextM
+                                                        SlotNameOff = dec.Table.SlotNameOff
+                                                        SlotNameLen = dec.Table.SlotNameLen
+                                                        SlotValOff = dec.Table.SlotValOff
+                                                        SlotValLen = dec.Table.SlotValLen
+                                                        SlotAbsIdx = dec.Table.SlotAbsIdx
+                                                        Arena = dec.Table.Arena
+                                                        ArenaTail = dec.Table.ArenaTail
+                                                    }
+                                                    let nextDec = withDecoderState dec nextTbl dec.Blocked dec.NextBlockedSeq
+                                                    Ok (QpackDecoded section, nextDec, cAfter, nextDecStreamCur)
+                                        else
+                                            Ok (QpackDecoded section, dec, cAfter, decStreamCur)
+
+    let decodeFieldSectionAt
+        (dec: QpackDecoder)
+        (streamId: int)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor)
+        (outArena: View<int>)
+        (arenaOff: int)
+        (decStreamDst: View<int>)
+        (decStreamCur: Cursor) : Result<QpackDecodeOutcome * QpackDecoder * Cursor * Cursor, H3ErrorCode> =
+        decodeFieldSectionAtWithContext dec streamId QPACK_BLOCKED_KIND_HEADERS (-1) src cur outArena arenaOff decStreamDst decStreamCur
+
+    let decodeFieldSection
+        (dec: QpackDecoder)
+        (streamId: int)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor)
+        (outArena: View<int>)
+        (decStreamDst: View<int>)
+        (decStreamCur: Cursor) : Result<QpackDecodeOutcome * QpackDecoder * Cursor * Cursor, H3ErrorCode> =
+        decodeFieldSectionAtWithContext dec streamId QPACK_BLOCKED_KIND_HEADERS (-1) src cur outArena 0 decStreamDst decStreamCur
+
+    /// Attempts to unblock the oldest buffered field section whose RequiredInsertCount <= InsertCount
+    /// while preserving strict per-stream FIFO ordering, distinct blocked-stream accounting, and
+    /// explicit blocked-section context `(streamId, blockedKind, blockedPushId, section)`.
+    let tryUnblockNextStreamWithContextAt
+        (dec: QpackDecoder)
+        (outArena: View<int>)
+        (arenaOff: int)
+        (decStreamDst: View<int>)
+        (decStreamCur: Cursor) : Result<Option<int * int * int * QpackDecodedSection> * QpackDecoder * Cursor, H3ErrorCode> =
+        let mutable foundSlot = -1
+        let mutable minSeq = 0
+        let mutable i = 0
+        while i < H3_MAX_BLOCKED_STREAMS_CAP do
+            if dec.BlockedActive.[i] then
+                let bRic = dec.BlockedRics.[i]
+                if bRic >= 0 && canDecodeAtInsertCount bRic dec.Table.Metrics.InsertCount then
+                    // Ensure no earlier blocked section on the SAME stream is still waiting ahead of slot i.
+                    let sid = dec.BlockedStreamIds.[i]
+                    let seqI = dec.BlockedSeqs.[i]
+                    let mutable hasEarlierSameStream = false
+                    let mutable j = 0
+                    while j < H3_MAX_BLOCKED_STREAMS_CAP && not hasEarlierSameStream do
+                        if j <> i && dec.BlockedActive.[j] && dec.BlockedStreamIds.[j] = sid && dec.BlockedSeqs.[j] < seqI then
+                            hasEarlierSameStream <- true
+                        j <- j + 1
+                    if not hasEarlierSameStream then
+                        if foundSlot = -1 || seqI < minSeq then
+                            foundSlot <- i
+                            minSeq <- seqI
+            i <- i + 1
+        if foundSlot = -1 then
+            Ok (None, dec, decStreamCur)
+        else
+            let streamId = dec.BlockedStreamIds.[foundSlot]
+            let blockedKind = dec.BlockedKinds.[foundSlot]
+            let blockedPushId = dec.BlockedPushIds.[foundSlot]
+            let payloadLen = dec.BlockedPayloadLens.[foundSlot]
+            let baseOff = foundSlot * H3_MAX_QUEUED_BLOCKED_PAYLOAD
+            dec.BlockedActive.[foundSlot] <- false
+            // Only decrement distinct BlockedStreamCount if no other blocked section remains for streamId.
+            let stillBlocked = hasActiveBlockedSlotForStream dec streamId
+            let nextBlocked = if stillBlocked then dec.Blocked else decrementBlockedMetrics dec.Blocked
+            let updatedDec = withDecoderState dec dec.Table nextBlocked dec.NextBlockedSeq
+            let payloadRo = View.asReadOnly (View.ofArray dec.BlockedPayloads)
+            let pCur = Faults.createAt baseOff (baseOff + payloadLen)
+            match decodeFieldSectionAtWithContext updatedDec streamId blockedKind blockedPushId payloadRo pCur outArena arenaOff decStreamDst decStreamCur with
+            | Error e -> Error e
+            | Ok (QpackDecoded section, afterDec, _, nextDecCur) ->
+                Ok (Some (streamId, blockedKind, blockedPushId, section), afterDec, nextDecCur)
+            | Ok _ ->
+                Error H3ErrorCode.QpackDecompressionFailed
+
+    let tryUnblockNextStreamAt
+        (dec: QpackDecoder)
+        (outArena: View<int>)
+        (arenaOff: int)
+        (decStreamDst: View<int>)
+        (decStreamCur: Cursor) : Result<Option<int * QpackDecodedSection> * QpackDecoder * Cursor, H3ErrorCode> =
+        match tryUnblockNextStreamWithContextAt dec outArena arenaOff decStreamDst decStreamCur with
+        | Error e -> Error e
+        | Ok (None, nextDec, nextCur) -> Ok (None, nextDec, nextCur)
+        | Ok (Some (streamId, _, _, section), nextDec, nextCur) -> Ok (Some (streamId, section), nextDec, nextCur)
+
+    let tryUnblockNextStream
+        (dec: QpackDecoder)
+        (outArena: View<int>)
+        (decStreamDst: View<int>)
+        (decStreamCur: Cursor) : Result<Option<int * QpackDecodedSection> * QpackDecoder * Cursor, H3ErrorCode> =
+        tryUnblockNextStreamAt dec outArena 0 decStreamDst decStreamCur
+
+    /// Cancels all blocked sections for `streamId`, decrements distinct BlockedStreamCount at most once,
+    /// and emits a RFC 9204 section 4.4.2 Stream Cancellation instruction (`01xxxxxx`).
+    let cancelBlockedStream
+        (dec: QpackDecoder)
+        (streamId: int)
+        (decStreamDst: View<int>)
+        (decStreamCur: Cursor) : Result<QpackDecoder * Cursor, H3ErrorCode> =
+        let mutable hadBlocked = false
+        let mutable i = 0
+        while i < H3_MAX_BLOCKED_STREAMS_CAP do
+            if dec.BlockedActive.[i] && dec.BlockedStreamIds.[i] = streamId then
+                dec.BlockedActive.[i] <- false
+                hadBlocked <- true
+            i <- i + 1
+        let nextBlocked = if hadBlocked then decrementBlockedMetrics dec.Blocked else dec.Blocked
+        match encodeStreamCancellation streamId decStreamDst decStreamCur with
+        | (Error e, _) -> Error e
+        | (Ok cNext, _) ->
+            Ok (withDecoderState dec dec.Table nextBlocked dec.NextBlockedSeq, cNext)
