@@ -1,0 +1,839 @@
+///{ Stratum 3 (Net/Tls/HostTls): Sealed sans-IO memory-BIO state machine enforcing strict
+     post-quantum TLS 1.3, peer certificate/hostname verification, orderly RFC 8446 section 6.1
+     half-close shutdown, and ProofKernel-proved post-handshake admission over injected
+     HostLibsslOps (Fidelity.Transport #16, TR-003, TR-004, TR-005, TR-013, TR-015, TR-025).
+
+     Security & Soundness Invariants:
+     - CCS8461 opacity: HostTlsContext and HostTlsSession are abstract types sealed behind
+       signature ... end; external callers cannot forge PostHandshakeVerified = true or
+       mutate State via record copy-and-update.
+     - Fail-closed context setup: createContext checks HostLibsslOps.CheckPqSupport first,
+       configures strict TLS 1.3 min/max, enforces SetVerifyMode (SSL_VERIFY_PEER, never
+       SSL_VERIFY_NONE), sets PQ-only groups/sigalgs, and snapshots ALPNs before returning.
+     - Client hostname enforcement: createSession calls SetExpectedHostname for every client
+       session and cleans up via SessionFree on failure.
+     - Mandatory post-handshake gate: stepHandshake NEVER transitions to StateEstablished
+       until version (0x0304), OpenSSL-translated negotiated group (PQ & policy-admitted),
+       peer signature (PQ & exact-mask-admitted), snapshotted ALPN, and GetPeerVerifyResult
+       (X509_V_OK = 0) all pass HostTlsPolicy.verifyPostHandshake.
+     - Application-data barrier (ProofKernel-proved directly on writeAppData / readAppData):
+       writeAppData succeeds ONLY in StateEstablished with PostHandshakeVerified = true;
+       readAppData succeeds ONLY in StateEstablished or StateWriteClosed with
+       PostHandshakeVerified = true (supporting RFC 8446 section 6.1 half-close read draining).
+     - Fatal vs orderly shutdown: fatal TLS/syscall errors (StepFailed, StepFailedFatal,
+       IoFailed) NEVER call SslShutdown and transition straight to sticky StateFaulted.
+       Orderly shutdown transitions StateEstablished -> StateWriteClosed (keeping authenticated
+       read draining open) until peer close_notify transitions to StateClosed.
+}///
+module Fidelity.Transport.Net.Tls.HostTls.HostTlsEngine
+
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Net.Tls.Contracts.TlsContracts
+open Fidelity.Transport.Net.Tls.HostTls.HostTlsTypes
+open Fidelity.Transport.Net.Tls.HostTls.HostTlsPolicy
+
+signature
+    type HostTlsContext
+    type HostTlsSession
+
+    val canTransferAppData (stateCode: int) (postHandshakeVerified: bool) : bool
+    val canReadAppData (stateCode: int) (postHandshakeVerified: bool) : bool
+    val checkedBioTransferLen (bufLen: int) (off: int) (reqLen: int) (reported: int) : int
+    val checkedPositiveIoLen (bufLen: int) (off: int) (reqLen: int) (reported: int) : int
+
+    val createContext (cfg: HostTlsConfig) (ops: HostLibsslOps) : Result<HostTlsContext, HostTlsError>
+    val closeContext (ctx: HostTlsContext) : unit
+    val isContextClosed (ctx: HostTlsContext) : bool
+    val contextLiveSessions (ctx: HostTlsContext) : int
+    val contextExecutionHypothesis (ctx: HostTlsContext) : ExternalExecutionHypothesis
+    val contextCompiledGroupsList (ctx: HostTlsContext) : string
+    val contextCompiledSigAlgsList (ctx: HostTlsContext) : string
+
+    val createSession (ctx: HostTlsContext) : Result<HostTlsSession, HostTlsError>
+    val feedWireBytes (sess: HostTlsSession) (src: ReadOnlyView<int>) (off: int) (len: int) : Result<int, HostTlsError>
+    val drainWireBytes (sess: HostTlsSession) (dst: View<int>) (off: int) (maxLen: int) : Result<int, HostTlsError>
+    val stepHandshake (sess: HostTlsSession) : Result<HostHandshakeStep, HostTlsError>
+    val writeAppData (sess: HostTlsSession) (src: ReadOnlyView<int>) (off: int) (len: int) : Result<HostIoOutcome, HostTlsError>
+    val readAppData (sess: HostTlsSession) (dst: View<int>) (off: int) (maxLen: int) : Result<HostIoOutcome, HostTlsError>
+    val shutdown (sess: HostTlsSession) : Result<bool, HostTlsError>
+    val closeSession (sess: HostTlsSession) : unit
+
+    val sessionState (sess: HostTlsSession) : HostTlsSessionState
+    val isSessionClosed (sess: HostTlsSession) : bool
+    val isPostHandshakeVerified (sess: HostTlsSession) : bool
+    val sessionAudit (sess: HostTlsSession) : Option<HostPostHandshakeAudit>
+    val sessionStickyFault (sess: HostTlsSession) : Option<HostTlsError>
+    val sessionAppBytesWritten (sess: HostTlsSession) : int
+    val sessionAppBytesRead (sess: HostTlsSession) : int
+end
+
+module HostTlsEngine : gradeZero =
+    type HostTlsContext = {
+        Handle: int
+        Config: HostTlsConfig
+        CompiledPolicy: CompiledHostTlsPolicy
+        Ops: HostLibsslOps
+        Hypothesis: ExternalExecutionHypothesis
+        Support: HostPqSupportInfo
+        mutable Closed: bool
+        mutable LiveSessions: int
+    }
+
+    type HostTlsSession = {
+        Context: HostTlsContext
+        Handle: int
+        mutable State: HostTlsSessionState
+        mutable PostHandshakeVerified: bool
+        mutable Audit: Option<HostPostHandshakeAudit>
+        mutable StickyFault: Option<HostTlsError>
+        mutable Closed: bool
+        mutable AppBytesWritten: int
+        mutable AppBytesRead: int
+        mutable LastAuditGateCode: int
+        mutable LastNegotiatedGroupCode: int
+        mutable LastNegotiatedSigCode: int
+        mutable LastNegotiatedAlpn: TlsAlpn
+    }
+
+    /// ProofKernel-verified write / full-duplex application data transfer gate:
+    /// Returns true IF AND ONLY IF State = StateEstablished (3) AND PostHandshakeVerified = true.
+    let canTransferAppData (stateCode: int) (postHandshakeVerified: bool) : bool =
+        ensure (fun ok -> ok = (stateCode = 3 && postHandshakeVerified))
+        stateCode = 3 && postHandshakeVerified
+
+    /// ProofKernel-verified read-side application data gate (RFC 8446 section 6.1 half-close):
+    /// Returns true IF AND ONLY IF State in {StateEstablished (3), StateWriteClosed (4)}
+    /// AND PostHandshakeVerified = true.
+    let canReadAppData (stateCode: int) (postHandshakeVerified: bool) : bool =
+        ensure (fun ok -> ok = ((stateCode = 3 || stateCode = 4) && postHandshakeVerified))
+        (stateCode = 3 || stateCode = 4) && postHandshakeVerified
+
+    /// ProofKernel-verified exact BIO transfer length validator:
+    /// Returns -1 when bounds or reported length are invalid, and proves exact r = reported
+    /// within [0 .. reqLen] and [0 .. bufLen - off] when valid (returning 0 on positive
+    /// reported is statically refuted).
+    let checkedBioTransferLen (bufLen: int) (off: int) (reqLen: int) (reported: int) : int =
+        ensure (fun r ->
+            ((bufLen < 0 || off < 0 || reqLen < 0 || off > bufLen || reqLen > bufLen - off || reported < 0 || reported > reqLen) && r = -1)
+            || (bufLen >= 0 && off >= 0 && reqLen >= 0 && off <= bufLen && reqLen <= bufLen - off && reported >= 0 && reported <= reqLen && r = reported && 0 <= r && r <= reqLen && off + r <= bufLen))
+        if bufLen < 0 || off < 0 || reqLen < 0 || off > bufLen || reqLen > bufLen - off then -1
+        elif reported < 0 || reported > reqLen then -1
+        else reported
+
+    /// ProofKernel-verified positive application I/O length validator:
+    /// Guarantees IoBytes progress count is strictly positive (1 <= r <= reqLen),
+    /// exact (r = reported), and within buffer bounds.
+    let checkedPositiveIoLen (bufLen: int) (off: int) (reqLen: int) (reported: int) : int =
+        ensure (fun r ->
+            ((bufLen < 0 || off < 0 || reqLen <= 0 || off > bufLen || reqLen > bufLen - off || reported <= 0 || reported > reqLen) && r = -1)
+            || (bufLen >= 0 && off >= 0 && reqLen > 0 && off <= bufLen && reqLen <= bufLen - off && reported > 0 && reported <= reqLen && r = reported && 1 <= r && r <= reqLen && off + r <= bufLen))
+        if bufLen < 0 || off < 0 || reqLen <= 0 || off > bufLen || reqLen > bufLen - off then -1
+        elif reported <= 0 || reported > reqLen then -1
+        else reported
+
+    type HostSessionTransition : struct = {
+        NextState: HostTlsSessionState
+        NextVerified: bool
+        CallSslShutdown: bool
+    }
+
+    type HostAuditDecision : struct = {
+        NextState: HostTlsSessionState
+        NextVerified: bool
+        CallSslShutdown: bool
+        GateCode: int
+        VerifiedTlsVersion: int
+        VerifiedGroupCode: int
+        VerifiedSigCode: int
+        VerifiedAlpn: TlsAlpn
+        PeerVerified: bool
+    }
+
+    /// ProofKernel-verified post-handshake audit decision binding full policy gate
+    /// evaluation (postHandshakeGateCode = 0) directly onto receipt fields and state transition.
+    /// Proves that StateEstablished / PostHandshakeVerified = true holds IF AND ONLY IF
+    /// TLS 1.3 (0x0304), valid & admitted PQ group, valid & admitted PQ signature, valid ALPN,
+    /// and X509_V_OK (0) all hold, binding VerifiedGroupCode = grpCode, VerifiedSigCode = sigCode,
+    /// VerifiedAlpn = negotiatedAlpn, and PeerVerified = true.
+    let auditTransition
+        (ver: int)
+        (grpCode: int)
+        (groupAdmitted: bool)
+        (sigCode: int)
+        (sigAdmitted: bool)
+        (alpnValid: bool)
+        (negotiatedAlpn: TlsAlpn)
+        (peerVerifyResult: int) : HostAuditDecision =
+        ensure (fun t ->
+            0 <= t.GateCode && t.GateCode <= 7
+            && ((t.GateCode = 0
+                 && ver = 0x0304
+                 && groupAdmitted = true
+                 && sigAdmitted = true
+                 && alpnValid = true
+                 && peerVerifyResult = 0
+                 && t.NextState = HostTlsSessionState.StateEstablished
+                 && t.NextVerified = true
+                 && t.CallSslShutdown = false
+                 && t.VerifiedTlsVersion = 0x0304
+                 && t.VerifiedGroupCode = grpCode
+                 && (t.VerifiedGroupCode = 0x11EC || t.VerifiedGroupCode = 0x0201 || t.VerifiedGroupCode = 0x0202)
+                 && t.VerifiedSigCode = sigCode
+                 && ((t.VerifiedSigCode >= 0x0904 && t.VerifiedSigCode <= 0x0906)
+                     || (t.VerifiedSigCode >= 0x0911 && t.VerifiedSigCode <= 0x091C)
+                     || t.VerifiedSigCode = 0xFE01
+                     || t.VerifiedSigCode = 0xFE02)
+                 && t.VerifiedAlpn = negotiatedAlpn
+                 && t.PeerVerified = true)
+                || (t.GateCode <> 0
+                    && t.NextState = HostTlsSessionState.StateFaulted
+                    && t.NextVerified = false
+                    && t.CallSslShutdown = true
+                    && t.PeerVerified = false)))
+        let rc =
+            HostTlsPolicy.postHandshakeGateCode
+                ver
+                grpCode
+                groupAdmitted
+                sigCode
+                sigAdmitted
+                alpnValid
+                peerVerifyResult
+        let validPqGrp = grpCode = 0x11EC || grpCode = 0x0201 || grpCode = 0x0202
+        let validPqSig =
+            (sigCode >= 0x0904 && sigCode <= 0x0906)
+            || (sigCode >= 0x0911 && sigCode <= 0x091C)
+            || sigCode = 0xFE01
+            || sigCode = 0xFE02
+        if rc = 0
+           && ver = 0x0304
+           && validPqGrp
+           && groupAdmitted = true
+           && validPqSig
+           && sigAdmitted = true
+           && alpnValid = true
+           && peerVerifyResult = 0 then
+            {
+                NextState = HostTlsSessionState.StateEstablished
+                NextVerified = true
+                CallSslShutdown = false
+                GateCode = 0
+                VerifiedTlsVersion = ver
+                VerifiedGroupCode = grpCode
+                VerifiedSigCode = sigCode
+                VerifiedAlpn = negotiatedAlpn
+                PeerVerified = true
+            }
+        else
+            let failRc = if 1 <= rc && rc <= 7 then rc else 7
+            {
+                NextState = HostTlsSessionState.StateFaulted
+                NextVerified = false
+                CallSslShutdown = true
+                GateCode = failRc
+                VerifiedTlsVersion = 0
+                VerifiedGroupCode = 0
+                VerifiedSigCode = 0
+                VerifiedAlpn = TlsAlpn.AlpnNone
+                PeerVerified = false
+            }
+
+    let auditFailTransition () : HostSessionTransition =
+        ensure (fun t ->
+            t.NextState = HostTlsSessionState.StateFaulted
+            && t.NextVerified = false
+            && t.CallSslShutdown = true)
+        { NextState = HostTlsSessionState.StateFaulted; NextVerified = false; CallSslShutdown = true }
+
+    /// ProofKernel-verified fatal handshake / I/O failure transition.
+    /// Proves that fatal errors transition strictly to StateFaulted with
+    /// PostHandshakeVerified = false and CallSslShutdown = false (OpenSSL SSL_shutdown prohibition).
+    let fatalFailureTransition () : HostSessionTransition =
+        ensure (fun t ->
+            t.NextState = HostTlsSessionState.StateFaulted
+            && t.NextVerified = false
+            && t.CallSslShutdown = false)
+        { NextState = HostTlsSessionState.StateFaulted; NextVerified = false; CallSslShutdown = false }
+
+    /// ProofKernel-verified RFC 8446 section 6.1 orderly shutdown state transition.
+    /// Proves that unidirectional write-close (bidirectionalDone = false) preserves
+    /// PostHandshakeVerified = true in StateWriteClosed for read-side draining, while
+    /// bidirectional completion (bidirectionalDone = true) transitions to StateClosed.
+    let shutdownTransition (bidirectionalDone: bool) : HostSessionTransition =
+        ensure (fun t ->
+            (t.NextState = HostTlsSessionState.StateWriteClosed && t.NextVerified = true && t.CallSslShutdown = false && bidirectionalDone <> true)
+            || (t.NextState = HostTlsSessionState.StateClosed && t.NextVerified = false && t.CallSslShutdown = false && bidirectionalDone = true))
+        if bidirectionalDone = true then
+            { NextState = HostTlsSessionState.StateClosed; NextVerified = false; CallSslShutdown = false }
+        else
+            { NextState = HostTlsSessionState.StateWriteClosed; NextVerified = true; CallSslShutdown = false }
+
+    let faultSession (sess: HostTlsSession) (err: HostTlsError) : HostTlsError =
+        let tr = fatalFailureTransition ()
+        let sticky =
+            match sess.StickyFault with
+            | Some prev -> prev
+            | None ->
+                sess.StickyFault <- Some err
+                err
+        sess.State <- tr.NextState
+        sess.PostHandshakeVerified <- tr.NextVerified
+        sess.Audit <- None
+        sticky
+
+    let createContext (cfg: HostTlsConfig) (ops: HostLibsslOps) : Result<HostTlsContext, HostTlsError> =
+        let hyp = HostTlsTypes.defaultExecutionHypothesis ()
+        if not (HostTlsTypes.isExecutionHypothesisValid hyp) then
+            Error InvalidConfig
+        else
+            match HostTlsPolicy.validateConfig cfg with
+            | Error e -> Error e
+            | Ok compiled ->
+                match ops.CheckPqSupport () with
+                | Error e -> Error e
+                | Ok support ->
+                    match HostTlsPolicy.checkHostPqSupport compiled support with
+                    | Error e -> Error e
+                    | Ok () ->
+                        match ops.CtxNew compiled.Role with
+                        | Error e -> Error e
+                        | Ok ctxHandle ->
+                            if ctxHandle < 0 then
+                                Error InvalidState
+                            else
+                                match ops.SetMinProtoVersion ctxHandle TLS1_3_VERSION with
+                                | Error e ->
+                                    ops.CtxFree ctxHandle
+                                    Error e
+                                | Ok () ->
+                                    match ops.SetMaxProtoVersion ctxHandle TLS1_3_VERSION with
+                                    | Error e ->
+                                        ops.CtxFree ctxHandle
+                                        Error e
+                                    | Ok () ->
+                                        match ops.SetVerifyMode ctxHandle compiled.VerifyMode compiled.OpenSslVerifyFlags with
+                                        | Error e ->
+                                            ops.CtxFree ctxHandle
+                                            Error e
+                                        | Ok () ->
+                                            match ops.SetGroupsList ctxHandle compiled.GroupsList with
+                                            | Error e ->
+                                                ops.CtxFree ctxHandle
+                                                Error e
+                                            | Ok () ->
+                                                match ops.SetSigAlgsList ctxHandle compiled.SigAlgsList with
+                                                | Error e ->
+                                                    ops.CtxFree ctxHandle
+                                                    Error e
+                                                | Ok () ->
+                                                    let alpnCopy = HostTlsPolicy.snapshotAlpns compiled.AllowedAlpns
+                                                    match ops.SetAlpnProtos ctxHandle alpnCopy with
+                                                    | Error e ->
+                                                        ops.CtxFree ctxHandle
+                                                        Error e
+                                                    | Ok () ->
+                                                        Ok {
+                                                            Handle = ctxHandle
+                                                            Config = cfg
+                                                            CompiledPolicy = compiled
+                                                            Ops = ops
+                                                            Hypothesis = hyp
+                                                            Support = support
+                                                            Closed = false
+                                                            LiveSessions = 0
+                                                        }
+
+    let closeContext (ctx: HostTlsContext) : unit =
+        if not ctx.Closed then
+            ctx.Closed <- true
+            ctx.Ops.CtxFree ctx.Handle
+
+    let isContextClosed (ctx: HostTlsContext) : bool = ctx.Closed
+    let contextLiveSessions (ctx: HostTlsContext) : int = ctx.LiveSessions
+    let contextExecutionHypothesis (ctx: HostTlsContext) : ExternalExecutionHypothesis = ctx.Hypothesis
+    let contextCompiledGroupsList (ctx: HostTlsContext) : string = ctx.CompiledPolicy.GroupsList
+    let contextCompiledSigAlgsList (ctx: HostTlsContext) : string = ctx.CompiledPolicy.SigAlgsList
+
+    let createSession (ctx: HostTlsContext) : Result<HostTlsSession, HostTlsError> =
+        if ctx.Closed then
+            Error SessionClosed
+        else
+            let host = ctx.CompiledPolicy.ExpectedHostname
+            match ctx.Ops.SessionNew ctx.Handle host ctx.CompiledPolicy.BioCapacity with
+            | Error e -> Error e
+            | Ok sessHandle ->
+                if sessHandle < 0 then
+                    Error InvalidState
+                else
+                    let hostRes =
+                        if ctx.CompiledPolicy.Role = TlsRole.RoleClient || String.length host > 0 then
+                            ctx.Ops.SetExpectedHostname sessHandle host
+                        else
+                            Ok ()
+                    match hostRes with
+                    | Error e ->
+                        ctx.Ops.SessionFree sessHandle
+                        Error e
+                    | Ok () ->
+                        ctx.LiveSessions <- ctx.LiveSessions + 1
+                        Ok {
+                            Context = ctx
+                            Handle = sessHandle
+                            State = HostTlsSessionState.StateInit
+                            PostHandshakeVerified = false
+                            Audit = None
+                            StickyFault = None
+                            Closed = false
+                            AppBytesWritten = 0
+                            AppBytesRead = 0
+                            LastAuditGateCode = -1
+                            LastNegotiatedGroupCode = 0
+                            LastNegotiatedSigCode = 0
+                            LastNegotiatedAlpn = TlsAlpn.AlpnNone
+                        }
+
+    let feedWireBytes (sess: HostTlsSession) (src: ReadOnlyView<int>) (off: int) (len: int) : Result<int, HostTlsError> =
+        ensure (fun res ->
+            match res with
+            | Ok n -> 0 <= n && n <= len && off >= 0 && off + n <= View.length src
+            | Error _ -> true)
+        let srcLen = View.length src
+        if sess.Closed || sess.State = HostTlsSessionState.StateClosed then
+            Error SessionClosed
+        elif sess.State = HostTlsSessionState.StateFaulted then
+            match sess.StickyFault with
+            | Some e -> Error e
+            | None -> Error PostHandshakeAssertionFailed
+        elif off < 0 || len < 0 || off > srcLen || len > srcLen - off then
+            Error InvalidState
+        elif Faults.findInvalidOctetInRange src off len <> -1 then
+            Error InvalidState
+        elif len = 0 then
+            Ok 0
+        else
+            match sess.Context.Ops.BioWriteRbio sess.Handle src off len with
+            | Error e -> Error e
+            | Ok written ->
+                let checkedN = checkedBioTransferLen srcLen off len written
+                if checkedN < 0 then
+                    Error (faultSession sess InvalidState)
+                else
+                    if sess.State = HostTlsSessionState.StateInit then
+                        sess.State <- HostTlsSessionState.StateHandshaking
+                    Ok checkedN
+
+    let drainWireBytes (sess: HostTlsSession) (dst: View<int>) (off: int) (maxLen: int) : Result<int, HostTlsError> =
+        ensure (fun res ->
+            match res with
+            | Ok n -> 0 <= n && n <= maxLen && off >= 0 && off + n <= View.length dst
+            | Error _ -> true)
+        let dstLen = View.length dst
+        // Preserve output-BIO draining in StateClosed (RFC 8446 section 6.1 peer-first
+        // orderly shutdown queues local close_notify before transitioning to StateClosed).
+        // Still refuse freed sessions (sess.Closed) and faulted sessions (StateFaulted).
+        if sess.Closed then
+            Error SessionClosed
+        elif sess.State = HostTlsSessionState.StateFaulted then
+            match sess.StickyFault with
+            | Some e -> Error e
+            | None -> Error PostHandshakeAssertionFailed
+        elif off < 0 || maxLen < 0 || off > dstLen || maxLen > dstLen - off then
+            Error InvalidState
+        elif maxLen = 0 then
+            Ok 0
+        else
+            match sess.Context.Ops.BioReadWbio sess.Handle dst off maxLen with
+            | Error e -> Error e
+            | Ok nRead ->
+                let checkedN = checkedBioTransferLen dstLen off maxLen nRead
+                if checkedN < 0 then
+                    Error (faultSession sess InvalidState)
+                else
+                    Ok checkedN
+
+    let runMandatoryPostHandshakeAudit (sess: HostTlsSession) : Result<HostPostHandshakeAudit, HostTlsError> =
+        ensure (fun res ->
+            match res with
+            | Ok aud ->
+                aud.Verified = true
+                && aud.PeerVerified = true
+                && aud.TlsVersion = 0x0304
+                && (aud.VerifiedGroupCode = 0x11EC || aud.VerifiedGroupCode = 0x0201 || aud.VerifiedGroupCode = 0x0202)
+                && ((aud.VerifiedSigCode >= 0x0904 && aud.VerifiedSigCode <= 0x0906)
+                    || (aud.VerifiedSigCode >= 0x0911 && aud.VerifiedSigCode <= 0x091C)
+                    || aud.VerifiedSigCode = 0xFE01
+                    || aud.VerifiedSigCode = 0xFE02)
+                && sess.State = HostTlsSessionState.StateEstablished
+                && sess.PostHandshakeVerified = true
+                && sess.LastAuditGateCode = 0
+                && aud.VerifiedGroupCode = sess.LastNegotiatedGroupCode
+                && aud.VerifiedSigCode = sess.LastNegotiatedSigCode
+                && aud.NegotiatedAlpn = sess.LastNegotiatedAlpn
+            | Error _ -> true)
+        sess.State <- HostTlsSessionState.StatePostHandshakeAudit
+        sess.PostHandshakeVerified <- false
+        sess.LastAuditGateCode <- -1
+        let ops = sess.Context.Ops
+        let faultAudit (e: HostTlsError) : HostTlsError =
+            let tr = auditFailTransition ()
+            if tr.CallSslShutdown then
+                let _ = ops.SslShutdown sess.Handle
+                ()
+            faultSession sess e
+        match ops.GetNegotiatedVersion sess.Handle with
+        | Error e -> Error (faultAudit e)
+        | Ok ver ->
+            match ops.GetNegotiatedGroup sess.Handle with
+            | Error e -> Error (faultAudit e)
+            | Ok grpId ->
+                match HostTlsPolicy.resolveHostGroupId grpId with
+                | Error e -> Error (faultAudit e)
+                | Ok grpCode ->
+                    match ops.GetPeerSignatureAlg sess.Handle with
+                    | Error e -> Error (faultAudit e)
+                    | Ok sigId ->
+                        match HostTlsPolicy.resolveHostSigId sigId with
+                        | Error e -> Error (faultAudit e)
+                        | Ok sigCode ->
+                            match ops.GetNegotiatedAlpn sess.Handle with
+                            | Error e -> Error (faultAudit e)
+                            | Ok alpn ->
+                                match ops.GetPeerVerifyResult sess.Handle with
+                                | Error e -> Error (faultAudit e)
+                                | Ok verifyRes ->
+                                    let compiled = sess.Context.CompiledPolicy
+                                    let groupAdmitted =
+                                        match TlsContracts.parsePqGroup grpCode with
+                                        | Ok g -> TlsContracts.isGroupAdmitted compiled.GroupPolicy g
+                                        | Error _ -> false
+                                    let sigAdmitted =
+                                        match TlsContracts.parsePqSigScheme sigCode with
+                                        | Ok s -> HostTlsPolicy.isCompiledSigAdmitted compiled s
+                                        | Error _ -> false
+                                    let alpnOk = HostTlsPolicy.isAlpnAllowed compiled.AllowedAlpns compiled.RequireAlpn alpn
+                                    let dec = auditTransition ver grpCode groupAdmitted sigCode sigAdmitted alpnOk alpn verifyRes
+                                    sess.LastAuditGateCode <- dec.GateCode
+                                    sess.LastNegotiatedGroupCode <- grpCode
+                                    sess.LastNegotiatedSigCode <- sigCode
+                                    sess.LastNegotiatedAlpn <- alpn
+                                    let negotiated : HostNegotiatedParams = {
+                                        TlsVersion = ver
+                                        GroupCode = grpCode
+                                        PeerSigCode = sigCode
+                                        Alpn = alpn
+                                        PeerVerifyResult = verifyRes
+                                    }
+                                    match HostTlsPolicy.verifyPostHandshake compiled negotiated with
+                                    | Error e -> Error (faultAudit e)
+                                    | Ok audit ->
+                                        if dec.GateCode = 0
+                                           && dec.NextState = HostTlsSessionState.StateEstablished
+                                           && dec.NextVerified = true
+                                           && dec.VerifiedTlsVersion = 0x0304
+                                           && dec.VerifiedTlsVersion = audit.TlsVersion
+                                           && dec.VerifiedGroupCode = audit.VerifiedGroupCode
+                                           && dec.VerifiedSigCode = audit.VerifiedSigCode
+                                           && dec.VerifiedAlpn = audit.NegotiatedAlpn
+                                           && dec.PeerVerified = true
+                                           && audit.TlsVersion = 0x0304
+                                           && audit.Verified = true
+                                           && audit.PeerVerified = true
+                                           && sess.LastAuditGateCode = 0
+                                           && audit.VerifiedGroupCode = sess.LastNegotiatedGroupCode
+                                           && audit.VerifiedSigCode = sess.LastNegotiatedSigCode
+                                           && audit.NegotiatedAlpn = sess.LastNegotiatedAlpn then
+                                            sess.Audit <- Some audit
+                                            sess.PostHandshakeVerified <- dec.NextVerified
+                                            sess.State <- dec.NextState
+                                            let gCode = audit.VerifiedGroupCode
+                                            let sCode = audit.VerifiedSigCode
+                                            let aVal = audit.NegotiatedAlpn
+                                            if sess.State = HostTlsSessionState.StateEstablished
+                                               && sess.PostHandshakeVerified = true
+                                               && sess.LastAuditGateCode = 0
+                                               && gCode = sess.LastNegotiatedGroupCode
+                                               && sCode = sess.LastNegotiatedSigCode
+                                               && aVal = sess.LastNegotiatedAlpn
+                                               && (gCode = 0x11EC || gCode = 0x0201 || gCode = 0x0202)
+                                               && ((sCode >= 0x0904 && sCode <= 0x0906)
+                                                   || (sCode >= 0x0911 && sCode <= 0x091C)
+                                                   || sCode = 0xFE01
+                                                   || sCode = 0xFE02) then
+                                                Ok {
+                                                    TlsVersion = 0x0304
+                                                    NegotiatedGroup = audit.NegotiatedGroup
+                                                    VerifiedGroupCode = gCode
+                                                    PeerSigScheme = audit.PeerSigScheme
+                                                    VerifiedSigCode = sCode
+                                                    NegotiatedAlpn = aVal
+                                                    PeerVerified = true
+                                                    Verified = true
+                                                }
+                                            else
+                                                Error (faultAudit PostHandshakeAssertionFailed)
+                                        else
+                                            Error (faultAudit PostHandshakeAssertionFailed)
+
+    let stepHandshake (sess: HostTlsSession) : Result<HostHandshakeStep, HostTlsError> =
+        ensure (fun res ->
+            match res with
+            | Ok step ->
+                match step with
+                | HandshakeComplete ->
+                    sess.State = HostTlsSessionState.StateEstablished
+                    && sess.PostHandshakeVerified = true
+                | _ -> true
+            | Error _ -> true)
+        if sess.Closed <> false then
+            Error SessionClosed
+        elif sess.State = HostTlsSessionState.StateClosed then
+            Error SessionClosed
+        elif sess.State = HostTlsSessionState.StateFaulted then
+            match sess.StickyFault with
+            | Some e -> Error e
+            | None -> Error PostHandshakeAssertionFailed
+        elif sess.State = HostTlsSessionState.StateEstablished && sess.PostHandshakeVerified = true then
+            Ok HandshakeComplete
+        elif sess.State = HostTlsSessionState.StateWriteClosed then
+            Error InvalidState
+        else
+            if sess.State = HostTlsSessionState.StateInit then
+                sess.State <- HostTlsSessionState.StateHandshaking
+            match sess.Context.Ops.DoHandshakeStep sess.Handle with
+            | WantRead -> Ok WantRead
+            | WantWrite -> Ok WantWrite
+            | StepFailed err ->
+                // Failed handshake: do NOT call SslShutdown (OpenSSL SSL_shutdown prohibition).
+                Error (faultSession sess err)
+            | StepFailedFatal err ->
+                // Fatal SSL_ERROR_SSL / SSL_ERROR_SYSCALL: NEVER call SslShutdown.
+                Error (faultSession sess err)
+            | HandshakeComplete ->
+                match runMandatoryPostHandshakeAudit sess with
+                | Error e -> Error e
+                | Ok _ ->
+                    if sess.State = HostTlsSessionState.StateEstablished && sess.PostHandshakeVerified = true then
+                        Ok HandshakeComplete
+                    else
+                        Error (faultSession sess PostHandshakeAssertionFailed)
+
+    let writeAppData (sess: HostTlsSession) (src: ReadOnlyView<int>) (off: int) (len: int) : Result<HostIoOutcome, HostTlsError> =
+        ensure (fun res ->
+            match res with
+            | Ok io ->
+                match io with
+                | IoBytes n ->
+                    sess.Closed = false
+                    && sess.State = HostTlsSessionState.StateEstablished
+                    && sess.PostHandshakeVerified = true
+                    && 1 <= n && n <= len && len <= HOST_MAX_APP_WRITE && off >= 0 && off + n <= View.length src
+                | _ ->
+                    sess.Closed = false
+                    && sess.State = HostTlsSessionState.StateEstablished
+                    && sess.PostHandshakeVerified = true
+            | Error _ -> true)
+        let srcLen = View.length src
+        if sess.Closed <> false then
+            Error SessionClosed
+        elif sess.State = HostTlsSessionState.StateClosed || sess.State = HostTlsSessionState.StateWriteClosed then
+            Error SessionClosed
+        elif sess.State = HostTlsSessionState.StateFaulted then
+            match sess.StickyFault with
+            | Some e -> Error e
+            | None -> Error PostHandshakeAssertionFailed
+        elif sess.State <> HostTlsSessionState.StateEstablished then
+            Error PostHandshakeAssertionFailed
+        elif sess.PostHandshakeVerified <> true then
+            Error PostHandshakeAssertionFailed
+        elif not (canTransferAppData (int sess.State) sess.PostHandshakeVerified) then
+            Error PostHandshakeAssertionFailed
+        elif off < 0 || len <= 0 || len > HOST_MAX_APP_WRITE || off > srcLen || len > srcLen - off then
+            Error InvalidState
+        elif Faults.findInvalidOctetInRange src off len <> -1 then
+            Error InvalidState
+        else
+            match sess.Context.Ops.SslWriteAppData sess.Handle src off len with
+            | IoBytes n ->
+                let checkedN = checkedPositiveIoLen srcLen off len n
+                if checkedN < 0 then
+                    Error (faultSession sess InvalidState)
+                elif sess.Closed <> false || sess.State <> HostTlsSessionState.StateEstablished || sess.PostHandshakeVerified <> true then
+                    Error (faultSession sess PostHandshakeAssertionFailed)
+                else
+                    sess.AppBytesWritten <- sess.AppBytesWritten + checkedN
+                    Ok (IoBytes checkedN)
+            | IoWantRead ->
+                if sess.Closed <> false || sess.State <> HostTlsSessionState.StateEstablished || sess.PostHandshakeVerified <> true then
+                    Error (faultSession sess PostHandshakeAssertionFailed)
+                else
+                    Ok IoWantRead
+            | IoWantWrite ->
+                if sess.Closed <> false || sess.State <> HostTlsSessionState.StateEstablished || sess.PostHandshakeVerified <> true then
+                    Error (faultSession sess PostHandshakeAssertionFailed)
+                else
+                    Ok IoWantWrite
+            | IoEof ->
+                if sess.Closed <> false || sess.State <> HostTlsSessionState.StateEstablished || sess.PostHandshakeVerified <> true then
+                    Error (faultSession sess PostHandshakeAssertionFailed)
+                else
+                    Ok IoEof
+            | IoFailed err ->
+                // Fatal SSL write error: NEVER call SslShutdown.
+                Error (faultSession sess err)
+
+    let readAppData (sess: HostTlsSession) (dst: View<int>) (off: int) (maxLen: int) : Result<HostIoOutcome, HostTlsError> =
+        ensure (fun res ->
+            match res with
+            | Ok io ->
+                match io with
+                | IoBytes n ->
+                    sess.Closed = false
+                    && (sess.State = HostTlsSessionState.StateEstablished || sess.State = HostTlsSessionState.StateWriteClosed)
+                    && sess.PostHandshakeVerified = true
+                    && 1 <= n && n <= maxLen && off >= 0 && off + n <= View.length dst
+                | IoEof ->
+                    sess.Closed = false
+                    && (sess.State = HostTlsSessionState.StateEstablished || sess.State = HostTlsSessionState.StateClosed)
+                | _ ->
+                    sess.Closed = false
+                    && (sess.State = HostTlsSessionState.StateEstablished || sess.State = HostTlsSessionState.StateWriteClosed)
+                    && sess.PostHandshakeVerified = true
+            | Error _ -> true)
+        let dstLen = View.length dst
+        if sess.Closed <> false then
+            Error SessionClosed
+        elif sess.State = HostTlsSessionState.StateClosed then
+            Error SessionClosed
+        elif sess.State = HostTlsSessionState.StateFaulted then
+            match sess.StickyFault with
+            | Some e -> Error e
+            | None -> Error PostHandshakeAssertionFailed
+        elif sess.State <> HostTlsSessionState.StateEstablished && sess.State <> HostTlsSessionState.StateWriteClosed then
+            Error PostHandshakeAssertionFailed
+        elif sess.PostHandshakeVerified <> true then
+            Error PostHandshakeAssertionFailed
+        elif not (canReadAppData (int sess.State) sess.PostHandshakeVerified) then
+            Error PostHandshakeAssertionFailed
+        elif off < 0 || maxLen <= 0 || off > dstLen || maxLen > dstLen - off then
+            Error InvalidState
+        else
+            match sess.Context.Ops.SslReadAppData sess.Handle dst off maxLen with
+            | IoBytes n ->
+                let checkedN = checkedPositiveIoLen dstLen off maxLen n
+                if checkedN < 0 then
+                    Error (faultSession sess InvalidState)
+                elif sess.Closed <> false then
+                    Error (faultSession sess PostHandshakeAssertionFailed)
+                elif sess.PostHandshakeVerified <> true then
+                    Error (faultSession sess PostHandshakeAssertionFailed)
+                elif sess.State = HostTlsSessionState.StateEstablished || sess.State = HostTlsSessionState.StateWriteClosed then
+                    sess.AppBytesRead <- sess.AppBytesRead + checkedN
+                    Ok (IoBytes checkedN)
+                else
+                    Error (faultSession sess PostHandshakeAssertionFailed)
+            | IoWantRead ->
+                if sess.Closed <> false then
+                    Error (faultSession sess PostHandshakeAssertionFailed)
+                elif sess.PostHandshakeVerified <> true then
+                    Error (faultSession sess PostHandshakeAssertionFailed)
+                elif sess.State = HostTlsSessionState.StateEstablished || sess.State = HostTlsSessionState.StateWriteClosed then
+                    Ok IoWantRead
+                else
+                    Error (faultSession sess PostHandshakeAssertionFailed)
+            | IoWantWrite ->
+                if sess.Closed <> false then
+                    Error (faultSession sess PostHandshakeAssertionFailed)
+                elif sess.PostHandshakeVerified <> true then
+                    Error (faultSession sess PostHandshakeAssertionFailed)
+                elif sess.State = HostTlsSessionState.StateEstablished || sess.State = HostTlsSessionState.StateWriteClosed then
+                    Ok IoWantWrite
+                else
+                    Error (faultSession sess PostHandshakeAssertionFailed)
+            | IoEof ->
+                if sess.Closed <> false then
+                    Error SessionClosed
+                elif sess.State = HostTlsSessionState.StateWriteClosed then
+                    let tr = shutdownTransition true
+                    sess.State <- tr.NextState
+                    sess.PostHandshakeVerified <- tr.NextVerified
+                    if sess.State = HostTlsSessionState.StateClosed then
+                        Ok IoEof
+                    else
+                        Error (faultSession sess InvalidState)
+                elif sess.State = HostTlsSessionState.StateEstablished then
+                    Ok IoEof
+                else
+                    Error (faultSession sess InvalidState)
+            | IoFailed err ->
+                // Fatal SSL read error: NEVER call SslShutdown.
+                Error (faultSession sess err)
+
+    /// Initiates or completes orderly RFC 8446 section 6.1 write-side close_notify.
+    /// Returns Ok false when local close_notify is sent while peer close_notify has not yet
+    /// arrived (transitions StateEstablished -> StateWriteClosed, keeping PostHandshakeVerified
+    /// true for draining authenticated peer application bytes via readAppData).
+    /// Returns Ok true when bidirectional close_notify is complete (transitions to StateClosed).
+    let shutdown (sess: HostTlsSession) : Result<bool, HostTlsError> =
+        ensure (fun res ->
+            match res with
+            | Ok doneFlag ->
+                (doneFlag = true || (sess.State = HostTlsSessionState.StateWriteClosed && sess.PostHandshakeVerified = true))
+                && (doneFlag <> true || (sess.State = HostTlsSessionState.StateClosed && sess.PostHandshakeVerified = false))
+            | Error _ -> true)
+        if sess.Closed <> false then
+            Error SessionClosed
+        elif sess.State = HostTlsSessionState.StateClosed then
+            Error SessionClosed
+        elif sess.State = HostTlsSessionState.StateFaulted then
+            match sess.StickyFault with
+            | Some e -> Error e
+            | None -> Error PostHandshakeAssertionFailed
+        elif sess.State <> HostTlsSessionState.StateEstablished && sess.State <> HostTlsSessionState.StateWriteClosed then
+            Error InvalidState
+        elif sess.PostHandshakeVerified <> true then
+            Error InvalidState
+        elif not (canReadAppData (int sess.State) sess.PostHandshakeVerified) then
+            Error InvalidState
+        else
+            match sess.Context.Ops.SslShutdown sess.Handle with
+            | Error e ->
+                Error (faultSession sess e)
+            | Ok true ->
+                let tr = shutdownTransition true
+                sess.State <- tr.NextState
+                sess.PostHandshakeVerified <- tr.NextVerified
+                if sess.State = HostTlsSessionState.StateClosed && sess.PostHandshakeVerified = false then
+                    Ok true
+                else
+                    Error (faultSession sess InvalidState)
+            | Ok false ->
+                let tr = shutdownTransition false
+                sess.State <- tr.NextState
+                sess.PostHandshakeVerified <- tr.NextVerified
+                if sess.State = HostTlsSessionState.StateWriteClosed && sess.PostHandshakeVerified = true then
+                    Ok false
+                else
+                    Error (faultSession sess InvalidState)
+
+    let closeSession (sess: HostTlsSession) : unit =
+        if not sess.Closed then
+            let shouldSendCloseNotify =
+                sess.State = HostTlsSessionState.StateEstablished && sess.PostHandshakeVerified
+            sess.Closed <- true
+            sess.PostHandshakeVerified <- false
+            sess.Audit <- None
+            if shouldSendCloseNotify then
+                let _ = sess.Context.Ops.SslShutdown sess.Handle
+                ()
+            sess.State <- HostTlsSessionState.StateClosed
+            sess.Context.Ops.SessionFree sess.Handle
+            if sess.Context.LiveSessions > 0 then
+                sess.Context.LiveSessions <- sess.Context.LiveSessions - 1
+
+    let sessionState (sess: HostTlsSession) : HostTlsSessionState = sess.State
+    let isSessionClosed (sess: HostTlsSession) : bool = sess.Closed
+    let isPostHandshakeVerified (sess: HostTlsSession) : bool = sess.PostHandshakeVerified
+    let sessionAudit (sess: HostTlsSession) : Option<HostPostHandshakeAudit> = sess.Audit
+    let sessionStickyFault (sess: HostTlsSession) : Option<HostTlsError> = sess.StickyFault
+    let sessionAppBytesWritten (sess: HostTlsSession) : int = sess.AppBytesWritten
+    let sessionAppBytesRead (sess: HostTlsSession) : int = sess.AppBytesRead

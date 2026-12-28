@@ -1,0 +1,2558 @@
+///{ Executable Pure-NTU test suite for Fidelity.Transport.Net.Tls.HostTls
+     (Fidelity.Transport #16, TR-002, TR-003, TR-004, TR-005, TR-013, TR-015, TR-025).
+
+     - Positive controls (live 4-cell interop matrix): Real memory-BIO HostLibsslOps adapter
+       backed by Net/Tls/Native completing full TLS 1.3 handshakes across all 4 combinations
+       (X25519MLKEM768 x {http/1.1, h2} and pure ML-KEM-768 x {http/1.1, h2}), real ML-DSA-65
+       X.509 certificate chains, SetVerifyMode / SetExpectedHostname / GetPeerVerifyResult,
+       bidirectional encrypted application data, and live RFC 8446 section 6.1 half-close
+       read-side draining after local shutdown.
+     - Exact-reason negative controls: classical groups/sigs in config overrides, TLS 1.2
+       downgrade, unsupported VerifyMode, missing client hostname, VerifyMode differentiation,
+       B3 unsolicited ALPN on empty list & caller ALPN array mutation immunity, B4 exact
+       per-scheme SLH-DSA differentiation, and M3 symmetric SetSigsErr cleanup.
+     - OpenSSL 3.5+ NID/name translation controls (B1): GroupOpenSslNid, GroupOpenSslName,
+       SigOpenSslNid, SigOpenSslName positive and classical/unknown NID rejections.
+     - Genuine classical-only wire peer controls (B8): real RFC 8446 ServerHello wire records
+       (x25519, secp256r1/P-256, TLS 1.2 downgrade), real CertificateVerify classical RSA-PSS /
+       ECDSA wire records, and live Net/Tls/Native wrong-hostname certificate rejection, all
+       failing with normalized PqPolicyViolation / HandshakeRejected before emitting any byte.
+     - Fault-injection & ProofKernel controls (B5, B6, B7): fatal StepFailedFatal / IoFailed
+       prohibiting SslShutdown, post-handshake audit faults, BIO bounds, ExternalExecutionHypothesis,
+       and unified postHandshakeGateCode / checkedBioTransferLen / checkedPositiveIoLen controls.
+}///
+module Fidelity.Transport.NetTlsHostTlsTests
+
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Net.Tls.Contracts.TlsContracts
+open Fidelity.Transport.Net.Tls.HostTls.HostTlsTypes
+open Fidelity.Transport.Net.Tls.HostTls.HostTlsPolicy
+open Fidelity.Transport.Net.Tls.HostTls.HostTlsEngine
+open Fidelity.Transport.Net.Tls.Native.PqTrustAnchors
+open Fidelity.Transport.Net.Tls.Native.TlsKeySchedule
+open Fidelity.Transport.Net.Tls.Native.TlsRecordLayer
+open Fidelity.Transport.Net.Tls.Native.TlsHandshake
+open Fidelity.Cryptography.Signature.MlDsa
+
+// =========================================================================
+// Deterministic Byte & ML-DSA-65 X.509 DER Certificate Helpers
+// =========================================================================
+
+let fillPattern (arr: int array) (seed: int) : unit =
+    let mutable i = 0
+    while i < arr.Length do
+        arr.[i] <- (i * 37 + seed * 13 + 7) &&& 255
+        i <- i + 1
+
+let viewsEqual (a: ReadOnlyView<int>) (b: ReadOnlyView<int>) (len: int) : bool =
+    if View.length a < len || View.length b < len then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while i < len && ok do
+            if a.[i] <> b.[i] then ok <- false
+            i <- i + 1
+        ok
+
+let hostTlsErrorMatches (actual: HostTlsError) (expected: HostTlsError) : bool =
+    match actual, expected with
+    | HostTlsPqUnsupported, HostTlsPqUnsupported -> true
+    | PqPolicyViolation r1, PqPolicyViolation r2 -> r1 = r2
+    | HandshakeRejected, HandshakeRejected -> true
+    | AlpnMismatch, AlpnMismatch -> true
+    | TlsVersionDowngrade, TlsVersionDowngrade -> true
+    | PostHandshakeAssertionFailed, PostHandshakeAssertionFailed -> true
+    | BioBufferFull, BioBufferFull -> true
+    | SessionClosed, SessionClosed -> true
+    | InvalidConfig, InvalidConfig -> true
+    | InvalidState, InvalidState -> true
+    | _, _ -> false
+
+let concatTwo (a: int array) (b: int array) : int array =
+    let out : int array = Array.zeroCreate (a.Length + b.Length)
+    let mutable i = 0
+    while i < a.Length do
+        out.[i] <- a.[i]
+        i <- i + 1
+    let mutable j = 0
+    while j < b.Length do
+        out.[a.Length + j] <- b.[j]
+        j <- j + 1
+    out
+
+let derLenSize (n: int) : int =
+    if n < 128 then 1
+    elif n < 256 then 2
+    else 3
+
+let writeDerTagLen (dst: int array) (off: int) (tag: int) (len: int) : int =
+    dst.[off] <- tag
+    if len < 128 then
+        dst.[off + 1] <- len
+        off + 2
+    elif len < 256 then
+        dst.[off + 1] <- 0x81
+        dst.[off + 2] <- len
+        off + 3
+    else
+        dst.[off + 1] <- 0x82
+        dst.[off + 2] <- (len >>> 8) &&& 255
+        dst.[off + 3] <- len &&& 255
+        off + 4
+
+let wrapDerTlv (tag: int) (payload: int array) (payLen: int) : int array =
+    let hdr = 1 + derLenSize payLen
+    let out : int array = Array.zeroCreate (hdr + payLen)
+    let start = writeDerTagLen out 0 tag payLen
+    let mutable i = 0
+    while i < payLen do
+        out.[start + i] <- payload.[i]
+        i <- i + 1
+    out
+
+let makeAlgIdDer (oidBytes: int array) : int array =
+    let oidTlv = wrapDerTlv 0x06 oidBytes oidBytes.Length
+    wrapDerTlv 0x30 oidTlv oidTlv.Length
+
+let makeBitStringDer (raw: int array) : int array =
+    let body : int array = Array.zeroCreate (raw.Length + 1)
+    body.[0] <- 0
+    let mutable i = 0
+    while i < raw.Length do
+        body.[1 + i] <- raw.[i]
+        i <- i + 1
+    wrapDerTlv 0x03 body body.Length
+
+let makeSimpleNameDer (cnStr: string) : int array =
+    let cnBytes = String.toBytes cnStr
+    let cnVal = wrapDerTlv 0x0C cnBytes cnBytes.Length
+    let cnOidBytes : int array = [ 0x55; 0x04; 0x03 ]
+    let cnOid = wrapDerTlv 0x06 cnOidBytes 3
+    let atv = wrapDerTlv 0x30 (concatTwo cnOid cnVal) (cnOid.Length + cnVal.Length)
+    let rdn = wrapDerTlv 0x31 atv atv.Length
+    wrapDerTlv 0x30 rdn rdn.Length
+
+let makeExtDer (oidBytes: int array) (isCritical: bool) (extValBytes: int array) : int array =
+    let oidTlv = wrapDerTlv 0x06 oidBytes oidBytes.Length
+    let octTlv = wrapDerTlv 0x04 extValBytes extValBytes.Length
+    let body =
+        if isCritical then
+            let critArr : int array = [ 0xFF ]
+            let critTlv = wrapDerTlv 0x01 critArr 1
+            concatTwo (concatTwo oidTlv critTlv) octTlv
+        else
+            concatTwo oidTlv octTlv
+    wrapDerTlv 0x30 body body.Length
+
+let makeBasicConstraintsExt (isCa: bool) (hasPathLen: bool) (pathLen: int) : int array =
+    let oid : int array = [ 0x55; 0x1D; 0x13 ]
+    let bcVal =
+        if isCa then
+            let caArr : int array = [ 0xFF ]
+            let caTlv = wrapDerTlv 0x01 caArr 1
+            if hasPathLen then
+                let plArr : int array = [ pathLen ]
+                let plTlv = wrapDerTlv 0x02 plArr 1
+                let both = concatTwo caTlv plTlv
+                wrapDerTlv 0x30 both both.Length
+            else
+                wrapDerTlv 0x30 caTlv caTlv.Length
+        else
+            let empty : int array = Array.zeroCreate 0
+            wrapDerTlv 0x30 empty 0
+    makeExtDer oid isCa bcVal
+
+let makeKeyUsageExt (kuByte: int) : int array =
+    let oid : int array = [ 0x55; 0x1D; 0x0F ]
+    let mutable u = 0
+    let mutable v = kuByte &&& 255
+    while u < 7 && (v &&& 1) = 0 do
+        v <- v >>> 1
+        u <- u + 1
+    let bsBody : int array = [ u; kuByte ]
+    let bsTlv = wrapDerTlv 0x03 bsBody 2
+    makeExtDer oid true bsTlv
+
+let makeEkuServerExt () : int array =
+    let oid : int array = [ 0x55; 0x1D; 0x25 ]
+    let kpSrv : int array = [ 0x2B; 0x06; 0x01; 0x05; 0x05; 0x07; 0x03; 0x01 ]
+    let tSrv = wrapDerTlv 0x06 kpSrv kpSrv.Length
+    let seq = wrapDerTlv 0x30 tSrv tSrv.Length
+    makeExtDer oid false seq
+
+let makeSanDnsExt (dnsStr: string) : int array =
+    let oid : int array = [ 0x55; 0x1D; 0x11 ]
+    let dnsBytes = String.toBytes dnsStr
+    let dnsTlv = wrapDerTlv 0x82 dnsBytes dnsBytes.Length
+    let seq = wrapDerTlv 0x30 dnsTlv dnsTlv.Length
+    makeExtDer oid false seq
+
+let buildSignedMlDsa65CertDer
+    (issuerCn: string)
+    (subjectCn: string)
+    (subjectPk: int array)
+    (issuerSk: int array)
+    (isCa: bool)
+    (sanDns: string) : Result<int array, TlsError> =
+    let mlDsa65Oid : int array = [ 0x60; 0x86; 0x48; 0x01; 0x65; 0x03; 0x04; 0x03; 0x12 ]
+    let mutable extsRaw = makeBasicConstraintsExt isCa isCa (if isCa then 1 else 0)
+    extsRaw <- concatTwo extsRaw (makeKeyUsageExt (if isCa then 0x04 else 0x80))
+    if not isCa then
+        extsRaw <- concatTwo extsRaw (makeEkuServerExt ())
+    if String.length sanDns > 0 then
+        extsRaw <- concatTwo extsRaw (makeSanDnsExt sanDns)
+    let sigAlg = makeAlgIdDer mlDsa65Oid
+    let spkiAlg = makeAlgIdDer mlDsa65Oid
+    let verInt : int array = [ 2 ]
+    let verTlv = wrapDerTlv 0xA0 (wrapDerTlv 0x02 verInt 1) 3
+    let serBytes : int array = [ 0x01; 0x02; 0x03 ]
+    let serTlv = wrapDerTlv 0x02 serBytes 3
+    let nbBytes = String.toBytes "260101000000Z"
+    let naBytes = String.toBytes "350101000000Z"
+    let valBody = concatTwo (wrapDerTlv 0x17 nbBytes nbBytes.Length) (wrapDerTlv 0x17 naBytes naBytes.Length)
+    let valTlv = wrapDerTlv 0x30 valBody valBody.Length
+    let issTlv = makeSimpleNameDer issuerCn
+    let subjTlv = makeSimpleNameDer subjectCn
+    let spkiBody = concatTwo spkiAlg (makeBitStringDer subjectPk)
+    let spkiTlv = wrapDerTlv 0x30 spkiBody spkiBody.Length
+    let extSeq = wrapDerTlv 0x30 extsRaw extsRaw.Length
+    let extWrap = wrapDerTlv 0xA3 extSeq extSeq.Length
+    let p1 = concatTwo (concatTwo verTlv serTlv) (concatTwo sigAlg issTlv)
+    let p2 = concatTwo (concatTwo valTlv subjTlv) (concatTwo spkiTlv extWrap)
+    let tbsBody = concatTwo p1 p2
+    let tbsDer = wrapDerTlv 0x30 tbsBody tbsBody.Length
+    let sigBuf : int array = Array.zeroCreate 3309
+    let rnd32 : int array = Array.zeroCreate 32
+    fillPattern rnd32 77
+    let empty : int array = Array.zeroCreate 0
+    match MlDsa.signPureInternal
+            MlDsa65Param
+            (View.asReadOnly (View.ofArray issuerSk))
+            (View.asReadOnly (View.ofArray tbsDer))
+            (View.asReadOnly (View.ofArray empty))
+            (View.asReadOnly (View.ofArray rnd32))
+            (View.ofArray sigBuf) with
+    | Error _ -> Error CryptoFailure
+    | Ok () ->
+        let certBody = concatTwo (concatTwo tbsDer sigAlg) (makeBitStringDer sigBuf)
+        Ok (wrapDerTlv 0x30 certBody certBody.Length)
+
+// =========================================================================
+// Live Memory-BIO HostLibsslOps Adapter Backed by Real Net/Tls/Native
+// =========================================================================
+
+type MemBio = {
+    Buf: int array
+    mutable Head: int
+    mutable Len: int
+}
+
+let createMemBio (cap: int) : MemBio =
+    { Buf = Array.zeroCreate cap; Head = 0; Len = 0 }
+
+let bioPush (bio: MemBio) (src: ReadOnlyView<int>) (off: int) (len: int) : Result<int, HostTlsError> =
+    let cap = bio.Buf.Length
+    if len > cap - bio.Len then
+        Error BioBufferFull
+    else
+        let mutable i = 0
+        while i < len do
+            let idx = (bio.Head + bio.Len + i) % cap
+            bio.Buf.[idx] <- src.[off + i]
+            i <- i + 1
+        bio.Len <- bio.Len + len
+        Ok len
+
+let bioPushArr (bio: MemBio) (src: int array) (len: int) : Result<int, HostTlsError> =
+    let cap = bio.Buf.Length
+    if len > cap - bio.Len then
+        Error BioBufferFull
+    else
+        let mutable i = 0
+        while i < len do
+            let idx = (bio.Head + bio.Len + i) % cap
+            bio.Buf.[idx] <- src.[i]
+            i <- i + 1
+        bio.Len <- bio.Len + len
+        Ok len
+
+let bioDrainToView (bio: MemBio) (dst: View<int>) (off: int) (maxLen: int) : int =
+    let cap = bio.Buf.Length
+    let take = if bio.Len < maxLen then bio.Len else maxLen
+    let mutable i = 0
+    while i < take do
+        dst.[off + i] <- bio.Buf.[(bio.Head + i) % cap]
+        i <- i + 1
+    bio.Head <- (bio.Head + take) % cap
+    bio.Len <- bio.Len - take
+    take
+
+let bioDrainAllToArr (bio: MemBio) (dst: int array) : int =
+    let cap = bio.Buf.Length
+    let take = if bio.Len < dst.Length then bio.Len else dst.Length
+    let mutable i = 0
+    while i < take do
+        dst.[i] <- bio.Buf.[(bio.Head + i) % cap]
+        i <- i + 1
+    bio.Head <- (bio.Head + take) % cap
+    bio.Len <- bio.Len - take
+    take
+
+let makeOpenSsl35Support () : HostPqSupportInfo =
+    {
+        OpenSslMajor = 3
+        OpenSslMinor = 5
+        OpenSslPatch = 1
+        SupportsX25519MlKem768 = true
+        SupportsMlKem768 = true
+        SupportsMlKem1024 = true
+        SupportsMlDsa = true
+        SupportsSlhDsa = true
+        SupportsFnDsa = true
+    }
+
+type LiveOpsTrace = {
+    mutable VerifyModeSeen: TlsVerifyMode
+    mutable VerifyFlagsSeen: int
+    mutable HostnameSeen: string
+    mutable ShutdownCalls: int
+    mutable LastNativeError: Option<TlsError>
+    mutable LastVerifyResult: int
+}
+
+let makeLiveOpsTrace () : LiveOpsTrace =
+    {
+        VerifyModeSeen = TlsVerifyMode.VerifyPlantsMtc
+        VerifyFlagsSeen = 0
+        HostnameSeen = ""
+        ShutdownCalls = 0
+        LastNativeError = None
+        LastVerifyResult = -1
+    }
+
+/// Builds a live HostLibsslOps client adapter backed by real Net/Tls/Native TlsSession
+/// driving RFC 8446 PQ TLS 1.3 wire records over memory BIOs (BIO_s_mem), reporting
+/// OpenSSL 3.5+ NID/name identifiers and exact OpenSSL SSL_shutdown half-close semantics.
+let makeLiveNativeBackedHostOps
+    (nativeCli: TlsSession)
+    (preferredGroup: PqGroup)
+    (seed: int)
+    (trace: LiveOpsTrace) : HostLibsslOps =
+    let rbio = createMemBio 65536
+    let wbio = createMemBio 65536
+    let appInBio = createMemBio 65536
+    let mutable clientHelloSent = false
+    let mutable ctxAllocated = false
+    let mutable sessAllocated = false
+    let mutable minVerSet = 0
+    let mutable maxVerSet = 0
+    let mutable verifyFlagsSet = 0
+    let mutable groupsSet = ""
+    let mutable sigsSet = ""
+    let mutable peerCloseNotifySeen = false
+    let mutable localShutdownSent = false
+    let wireScratch : int array = Array.zeroCreate 32768
+    let outWireScratch : int array = Array.zeroCreate 32768
+    let appScratch : int array = Array.zeroCreate 32768
+    let dummyRand : int array = Array.zeroCreate 32
+    let dummyEnt : int array = Array.zeroCreate 4
+    let cliRand : int array = Array.zeroCreate 32
+    let cliEntLen = TlsContracts.keyShareClientEntropyLen preferredGroup
+    let cliEnt : int array = Array.zeroCreate cliEntLen
+    fillPattern cliRand (seed + 11)
+    fillPattern cliEnt (seed + 41)
+    {
+        CheckPqSupport = fun () -> Ok (makeOpenSsl35Support ())
+        CtxNew = fun _role ->
+            ctxAllocated <- true
+            Ok 1
+        SetMinProtoVersion = fun h v ->
+            if h <> 1 || not ctxAllocated then Error InvalidState
+            elif v <> TLS1_3_VERSION then Error TlsVersionDowngrade
+            else
+                minVerSet <- v
+                Ok ()
+        SetMaxProtoVersion = fun h v ->
+            if h <> 1 || not ctxAllocated then Error InvalidState
+            elif v <> TLS1_3_VERSION then Error TlsVersionDowngrade
+            else
+                maxVerSet <- v
+                Ok ()
+        SetVerifyMode = fun h mode flags ->
+            if h <> 1 || not ctxAllocated || flags < 1 then Error InvalidState
+            else
+                verifyFlagsSet <- flags
+                trace.VerifyModeSeen <- mode
+                trace.VerifyFlagsSeen <- flags
+                Ok ()
+        SetGroupsList = fun h gl ->
+            if h <> 1 || not ctxAllocated then Error InvalidState
+            else
+                groupsSet <- gl
+                Ok ()
+        SetSigAlgsList = fun h sl ->
+            if h <> 1 || not ctxAllocated then Error InvalidState
+            else
+                sigsSet <- sl
+                Ok ()
+        SetAlpnProtos = fun h _alpns ->
+            if h <> 1 || not ctxAllocated then Error InvalidState
+            else Ok ()
+        CtxFree = fun _h ->
+            ctxAllocated <- false
+        SessionNew = fun ctxH _sni _bioCap ->
+            if ctxH <> 1 || not ctxAllocated || minVerSet <> TLS1_3_VERSION || maxVerSet <> TLS1_3_VERSION || verifyFlagsSet < 1 || String.length groupsSet = 0 || String.length sigsSet = 0 then
+                Error InvalidState
+            else
+                sessAllocated <- true
+                Ok 101
+        SetExpectedHostname = fun sH host ->
+            if sH <> 101 || not sessAllocated || String.length host = 0 then Error InvalidState
+            else
+                trace.HostnameSeen <- host
+                Ok ()
+        BioWriteRbio = fun sH src off len ->
+            if sH <> 101 || not sessAllocated then Error SessionClosed
+            else bioPush rbio src off len
+        BioReadWbio = fun sH dst off maxLen ->
+            if sH <> 101 || not sessAllocated then Error SessionClosed
+            else Ok (bioDrainToView wbio dst off maxLen)
+        DoHandshakeStep = fun sH ->
+            if sH <> 101 || not sessAllocated then StepFailedFatal SessionClosed
+            elif TlsHandshake.sessionPhase nativeCli = TlsHandshakePhase.PhaseConnected then
+                HandshakeComplete
+            elif not clientHelloSent then
+                match TlsHandshake.clientBuildHelloInto nativeCli (View.asReadOnly (View.ofArray cliRand)) (View.ofArray cliEnt) (View.ofArray outWireScratch) with
+                | Error _ -> StepFailedFatal HandshakeRejected
+                | Ok st ->
+                    clientHelloSent <- true
+                    match bioPushArr wbio outWireScratch st.OutWireBytes with
+                    | Error e -> StepFailedFatal e
+                    | Ok _ -> WantWrite
+            elif rbio.Len = 0 then
+                WantRead
+            else
+                let nIn = bioDrainAllToArr rbio wireScratch
+                let inRo = View.slice 0 (nIn - 1) (View.asReadOnly (View.ofArray wireScratch))
+                match TlsHandshake.processIncomingInto nativeCli inRo (View.asReadOnly (View.ofArray dummyRand)) (View.ofArray dummyEnt) (View.ofArray outWireScratch) (View.ofArray appScratch) with
+                | Error e ->
+                    trace.LastNativeError <- Some e
+                    if e = HostnameMismatch then
+                        trace.LastVerifyResult <- OPENSSL_X509_V_ERR_HOSTNAME_MISMATCH
+                    elif e = UnknownTrustAnchor then
+                        trace.LastVerifyResult <- 20
+                    else
+                        trace.LastVerifyResult <- 1
+                    match e with
+                    | ClassicalGroupRejected -> StepFailedFatal (PqPolicyViolation PqViolationReason.ClassicalGroupNegotiated)
+                    | ClassicalSignatureRejected -> StepFailedFatal (PqPolicyViolation PqViolationReason.ClassicalSignatureNegotiated)
+                    | Tls12DowngradeRejected -> StepFailedFatal TlsVersionDowngrade
+                    | DowngradeSentinelDetected -> StepFailedFatal TlsVersionDowngrade
+                    | NoApplicationProtocol -> StepFailedFatal AlpnMismatch
+                    | _ -> StepFailedFatal HandshakeRejected
+                | Ok st ->
+                    let mutable okPush = true
+                    if st.OutWireBytes > 0 then
+                        match bioPushArr wbio outWireScratch st.OutWireBytes with
+                        | Ok _ -> ()
+                        | Error _ -> okPush <- false
+                    if st.OutAppBytes > 0 && okPush then
+                        match bioPushArr appInBio appScratch st.OutAppBytes with
+                        | Ok _ -> ()
+                        | Error _ -> okPush <- false
+                    if not okPush then StepFailedFatal BioBufferFull
+                    elif st.HandshakeCompleted || TlsHandshake.sessionPhase nativeCli = TlsHandshakePhase.PhaseConnected then
+                        HandshakeComplete
+                    elif wbio.Len > 0 then WantWrite
+                    else WantRead
+        GetNegotiatedVersion = fun sH ->
+            if sH <> 101 || not sessAllocated then Error SessionClosed
+            else Ok TLS1_3_VERSION
+        GetNegotiatedGroup = fun sH ->
+            if sH <> 101 || not sessAllocated then Error SessionClosed
+            else
+                let g = TlsHandshake.sessionNegotiatedGroup nativeCli
+                if g = PqGroup.GroupMlKem768 then Ok (GroupOpenSslNid OPENSSL_NID_ML_KEM_768)
+                elif g = PqGroup.GroupMlKem1024 then Ok (GroupOpenSslNid OPENSSL_NID_ML_KEM_1024)
+                else Ok (GroupOpenSslName GROUP_NAME_X25519MLKEM768)
+        GetPeerSignatureAlg = fun sH ->
+            if sH <> 101 || not sessAllocated then Error SessionClosed
+            else
+                match TlsHandshake.sessionPeerIdentity nativeCli with
+                | Some pid ->
+                    if pid.SigScheme = PqSigScheme.SigMlDsa65 then Ok (SigOpenSslNid OPENSSL_NID_ML_DSA_65)
+                    else Ok (SigTlsWireCode (TlsContracts.pqSigSchemeCode pid.SigScheme))
+                | None -> Error PostHandshakeAssertionFailed
+        GetNegotiatedAlpn = fun sH ->
+            if sH <> 101 || not sessAllocated then Error SessionClosed
+            else Ok (TlsHandshake.sessionNegotiatedAlpn nativeCli)
+        GetPeerVerifyResult = fun sH ->
+            if sH <> 101 || not sessAllocated then Error SessionClosed
+            else
+                match TlsHandshake.sessionPeerIdentity nativeCli with
+                | Some pid when pid.HostnameMatched ->
+                    trace.LastVerifyResult <- OPENSSL_X509_V_OK
+                    Ok OPENSSL_X509_V_OK
+                | _ ->
+                    trace.LastVerifyResult <- OPENSSL_X509_V_ERR_HOSTNAME_MISMATCH
+                    Ok OPENSSL_X509_V_ERR_HOSTNAME_MISMATCH
+        SslWriteAppData = fun sH src off len ->
+            if sH <> 101 || not sessAllocated then IoFailed SessionClosed
+            else
+                let sliceRo = View.slice off (off + len - 1) src
+                match TlsHandshake.sendApplicationDataInto nativeCli sliceRo (View.ofArray outWireScratch) with
+                | Error _ -> IoFailed InvalidState
+                | Ok nWire ->
+                    match bioPushArr wbio outWireScratch nWire with
+                    | Error e -> IoFailed e
+                    | Ok _ -> IoBytes len
+        SslReadAppData = fun sH dst off maxLen ->
+            if sH <> 101 || not sessAllocated then IoFailed SessionClosed
+            else
+                if appInBio.Len > 0 then
+                    IoBytes (bioDrainToView appInBio dst off maxLen)
+                elif rbio.Len > 0 then
+                    let nIn = bioDrainAllToArr rbio wireScratch
+                    let inRo = View.slice 0 (nIn - 1) (View.asReadOnly (View.ofArray wireScratch))
+                    match TlsHandshake.processIncomingInto nativeCli inRo (View.asReadOnly (View.ofArray dummyRand)) (View.ofArray dummyEnt) (View.ofArray outWireScratch) (View.ofArray appScratch) with
+                    | Error PeerCloseNotify ->
+                        peerCloseNotifySeen <- true
+                        IoEof
+                    | Error _ -> IoFailed InvalidState
+                    | Ok st ->
+                        if st.OutAppBytes > 0 then
+                            let _ = bioPushArr appInBio appScratch st.OutAppBytes
+                            ()
+                        if appInBio.Len > 0 then
+                            IoBytes (bioDrainToView appInBio dst off maxLen)
+                        elif peerCloseNotifySeen then
+                            IoEof
+                        else
+                            IoWantRead
+                elif peerCloseNotifySeen then
+                    IoEof
+                else
+                    IoWantRead
+        SslShutdown = fun sH ->
+            if sH <> 101 || not sessAllocated then Error SessionClosed
+            else
+                trace.ShutdownCalls <- trace.ShutdownCalls + 1
+                if not localShutdownSent then
+                    localShutdownSent <- true
+                    match TlsHandshake.sendCloseNotifyInto nativeCli (View.ofArray outWireScratch) with
+                    | Ok nClose ->
+                        let _ = bioPushArr wbio outWireScratch nClose
+                        Ok peerCloseNotifySeen
+                    | Error _ -> Ok peerCloseNotifySeen
+                else
+                    Ok peerCloseNotifySeen
+        SessionFree = fun _sH ->
+            sessAllocated <- false
+            TlsHandshake.retireSession nativeCli
+    }
+
+// =========================================================================
+// Live Positive Control Helper: HostTls Client <-> Net/Tls/Native Server
+// =========================================================================
+
+let runLiveInteropCase
+    (grpPol: PqGroupPolicy)
+    (preferredGroup: PqGroup)
+    (alpn: TlsAlpn)
+    (seed: int)
+    (clientMsgText: string)
+    (serverMsgText: string) : int =
+    let mutable fails = 0
+    let rootSeed : int array = Array.zeroCreate 32
+    let leafSeed : int array = Array.zeroCreate 32
+    fillPattern rootSeed (seed + 1)
+    fillPattern leafSeed (seed + 2)
+    let rootPk : int array = Array.zeroCreate 1952
+    let rootSk : int array = Array.zeroCreate 4032
+    let leafPk : int array = Array.zeroCreate 1952
+    let leafSk : int array = Array.zeroCreate 4032
+    match MlDsa.keygenInternal MlDsa65Param (View.asReadOnly (View.ofArray rootSeed)) (View.ofArray rootPk) (View.ofArray rootSk),
+          MlDsa.keygenInternal MlDsa65Param (View.asReadOnly (View.ofArray leafSeed)) (View.ofArray leafPk) (View.ofArray leafSk) with
+    | Ok (), Ok () ->
+        match buildSignedMlDsa65CertDer "Fidelity-HostTls-Root" "Fidelity-HostTls-Root" rootPk rootSk true "",
+              buildSignedMlDsa65CertDer "Fidelity-HostTls-Root" "hosttls.fidelity.dev" leafPk rootSk false "hosttls.fidelity.dev" with
+        | Ok rootDer, Ok leafDer ->
+            let caStore = PqTrustAnchors.createPqHostCaStore ()
+            let (rAdm, _) = PqTrustAnchors.admitPqRootDer caStore (View.asReadOnly (View.ofArray rootDer))
+            match rAdm with | Ok PqSigScheme.SigMlDsa65 -> () | _ -> fails <- fails + 1
+
+            let nowSec = 1798000000
+            let sniBytes = String.toBytes "hosttls.fidelity.dev"
+            let sniRo = View.asReadOnly (View.ofArray sniBytes)
+            let rndSign : int array = Array.zeroCreate 32
+            fillPattern rndSign (seed + 33)
+
+            let srvId =
+                ServerMlDsaIdentity
+                    (PqSigScheme.SigMlDsa65,
+                     TlsCredentialFormat.CredentialX509Der,
+                     View.asReadOnly (View.ofArray leafDer),
+                     View.asReadOnly (View.ofArray leafPk),
+                     View.asReadOnly (View.ofArray leafSk),
+                     View.asReadOnly (View.ofArray rndSign))
+            let cliVerify = PeerVerifyPqX509Store (caStore, sniRo, false, nowSec)
+            let sigPol = TlsContracts.defaultPqSigPolicy ()
+
+            match TlsHandshake.createClientSession grpPol sigPol preferredGroup TlsCipherSuite.TlsAes256GcmSha384 alpn sniRo cliVerify,
+                  TlsHandshake.createServerSession grpPol sigPol TlsCipherSuite.TlsAes256GcmSha384 alpn srvId with
+            | Ok nativeCli, Ok nativeSrv ->
+                let trace = makeLiveOpsTrace ()
+                let ops = makeLiveNativeBackedHostOps nativeCli preferredGroup seed trace
+                let allowedAlpns : TlsAlpn array = [ alpn ]
+                let baseCfg = HostTlsTypes.defaultClientConfig "hosttls.fidelity.dev" allowedAlpns true
+                let cfg : HostTlsConfig = {
+                    Role = baseCfg.Role
+                    TlsVersionMin = baseCfg.TlsVersionMin
+                    TlsVersionMax = baseCfg.TlsVersionMax
+                    GroupPolicy = grpPol
+                    SigPolicy = sigPol
+                    GroupsListOverride = ""
+                    SigAlgsListOverride = ""
+                    AllowedAlpns = allowedAlpns
+                    RequireAlpn = true
+                    ServerName = "hosttls.fidelity.dev"
+                    VerifyMode = TlsVerifyMode.VerifyHostPqStore
+                    BioCapacity = HOST_BIO_DEFAULT_CAPACITY
+                }
+                match HostTlsEngine.createContext cfg ops with
+                | Error _ -> fails <- fails + 1
+                | Ok ctx ->
+                    if trace.VerifyModeSeen <> TlsVerifyMode.VerifyHostPqStore || trace.VerifyFlagsSeen <> OPENSSL_SSL_VERIFY_PEER then
+                        fails <- fails + 1
+                    let hyp = HostTlsEngine.contextExecutionHypothesis ctx
+                    if not (HostTlsTypes.isExecutionHypothesisValid hyp) then fails <- fails + 1
+
+                    match HostTlsEngine.createSession ctx with
+                    | Error _ -> fails <- fails + 1
+                    | Ok sess ->
+                        if trace.HostnameSeen <> "hosttls.fidelity.dev" then fails <- fails + 1
+                        // Negative invariant check BEFORE handshake: writeAppData & readAppData MUST refuse!
+                        let probeBytes = String.toBytes "EARLY-BLOCKED"
+                        let probeDst : int array = Array.zeroCreate 32
+                        match HostTlsEngine.writeAppData sess (View.asReadOnly (View.ofArray probeBytes)) 0 probeBytes.Length with
+                        | Error PostHandshakeAssertionFailed -> ()
+                        | _ -> fails <- fails + 1
+                        match HostTlsEngine.readAppData sess (View.ofArray probeDst) 0 32 with
+                        | Error PostHandshakeAssertionFailed -> ()
+                        | _ -> fails <- fails + 1
+
+                        let srvRand : int array = Array.zeroCreate 32
+                        let srvEntLen = TlsContracts.keyShareServerEntropyLen preferredGroup
+                        let srvEnt : int array = Array.zeroCreate srvEntLen
+                        let dummyEnt : int array = Array.zeroCreate 4
+                        fillPattern srvRand (seed + 22)
+                        fillPattern srvEnt (seed + 42)
+                        let wireC2S : int array = Array.zeroCreate 32768
+                        let wireS2C : int array = Array.zeroCreate 32768
+                        let srvAppScratch : int array = Array.zeroCreate 4096
+
+                        // Step 1: HostTls client builds ClientHello into wbio
+                        match HostTlsEngine.stepHandshake sess with
+                        | Ok WantWrite ->
+                            match HostTlsEngine.writeAppData sess (View.asReadOnly (View.ofArray probeBytes)) 0 probeBytes.Length with
+                            | Error PostHandshakeAssertionFailed -> ()
+                            | _ -> fails <- fails + 1
+
+                            match HostTlsEngine.drainWireBytes sess (View.ofArray wireC2S) 0 wireC2S.Length with
+                            | Error _ -> fails <- fails + 1
+                            | Ok chLen ->
+                                if chLen <= 0 then fails <- fails + 1
+                                else
+                                    let chRo = View.slice 0 (chLen - 1) (View.asReadOnly (View.ofArray wireC2S))
+                                    match TlsHandshake.processIncomingInto nativeSrv chRo (View.asReadOnly (View.ofArray srvRand)) (View.ofArray srvEnt) (View.ofArray wireS2C) (View.ofArray srvAppScratch) with
+                                    | Error _ -> fails <- fails + 1
+                                    | Ok srvStep1 ->
+                                        let sFlightRo = View.slice 0 (srvStep1.OutWireBytes - 1) (View.asReadOnly (View.ofArray wireS2C))
+                                        match HostTlsEngine.feedWireBytes sess sFlightRo 0 srvStep1.OutWireBytes with
+                                        | Error _ -> fails <- fails + 1
+                                        | Ok fedN ->
+                                            if fedN <> srvStep1.OutWireBytes then fails <- fails + 1
+                                            match HostTlsEngine.stepHandshake sess with
+                                            | Ok HandshakeComplete ->
+                                                if HostTlsEngine.sessionState sess <> HostTlsSessionState.StateEstablished then fails <- fails + 1
+                                                if not (HostTlsEngine.isPostHandshakeVerified sess) then fails <- fails + 1
+                                                match HostTlsEngine.sessionAudit sess with
+                                                | Some aud ->
+                                                    if not aud.Verified
+                                                       || not aud.PeerVerified
+                                                       || aud.TlsVersion <> TLS1_3_VERSION
+                                                       || aud.NegotiatedGroup <> preferredGroup
+                                                       || aud.VerifiedGroupCode <> TlsContracts.pqGroupCode preferredGroup
+                                                       || aud.PeerSigScheme <> PqSigScheme.SigMlDsa65
+                                                       || aud.VerifiedSigCode <> SIG_CODE_ML_DSA_65
+                                                       || aud.NegotiatedAlpn <> alpn then
+                                                        fails <- fails + 1
+                                                | None -> fails <- fails + 1
+
+                                                match HostTlsEngine.drainWireBytes sess (View.ofArray wireC2S) 0 wireC2S.Length with
+                                                | Error _ -> fails <- fails + 1
+                                                | Ok cfLen ->
+                                                    let cfRo = View.slice 0 (cfLen - 1) (View.asReadOnly (View.ofArray wireC2S))
+                                                    match TlsHandshake.processIncomingInto nativeSrv cfRo (View.asReadOnly (View.ofArray srvRand)) (View.ofArray dummyEnt) (View.ofArray wireS2C) (View.ofArray srvAppScratch) with
+                                                    | Ok srvStep2 when srvStep2.HandshakeCompleted ->
+                                                        // Bidirectional encrypted AppData: HostTls -> Net/Tls/Native server
+                                                        let cMsg = String.toBytes clientMsgText
+                                                        let cMsgRo = View.asReadOnly (View.ofArray cMsg)
+                                                        match HostTlsEngine.writeAppData sess cMsgRo 0 cMsg.Length with
+                                                        | Ok (IoBytes wn) when wn = cMsg.Length ->
+                                                            match HostTlsEngine.drainWireBytes sess (View.ofArray wireC2S) 0 wireC2S.Length with
+                                                            | Ok appRecLen when appRecLen > 0 ->
+                                                                let appRecRo = View.slice 0 (appRecLen - 1) (View.asReadOnly (View.ofArray wireC2S))
+                                                                match TlsHandshake.processIncomingInto nativeSrv appRecRo (View.asReadOnly (View.ofArray srvRand)) (View.ofArray dummyEnt) (View.ofArray wireS2C) (View.ofArray srvAppScratch) with
+                                                                | Ok srvApp when srvApp.OutAppBytes = cMsg.Length && viewsEqual (View.asReadOnly (View.ofArray srvAppScratch)) cMsgRo cMsg.Length -> ()
+                                                                | _ -> fails <- fails + 1
+                                                            | _ -> fails <- fails + 1
+                                                        | _ -> fails <- fails + 1
+
+                                                        // Bidirectional encrypted AppData: Net/Tls/Native server -> HostTls client
+                                                        let sMsg = String.toBytes serverMsgText
+                                                        let sMsgRo = View.asReadOnly (View.ofArray sMsg)
+                                                        match TlsHandshake.sendApplicationDataInto nativeSrv sMsgRo (View.ofArray wireS2C) with
+                                                        | Ok sRecLen when sRecLen > 0 ->
+                                                            let sRecRo = View.slice 0 (sRecLen - 1) (View.asReadOnly (View.ofArray wireS2C))
+                                                            match HostTlsEngine.feedWireBytes sess sRecRo 0 sRecLen with
+                                                            | Ok fn when fn = sRecLen ->
+                                                                let cliReadBuf : int array = Array.zeroCreate 512
+                                                                match HostTlsEngine.readAppData sess (View.ofArray cliReadBuf) 0 512 with
+                                                                | Ok (IoBytes rn) when rn = sMsg.Length && viewsEqual (View.asReadOnly (View.ofArray cliReadBuf)) sMsgRo sMsg.Length -> ()
+                                                                | _ -> fails <- fails + 1
+                                                            | _ -> fails <- fails + 1
+                                                        | _ -> fails <- fails + 1
+
+                                                        // Live B6 RFC 8446 section 6.1 local-first half-close shutdown:
+                                                        // 1. Local shutdown queues close_notify and transitions Established -> StateWriteClosed
+                                                        match HostTlsEngine.shutdown sess with
+                                                        | Ok false ->
+                                                            if HostTlsEngine.sessionState sess <> HostTlsSessionState.StateWriteClosed then fails <- fails + 1
+                                                            if not (HostTlsEngine.isPostHandshakeVerified sess) then fails <- fails + 1
+                                                            // 2. Drain client close_notify wire record and deliver to native server!
+                                                            match HostTlsEngine.drainWireBytes sess (View.ofArray wireC2S) 0 wireC2S.Length with
+                                                            | Ok cliCnLen when cliCnLen > 0 ->
+                                                                let cliCnRo = View.slice 0 (cliCnLen - 1) (View.asReadOnly (View.ofArray wireC2S))
+                                                                match TlsHandshake.processIncomingInto nativeSrv cliCnRo (View.asReadOnly (View.ofArray srvRand)) (View.ofArray dummyEnt) (View.ofArray wireS2C) (View.ofArray srvAppScratch) with
+                                                                | Error PeerCloseNotify -> ()
+                                                                | _ -> fails <- fails + 1
+                                                            | _ -> fails <- fails + 1
+                                                            // 3. Local writeAppData MUST be refused with SessionClosed
+                                                            match HostTlsEngine.writeAppData sess cMsgRo 0 cMsg.Length with
+                                                            | Error SessionClosed -> ()
+                                                            | _ -> fails <- fails + 1
+                                                            // 4. Server sends final authenticated application payload before closing
+                                                            let tailMsg = String.toBytes "FINAL-HALF-CLOSE-PAYLOAD"
+                                                            let tailRo = View.asReadOnly (View.ofArray tailMsg)
+                                                            match TlsHandshake.sendApplicationDataInto nativeSrv tailRo (View.ofArray wireS2C) with
+                                                            | Ok tRecLen when tRecLen > 0 ->
+                                                                let tRecRo = View.slice 0 (tRecLen - 1) (View.asReadOnly (View.ofArray wireS2C))
+                                                                match HostTlsEngine.feedWireBytes sess tRecRo 0 tRecLen with
+                                                                | Ok tfn when tfn = tRecLen ->
+                                                                    let tailReadBuf : int array = Array.zeroCreate 128
+                                                                    match HostTlsEngine.readAppData sess (View.ofArray tailReadBuf) 0 128 with
+                                                                    | Ok (IoBytes trn) when trn = tailMsg.Length && viewsEqual (View.asReadOnly (View.ofArray tailReadBuf)) tailRo tailMsg.Length -> ()
+                                                                    | _ -> fails <- fails + 1
+                                                                | _ -> fails <- fails + 1
+                                                            | _ -> fails <- fails + 1
+                                                            // 5. Server sends close_notify -> client readAppData returns IoEof & transitions to StateClosed
+                                                            match TlsHandshake.sendCloseNotifyInto nativeSrv (View.ofArray wireS2C) with
+                                                            | Ok cnLen when cnLen > 0 ->
+                                                                let cnRo = View.slice 0 (cnLen - 1) (View.asReadOnly (View.ofArray wireS2C))
+                                                                match HostTlsEngine.feedWireBytes sess cnRo 0 cnLen with
+                                                                | Ok cnFed when cnFed = cnLen ->
+                                                                    let eofBuf : int array = Array.zeroCreate 64
+                                                                    match HostTlsEngine.readAppData sess (View.ofArray eofBuf) 0 64 with
+                                                                    | Ok IoEof ->
+                                                                        if HostTlsEngine.sessionState sess <> HostTlsSessionState.StateClosed then fails <- fails + 1
+                                                                        if HostTlsEngine.isPostHandshakeVerified sess then fails <- fails + 1
+                                                                    | _ -> fails <- fails + 1
+                                                                | _ -> fails <- fails + 1
+                                                            | _ -> fails <- fails + 1
+
+                                                            if HostTlsEngine.sessionAppBytesWritten sess <> cMsg.Length then fails <- fails + 1
+                                                            if HostTlsEngine.sessionAppBytesRead sess <> sMsg.Length + tailMsg.Length then fails <- fails + 1
+                                                        | _ -> fails <- fails + 1
+                                                    | _ -> fails <- fails + 1
+                                            | _ -> fails <- fails + 1
+                        | _ -> fails <- fails + 1
+
+                        HostTlsEngine.closeSession sess
+                        HostTlsEngine.closeSession sess
+                        if not (HostTlsEngine.isSessionClosed sess) then fails <- fails + 1
+                        if HostTlsEngine.contextLiveSessions ctx <> 0 then fails <- fails + 1
+                    HostTlsEngine.closeContext ctx
+                    HostTlsEngine.closeContext ctx
+                    if not (HostTlsEngine.isContextClosed ctx) then fails <- fails + 1
+                TlsHandshake.retireSession nativeSrv
+            | _, _ -> fails <- fails + 1
+        | _, _ -> fails <- fails + 1
+    | _, _ -> fails <- fails + 1
+    fails
+
+/// Live B6 RFC 8446 section 6.1 peer-first orderly shutdown test:
+/// Peer sends close_notify first -> readAppData returns IoEof -> local shutdown queues local
+/// close_notify and enters StateClosed -> drainWireBytes MUST flush queued close_notify in
+/// StateClosed and native server MUST receive genuine encrypted PeerCloseNotify.
+let runLivePeerFirstShutdownCase () : int =
+    let mutable fails = 0
+    let rootSeed : int array = Array.zeroCreate 32
+    let leafSeed : int array = Array.zeroCreate 32
+    fillPattern rootSeed 151
+    fillPattern leafSeed 152
+    let rootPk : int array = Array.zeroCreate 1952
+    let rootSk : int array = Array.zeroCreate 4032
+    let leafPk : int array = Array.zeroCreate 1952
+    let leafSk : int array = Array.zeroCreate 4032
+    match MlDsa.keygenInternal MlDsa65Param (View.asReadOnly (View.ofArray rootSeed)) (View.ofArray rootPk) (View.ofArray rootSk),
+          MlDsa.keygenInternal MlDsa65Param (View.asReadOnly (View.ofArray leafSeed)) (View.ofArray leafPk) (View.ofArray leafSk) with
+    | Ok (), Ok () ->
+        match buildSignedMlDsa65CertDer "Fidelity-PeerFirst-Root" "Fidelity-PeerFirst-Root" rootPk rootSk true "",
+              buildSignedMlDsa65CertDer "Fidelity-PeerFirst-Root" "peerfirst.fidelity.dev" leafPk rootSk false "peerfirst.fidelity.dev" with
+        | Ok rootDer, Ok leafDer ->
+            let caStore = PqTrustAnchors.createPqHostCaStore ()
+            let (rAdm, _) = PqTrustAnchors.admitPqRootDer caStore (View.asReadOnly (View.ofArray rootDer))
+            match rAdm with | Ok PqSigScheme.SigMlDsa65 -> () | _ -> fails <- fails + 1
+
+            let sniBytes = String.toBytes "peerfirst.fidelity.dev"
+            let sniRo = View.asReadOnly (View.ofArray sniBytes)
+            let rndSign : int array = Array.zeroCreate 32
+            fillPattern rndSign 159
+            let srvId =
+                ServerMlDsaIdentity
+                    (PqSigScheme.SigMlDsa65,
+                     TlsCredentialFormat.CredentialX509Der,
+                     View.asReadOnly (View.ofArray leafDer),
+                     View.asReadOnly (View.ofArray leafPk),
+                     View.asReadOnly (View.ofArray leafSk),
+                     View.asReadOnly (View.ofArray rndSign))
+            let cliVerify = PeerVerifyPqX509Store (caStore, sniRo, false, 1798000000)
+            let grpPol = TlsContracts.defaultPqGroupPolicy ()
+            let sigPol = TlsContracts.defaultPqSigPolicy ()
+
+            match TlsHandshake.createClientSession grpPol sigPol PqGroup.GroupX25519MlKem768 TlsCipherSuite.TlsAes256GcmSha384 TlsAlpn.AlpnH2 sniRo cliVerify,
+                  TlsHandshake.createServerSession grpPol sigPol TlsCipherSuite.TlsAes256GcmSha384 TlsAlpn.AlpnH2 srvId with
+            | Ok nativeCli, Ok nativeSrv ->
+                let trace = makeLiveOpsTrace ()
+                let ops = makeLiveNativeBackedHostOps nativeCli PqGroup.GroupX25519MlKem768 155 trace
+                let alpns : TlsAlpn array = [ TlsAlpn.AlpnH2 ]
+                let cfg = HostTlsTypes.defaultClientConfig "peerfirst.fidelity.dev" alpns true
+                match HostTlsEngine.createContext cfg ops with
+                | Error _ -> fails <- fails + 1
+                | Ok ctx ->
+                    match HostTlsEngine.createSession ctx with
+                    | Error _ -> fails <- fails + 1
+                    | Ok sess ->
+                        let srvRand : int array = Array.zeroCreate 32
+                        let srvEnt : int array = Array.zeroCreate (TlsContracts.keyShareServerEntropyLen PqGroup.GroupX25519MlKem768)
+                        let dummyEnt : int array = Array.zeroCreate 4
+                        fillPattern srvRand 161
+                        fillPattern srvEnt 162
+                        let wireC2S : int array = Array.zeroCreate 32768
+                        let wireS2C : int array = Array.zeroCreate 32768
+                        let srvAppScratch : int array = Array.zeroCreate 4096
+                        match HostTlsEngine.stepHandshake sess with
+                        | Ok WantWrite ->
+                            match HostTlsEngine.drainWireBytes sess (View.ofArray wireC2S) 0 wireC2S.Length with
+                            | Ok chLen when chLen > 0 ->
+                                let chRo = View.slice 0 (chLen - 1) (View.asReadOnly (View.ofArray wireC2S))
+                                match TlsHandshake.processIncomingInto nativeSrv chRo (View.asReadOnly (View.ofArray srvRand)) (View.ofArray srvEnt) (View.ofArray wireS2C) (View.ofArray srvAppScratch) with
+                                | Ok srvStep1 ->
+                                    let sFlightRo = View.slice 0 (srvStep1.OutWireBytes - 1) (View.asReadOnly (View.ofArray wireS2C))
+                                    match HostTlsEngine.feedWireBytes sess sFlightRo 0 srvStep1.OutWireBytes with
+                                    | Ok _ ->
+                                        match HostTlsEngine.stepHandshake sess with
+                                        | Ok HandshakeComplete ->
+                                            match HostTlsEngine.drainWireBytes sess (View.ofArray wireC2S) 0 wireC2S.Length with
+                                            | Ok cfLen when cfLen > 0 ->
+                                                let cfRo = View.slice 0 (cfLen - 1) (View.asReadOnly (View.ofArray wireC2S))
+                                                match TlsHandshake.processIncomingInto nativeSrv cfRo (View.asReadOnly (View.ofArray srvRand)) (View.ofArray dummyEnt) (View.ofArray wireS2C) (View.ofArray srvAppScratch) with
+                                                | Ok srvStep2 when srvStep2.HandshakeCompleted ->
+                                                    // 1. Peer (server) sends close_notify FIRST
+                                                    match TlsHandshake.sendCloseNotifyInto nativeSrv (View.ofArray wireS2C) with
+                                                    | Ok srvCnLen when srvCnLen > 0 ->
+                                                        let srvCnRo = View.slice 0 (srvCnLen - 1) (View.asReadOnly (View.ofArray wireS2C))
+                                                        match HostTlsEngine.feedWireBytes sess srvCnRo 0 srvCnLen with
+                                                        | Ok fed when fed = srvCnLen ->
+                                                            // 2. Client readAppData observes IoEof (peer close_notify)
+                                                            let eofBuf : int array = Array.zeroCreate 64
+                                                            match HostTlsEngine.readAppData sess (View.ofArray eofBuf) 0 64 with
+                                                            | Ok IoEof ->
+                                                                if HostTlsEngine.sessionState sess <> HostTlsSessionState.StateEstablished then fails <- fails + 1
+                                                                // 3. Client calls shutdown -> queues local close_notify, returns Ok true, enters StateClosed
+                                                                match HostTlsEngine.shutdown sess with
+                                                                | Ok true ->
+                                                                    if HostTlsEngine.sessionState sess <> HostTlsSessionState.StateClosed then fails <- fails + 1
+                                                                    if HostTlsEngine.isPostHandshakeVerified sess then fails <- fails + 1
+                                                                    // 4. drainWireBytes MUST succeed in StateClosed and flush local close_notify!
+                                                                    match HostTlsEngine.drainWireBytes sess (View.ofArray wireC2S) 0 wireC2S.Length with
+                                                                    | Ok cliCnLen when cliCnLen > 0 ->
+                                                                        let cliCnRo = View.slice 0 (cliCnLen - 1) (View.asReadOnly (View.ofArray wireC2S))
+                                                                        match TlsHandshake.processIncomingInto nativeSrv cliCnRo (View.asReadOnly (View.ofArray srvRand)) (View.ofArray dummyEnt) (View.ofArray wireS2C) (View.ofArray srvAppScratch) with
+                                                                        | Error PeerCloseNotify -> ()
+                                                                        | _ -> fails <- fails + 1
+                                                                    | _ -> fails <- fails + 1
+                                                                    // 5. feedWireBytes in StateClosed still refuses with SessionClosed
+                                                                    let extra : int array = [ 0x17; 0x03; 0x03; 0x00; 0x01; 0x00 ]
+                                                                    match HostTlsEngine.feedWireBytes sess (View.asReadOnly (View.ofArray extra)) 0 6 with
+                                                                    | Error SessionClosed -> ()
+                                                                    | _ -> fails <- fails + 1
+                                                                | _ -> fails <- fails + 1
+                                                            | _ -> fails <- fails + 1
+                                                        | _ -> fails <- fails + 1
+                                                    | _ -> fails <- fails + 1
+                                                | _ -> fails <- fails + 1
+                                            | _ -> fails <- fails + 1
+                                        | _ -> fails <- fails + 1
+                                    | Error _ -> fails <- fails + 1
+                                | Error _ -> fails <- fails + 1
+                            | _ -> fails <- fails + 1
+                        | _ -> fails <- fails + 1
+                        HostTlsEngine.closeSession sess
+                        // 6. After closeSession (sess.Closed = true), drainWireBytes MUST refuse with SessionClosed
+                        match HostTlsEngine.drainWireBytes sess (View.ofArray wireC2S) 0 wireC2S.Length with
+                        | Error SessionClosed -> ()
+                        | _ -> fails <- fails + 1
+                    HostTlsEngine.closeContext ctx
+                TlsHandshake.retireSession nativeSrv
+            | _, _ -> fails <- fails + 1
+        | _, _ -> fails <- fails + 1
+    | _, _ -> fails <- fails + 1
+    fails
+
+// =========================================================================
+// Test 1: Live 4-Cell PQ Interop Matrix (M2: X25519MLKEM768 & ML-KEM-768 x {http/1.1, h2})
+//         + Live B6 Local-First & Peer-First Orderly Shutdown Wire Verification
+// =========================================================================
+
+let testLivePqInterop () : int =
+    let f1 =
+        runLiveInteropCase
+            (TlsContracts.defaultPqGroupPolicy ())
+            PqGroup.GroupX25519MlKem768
+            TlsAlpn.AlpnHttp11
+            10
+            "GET /pq-hosttls-http11 HTTP/1.1\r\nHost: hosttls.fidelity.dev\r\n\r\n"
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"
+    let f2 =
+        runLiveInteropCase
+            (TlsContracts.defaultPqGroupPolicy ())
+            PqGroup.GroupX25519MlKem768
+            TlsAlpn.AlpnH2
+            50
+            "HOSTTLS-X25519MLKEM768-H2-CLIENT-PAYLOAD"
+            "NATIVE-TLS13-X25519MLKEM768-H2-SERVER-REPLY"
+    let f3 =
+        runLiveInteropCase
+            (TlsContracts.purePqGroupPolicy ())
+            PqGroup.GroupMlKem768
+            TlsAlpn.AlpnHttp11
+            70
+            "GET /pq-hosttls-mlkem768-http11 HTTP/1.1\r\nHost: hosttls.fidelity.dev\r\n\r\n"
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nPURE"
+    let f4 =
+        runLiveInteropCase
+            (TlsContracts.purePqGroupPolicy ())
+            PqGroup.GroupMlKem768
+            TlsAlpn.AlpnH2
+            90
+            "HOSTTLS-PURE-MLKEM768-H2-CLIENT-PAYLOAD"
+            "NATIVE-TLS13-PURE-MLKEM768-H2-SERVER-REPLY"
+    let f5 = runLivePeerFirstShutdownCase ()
+    f1 + f2 + f3 + f4 + f5
+
+// =========================================================================
+// Synthetic Fault-Injectable HostLibsslOps Builder for Negative Controls
+// =========================================================================
+
+type FaultableLibsslState = {
+    mutable SupportInfo: HostPqSupportInfo
+    mutable SupportErr: Option<HostTlsError>
+    mutable SetVerifyModeErr: Option<HostTlsError>
+    mutable SetHostnameErr: Option<HostTlsError>
+    mutable SetGroupsErr: Option<HostTlsError>
+    mutable SetSigsErr: Option<HostTlsError>
+    mutable HandshakeResult: HostHandshakeStep
+    mutable NegotiatedVersion: int
+    mutable NegotiatedGroup: HostGroupId
+    mutable PeerSigAlg: HostSigId
+    mutable NegotiatedAlpn: TlsAlpn
+    mutable PeerVerifyResult: int
+    mutable ShutdownDone: bool
+    mutable WriteOutcomeOverride: Option<HostIoOutcome>
+    mutable ReadOutcomeQueue: int
+    mutable ForceBadBioWriteLen: int
+    mutable ForceBioFull: bool
+    mutable CtxNewCalls: int
+    mutable CtxFreeCalls: int
+    mutable SessionFreeCalls: int
+    mutable SslWriteCalls: int
+    mutable SslReadCalls: int
+    mutable ShutdownCalls: int
+    mutable VerifyModeCalls: int
+    mutable LastVerifyMode: TlsVerifyMode
+    mutable LastVerifyFlags: int
+    mutable HostnameCalls: int
+    mutable LastHostname: string
+    mutable LastGroupsList: string
+    mutable LastSigAlgsList: string
+}
+
+let makeDefaultFaultState () : FaultableLibsslState =
+    {
+        SupportInfo = makeOpenSsl35Support ()
+        SupportErr = None
+        SetVerifyModeErr = None
+        SetHostnameErr = None
+        SetGroupsErr = None
+        SetSigsErr = None
+        HandshakeResult = HandshakeComplete
+        NegotiatedVersion = TLS1_3_VERSION
+        NegotiatedGroup = GroupTlsWireCode GROUP_CODE_X25519MLKEM768
+        PeerSigAlg = SigTlsWireCode SIG_CODE_ML_DSA_65
+        NegotiatedAlpn = TlsAlpn.AlpnH2
+        PeerVerifyResult = OPENSSL_X509_V_OK
+        ShutdownDone = false
+        WriteOutcomeOverride = None
+        ReadOutcomeQueue = 0
+        ForceBadBioWriteLen = -999
+        ForceBioFull = false
+        CtxNewCalls = 0
+        CtxFreeCalls = 0
+        SessionFreeCalls = 0
+        SslWriteCalls = 0
+        SslReadCalls = 0
+        ShutdownCalls = 0
+        VerifyModeCalls = 0
+        LastVerifyMode = TlsVerifyMode.VerifyPlantsMtc
+        LastVerifyFlags = 0
+        HostnameCalls = 0
+        LastHostname = ""
+        LastGroupsList = ""
+        LastSigAlgsList = ""
+    }
+
+let makeFaultableOps (st: FaultableLibsslState) : HostLibsslOps =
+    {
+        CheckPqSupport = fun () ->
+            match st.SupportErr with
+            | Some e -> Error e
+            | None -> Ok st.SupportInfo
+        CtxNew = fun _role ->
+            st.CtxNewCalls <- st.CtxNewCalls + 1
+            Ok 7
+        SetMinProtoVersion = fun _h _v -> Ok ()
+        SetMaxProtoVersion = fun _h _v -> Ok ()
+        SetVerifyMode = fun _h mode flags ->
+            st.VerifyModeCalls <- st.VerifyModeCalls + 1
+            st.LastVerifyMode <- mode
+            st.LastVerifyFlags <- flags
+            match st.SetVerifyModeErr with
+            | Some e -> Error e
+            | None -> Ok ()
+        SetGroupsList = fun _h gl ->
+            st.LastGroupsList <- gl
+            match st.SetGroupsErr with
+            | Some e -> Error e
+            | None -> Ok ()
+        SetSigAlgsList = fun _h sl ->
+            st.LastSigAlgsList <- sl
+            match st.SetSigsErr with
+            | Some e -> Error e
+            | None -> Ok ()
+        SetAlpnProtos = fun _h _a -> Ok ()
+        CtxFree = fun _h ->
+            st.CtxFreeCalls <- st.CtxFreeCalls + 1
+        SessionNew = fun _ctx _sni _cap -> Ok 77
+        SetExpectedHostname = fun _s host ->
+            st.HostnameCalls <- st.HostnameCalls + 1
+            st.LastHostname <- host
+            match st.SetHostnameErr with
+            | Some e -> Error e
+            | None -> Ok ()
+        BioWriteRbio = fun _s _src _off len ->
+            if st.ForceBioFull then Error BioBufferFull
+            elif st.ForceBadBioWriteLen <> -999 then Ok st.ForceBadBioWriteLen
+            else Ok len
+        BioReadWbio = fun _s _dst _off _maxLen -> Ok 0
+        DoHandshakeStep = fun _s -> st.HandshakeResult
+        GetNegotiatedVersion = fun _s -> Ok st.NegotiatedVersion
+        GetNegotiatedGroup = fun _s -> Ok st.NegotiatedGroup
+        GetPeerSignatureAlg = fun _s -> Ok st.PeerSigAlg
+        GetNegotiatedAlpn = fun _s -> Ok st.NegotiatedAlpn
+        GetPeerVerifyResult = fun _s -> Ok st.PeerVerifyResult
+        SslWriteAppData = fun _s _src _off len ->
+            st.SslWriteCalls <- st.SslWriteCalls + 1
+            match st.WriteOutcomeOverride with
+            | Some ov -> ov
+            | None -> IoBytes len
+        SslReadAppData = fun _s dst off maxLen ->
+            st.SslReadCalls <- st.SslReadCalls + 1
+            if st.ReadOutcomeQueue > 0 then
+                let take = if st.ReadOutcomeQueue < maxLen then st.ReadOutcomeQueue else maxLen
+                let mutable i = 0
+                while i < take do
+                    dst.[off + i] <- 0x41 + (i % 26)
+                    i <- i + 1
+                st.ReadOutcomeQueue <- st.ReadOutcomeQueue - take
+                IoBytes take
+            elif st.ReadOutcomeQueue = -1 then
+                IoEof
+            else
+                IoBytes maxLen
+        SslShutdown = fun _s ->
+            st.ShutdownCalls <- st.ShutdownCalls + 1
+            Ok st.ShutdownDone
+        SessionFree = fun _s ->
+            st.SessionFreeCalls <- st.SessionFreeCalls + 1
+    }
+
+// =========================================================================
+// Test 2: Config Negatives, B2 VerifyMode, B3 ALPN Snapshot, B4 Exact SLH-DSA
+// =========================================================================
+
+let testConfigVerifyAlpnAndExactSchemes () : int =
+    let mutable fails = 0
+    let alpns : TlsAlpn array = [ TlsAlpn.AlpnH2; TlsAlpn.AlpnHttp11 ]
+    let baseCfg = HostTlsTypes.defaultClientConfig "api.fidelity.dev" alpns true
+
+    // Classical groups MUST be rejected statically with PqPolicyViolation before CtxNew
+    let badGroups : string array =
+        [ "x25519"
+          "X25519MLKEM768:x25519"
+          "P-256"
+          "secp256r1"
+          "P-384"
+          "ffdhe2048"
+          "SecP256r1MLKEM768"
+          "X25519MLKEM768:" ]
+    let mutable i = 0
+    while i < badGroups.Length do
+        let st = makeDefaultFaultState ()
+        let cfg : HostTlsConfig = {
+            Role = baseCfg.Role
+            TlsVersionMin = baseCfg.TlsVersionMin
+            TlsVersionMax = baseCfg.TlsVersionMax
+            GroupPolicy = baseCfg.GroupPolicy
+            SigPolicy = baseCfg.SigPolicy
+            GroupsListOverride = badGroups.[i]
+            SigAlgsListOverride = ""
+            AllowedAlpns = alpns
+            RequireAlpn = true
+            ServerName = baseCfg.ServerName
+            VerifyMode = baseCfg.VerifyMode
+            BioCapacity = baseCfg.BioCapacity
+        }
+        match HostTlsEngine.createContext cfg (makeFaultableOps st) with
+        | Error (PqPolicyViolation PqViolationReason.ClassicalGroupConfigured) when st.CtxNewCalls = 0 -> ()
+        | _ -> fails <- fails + 1
+        i <- i + 1
+
+    // Classical signatures MUST be rejected statically with PqPolicyViolation before CtxNew
+    let badSigs : string array =
+        [ "RSA"
+          "ML-DSA-65:RSA"
+          "ECDSA"
+          "ecdsa_secp256r1_sha256"
+          "rsa_pss_rsae_sha256"
+          "Ed25519"
+          "Ed448" ]
+    let mutable j = 0
+    while j < badSigs.Length do
+        let st = makeDefaultFaultState ()
+        let cfg : HostTlsConfig = {
+            Role = baseCfg.Role
+            TlsVersionMin = baseCfg.TlsVersionMin
+            TlsVersionMax = baseCfg.TlsVersionMax
+            GroupPolicy = baseCfg.GroupPolicy
+            SigPolicy = baseCfg.SigPolicy
+            GroupsListOverride = ""
+            SigAlgsListOverride = badSigs.[j]
+            AllowedAlpns = alpns
+            RequireAlpn = true
+            ServerName = baseCfg.ServerName
+            VerifyMode = baseCfg.VerifyMode
+            BioCapacity = baseCfg.BioCapacity
+        }
+        match HostTlsEngine.createContext cfg (makeFaultableOps st) with
+        | Error (PqPolicyViolation PqViolationReason.ClassicalSignatureConfigured) when st.CtxNewCalls = 0 -> ()
+        | _ -> fails <- fails + 1
+        j <- j + 1
+
+    // TLS 1.2 downgrade config MUST be rejected with exact TlsVersionDowngrade before CtxNew
+    let st12 = makeDefaultFaultState ()
+    let cfg12 : HostTlsConfig = {
+        Role = baseCfg.Role
+        TlsVersionMin = TLS1_2_VERSION
+        TlsVersionMax = TLS1_3_VERSION
+        GroupPolicy = baseCfg.GroupPolicy
+        SigPolicy = baseCfg.SigPolicy
+        GroupsListOverride = ""
+        SigAlgsListOverride = ""
+        AllowedAlpns = alpns
+        RequireAlpn = true
+        ServerName = baseCfg.ServerName
+        VerifyMode = baseCfg.VerifyMode
+        BioCapacity = baseCfg.BioCapacity
+    }
+    match HostTlsEngine.createContext cfg12 (makeFaultableOps st12) with
+    | Error TlsVersionDowngrade when st12.CtxNewCalls = 0 -> ()
+    | _ -> fails <- fails + 1
+
+    // B2: Unsupported VerifyMode (VerifyPlantsMtc, VerifyFnDsaAnchor) MUST be rejected with InvalidConfig
+    let stMtc = makeDefaultFaultState ()
+    let cfgMtc : HostTlsConfig = {
+        Role = baseCfg.Role
+        TlsVersionMin = TLS1_3_VERSION
+        TlsVersionMax = TLS1_3_VERSION
+        GroupPolicy = baseCfg.GroupPolicy
+        SigPolicy = baseCfg.SigPolicy
+        GroupsListOverride = ""
+        SigAlgsListOverride = ""
+        AllowedAlpns = alpns
+        RequireAlpn = true
+        ServerName = baseCfg.ServerName
+        VerifyMode = TlsVerifyMode.VerifyPlantsMtc
+        BioCapacity = baseCfg.BioCapacity
+    }
+    match HostTlsEngine.createContext cfgMtc (makeFaultableOps stMtc) with
+    | Error InvalidConfig when stMtc.CtxNewCalls = 0 -> ()
+    | _ -> fails <- fails + 1
+
+    let stFnAnchor = makeDefaultFaultState ()
+    let cfgFnAnchor : HostTlsConfig = {
+        Role = baseCfg.Role
+        TlsVersionMin = TLS1_3_VERSION
+        TlsVersionMax = TLS1_3_VERSION
+        GroupPolicy = baseCfg.GroupPolicy
+        SigPolicy = baseCfg.SigPolicy
+        GroupsListOverride = ""
+        SigAlgsListOverride = ""
+        AllowedAlpns = alpns
+        RequireAlpn = true
+        ServerName = baseCfg.ServerName
+        VerifyMode = TlsVerifyMode.VerifyFnDsaAnchor
+        BioCapacity = baseCfg.BioCapacity
+    }
+    match HostTlsEngine.createContext cfgFnAnchor (makeFaultableOps stFnAnchor) with
+    | Error InvalidConfig when stFnAnchor.CtxNewCalls = 0 -> ()
+    | _ -> fails <- fails + 1
+
+    // B2: Empty client ServerName MUST be rejected with InvalidConfig
+    let stNoHost = makeDefaultFaultState ()
+    let cfgNoHost = HostTlsTypes.defaultClientConfig "" alpns true
+    match HostTlsEngine.createContext cfgNoHost (makeFaultableOps stNoHost) with
+    | Error InvalidConfig when stNoHost.CtxNewCalls = 0 -> ()
+    | _ -> fails <- fails + 1
+
+    // B2: Changing VerifyMode MUST change SetVerifyMode host-op calls (VerifyHostPqStore -> 1 vs VerifyPinnedPqRoot -> 3)
+    let stStore = makeDefaultFaultState ()
+    let stPinned = makeDefaultFaultState ()
+    let cfgPinned : HostTlsConfig = {
+        Role = baseCfg.Role
+        TlsVersionMin = TLS1_3_VERSION
+        TlsVersionMax = TLS1_3_VERSION
+        GroupPolicy = baseCfg.GroupPolicy
+        SigPolicy = baseCfg.SigPolicy
+        GroupsListOverride = ""
+        SigAlgsListOverride = ""
+        AllowedAlpns = alpns
+        RequireAlpn = true
+        ServerName = baseCfg.ServerName
+        VerifyMode = TlsVerifyMode.VerifyPinnedPqRoot
+        BioCapacity = baseCfg.BioCapacity
+    }
+    match HostTlsEngine.createContext baseCfg (makeFaultableOps stStore),
+          HostTlsEngine.createContext cfgPinned (makeFaultableOps stPinned) with
+    | Ok ctxS, Ok ctxP ->
+        if stStore.VerifyModeCalls <> 1 || stStore.LastVerifyMode <> TlsVerifyMode.VerifyHostPqStore || stStore.LastVerifyFlags <> OPENSSL_SSL_VERIFY_PEER then
+            fails <- fails + 1
+        if stPinned.VerifyModeCalls <> 1 || stPinned.LastVerifyMode <> TlsVerifyMode.VerifyPinnedPqRoot || stPinned.LastVerifyFlags <> OPENSSL_SSL_VERIFY_PEER_STRICT then
+            fails <- fails + 1
+        if stStore.LastVerifyFlags = stPinned.LastVerifyFlags then fails <- fails + 1
+        // Verify SetExpectedHostname failure cleans up SessionFree and preserves LiveSessions = 0
+        stPinned.SetHostnameErr <- Some InvalidConfig
+        match HostTlsEngine.createSession ctxP with
+        | Error InvalidConfig when stPinned.HostnameCalls = 1 && stPinned.LastHostname = "api.fidelity.dev" && stPinned.SessionFreeCalls = 1 && HostTlsEngine.contextLiveSessions ctxP = 0 -> ()
+        | _ -> fails <- fails + 1
+        HostTlsEngine.closeContext ctxS
+        HostTlsEngine.closeContext ctxP
+    | _, _ -> fails <- fails + 1
+
+    // B2: SetVerifyMode failure cleans up CtxFree once
+    let stVmErr = makeDefaultFaultState ()
+    stVmErr.SetVerifyModeErr <- Some InvalidConfig
+    match HostTlsEngine.createContext baseCfg (makeFaultableOps stVmErr) with
+    | Error InvalidConfig when stVmErr.CtxNewCalls = 1 && stVmErr.CtxFreeCalls = 1 -> ()
+    | _ -> fails <- fails + 1
+
+    // B3: Codex exact counterexample: AllowedAlpns = [], RequireAlpn = false, NegotiatedAlpn = AlpnH2 -> AlpnMismatch!
+    let emptyAlpns : TlsAlpn array = Array.create 0 TlsAlpn.AlpnNone
+    let cfgEmptyAlpn = HostTlsTypes.defaultClientConfig "api.fidelity.dev" emptyAlpns false
+    let stUnsolicited = makeDefaultFaultState ()
+    stUnsolicited.NegotiatedAlpn <- TlsAlpn.AlpnH2
+    match HostTlsEngine.createContext cfgEmptyAlpn (makeFaultableOps stUnsolicited) with
+    | Ok ctx ->
+        match HostTlsEngine.createSession ctx with
+        | Ok sess ->
+            match HostTlsEngine.stepHandshake sess with
+            | Error AlpnMismatch -> ()
+            | _ -> fails <- fails + 1
+            HostTlsEngine.closeSession sess
+        | Error _ -> fails <- fails + 1
+        HostTlsEngine.closeContext ctx
+    | Error _ -> fails <- fails + 1
+
+    // B3 positive control: AllowedAlpns = [], RequireAlpn = false, NegotiatedAlpn = AlpnNone -> ADMITTED
+    let stNoAlpnOk = makeDefaultFaultState ()
+    stNoAlpnOk.NegotiatedAlpn <- TlsAlpn.AlpnNone
+    match HostTlsEngine.createContext cfgEmptyAlpn (makeFaultableOps stNoAlpnOk) with
+    | Ok ctx ->
+        match HostTlsEngine.createSession ctx with
+        | Ok sess ->
+            match HostTlsEngine.stepHandshake sess with
+            | Ok HandshakeComplete -> ()
+            | _ -> fails <- fails + 1
+            HostTlsEngine.closeSession sess
+        | Error _ -> fails <- fails + 1
+        HostTlsEngine.closeContext ctx
+    | Error _ -> fails <- fails + 1
+
+    // B3 caller-array mutation test (post-createContext): mutating caller's AllowedAlpns after createContext has ZERO effect!
+    let mutableCallerAlpns : TlsAlpn array = Array.create 1 TlsAlpn.AlpnH2
+    let cfgMut = HostTlsTypes.defaultClientConfig "api.fidelity.dev" mutableCallerAlpns true
+    let stMut = makeDefaultFaultState ()
+    stMut.NegotiatedAlpn <- TlsAlpn.AlpnHttp11
+    match HostTlsEngine.createContext cfgMut (makeFaultableOps stMut) with
+    | Ok ctx ->
+        // Caller mutates input array AFTER context creation from AlpnH2 to AlpnHttp11
+        mutableCallerAlpns.[0] <- TlsAlpn.AlpnHttp11
+        // Negotiating AlpnHttp11 MUST still be rejected with AlpnMismatch!
+        match HostTlsEngine.createSession ctx with
+        | Ok sess1 ->
+            match HostTlsEngine.stepHandshake sess1 with
+            | Error AlpnMismatch -> ()
+            | _ -> fails <- fails + 1
+            HostTlsEngine.closeSession sess1
+        | Error _ -> fails <- fails + 1
+        // Negotiating original snapshotted AlpnH2 MUST still succeed!
+        stMut.NegotiatedAlpn <- TlsAlpn.AlpnH2
+        match HostTlsEngine.createSession ctx with
+        | Ok sess2 ->
+            match HostTlsEngine.stepHandshake sess2 with
+            | Ok HandshakeComplete -> ()
+            | _ -> fails <- fails + 1
+            HostTlsEngine.closeSession sess2
+        | Error _ -> fails <- fails + 1
+        HostTlsEngine.closeContext ctx
+    | Error _ -> fails <- fails + 1
+
+    // B3 caller-array mutation test (BETWEEN defaultClientConfig and createContext!):
+    let preCtxCliAlpns : TlsAlpn array = Array.create 1 TlsAlpn.AlpnH2
+    let cfgPreCli = HostTlsTypes.defaultClientConfig "api.fidelity.dev" preCtxCliAlpns true
+    // Mutate caller's array BEFORE calling createContext!
+    preCtxCliAlpns.[0] <- TlsAlpn.AlpnHttp11
+    let stPreCli = makeDefaultFaultState ()
+    stPreCli.NegotiatedAlpn <- TlsAlpn.AlpnHttp11
+    match HostTlsEngine.createContext cfgPreCli (makeFaultableOps stPreCli) with
+    | Ok ctx ->
+        // Negotiating mutated AlpnHttp11 MUST be rejected with AlpnMismatch!
+        match HostTlsEngine.createSession ctx with
+        | Ok sess1 ->
+            match HostTlsEngine.stepHandshake sess1 with
+            | Error AlpnMismatch -> ()
+            | _ -> fails <- fails + 1
+            HostTlsEngine.closeSession sess1
+        | Error _ -> fails <- fails + 1
+        // Negotiating original snapshotted AlpnH2 MUST succeed!
+        stPreCli.NegotiatedAlpn <- TlsAlpn.AlpnH2
+        match HostTlsEngine.createSession ctx with
+        | Ok sess2 ->
+            match HostTlsEngine.stepHandshake sess2 with
+            | Ok HandshakeComplete -> ()
+            | _ -> fails <- fails + 1
+            HostTlsEngine.closeSession sess2
+        | Error _ -> fails <- fails + 1
+        HostTlsEngine.closeContext ctx
+    | Error _ -> fails <- fails + 1
+
+    // B3 caller-array mutation test (BETWEEN defaultServerConfig and createContext!):
+    let preCtxSrvAlpns : TlsAlpn array = Array.create 1 TlsAlpn.AlpnH2
+    let cfgPreSrv = HostTlsTypes.defaultServerConfig preCtxSrvAlpns true
+    preCtxSrvAlpns.[0] <- TlsAlpn.AlpnHttp11
+    let stPreSrv = makeDefaultFaultState ()
+    stPreSrv.NegotiatedAlpn <- TlsAlpn.AlpnHttp11
+    match HostTlsEngine.createContext cfgPreSrv (makeFaultableOps stPreSrv) with
+    | Ok ctx ->
+        match HostTlsEngine.createSession ctx with
+        | Ok sess1 ->
+            match HostTlsEngine.stepHandshake sess1 with
+            | Error AlpnMismatch -> ()
+            | _ -> fails <- fails + 1
+            HostTlsEngine.closeSession sess1
+        | Error _ -> fails <- fails + 1
+        stPreSrv.NegotiatedAlpn <- TlsAlpn.AlpnH2
+        match HostTlsEngine.createSession ctx with
+        | Ok sess2 ->
+            match HostTlsEngine.stepHandshake sess2 with
+            | Ok HandshakeComplete -> ()
+            | _ -> fails <- fails + 1
+            HostTlsEngine.closeSession sess2
+        | Error _ -> fails <- fails + 1
+        HostTlsEngine.closeContext ctx
+    | Error _ -> fails <- fails + 1
+
+    // B4: Codex exact counterexample — SLH-DSA-SHA2-128f vs SLH-DSA-SHA2-192s exact individual identity!
+    let cfg128f : HostTlsConfig = {
+        Role = baseCfg.Role
+        TlsVersionMin = TLS1_3_VERSION
+        TlsVersionMax = TLS1_3_VERSION
+        GroupPolicy = baseCfg.GroupPolicy
+        SigPolicy = baseCfg.SigPolicy
+        GroupsListOverride = ""
+        SigAlgsListOverride = "SLH-DSA-SHA2-128f"
+        AllowedAlpns = alpns
+        RequireAlpn = true
+        ServerName = baseCfg.ServerName
+        VerifyMode = baseCfg.VerifyMode
+        BioCapacity = baseCfg.BioCapacity
+    }
+    let st128f = makeDefaultFaultState ()
+    match HostTlsEngine.createContext cfg128f (makeFaultableOps st128f) with
+    | Ok ctx ->
+        // Negotiating SLH-DSA-SHA2-128f (0x0912) MUST succeed
+        st128f.PeerSigAlg <- SigTlsWireCode SIG_CODE_SLH_DSA_SHA2_128F
+        match HostTlsEngine.createSession ctx with
+        | Ok sOk ->
+            match HostTlsEngine.stepHandshake sOk with
+            | Ok HandshakeComplete -> ()
+            | _ -> fails <- fails + 1
+            HostTlsEngine.closeSession sOk
+        | Error _ -> fails <- fails + 1
+        // Negotiating SLH-DSA-SHA2-192s (0x0913) MUST be rejected with PqPolicyViolation UnallowedPqSignature!
+        st128f.PeerSigAlg <- SigTlsWireCode SIG_CODE_SLH_DSA_SHA2_192S
+        match HostTlsEngine.createSession ctx with
+        | Ok sRej ->
+            match HostTlsEngine.stepHandshake sRej with
+            | Error (PqPolicyViolation PqViolationReason.UnallowedPqSignature) -> ()
+            | _ -> fails <- fails + 1
+            HostTlsEngine.closeSession sRej
+        | Error _ -> fails <- fails + 1
+        HostTlsEngine.closeContext ctx
+    | Error _ -> fails <- fails + 1
+
+    // Reverse direction: ONLY SLH-DSA-SHA2-192s accepts 192s and rejects 128f!
+    let cfg192s : HostTlsConfig = {
+        Role = baseCfg.Role
+        TlsVersionMin = TLS1_3_VERSION
+        TlsVersionMax = TLS1_3_VERSION
+        GroupPolicy = baseCfg.GroupPolicy
+        SigPolicy = baseCfg.SigPolicy
+        GroupsListOverride = ""
+        SigAlgsListOverride = "SLH-DSA-SHA2-192s"
+        AllowedAlpns = alpns
+        RequireAlpn = true
+        ServerName = baseCfg.ServerName
+        VerifyMode = baseCfg.VerifyMode
+        BioCapacity = baseCfg.BioCapacity
+    }
+    let st192s = makeDefaultFaultState ()
+    match HostTlsEngine.createContext cfg192s (makeFaultableOps st192s) with
+    | Ok ctx ->
+        st192s.PeerSigAlg <- SigTlsWireCode SIG_CODE_SLH_DSA_SHA2_192S
+        match HostTlsEngine.createSession ctx with
+        | Ok sOk ->
+            match HostTlsEngine.stepHandshake sOk with
+            | Ok HandshakeComplete -> ()
+            | _ -> fails <- fails + 1
+            HostTlsEngine.closeSession sOk
+        | Error _ -> fails <- fails + 1
+        st192s.PeerSigAlg <- SigTlsWireCode SIG_CODE_SLH_DSA_SHA2_128F
+        match HostTlsEngine.createSession ctx with
+        | Ok sRej ->
+            match HostTlsEngine.stepHandshake sRej with
+            | Error (PqPolicyViolation PqViolationReason.UnallowedPqSignature) -> ()
+            | _ -> fails <- fails + 1
+            HostTlsEngine.closeSession sRej
+        | Error _ -> fails <- fails + 1
+        HostTlsEngine.closeContext ctx
+    | Error _ -> fails <- fails + 1
+    fails
+
+// =========================================================================
+// Test 3: Fault-Injection - Host libssl Missing PQ Support + M3 SetSigsErr
+// =========================================================================
+
+let testHostLibsslPqUnsupported () : int =
+    let mutable fails = 0
+    let alpns : TlsAlpn array = [ TlsAlpn.AlpnH2 ]
+    let cfg = HostTlsTypes.defaultClientConfig "api.fidelity.dev" alpns true
+
+    // Fault 3a: OpenSSL 3.0.15 (< 3.5.0) lacks PQ support -> HostTlsPqUnsupported, 0 CtxNew calls
+    let stOld = makeDefaultFaultState ()
+    stOld.SupportInfo <- {
+        OpenSslMajor = 3
+        OpenSslMinor = 0
+        OpenSslPatch = 15
+        SupportsX25519MlKem768 = false
+        SupportsMlKem768 = false
+        SupportsMlKem1024 = false
+        SupportsMlDsa = false
+        SupportsSlhDsa = false
+        SupportsFnDsa = false
+    }
+    match HostTlsEngine.createContext cfg (makeFaultableOps stOld) with
+    | Error HostTlsPqUnsupported when stOld.CtxNewCalls = 0 -> ()
+    | _ -> fails <- fails + 1
+
+    // Fault 3b: OpenSSL 3.5.0 build compiled WITHOUT PQ groups
+    let stNoKem = makeDefaultFaultState ()
+    stNoKem.SupportInfo <- {
+        OpenSslMajor = 3
+        OpenSslMinor = 5
+        OpenSslPatch = 0
+        SupportsX25519MlKem768 = false
+        SupportsMlKem768 = false
+        SupportsMlKem1024 = false
+        SupportsMlDsa = true
+        SupportsSlhDsa = true
+        SupportsFnDsa = false
+    }
+    match HostTlsEngine.createContext cfg (makeFaultableOps stNoKem) with
+    | Error HostTlsPqUnsupported when stNoKem.CtxNewCalls = 0 -> ()
+    | _ -> fails <- fails + 1
+
+    // Fault 3c: OpenSSL 3.5.0 build compiled WITHOUT PQ signatures
+    let stNoSig = makeDefaultFaultState ()
+    stNoSig.SupportInfo <- {
+        OpenSslMajor = 3
+        OpenSslMinor = 5
+        OpenSslPatch = 0
+        SupportsX25519MlKem768 = true
+        SupportsMlKem768 = true
+        SupportsMlKem1024 = true
+        SupportsMlDsa = false
+        SupportsSlhDsa = false
+        SupportsFnDsa = false
+    }
+    match HostTlsEngine.createContext cfg (makeFaultableOps stNoSig) with
+    | Error HostTlsPqUnsupported when stNoSig.CtxNewCalls = 0 -> ()
+    | _ -> fails <- fails + 1
+
+    // Fault 3d: libssl SetGroupsList rejects PQ group list -> cleans up CtxFree once
+    let stRejGrp = makeDefaultFaultState ()
+    stRejGrp.SetGroupsErr <- Some HostTlsPqUnsupported
+    match HostTlsEngine.createContext cfg (makeFaultableOps stRejGrp) with
+    | Error HostTlsPqUnsupported when stRejGrp.CtxNewCalls = 1 && stRejGrp.CtxFreeCalls = 1 -> ()
+    | _ -> fails <- fails + 1
+
+    // Fault 3e (M3): libssl SetSigAlgsList rejects PQ sigalgs list -> cleans up CtxFree once symmetrically
+    let stRejSig = makeDefaultFaultState ()
+    stRejSig.SetSigsErr <- Some HostTlsPqUnsupported
+    match HostTlsEngine.createContext cfg (makeFaultableOps stRejSig) with
+    | Error HostTlsPqUnsupported when stRejSig.CtxNewCalls = 1 && stRejSig.CtxFreeCalls = 1 -> ()
+    | _ -> fails <- fails + 1
+
+    // Fault 3f: libssl CheckPqSupport returns Error HostTlsPqUnsupported
+    let stErr = makeDefaultFaultState ()
+    stErr.SupportErr <- Some HostTlsPqUnsupported
+    match HostTlsEngine.createContext cfg (makeFaultableOps stErr) with
+    | Error HostTlsPqUnsupported when stErr.CtxNewCalls = 0 -> ()
+    | _ -> fails <- fails + 1
+    fails
+
+// =========================================================================
+// Test 4: B1 OpenSSL NID Translation, B2 Peer Verify, B5 Audit Faults, B6 Shutdown
+// =========================================================================
+
+let runPostHandshakeFaultCase
+    (cfg: HostTlsConfig)
+    (st: FaultableLibsslState)
+    (expectedErr: HostTlsError)
+    (expectShutdownCall: bool) : int =
+    let mutable fails = 0
+    match HostTlsEngine.createContext cfg (makeFaultableOps st) with
+    | Error _ -> fails <- fails + 1
+    | Ok ctx ->
+        match HostTlsEngine.createSession ctx with
+        | Error _ -> fails <- fails + 1
+        | Ok sess ->
+            match HostTlsEngine.stepHandshake sess with
+            | Error e when hostTlsErrorMatches e expectedErr ->
+                if HostTlsEngine.sessionState sess <> HostTlsSessionState.StateFaulted then fails <- fails + 1
+                if HostTlsEngine.isPostHandshakeVerified sess then fails <- fails + 1
+                if HostTlsEngine.sessionAudit sess <> None then fails <- fails + 1
+                if expectShutdownCall && st.ShutdownCalls <> 1 then fails <- fails + 1
+                if (not expectShutdownCall) && st.ShutdownCalls <> 0 then fails <- fails + 1
+
+                let payload = String.toBytes "MUST-NEVER-BE-SENT"
+                let dst : int array = Array.zeroCreate 64
+                match HostTlsEngine.writeAppData sess (View.asReadOnly (View.ofArray payload)) 0 payload.Length with
+                | Error we when hostTlsErrorMatches we expectedErr -> ()
+                | _ -> fails <- fails + 1
+                match HostTlsEngine.readAppData sess (View.ofArray dst) 0 64 with
+                | Error re when hostTlsErrorMatches re expectedErr -> ()
+                | _ -> fails <- fails + 1
+                // B6: drainWireBytes MUST still refuse StateFaulted with sticky fault error
+                match HostTlsEngine.drainWireBytes sess (View.ofArray dst) 0 64 with
+                | Error de when hostTlsErrorMatches de expectedErr -> ()
+                | _ -> fails <- fails + 1
+                if st.SslWriteCalls <> 0 || st.SslReadCalls <> 0 then fails <- fails + 1
+                if HostTlsEngine.sessionAppBytesWritten sess <> 0 || HostTlsEngine.sessionAppBytesRead sess <> 0 then fails <- fails + 1
+            | _ -> fails <- fails + 1
+            HostTlsEngine.closeSession sess
+            HostTlsEngine.closeSession sess
+            if (not expectShutdownCall) && st.ShutdownCalls <> 0 then fails <- fails + 1
+            if st.SessionFreeCalls <> 1 then fails <- fails + 1
+        HostTlsEngine.closeContext ctx
+        HostTlsEngine.closeContext ctx
+        if st.CtxFreeCalls <> 1 then fails <- fails + 1
+    fails
+
+let testOpenSslNidAndPostHandshakeAuditFaults () : int =
+    let mutable fails = 0
+    let alpnsH2 : TlsAlpn array = [ TlsAlpn.AlpnH2 ]
+    let cfg = HostTlsTypes.defaultClientConfig "api.fidelity.dev" alpnsH2 true
+
+    // B1 Positive: OpenSSL 3.5+ static NIDs (NID_ML_KEM_768 = 1455, NID_ML_DSA_65 = 1458) -> ADMITTED
+    let stNidOk = makeDefaultFaultState ()
+    stNidOk.NegotiatedGroup <- GroupOpenSslNid OPENSSL_NID_ML_KEM_768
+    stNidOk.PeerSigAlg <- SigOpenSslNid OPENSSL_NID_ML_DSA_65
+    match HostTlsEngine.createContext cfg (makeFaultableOps stNidOk) with
+    | Ok ctx ->
+        match HostTlsEngine.createSession ctx with
+        | Ok sess ->
+            match HostTlsEngine.stepHandshake sess with
+            | Ok HandshakeComplete ->
+                match HostTlsEngine.sessionAudit sess with
+                | Some aud when aud.NegotiatedGroup = PqGroup.GroupMlKem768 && aud.PeerSigScheme = PqSigScheme.SigMlDsa65 && aud.PeerVerified -> ()
+                | _ -> fails <- fails + 1
+            | _ -> fails <- fails + 1
+            HostTlsEngine.closeSession sess
+        | Error _ -> fails <- fails + 1
+        HostTlsEngine.closeContext ctx
+    | Error _ -> fails <- fails + 1
+
+    // B1 Positive: OpenSSL provider group name ("X25519MLKEM768") + SLH-DSA NID (1461) -> ADMITTED
+    let stNameOk = makeDefaultFaultState ()
+    stNameOk.NegotiatedGroup <- GroupOpenSslName GROUP_NAME_X25519MLKEM768
+    stNameOk.PeerSigAlg <- SigOpenSslNid OPENSSL_NID_SLH_DSA_SHA2_128F
+    match HostTlsEngine.createContext cfg (makeFaultableOps stNameOk) with
+    | Ok ctx ->
+        match HostTlsEngine.createSession ctx with
+        | Ok sess ->
+            match HostTlsEngine.stepHandshake sess with
+            | Ok HandshakeComplete ->
+                match HostTlsEngine.sessionAudit sess with
+                | Some aud when aud.NegotiatedGroup = PqGroup.GroupX25519MlKem768 && aud.PeerSigScheme = PqSigScheme.SigSlhDsaSha2_128f -> ()
+                | _ -> fails <- fails + 1
+            | _ -> fails <- fails + 1
+            HostTlsEngine.closeSession sess
+        | Error _ -> fails <- fails + 1
+        HostTlsEngine.closeContext ctx
+    | Error _ -> fails <- fails + 1
+
+    // B1 Positive: Executable SigOpenSslName tests across IANA + OpenSSL 3.5+ name forms
+    let sigNamePosCases : (string * PqSigScheme * int) array =
+        [ ("ML-DSA-65", PqSigScheme.SigMlDsa65, SIG_CODE_ML_DSA_65)
+          ("mldsa65", PqSigScheme.SigMlDsa65, SIG_CODE_ML_DSA_65)
+          ("id-ml-dsa-65", PqSigScheme.SigMlDsa65, SIG_CODE_ML_DSA_65)
+          ("slhdsa_sha2_128f", PqSigScheme.SigSlhDsaSha2_128f, SIG_CODE_SLH_DSA_SHA2_128F)
+          ("SLH-DSA-SHAKE-256f", PqSigScheme.SigSlhDsaShake_256f, SIG_CODE_SLH_DSA_SHAKE_256F)
+          ("id-slh-dsa-sha2-192s", PqSigScheme.SigSlhDsaSha2_192s, SIG_CODE_SLH_DSA_SHA2_192S) ]
+    let mutable sniIdx = 0
+    while sniIdx < sigNamePosCases.Length do
+        let (sigName, expScheme, expCode) = sigNamePosCases.[sniIdx]
+        let stSigName = makeDefaultFaultState ()
+        stSigName.NegotiatedGroup <- GroupOpenSslName GROUP_NAME_X25519MLKEM768
+        stSigName.PeerSigAlg <- SigOpenSslName sigName
+        match HostTlsEngine.createContext cfg (makeFaultableOps stSigName) with
+        | Ok ctx ->
+            match HostTlsEngine.createSession ctx with
+            | Ok sess ->
+                match HostTlsEngine.stepHandshake sess with
+                | Ok HandshakeComplete ->
+                    match HostTlsEngine.sessionAudit sess with
+                    | Some aud when aud.PeerSigScheme = expScheme && aud.VerifiedSigCode = expCode && aud.PeerVerified -> ()
+                    | _ -> fails <- fails + 1
+                | _ -> fails <- fails + 1
+                HostTlsEngine.closeSession sess
+            | Error _ -> fails <- fails + 1
+            HostTlsEngine.closeContext ctx
+        | Error _ -> fails <- fails + 1
+        sniIdx <- sniIdx + 1
+
+    // B1 Negative: Executable SigOpenSslName rejections (classical & unknown/pre-hash names)
+    let stSigNameRsaPss = makeDefaultFaultState ()
+    stSigNameRsaPss.PeerSigAlg <- SigOpenSslName "rsa_pss_rsae_sha256"
+    fails <- fails + runPostHandshakeFaultCase cfg stSigNameRsaPss (PqPolicyViolation PqViolationReason.ClassicalSignatureNegotiated) true
+
+    let stSigNameRsaSha256 = makeDefaultFaultState ()
+    stSigNameRsaSha256.PeerSigAlg <- SigOpenSslName "RSA-SHA256"
+    fails <- fails + runPostHandshakeFaultCase cfg stSigNameRsaSha256 (PqPolicyViolation PqViolationReason.ClassicalSignatureNegotiated) true
+
+    let stSigNameRsaSha384 = makeDefaultFaultState ()
+    stSigNameRsaSha384.PeerSigAlg <- SigOpenSslName "RSA-SHA384"
+    fails <- fails + runPostHandshakeFaultCase cfg stSigNameRsaSha384 (PqPolicyViolation PqViolationReason.ClassicalSignatureNegotiated) true
+
+    let stSigNameEcdsaSha256 = makeDefaultFaultState ()
+    stSigNameEcdsaSha256.PeerSigAlg <- SigOpenSslName "ECDSA-SHA256"
+    fails <- fails + runPostHandshakeFaultCase cfg stSigNameEcdsaSha256 (PqPolicyViolation PqViolationReason.ClassicalSignatureNegotiated) true
+
+    let stSigNameEcdsaSha384 = makeDefaultFaultState ()
+    stSigNameEcdsaSha384.PeerSigAlg <- SigOpenSslName "ECDSA-SHA384"
+    fails <- fails + runPostHandshakeFaultCase cfg stSigNameEcdsaSha384 (PqPolicyViolation PqViolationReason.ClassicalSignatureNegotiated) true
+
+    // B1 Cycle 4/5 OpenSSL 3.5 classical digest-alias regressions (RSA/ECDSA/DSA/SM2 SHA2/SHA3/SHA512-*)
+    let extraClassAliases : string array =
+        [ "RSA-SHA3-224"; "ECDSA-SHA3-224"; "RSA-SHA2-256"; "ECDSA-SHA2-384"; "DSA-SHA384"; "DSA-SHA3-512"; "RSA-SHA512-256"
+          "RSA-SHA2-512/224"; "RSA-SHA2-512/256"; "sha224WithRSAEncryption"; "sha512-224WithRSAEncryption"; "sha512-256WithRSAEncryption"
+          "ripemd160WithRSA"; "sm3WithRSAEncryption"; "id-rsassa-pkcs1-v1_5-with-sha3-224"; "id-rsassa-pkcs1-v1_5-with-sha3-256"
+          "id-rsassa-pkcs1-v1_5-with-sha3-384"; "id-rsassa-pkcs1-v1_5-with-sha3-512" ]
+    let mutable ecaIdx = 0
+    while ecaIdx < extraClassAliases.Length do
+        let stAlias = makeDefaultFaultState ()
+        stAlias.PeerSigAlg <- SigOpenSslName extraClassAliases.[ecaIdx]
+        fails <- fails + runPostHandshakeFaultCase cfg stAlias (PqPolicyViolation PqViolationReason.ClassicalSignatureNegotiated) true
+        ecaIdx <- ecaIdx + 1
+
+    let stSigNameEcdsa = makeDefaultFaultState ()
+    stSigNameEcdsa.PeerSigAlg <- SigOpenSslName "ecdsa_secp256r1_sha256"
+    fails <- fails + runPostHandshakeFaultCase cfg stSigNameEcdsa (PqPolicyViolation PqViolationReason.ClassicalSignatureNegotiated) true
+
+    let stSigNameEd25519 = makeDefaultFaultState ()
+    stSigNameEd25519.PeerSigAlg <- SigOpenSslName "ed25519"
+    fails <- fails + runPostHandshakeFaultCase cfg stSigNameEd25519 (PqPolicyViolation PqViolationReason.ClassicalSignatureNegotiated) true
+
+    let stSigNameUnk = makeDefaultFaultState ()
+    stSigNameUnk.PeerSigAlg <- SigOpenSslName "unknown_sig"
+    fails <- fails + runPostHandshakeFaultCase cfg stSigNameUnk (PqPolicyViolation PqViolationReason.UnknownOpenSslSigNid) true
+
+    let stSigNamePrehash = makeDefaultFaultState ()
+    stSigNamePrehash.PeerSigAlg <- SigOpenSslName "hash-ml-dsa-65"
+    fails <- fails + runPostHandshakeFaultCase cfg stSigNamePrehash (PqPolicyViolation PqViolationReason.UnknownOpenSslSigNid) true
+
+    // B1 Negative: OpenSSL classical group NIDs (X25519=1034, P-256=415), ML-KEM-512=1454, unknown NID=99999
+    let stNidX25519 = makeDefaultFaultState ()
+    stNidX25519.NegotiatedGroup <- GroupOpenSslNid OPENSSL_NID_X25519
+    fails <- fails + runPostHandshakeFaultCase cfg stNidX25519 (PqPolicyViolation PqViolationReason.ClassicalGroupNegotiated) true
+
+    let stNidP256 = makeDefaultFaultState ()
+    stNidP256.NegotiatedGroup <- GroupOpenSslNid OPENSSL_NID_SECP256R1
+    fails <- fails + runPostHandshakeFaultCase cfg stNidP256 (PqPolicyViolation PqViolationReason.ClassicalGroupNegotiated) true
+
+    let stNid512 = makeDefaultFaultState ()
+    stNid512.NegotiatedGroup <- GroupOpenSslNid OPENSSL_NID_ML_KEM_512
+    fails <- fails + runPostHandshakeFaultCase cfg stNid512 (PqPolicyViolation PqViolationReason.UnallowedPqGroup) true
+
+    let stNidUnkGrp = makeDefaultFaultState ()
+    stNidUnkGrp.NegotiatedGroup <- GroupOpenSslNid 99999
+    fails <- fails + runPostHandshakeFaultCase cfg stNidUnkGrp (PqPolicyViolation PqViolationReason.UnknownOpenSslGroupNid) true
+
+    let stNameClassGrp = makeDefaultFaultState ()
+    stNameClassGrp.NegotiatedGroup <- GroupOpenSslName "x25519"
+    fails <- fails + runPostHandshakeFaultCase cfg stNameClassGrp (PqPolicyViolation PqViolationReason.ClassicalGroupNegotiated) true
+
+    // B1 Negative: OpenSSL classical signature NIDs (RSA-PSS=912, ECDSA-SHA256=794, ED25519=1087) and unknown NID=0
+    let stNidRsa = makeDefaultFaultState ()
+    stNidRsa.PeerSigAlg <- SigOpenSslNid OPENSSL_NID_RSASSA_PSS
+    fails <- fails + runPostHandshakeFaultCase cfg stNidRsa (PqPolicyViolation PqViolationReason.ClassicalSignatureNegotiated) true
+
+    let stNidEcdsa = makeDefaultFaultState ()
+    stNidEcdsa.PeerSigAlg <- SigOpenSslNid OPENSSL_NID_ECDSA_WITH_SHA256
+    fails <- fails + runPostHandshakeFaultCase cfg stNidEcdsa (PqPolicyViolation PqViolationReason.ClassicalSignatureNegotiated) true
+
+    let stNidEd = makeDefaultFaultState ()
+    stNidEd.PeerSigAlg <- SigOpenSslNid OPENSSL_NID_ED25519
+    fails <- fails + runPostHandshakeFaultCase cfg stNidEd (PqPolicyViolation PqViolationReason.ClassicalSignatureNegotiated) true
+
+    let stNidUnkSig = makeDefaultFaultState ()
+    stNidUnkSig.PeerSigAlg <- SigOpenSslNid OPENSSL_NID_UNDEF
+    fails <- fails + runPostHandshakeFaultCase cfg stNidUnkSig (PqPolicyViolation PqViolationReason.UnknownOpenSslSigNid) true
+
+    // B5: Wire-code classical downgrade faults MUST return normalized PqPolicyViolation
+    let stX25519 = makeDefaultFaultState ()
+    stX25519.NegotiatedGroup <- GroupTlsWireCode GROUP_CODE_X25519
+    fails <- fails + runPostHandshakeFaultCase cfg stX25519 (PqPolicyViolation PqViolationReason.ClassicalGroupNegotiated) true
+    if not (HostTlsTypes.isPqPolicyError (PqPolicyViolation PqViolationReason.ClassicalGroupNegotiated)) then fails <- fails + 1
+
+    let stP256 = makeDefaultFaultState ()
+    stP256.NegotiatedGroup <- GroupTlsWireCode GROUP_CODE_SECP256R1
+    fails <- fails + runPostHandshakeFaultCase cfg stP256 (PqPolicyViolation PqViolationReason.ClassicalGroupNegotiated) true
+
+    let stRsa = makeDefaultFaultState ()
+    stRsa.PeerSigAlg <- SigTlsWireCode SIG_CODE_RSA_PSS_RSAE_SHA256
+    fails <- fails + runPostHandshakeFaultCase cfg stRsa (PqPolicyViolation PqViolationReason.ClassicalSignatureNegotiated) true
+
+    let stEcdsa = makeDefaultFaultState ()
+    stEcdsa.PeerSigAlg <- SigTlsWireCode SIG_CODE_ECDSA_SECP256R1_SHA256
+    fails <- fails + runPostHandshakeFaultCase cfg stEcdsa (PqPolicyViolation PqViolationReason.ClassicalSignatureNegotiated) true
+
+    let stEd25519 = makeDefaultFaultState ()
+    stEd25519.PeerSigAlg <- SigTlsWireCode SIG_CODE_ED25519
+    fails <- fails + runPostHandshakeFaultCase cfg stEd25519 (PqPolicyViolation PqViolationReason.ClassicalSignatureNegotiated) true
+
+    let stTls12 = makeDefaultFaultState ()
+    stTls12.NegotiatedVersion <- TLS1_2_VERSION
+    fails <- fails + runPostHandshakeFaultCase cfg stTls12 TlsVersionDowngrade true
+
+    let stAlpn = makeDefaultFaultState ()
+    stAlpn.NegotiatedAlpn <- TlsAlpn.AlpnHttp11
+    fails <- fails + runPostHandshakeFaultCase cfg stAlpn AlpnMismatch true
+
+    let stNoAlpn = makeDefaultFaultState ()
+    stNoAlpn.NegotiatedAlpn <- TlsAlpn.AlpnNone
+    fails <- fails + runPostHandshakeFaultCase cfg stNoAlpn AlpnMismatch true
+
+    // B2: Unverified peer certificate chain (X509_V_ERR = 20) & hostname mismatch (62) -> HandshakeRejected, 0 bytes
+    let stBadCert = makeDefaultFaultState ()
+    stBadCert.PeerVerifyResult <- 20
+    fails <- fails + runPostHandshakeFaultCase cfg stBadCert HandshakeRejected true
+
+    let stBadHost = makeDefaultFaultState ()
+    stBadHost.PeerVerifyResult <- 62
+    fails <- fails + runPostHandshakeFaultCase cfg stBadHost HandshakeRejected true
+
+    // Disallowed PQ group under purePqGroupPolicy -> PqPolicyViolation UnallowedPqGroup
+    let cfgPure : HostTlsConfig = {
+        Role = cfg.Role
+        TlsVersionMin = cfg.TlsVersionMin
+        TlsVersionMax = cfg.TlsVersionMax
+        GroupPolicy = TlsContracts.purePqGroupPolicy ()
+        SigPolicy = cfg.SigPolicy
+        GroupsListOverride = ""
+        SigAlgsListOverride = ""
+        AllowedAlpns = alpnsH2
+        RequireAlpn = true
+        ServerName = cfg.ServerName
+        VerifyMode = cfg.VerifyMode
+        BioCapacity = cfg.BioCapacity
+    }
+    let stHybridDisallowed = makeDefaultFaultState ()
+    stHybridDisallowed.NegotiatedGroup <- GroupTlsWireCode GROUP_CODE_X25519MLKEM768
+    fails <- fails + runPostHandshakeFaultCase cfgPure stHybridDisallowed (PqPolicyViolation PqViolationReason.UnallowedPqGroup) true
+
+    // B6: Fatal StepFailedFatal MUST NEVER invoke ops.SslShutdown (neither during step nor during closeSession!)
+    let stFatal = makeDefaultFaultState ()
+    stFatal.HandshakeResult <- StepFailedFatal HandshakeRejected
+    fails <- fails + runPostHandshakeFaultCase cfg stFatal HandshakeRejected false
+
+    // B6: Synthetic half-close counterexample + IoFailed fatal teardown (zero SslShutdown on IoFailed)
+    let stHalf = makeDefaultFaultState ()
+    stHalf.ShutdownDone <- false
+    stHalf.ReadOutcomeQueue <- 12
+    match HostTlsEngine.createContext cfg (makeFaultableOps stHalf) with
+    | Ok ctx ->
+        match HostTlsEngine.createSession ctx with
+        | Ok sess ->
+            match HostTlsEngine.stepHandshake sess with
+            | Ok HandshakeComplete ->
+                match HostTlsEngine.shutdown sess with
+                | Ok false ->
+                    if HostTlsEngine.sessionState sess <> HostTlsSessionState.StateWriteClosed then fails <- fails + 1
+                    if not (HostTlsEngine.isPostHandshakeVerified sess) then fails <- fails + 1
+                    let wBuf = String.toBytes "BLOCKED-AFTER-SHUTDOWN"
+                    match HostTlsEngine.writeAppData sess (View.asReadOnly (View.ofArray wBuf)) 0 wBuf.Length with
+                    | Error SessionClosed when stHalf.SslWriteCalls = 0 -> ()
+                    | _ -> fails <- fails + 1
+                    // Draining pending authenticated peer bytes MUST succeed in StateWriteClosed
+                    let rBuf : int array = Array.zeroCreate 32
+                    match HostTlsEngine.readAppData sess (View.ofArray rBuf) 0 32 with
+                    | Ok (IoBytes 12) -> ()
+                    | _ -> fails <- fails + 1
+                    // Next read sees peer close_notify (IoEof) -> StateClosed
+                    stHalf.ReadOutcomeQueue <- -1
+                    match HostTlsEngine.readAppData sess (View.ofArray rBuf) 0 32 with
+                    | Ok IoEof when HostTlsEngine.sessionState sess = HostTlsSessionState.StateClosed && not (HostTlsEngine.isPostHandshakeVerified sess) -> ()
+                    | _ -> fails <- fails + 1
+                | _ -> fails <- fails + 1
+            | _ -> fails <- fails + 1
+            HostTlsEngine.closeSession sess
+            if stHalf.ShutdownCalls <> 1 then fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+
+        // IoFailed on writeAppData MUST fault immediately and NEVER call SslShutdown
+        let stIoFail = makeDefaultFaultState ()
+        stIoFail.WriteOutcomeOverride <- Some (IoFailed InvalidState)
+        match HostTlsEngine.createContext cfg (makeFaultableOps stIoFail) with
+        | Ok ctx2 ->
+            match HostTlsEngine.createSession ctx2 with
+            | Ok sess2 ->
+                match HostTlsEngine.stepHandshake sess2 with
+                | Ok HandshakeComplete ->
+                    let msg = String.toBytes "FAIL-WRITE"
+                    match HostTlsEngine.writeAppData sess2 (View.asReadOnly (View.ofArray msg)) 0 msg.Length with
+                    | Error InvalidState when HostTlsEngine.sessionState sess2 = HostTlsSessionState.StateFaulted && stIoFail.ShutdownCalls = 0 -> ()
+                    | _ -> fails <- fails + 1
+                | _ -> fails <- fails + 1
+                HostTlsEngine.closeSession sess2
+                if stIoFail.ShutdownCalls <> 0 then fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+            HostTlsEngine.closeContext ctx2
+        | Error _ -> fails <- fails + 1
+        HostTlsEngine.closeContext ctx
+    | Error _ -> fails <- fails + 1
+    fails
+
+// =========================================================================
+// Test 5 (B8 & B2): Genuine Classical-Only Wire Peer Handshake Refusals
+// =========================================================================
+
+/// Extracts legacy_session_id echoed from a real RFC 8446 ClientHello TLS record.
+let extractClientHelloSessionId (chRecord: int array) (chLen: int) : int array =
+    // Record header (5 bytes) + Handshake header (4 bytes) + legacy_version (2) + random (32) = offset 43
+    if chLen < 44 then Array.zeroCreate 0
+    else
+        let sidLen = chRecord.[43]
+        if sidLen < 0 || 44 + sidLen > chLen then Array.zeroCreate 0
+        else
+            let out : int array = Array.zeroCreate sidLen
+            let mutable i = 0
+            while i < sidLen do
+                out.[i] <- chRecord.[44 + i]
+                i <- i + 1
+            out
+
+/// NIST P-256 (secp256r1) standard uncompressed generator point G (RFC 8446 section 4.2.8.2):
+/// 0x04 || Gx(32) || Gy(32) = 65 bytes.
+let nistP256UncompressedPoint : int array =
+    [ 0x04
+      0x6B; 0x17; 0xD1; 0xF2; 0xE1; 0x2C; 0x42; 0x47
+      0xF8; 0xBC; 0xE6; 0xE5; 0x63; 0xA4; 0x40; 0xF2
+      0x77; 0x03; 0x7D; 0x81; 0x2D; 0xEB; 0x33; 0xA0
+      0xF4; 0xA1; 0x39; 0x45; 0xD8; 0x98; 0xC2; 0x96
+      0x4F; 0xE3; 0x42; 0xE2; 0xFE; 0x1A; 0x7F; 0x9B
+      0x8E; 0xE7; 0xEB; 0x4A; 0x7C; 0x0F; 0x9E; 0x16
+      0x2B; 0xCE; 0x33; 0x57; 0x6B; 0x31; 0x5E; 0xCE
+      0xCB; 0xB6; 0x40; 0x68; 0x37; 0xBF; 0x51; 0xF5 ]
+
+/// Builds a genuine RFC 8446 ServerHello TLS record (content_type = 22) offering either:
+/// - TLS 1.3 with classical key_share (x25519 0x001D 32B, or secp256r1 0x0017 65B starting
+///   with RFC 8446 section 4.2.8.2 uncompressed-point prefix 0x04), OR
+/// - Genuine RFC 5246 / RFC 8446 section 4.1.3 TLS 1.2 downgrade ServerHello carrying
+///   TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 (0xC02F), downgrade sentinel 44 4F 57 4E 47 52 44 01
+///   in random[24..31], and ZERO TLS 1.3 supported_versions or key_share extensions.
+let buildClassicalServerHelloWireRecord
+    (echoSid: int array)
+    (includeTls13SupportedVersions: bool)
+    (classicalGroupCode: int)
+    (keyShareBytesLen: int) : int array =
+    let exts : int array =
+        if includeTls13SupportedVersions then
+            let extSv : int array = [ 0x00; 0x2B; 0x00; 0x02; 0x03; 0x04 ]
+            let ksExtPayloadLen = 4 + keyShareBytesLen
+            let extKs : int array = Array.zeroCreate (4 + ksExtPayloadLen)
+            extKs.[0] <- 0x00
+            extKs.[1] <- 0x33
+            extKs.[2] <- (ksExtPayloadLen >>> 8) &&& 255
+            extKs.[3] <- ksExtPayloadLen &&& 255
+            extKs.[4] <- (classicalGroupCode >>> 8) &&& 255
+            extKs.[5] <- classicalGroupCode &&& 255
+            extKs.[6] <- (keyShareBytesLen >>> 8) &&& 255
+            extKs.[7] <- keyShareBytesLen &&& 255
+            if classicalGroupCode = GROUP_CODE_SECP256R1 && keyShareBytesLen = 65 then
+                let mutable k = 0
+                while k < 65 do
+                    extKs.[8 + k] <- nistP256UncompressedPoint.[k]
+                    k <- k + 1
+            else
+                let mutable k = 0
+                while k < keyShareBytesLen do
+                    extKs.[8 + k] <- (0x5A + k) &&& 255
+                    k <- k + 1
+            concatTwo extSv extKs
+        else
+            // Genuine TLS 1.2 ServerHello: ZERO supported_versions and ZERO key_share extensions
+            Array.zeroCreate 0
+    // ServerHello body: legacy_version(2) + random(32) + sidLen(1) + sid + suite(2) + comp(1) + extLen(2) + exts
+    let bodyLen = 2 + 32 + 1 + echoSid.Length + 2 + 1 + 2 + exts.Length
+    let hsLen = 4 + bodyLen
+    let recOut : int array = Array.zeroCreate (5 + hsLen)
+    // TLS record header: Handshake(22), legacy 0x0303, len = hsLen
+    recOut.[0] <- 22
+    recOut.[1] <- 0x03
+    recOut.[2] <- 0x03
+    recOut.[3] <- (hsLen >>> 8) &&& 255
+    recOut.[4] <- hsLen &&& 255
+    // Handshake header: ServerHello(2), 24-bit bodyLen
+    recOut.[5] <- 2
+    recOut.[6] <- (bodyLen >>> 16) &&& 255
+    recOut.[7] <- (bodyLen >>> 8) &&& 255
+    recOut.[8] <- bodyLen &&& 255
+    // legacy_version = 0x0303
+    recOut.[9] <- 0x03
+    recOut.[10] <- 0x03
+    // 32-byte server random (with RFC 8446 section 4.1.3 TLS 1.2 downgrade sentinel when testing TLS 1.2)
+    let mutable r = 0
+    while r < 32 do
+        recOut.[11 + r] <- (0xA1 + r) &&& 255
+        r <- r + 1
+    if not includeTls13SupportedVersions then
+        // RFC 8446 section 4.1.3 TLS 1.2 downgrade sentinel: 44 4F 57 4E 47 52 44 01
+        recOut.[35] <- 0x44
+        recOut.[36] <- 0x4F
+        recOut.[37] <- 0x57
+        recOut.[38] <- 0x4E
+        recOut.[39] <- 0x47
+        recOut.[40] <- 0x52
+        recOut.[41] <- 0x44
+        recOut.[42] <- 0x01
+    let mutable pos = 43
+    recOut.[pos] <- echoSid.Length
+    pos <- pos + 1
+    let mutable s = 0
+    while s < echoSid.Length do
+        recOut.[pos + s] <- echoSid.[s]
+        s <- s + 1
+    pos <- pos + echoSid.Length
+    // Genuine TLS 1.3 cipher suite (0x1302) for TLS 1.3; genuine TLS 1.2 cipher suite
+    // TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 (0xC02F) for TLS 1.2 downgrade
+    if includeTls13SupportedVersions then
+        recOut.[pos] <- 0x13
+        recOut.[pos + 1] <- 0x02
+    else
+        recOut.[pos] <- 0xC0
+        recOut.[pos + 1] <- 0x2F
+    recOut.[pos + 2] <- 0x00
+    pos <- pos + 3
+    recOut.[pos] <- (exts.Length >>> 8) &&& 255
+    recOut.[pos + 1] <- exts.Length &&& 255
+    pos <- pos + 2
+    let mutable e = 0
+    while e < exts.Length do
+        recOut.[pos + e] <- exts.[e]
+        e <- e + 1
+    recOut
+
+/// Builds genuine RFC 8446 section 4.4.3 CertificateVerify handshake message bytes
+/// (msg_type = 15, 24-bit bodyLen, 16-bit SignatureScheme, 16-bit sigLen, sigBytes)
+/// to be encrypted inside a TLS 1.3 TLSCiphertext record under AES-256-GCM handshake keys.
+let buildClassicalCertVerifyHandshakeMsg (sigSchemeCode: int) : int array =
+    let sigLen = 64
+    let bodyLen = 4 + sigLen
+    let msgOut : int array = Array.zeroCreate (4 + bodyLen)
+    msgOut.[0] <- 15
+    msgOut.[1] <- 0
+    msgOut.[2] <- (bodyLen >>> 8) &&& 255
+    msgOut.[3] <- bodyLen &&& 255
+    msgOut.[4] <- (sigSchemeCode >>> 8) &&& 255
+    msgOut.[5] <- sigSchemeCode &&& 255
+    msgOut.[6] <- (sigLen >>> 8) &&& 255
+    msgOut.[7] <- sigLen &&& 255
+    let mutable i = 0
+    while i < sigLen do
+        msgOut.[8 + i] <- (0xC3 + i) &&& 255
+        i <- i + 1
+    msgOut
+
+/// Builds an AEAD-decrypting memory-BIO HostLibsslOps adapter backed by real Net/Tls/Native
+/// TlsRecordLayer handshake traffic cipher state: reads an encrypted TLS 1.3 TLSCiphertext
+/// record (content_type = 23) from rbio, authenticates and decrypts it via AES-256-GCM
+/// TlsRecordLayer.decryptRecordInto, verifies inner ContentHandshake + MsgCertificateVerify (15),
+/// extracts its 16-bit wire signature scheme, and feeds it to HostTlsEngine's post-handshake audit.
+let makeEncryptedCertVerifyInspectingHostOps (cliHsCipher: RecordCipherState) : HostLibsslOps =
+    let rbio = createMemBio 16384
+    let wbio = createMemBio 16384
+    let mutable chSent = false
+    let mutable parsedSigCode = 0
+    let wireScratch : int array = Array.zeroCreate 4096
+    let plainScratch : int array = Array.zeroCreate 4096
+    {
+        CheckPqSupport = fun () -> Ok (makeOpenSsl35Support ())
+        CtxNew = fun _ -> Ok 1
+        SetMinProtoVersion = fun _ _ -> Ok ()
+        SetMaxProtoVersion = fun _ _ -> Ok ()
+        SetVerifyMode = fun _ _ _ -> Ok ()
+        SetGroupsList = fun _ _ -> Ok ()
+        SetSigAlgsList = fun _ _ -> Ok ()
+        SetAlpnProtos = fun _ _ -> Ok ()
+        CtxFree = fun _ -> ()
+        SessionNew = fun _ _ _ -> Ok 11
+        SetExpectedHostname = fun _ _ -> Ok ()
+        BioWriteRbio = fun _ src off len -> bioPush rbio src off len
+        BioReadWbio = fun _ dst off maxLen -> Ok (bioDrainToView wbio dst off maxLen)
+        DoHandshakeStep = fun _ ->
+            if not chSent then
+                chSent <- true
+                let chStub : int array = [ 22; 0x03; 0x03; 0x00; 0x04; 1; 0; 0; 0 ]
+                let _ = bioPushArr wbio chStub chStub.Length
+                WantWrite
+            elif rbio.Len = 0 then
+                WantRead
+            else
+                let n = bioDrainAllToArr rbio wireScratch
+                // Must be a genuine encrypted TLS 1.3 TLSCiphertext record (outer content_type = 23)
+                if n < 22 || wireScratch.[0] <> 23 then
+                    StepFailedFatal HandshakeRejected
+                else
+                    let wireRo = View.slice 0 (n - 1) (View.asReadOnly (View.ofArray wireScratch))
+                    match TlsRecordLayer.decryptRecordInto cliHsCipher wireRo (View.ofArray plainScratch) with
+                    | Ok (TlsContentType.ContentHandshake, ptLen) when ptLen >= 8 && plainScratch.[0] = 15 ->
+                        parsedSigCode <- (plainScratch.[4] <<< 8) ||| plainScratch.[5]
+                        HandshakeComplete
+                    | _ ->
+                        StepFailedFatal HandshakeRejected
+        GetNegotiatedVersion = fun _ -> Ok TLS1_3_VERSION
+        GetNegotiatedGroup = fun _ -> Ok (GroupTlsWireCode GROUP_CODE_X25519MLKEM768)
+        GetPeerSignatureAlg = fun _ -> Ok (SigTlsWireCode parsedSigCode)
+        GetNegotiatedAlpn = fun _ -> Ok TlsAlpn.AlpnH2
+        GetPeerVerifyResult = fun _ -> Ok OPENSSL_X509_V_OK
+        SslWriteAppData = fun _ _ _ len -> IoBytes len
+        SslReadAppData = fun _ _ _ _ -> IoWantRead
+        SslShutdown = fun _ -> Ok true
+        SessionFree = fun _ -> ()
+    }
+
+let runClassicalServerHelloWireCase
+    (includeTls13: bool)
+    (classicalGroupCode: int)
+    (keyShareLen: int)
+    (expectedErr: HostTlsError) : int =
+    let mutable fails = 0
+    let caStore = PqTrustAnchors.createPqHostCaStore ()
+    let sniBytes = String.toBytes "classical.fidelity.dev"
+    let sniRo = View.asReadOnly (View.ofArray sniBytes)
+    let cliVerify = PeerVerifyPqX509Store (caStore, sniRo, false, 1798000000)
+    let grpPol = TlsContracts.defaultPqGroupPolicy ()
+    let sigPol = TlsContracts.defaultPqSigPolicy ()
+    match TlsHandshake.createClientSession grpPol sigPol PqGroup.GroupX25519MlKem768 TlsCipherSuite.TlsAes256GcmSha384 TlsAlpn.AlpnH2 sniRo cliVerify with
+    | Error _ -> fails <- fails + 1
+    | Ok nativeCli ->
+        let trace = makeLiveOpsTrace ()
+        let ops = makeLiveNativeBackedHostOps nativeCli PqGroup.GroupX25519MlKem768 123 trace
+        let alpns : TlsAlpn array = [ TlsAlpn.AlpnH2 ]
+        let cfg = HostTlsTypes.defaultClientConfig "classical.fidelity.dev" alpns true
+        match HostTlsEngine.createContext cfg ops with
+        | Error _ -> fails <- fails + 1
+        | Ok ctx ->
+            match HostTlsEngine.createSession ctx with
+            | Error _ -> fails <- fails + 1
+            | Ok sess ->
+                match HostTlsEngine.stepHandshake sess with
+                | Ok WantWrite ->
+                    let chBuf : int array = Array.zeroCreate 8192
+                    match HostTlsEngine.drainWireBytes sess (View.ofArray chBuf) 0 chBuf.Length with
+                    | Ok chLen when chLen > 44 ->
+                        let sid = extractClientHelloSessionId chBuf chLen
+                        let shRec = buildClassicalServerHelloWireRecord sid includeTls13 classicalGroupCode keyShareLen
+                        match HostTlsEngine.feedWireBytes sess (View.asReadOnly (View.ofArray shRec)) 0 shRec.Length with
+                        | Ok fed when fed = shRec.Length ->
+                            match HostTlsEngine.stepHandshake sess with
+                            | Error e when hostTlsErrorMatches e expectedErr ->
+                                if HostTlsEngine.sessionState sess <> HostTlsSessionState.StateFaulted then fails <- fails + 1
+                                if HostTlsEngine.isPostHandshakeVerified sess then fails <- fails + 1
+                                if trace.ShutdownCalls <> 0 then fails <- fails + 1
+                                let blocked = String.toBytes "ZERO-APP-BYTES"
+                                match HostTlsEngine.writeAppData sess (View.asReadOnly (View.ofArray blocked)) 0 blocked.Length with
+                                | Error we when hostTlsErrorMatches we expectedErr -> ()
+                                | _ -> fails <- fails + 1
+                                if HostTlsEngine.sessionAppBytesWritten sess <> 0 then fails <- fails + 1
+                            | _ -> fails <- fails + 1
+                        | _ -> fails <- fails + 1
+                    | _ -> fails <- fails + 1
+                | _ -> fails <- fails + 1
+                HostTlsEngine.closeSession sess
+            HostTlsEngine.closeContext ctx
+    fails
+
+let testGenuineClassicalWirePeersAndHostnameReject () : int =
+    let mutable fails = 0
+    // 5a: Genuine classical x25519 (0x001D, 32-byte key_share) ServerHello wire record
+    fails <- fails + runClassicalServerHelloWireCase true GROUP_CODE_X25519 32 (PqPolicyViolation PqViolationReason.ClassicalGroupNegotiated)
+    // 5b: Genuine classical P-256 / secp256r1 (0x0017, 65-byte uncompressed point starting with 0x04) ServerHello wire record
+    let p256ProbeSid : int array = Array.zeroCreate 32
+    let p256Sh = buildClassicalServerHelloWireRecord p256ProbeSid true GROUP_CODE_SECP256R1 65
+    // Verify RFC 8446 section 4.2.8.2 uncompressed-point prefix 0x04 in key_share extension
+    let p256KsStart = 43 + 1 + 32 + 2 + 1 + 2 + 6 + 8
+    if p256Sh.Length <= p256KsStart || p256Sh.[p256KsStart] <> 0x04 then fails <- fails + 1
+    fails <- fails + runClassicalServerHelloWireCase true GROUP_CODE_SECP256R1 65 (PqPolicyViolation PqViolationReason.ClassicalGroupNegotiated)
+    // 5c: Genuine classical TLS 1.2 ServerHello wire record (0xC02F, downgrade sentinel, ZERO TLS 1.3 extensions)
+    let tls12Sh = buildClassicalServerHelloWireRecord p256ProbeSid false GROUP_CODE_X25519 0
+    let tls12SuitePos = 43 + 1 + 32
+    if tls12Sh.Length <> tls12SuitePos + 5
+       || tls12Sh.[tls12SuitePos] <> 0xC0
+       || tls12Sh.[tls12SuitePos + 1] <> 0x2F
+       || tls12Sh.[tls12SuitePos + 3] <> 0x00
+       || tls12Sh.[tls12SuitePos + 4] <> 0x00 then
+        fails <- fails + 1
+    fails <- fails + runClassicalServerHelloWireCase false GROUP_CODE_X25519 0 TlsVersionDowngrade
+
+    // 5d: Genuine classical RSA-PSS (0x0804) & ECDSA-P256 (0x0403) CertificateVerify handshake
+    //     records encrypted with real AES-256-GCM TLS 1.3 handshake traffic keys derived via
+    //     Net/Tls/Native TlsKeySchedule and decrypted via TlsRecordLayer before PqPolicyViolation rejection!
+    let classicalSigs : int array = [ SIG_CODE_RSA_PSS_RSAE_SHA256; SIG_CODE_ECDSA_SECP256R1_SHA256 ]
+    let mutable si = 0
+    while si < classicalSigs.Length do
+        let ts = TlsKeySchedule.createTranscript TlsCipherSuite.TlsAes256GcmSha384
+        let ks = TlsKeySchedule.createKeySchedule TlsCipherSuite.TlsAes256GcmSha384
+        let chMsg : int array = Array.zeroCreate 64
+        let shMsg : int array = Array.zeroCreate 64
+        let sharedSecret : int array = Array.zeroCreate 32
+        let emptyPsk : int array = Array.zeroCreate 0
+        let trHash : int array = Array.zeroCreate 48
+        let hsKey : int array = Array.zeroCreate 32
+        let hsIv : int array = Array.zeroCreate 12
+        fillPattern chMsg (170 + si)
+        fillPattern shMsg (180 + si)
+        fillPattern sharedSecret (190 + si)
+        match TlsKeySchedule.updateTranscript ts (View.asReadOnly (View.ofArray chMsg)),
+              TlsKeySchedule.updateTranscript ts (View.asReadOnly (View.ofArray shMsg)),
+              TlsKeySchedule.snapshotTranscriptInto ts (View.ofArray trHash),
+              TlsKeySchedule.advanceEarlySecret ks (View.asReadOnly (View.ofArray emptyPsk)),
+              TlsKeySchedule.advanceHandshakeSecret ks (View.asReadOnly (View.ofArray sharedSecret)) with
+        | Ok (), Ok (), Ok 48, Ok (), Ok () ->
+            match TlsKeySchedule.deriveHandshakeTrafficSecrets ks (View.asReadOnly (View.ofArray trHash)),
+                  TlsKeySchedule.deriveTrafficKeyIvInto ks true TlsRole.RoleServer (View.ofArray hsKey) (View.ofArray hsIv) with
+            | Ok (), Ok () ->
+                match TlsRecordLayer.createCipherState TlsCipherSuite.TlsAes256GcmSha384 (View.asReadOnly (View.ofArray hsKey)) (View.asReadOnly (View.ofArray hsIv)),
+                      TlsRecordLayer.createCipherState TlsCipherSuite.TlsAes256GcmSha384 (View.asReadOnly (View.ofArray hsKey)) (View.asReadOnly (View.ofArray hsIv)) with
+                | Ok srvHsCipher, Ok cliHsCipher ->
+                    let cvMsg = buildClassicalCertVerifyHandshakeMsg classicalSigs.[si]
+                    let encRecBuf : int array = Array.zeroCreate 256
+                    match TlsRecordLayer.encryptRecordInto srvHsCipher TlsContentType.ContentHandshake (View.asReadOnly (View.ofArray cvMsg)) 0 (View.ofArray encRecBuf) with
+                    | Ok encLen when encLen = 5 + cvMsg.Length + 1 + 16 && encRecBuf.[0] = 23 ->
+                        let alpns : TlsAlpn array = [ TlsAlpn.AlpnH2 ]
+                        let cfg = HostTlsTypes.defaultClientConfig "classical-cert.fidelity.dev" alpns true
+                        match HostTlsEngine.createContext cfg (makeEncryptedCertVerifyInspectingHostOps cliHsCipher) with
+                        | Ok ctx ->
+                            match HostTlsEngine.createSession ctx with
+                            | Ok sess ->
+                                match HostTlsEngine.stepHandshake sess with
+                                | Ok WantWrite ->
+                                    let encRo = View.slice 0 (encLen - 1) (View.asReadOnly (View.ofArray encRecBuf))
+                                    match HostTlsEngine.feedWireBytes sess encRo 0 encLen with
+                                    | Ok fed when fed = encLen ->
+                                        match HostTlsEngine.stepHandshake sess with
+                                        | Error (PqPolicyViolation PqViolationReason.ClassicalSignatureNegotiated) ->
+                                            if HostTlsEngine.sessionState sess <> HostTlsSessionState.StateFaulted then fails <- fails + 1
+                                            if HostTlsEngine.isPostHandshakeVerified sess then fails <- fails + 1
+                                            let probe = String.toBytes "BLOCKED"
+                                            match HostTlsEngine.writeAppData sess (View.asReadOnly (View.ofArray probe)) 0 probe.Length with
+                                            | Error (PqPolicyViolation PqViolationReason.ClassicalSignatureNegotiated) -> ()
+                                            | _ -> fails <- fails + 1
+                                            if HostTlsEngine.sessionAppBytesWritten sess <> 0 then fails <- fails + 1
+                                        | _ -> fails <- fails + 1
+                                    | _ -> fails <- fails + 1
+                                | _ -> fails <- fails + 1
+                                HostTlsEngine.closeSession sess
+                            | Error _ -> fails <- fails + 1
+                            HostTlsEngine.closeContext ctx
+                        | Error _ -> fails <- fails + 1
+                    | _ -> fails <- fails + 1
+                    TlsRecordLayer.retireCipherState srvHsCipher
+                    TlsRecordLayer.retireCipherState cliHsCipher
+                | _, _ -> fails <- fails + 1
+            | _, _ -> fails <- fails + 1
+        | _, _, _, _, _ -> fails <- fails + 1
+        TlsKeySchedule.retireKeySchedule ks
+        TlsKeySchedule.retireTranscript ts
+        si <- si + 1
+
+    // 5e (B2 discriminating live negative control):
+    // 1. Explicitly assert root-CA trust-store admission SUCCEEDS (Ok SigMlDsa65).
+    // 2. Handshake with mismatched hostname ("expected.fidelity.dev" vs leaf SAN "wrong-host.fidelity.dev")
+    //    MUST fail with HandshakeRejected AND trace MUST prove exact HostnameMismatch /
+    //    X509_V_ERR_HOSTNAME_MISMATCH (62), NOT an unrelated trust-store or decode failure.
+    // 3. Paired positive control on the exact same caStore + wrongLeafDer with matching hostname
+    //    ("wrong-host.fidelity.dev") MUST succeed with X509_V_OK (0)!
+    let rootSeed : int array = Array.zeroCreate 32
+    let leafSeed : int array = Array.zeroCreate 32
+    fillPattern rootSeed 201
+    fillPattern leafSeed 202
+    let rootPk : int array = Array.zeroCreate 1952
+    let rootSk : int array = Array.zeroCreate 4032
+    let leafPk : int array = Array.zeroCreate 1952
+    let leafSk : int array = Array.zeroCreate 4032
+    match MlDsa.keygenInternal MlDsa65Param (View.asReadOnly (View.ofArray rootSeed)) (View.ofArray rootPk) (View.ofArray rootSk),
+          MlDsa.keygenInternal MlDsa65Param (View.asReadOnly (View.ofArray leafSeed)) (View.ofArray leafPk) (View.ofArray leafSk) with
+    | Ok (), Ok () ->
+        match buildSignedMlDsa65CertDer "Fidelity-HostTls-Root" "Fidelity-HostTls-Root" rootPk rootSk true "",
+              buildSignedMlDsa65CertDer "Fidelity-HostTls-Root" "wrong-host.fidelity.dev" leafPk rootSk false "wrong-host.fidelity.dev" with
+        | Ok rootDer, Ok wrongLeafDer ->
+            let caStore = PqTrustAnchors.createPqHostCaStore ()
+            let (rAdm, _) = PqTrustAnchors.admitPqRootDer caStore (View.asReadOnly (View.ofArray rootDer))
+            match rAdm with | Ok PqSigScheme.SigMlDsa65 -> () | _ -> fails <- fails + 1
+            let sniBytes = String.toBytes "expected.fidelity.dev"
+            let sniRo = View.asReadOnly (View.ofArray sniBytes)
+            let rndSign : int array = Array.zeroCreate 32
+            fillPattern rndSign 209
+            let srvId =
+                ServerMlDsaIdentity
+                    (PqSigScheme.SigMlDsa65,
+                     TlsCredentialFormat.CredentialX509Der,
+                     View.asReadOnly (View.ofArray wrongLeafDer),
+                     View.asReadOnly (View.ofArray leafPk),
+                     View.asReadOnly (View.ofArray leafSk),
+                     View.asReadOnly (View.ofArray rndSign))
+            let cliVerify = PeerVerifyPqX509Store (caStore, sniRo, false, 1798000000)
+            let grpPol = TlsContracts.defaultPqGroupPolicy ()
+            let sigPol = TlsContracts.defaultPqSigPolicy ()
+            match TlsHandshake.createClientSession grpPol sigPol PqGroup.GroupX25519MlKem768 TlsCipherSuite.TlsAes256GcmSha384 TlsAlpn.AlpnH2 sniRo cliVerify,
+                  TlsHandshake.createServerSession grpPol sigPol TlsCipherSuite.TlsAes256GcmSha384 TlsAlpn.AlpnH2 srvId with
+            | Ok nativeCli, Ok nativeSrv ->
+                let trace = makeLiveOpsTrace ()
+                let ops = makeLiveNativeBackedHostOps nativeCli PqGroup.GroupX25519MlKem768 205 trace
+                let alpns : TlsAlpn array = [ TlsAlpn.AlpnH2 ]
+                let cfg = HostTlsTypes.defaultClientConfig "expected.fidelity.dev" alpns true
+                match HostTlsEngine.createContext cfg ops with
+                | Ok ctx ->
+                    match HostTlsEngine.createSession ctx with
+                    | Ok sess ->
+                        let wireC2S : int array = Array.zeroCreate 32768
+                        let wireS2C : int array = Array.zeroCreate 32768
+                        let appScr : int array = Array.zeroCreate 1024
+                        let srvRand : int array = Array.zeroCreate 32
+                        let srvEnt : int array = Array.zeroCreate (TlsContracts.keyShareServerEntropyLen PqGroup.GroupX25519MlKem768)
+                        fillPattern srvRand 211
+                        fillPattern srvEnt 212
+                        match HostTlsEngine.stepHandshake sess with
+                        | Ok WantWrite ->
+                            match HostTlsEngine.drainWireBytes sess (View.ofArray wireC2S) 0 wireC2S.Length with
+                            | Ok chLen when chLen > 0 ->
+                                let chRo = View.slice 0 (chLen - 1) (View.asReadOnly (View.ofArray wireC2S))
+                                match TlsHandshake.processIncomingInto nativeSrv chRo (View.asReadOnly (View.ofArray srvRand)) (View.ofArray srvEnt) (View.ofArray wireS2C) (View.ofArray appScr) with
+                                | Ok srvStep1 ->
+                                    let sFlightRo = View.slice 0 (srvStep1.OutWireBytes - 1) (View.asReadOnly (View.ofArray wireS2C))
+                                    match HostTlsEngine.feedWireBytes sess sFlightRo 0 srvStep1.OutWireBytes with
+                                    | Ok _ ->
+                                        match HostTlsEngine.stepHandshake sess with
+                                        | Error HandshakeRejected ->
+                                            if HostTlsEngine.sessionState sess <> HostTlsSessionState.StateFaulted then fails <- fails + 1
+                                            if HostTlsEngine.isPostHandshakeVerified sess then fails <- fails + 1
+                                            if trace.LastNativeError <> Some HostnameMismatch then fails <- fails + 1
+                                            if trace.LastVerifyResult <> OPENSSL_X509_V_ERR_HOSTNAME_MISMATCH then fails <- fails + 1
+                                            if HostTlsEngine.sessionAppBytesWritten sess <> 0 || HostTlsEngine.sessionAppBytesRead sess <> 0 then fails <- fails + 1
+                                        | _ -> fails <- fails + 1
+                                    | Error _ -> fails <- fails + 1
+                                | Error _ -> fails <- fails + 1
+                            | _ -> fails <- fails + 1
+                        | _ -> fails <- fails + 1
+                        HostTlsEngine.closeSession sess
+                    | Error _ -> fails <- fails + 1
+                    HostTlsEngine.closeContext ctx
+                | Error _ -> fails <- fails + 1
+                TlsHandshake.retireSession nativeSrv
+            | _, _ -> fails <- fails + 1
+
+            // Paired positive control using the EXACT same caStore + wrongLeafDer with matching SAN hostname
+            let matchSniBytes = String.toBytes "wrong-host.fidelity.dev"
+            let matchSniRo = View.asReadOnly (View.ofArray matchSniBytes)
+            let matchCliVerify = PeerVerifyPqX509Store (caStore, matchSniRo, false, 1798000000)
+            match TlsHandshake.createClientSession grpPol sigPol PqGroup.GroupX25519MlKem768 TlsCipherSuite.TlsAes256GcmSha384 TlsAlpn.AlpnH2 matchSniRo matchCliVerify,
+                  TlsHandshake.createServerSession grpPol sigPol TlsCipherSuite.TlsAes256GcmSha384 TlsAlpn.AlpnH2 srvId with
+            | Ok nativeCli2, Ok nativeSrv2 ->
+                let trace2 = makeLiveOpsTrace ()
+                let ops2 = makeLiveNativeBackedHostOps nativeCli2 PqGroup.GroupX25519MlKem768 225 trace2
+                let alpns2 : TlsAlpn array = [ TlsAlpn.AlpnH2 ]
+                let cfg2 = HostTlsTypes.defaultClientConfig "wrong-host.fidelity.dev" alpns2 true
+                match HostTlsEngine.createContext cfg2 ops2 with
+                | Ok ctx2 ->
+                    match HostTlsEngine.createSession ctx2 with
+                    | Ok sess2 ->
+                        let wireC2S : int array = Array.zeroCreate 32768
+                        let wireS2C : int array = Array.zeroCreate 32768
+                        let appScr : int array = Array.zeroCreate 1024
+                        let srvRand : int array = Array.zeroCreate 32
+                        let srvEnt : int array = Array.zeroCreate (TlsContracts.keyShareServerEntropyLen PqGroup.GroupX25519MlKem768)
+                        fillPattern srvRand 231
+                        fillPattern srvEnt 232
+                        match HostTlsEngine.stepHandshake sess2 with
+                        | Ok WantWrite ->
+                            match HostTlsEngine.drainWireBytes sess2 (View.ofArray wireC2S) 0 wireC2S.Length with
+                            | Ok chLen when chLen > 0 ->
+                                let chRo = View.slice 0 (chLen - 1) (View.asReadOnly (View.ofArray wireC2S))
+                                match TlsHandshake.processIncomingInto nativeSrv2 chRo (View.asReadOnly (View.ofArray srvRand)) (View.ofArray srvEnt) (View.ofArray wireS2C) (View.ofArray appScr) with
+                                | Ok srvStep1 ->
+                                    let sFlightRo = View.slice 0 (srvStep1.OutWireBytes - 1) (View.asReadOnly (View.ofArray wireS2C))
+                                    match HostTlsEngine.feedWireBytes sess2 sFlightRo 0 srvStep1.OutWireBytes with
+                                    | Ok _ ->
+                                        match HostTlsEngine.stepHandshake sess2 with
+                                        | Ok HandshakeComplete when trace2.LastVerifyResult = OPENSSL_X509_V_OK -> ()
+                                        | _ -> fails <- fails + 1
+                                    | Error _ -> fails <- fails + 1
+                                | Error _ -> fails <- fails + 1
+                            | _ -> fails <- fails + 1
+                        | _ -> fails <- fails + 1
+                        HostTlsEngine.closeSession sess2
+                    | Error _ -> fails <- fails + 1
+                    HostTlsEngine.closeContext ctx2
+                | Error _ -> fails <- fails + 1
+                TlsHandshake.retireSession nativeSrv2
+            | _, _ -> fails <- fails + 1
+        | _, _ -> fails <- fails + 1
+    | _, _ -> fails <- fails + 1
+    fails
+
+// =========================================================================
+// Test 6: BIO Bounds, ExternalExecutionHypothesis & ProofKernel Gate Controls
+// =========================================================================
+
+let testBioBoundsHypothesisAndProofGates () : int =
+    let mutable fails = 0
+    // ExternalExecutionHypothesis positive & negative controls (TR-015)
+    let hyp = HostTlsTypes.defaultExecutionHypothesis ()
+    if not (HostTlsTypes.isExecutionHypothesisValid hyp) then fails <- fails + 1
+    if hyp.MinOpenSslMajor <> 3 || hyp.MinOpenSslMinor <> 5 || hyp.MinOpenSslPatch <> 0 then fails <- fails + 1
+    if not hyp.ZeroCCallbacks || not hyp.ZeroClassicalFallback then fails <- fails + 1
+    if hyp.UpstreamProvenance <> "Fidelity.Platform/Environments/Linux/x86_64/Http/TlsTransport.clef" then fails <- fails + 1
+
+    let badHypVer : ExternalExecutionHypothesis = {
+        BoundaryId = hyp.BoundaryId
+        ForeignLibrary = hyp.ForeignLibrary
+        PlatformBindingModule = hyp.PlatformBindingModule
+        UpstreamProvenance = hyp.UpstreamProvenance
+        MinOpenSslMajor = 3
+        MinOpenSslMinor = 4
+        MinOpenSslPatch = 9
+        EnforcesStrictTls13 = true
+        EnforcesStrictPqKeyExchange = true
+        EnforcesStrictPqSignature = true
+        EnforcesPostHandshakeAudit = true
+        ZeroCCallbacks = true
+        ZeroClassicalFallback = true
+    }
+    if HostTlsTypes.isExecutionHypothesisValid badHypVer then fails <- fails + 1
+
+    let badHypFallback : ExternalExecutionHypothesis = {
+        BoundaryId = hyp.BoundaryId
+        ForeignLibrary = hyp.ForeignLibrary
+        PlatformBindingModule = hyp.PlatformBindingModule
+        UpstreamProvenance = hyp.UpstreamProvenance
+        MinOpenSslMajor = 3
+        MinOpenSslMinor = 5
+        MinOpenSslPatch = 0
+        EnforcesStrictTls13 = true
+        EnforcesStrictPqKeyExchange = true
+        EnforcesStrictPqSignature = true
+        EnforcesPostHandshakeAudit = true
+        ZeroCCallbacks = true
+        ZeroClassicalFallback = false
+    }
+    if HostTlsTypes.isExecutionHypothesisValid badHypFallback then fails <- fails + 1
+
+    // Direct ProofKernel single-source-of-truth gate controls (all 8 gate outcomes 0..7)
+    if HostTlsPolicy.postHandshakeGateCode 0x0304 0x11EC true 0x0905 true true 0 <> 0 then fails <- fails + 1
+    if HostTlsPolicy.postHandshakeGateCode 0x0303 0x11EC true 0x0905 true true 0 <> 1 then fails <- fails + 1
+    if HostTlsPolicy.postHandshakeGateCode 0x0304 0x001D true 0x0905 true true 0 <> 2 then fails <- fails + 1
+    if HostTlsPolicy.postHandshakeGateCode 0x0304 0x11EC false 0x0905 true true 0 <> 3 then fails <- fails + 1
+    if HostTlsPolicy.postHandshakeGateCode 0x0304 0x11EC true 0x0804 true true 0 <> 4 then fails <- fails + 1
+    if HostTlsPolicy.postHandshakeGateCode 0x0304 0x11EC true 0x0905 false true 0 <> 5 then fails <- fails + 1
+    if HostTlsPolicy.postHandshakeGateCode 0x0304 0x11EC true 0x0905 true false 0 <> 6 then fails <- fails + 1
+    if HostTlsPolicy.postHandshakeGateCode 0x0304 0x11EC true 0x0905 true true 20 <> 7 then fails <- fails + 1
+
+    // Exact BIO & positive IO transfer length controls (B7)
+    if HostTlsEngine.checkedBioTransferLen 64 4 16 16 <> 16 then fails <- fails + 1
+    if HostTlsEngine.checkedBioTransferLen 64 4 16 0 <> 0 then fails <- fails + 1
+    if HostTlsEngine.checkedBioTransferLen 64 4 16 17 <> -1 then fails <- fails + 1
+    if HostTlsEngine.checkedPositiveIoLen 64 4 16 16 <> 16 then fails <- fails + 1
+    if HostTlsEngine.checkedPositiveIoLen 64 4 16 0 <> -1 then fails <- fails + 1
+
+    // AppData write vs read half-close gates
+    if HostTlsEngine.canTransferAppData (int HostTlsSessionState.StateHandshaking) true then fails <- fails + 1
+    if HostTlsEngine.canTransferAppData (int HostTlsSessionState.StateEstablished) false then fails <- fails + 1
+    if not (HostTlsEngine.canTransferAppData (int HostTlsSessionState.StateEstablished) true) then fails <- fails + 1
+    if HostTlsEngine.canTransferAppData (int HostTlsSessionState.StateWriteClosed) true then fails <- fails + 1
+    if not (HostTlsEngine.canReadAppData (int HostTlsSessionState.StateWriteClosed) true) then fails <- fails + 1
+    if HostTlsEngine.canReadAppData (int HostTlsSessionState.StateWriteClosed) false then fails <- fails + 1
+
+    // Direct OpenSSL NID & IANA/OpenSSL 3.5+ signature-name translation checks (B1)
+    match HostTlsPolicy.opensslGroupNidToTlsCode OPENSSL_NID_ML_KEM_768 with | Ok 0x0201 -> () | _ -> fails <- fails + 1
+    match HostTlsPolicy.opensslGroupNidToTlsCode OPENSSL_NID_ML_KEM_1024 with | Ok 0x0202 -> () | _ -> fails <- fails + 1
+    match HostTlsPolicy.opensslGroupNidToTlsCode OPENSSL_NID_X25519 with | Error (PqPolicyViolation PqViolationReason.ClassicalGroupNegotiated) -> () | _ -> fails <- fails + 1
+    match HostTlsPolicy.opensslSigNidToTlsCode OPENSSL_NID_ML_DSA_65 with | Ok 0x0905 -> () | _ -> fails <- fails + 1
+    match HostTlsPolicy.opensslSigNidToTlsCode OPENSSL_NID_SLH_DSA_SHAKE_256F with | Ok 0x091C -> () | _ -> fails <- fails + 1
+    match HostTlsPolicy.opensslSigNidToTlsCode OPENSSL_NID_ECDSA_WITH_SHA256 with | Error (PqPolicyViolation PqViolationReason.ClassicalSignatureNegotiated) -> () | _ -> fails <- fails + 1
+
+    // Full IANA + OpenSSL 3.5+ PQ signature name matrix (all 17 schemes across hyphen/underscore/OID-prefix forms)
+    let allSigNameChecks : (string * int) array =
+        [ ("ML-DSA-44", 0x0904); ("mldsa44", 0x0904); ("id-ml-dsa-44", 0x0904)
+          ("ML-DSA-65", 0x0905); ("mldsa65", 0x0905); ("id-ml-dsa-65", 0x0905)
+          ("ML-DSA-87", 0x0906); ("mldsa87", 0x0906); ("id-ml-dsa-87", 0x0906)
+          ("SLH-DSA-SHA2-128s", 0x0911); ("slhdsa_sha2_128s", 0x0911); ("id-slh-dsa-sha2-128s", 0x0911)
+          ("SLH-DSA-SHA2-128f", 0x0912); ("slhdsa_sha2_128f", 0x0912)
+          ("SLH-DSA-SHA2-192s", 0x0913); ("slhdsa_sha2_192s", 0x0913)
+          ("SLH-DSA-SHA2-192f", 0x0914); ("slhdsa_sha2_192f", 0x0914)
+          ("SLH-DSA-SHA2-256s", 0x0915); ("slhdsa_sha2_256s", 0x0915)
+          ("SLH-DSA-SHA2-256f", 0x0916); ("slhdsa_sha2_256f", 0x0916)
+          ("SLH-DSA-SHAKE-128s", 0x0917); ("slhdsa_shake_128s", 0x0917)
+          ("SLH-DSA-SHAKE-128f", 0x0918); ("slhdsa_shake_128f", 0x0918)
+          ("SLH-DSA-SHAKE-192s", 0x0919); ("slhdsa_shake_192s", 0x0919)
+          ("SLH-DSA-SHAKE-192f", 0x091A); ("slhdsa_shake_192f", 0x091A)
+          ("SLH-DSA-SHAKE-256s", 0x091B); ("slhdsa_shake_256s", 0x091B)
+          ("SLH-DSA-SHAKE-256f", 0x091C); ("slhdsa_shake_256f", 0x091C); ("id-slh-dsa-shake-256f", 0x091C)
+          ("FN-DSA-512", 0xFE01); ("fndsa512", 0xFE01); ("fn_dsa_512", 0xFE01)
+          ("FN-DSA-1024", 0xFE02); ("fndsa1024", 0xFE02); ("fn_dsa_1024", 0xFE02) ]
+    let mutable snc = 0
+    while snc < allSigNameChecks.Length do
+        let (nm, expCode) = allSigNameChecks.[snc]
+        match HostTlsPolicy.resolveHostSigId (SigOpenSslName nm) with
+        | Ok code when code = expCode -> ()
+        | _ -> fails <- fails + 1
+        snc <- snc + 1
+    match HostTlsPolicy.resolveHostSigId (SigOpenSslName "rsa_pss_rsae_sha256") with
+    | Error (PqPolicyViolation PqViolationReason.ClassicalSignatureNegotiated) -> ()
+    | _ -> fails <- fails + 1
+    match HostTlsPolicy.resolveHostSigId (SigOpenSslName "ecdsa_secp256r1_sha256") with
+    | Error (PqPolicyViolation PqViolationReason.ClassicalSignatureNegotiated) -> ()
+    | _ -> fails <- fails + 1
+    match HostTlsPolicy.resolveHostSigId (SigOpenSslName "ed25519") with
+    | Error (PqPolicyViolation PqViolationReason.ClassicalSignatureNegotiated) -> ()
+    | _ -> fails <- fails + 1
+    match HostTlsPolicy.resolveHostSigId (SigOpenSslName "unknown_sig") with
+    | Error (PqPolicyViolation PqViolationReason.UnknownOpenSslSigNid) -> ()
+    | _ -> fails <- fails + 1
+    match HostTlsPolicy.resolveHostSigId (SigOpenSslName "--ML-DSA-65") with
+    | Error (PqPolicyViolation PqViolationReason.UnknownOpenSslSigNid) -> ()
+    | _ -> fails <- fails + 1
+
+    // BIO fault injection: BioBufferFull and out-of-bounds return count caught cleanly
+    let alpns : TlsAlpn array = [ TlsAlpn.AlpnH2 ]
+    let cfg = HostTlsTypes.defaultClientConfig "api.fidelity.dev" alpns true
+    let stFull = makeDefaultFaultState ()
+    stFull.ForceBioFull <- true
+    match HostTlsEngine.createContext cfg (makeFaultableOps stFull) with
+    | Ok ctx ->
+        match HostTlsEngine.createSession ctx with
+        | Ok sess ->
+            let sample : int array = [ 0x16; 0x03; 0x03; 0x00; 0x01; 0x00 ]
+            match HostTlsEngine.feedWireBytes sess (View.asReadOnly (View.ofArray sample)) 0 6 with
+            | Error BioBufferFull -> ()
+            | _ -> fails <- fails + 1
+            HostTlsEngine.closeSession sess
+        | Error _ -> fails <- fails + 1
+        HostTlsEngine.closeContext ctx
+    | Error _ -> fails <- fails + 1
+
+    // Out-of-bounds BIO return count (> len) must fault session immediately
+    let stOob = makeDefaultFaultState ()
+    stOob.ForceBadBioWriteLen <- 999
+    match HostTlsEngine.createContext cfg (makeFaultableOps stOob) with
+    | Ok ctx ->
+        match HostTlsEngine.createSession ctx with
+        | Ok sess ->
+            let sample : int array = [ 0x16; 0x03; 0x03; 0x00; 0x01; 0x00 ]
+            match HostTlsEngine.feedWireBytes sess (View.asReadOnly (View.ofArray sample)) 0 6 with
+            | Error InvalidState when HostTlsEngine.sessionState sess = HostTlsSessionState.StateFaulted -> ()
+            | _ -> fails <- fails + 1
+            HostTlsEngine.closeSession sess
+        | Error _ -> fails <- fails + 1
+        HostTlsEngine.closeContext ctx
+    | Error _ -> fails <- fails + 1
+    fails
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let f1 = testLivePqInterop ()
+    let f2 = testConfigVerifyAlpnAndExactSchemes ()
+    let f3 = testHostLibsslPqUnsupported ()
+    let f4 = testOpenSslNidAndPostHandshakeAuditFaults ()
+    let f5 = testGenuineClassicalWirePeersAndHostnameReject ()
+    let f6 = testBioBoundsHypothesisAndProofGates ()
+    let total = f1 + f2 + f3 + f4 + f5 + f6
+    if total = 0 then
+        Console.writeln $"NetTlsHostTlsTests: ALL PASSED (livePqInterop={f1} configVerifyAlpnSchemes={f2} pqUnsupported={f3} nidAndAuditFaults={f4} classicalWirePeers={f5} bioAndProofGates={f6})"
+        0
+    else
+        Console.ewriteln $"NetTlsHostTlsTests: FAILED (livePqInterop={f1} configVerifyAlpnSchemes={f2} pqUnsupported={f3} nidAndAuditFaults={f4} classicalWirePeers={f5} bioAndProofGates={f6})"
+        1
