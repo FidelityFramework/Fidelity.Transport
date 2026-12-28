@@ -1,0 +1,466 @@
+///{ Stratum 6 (Http/Client): RFC 9110 Section 10.2.3 Retry-After parser (delta-seconds AND all
+     three RFC 9110 Section 5.6.7 HTTP-date formats: IMF-fixdate, obsolete RFC 850, and ANSI C
+     asctime() cross-checked via Http/Core/UtcClock), bounded exponential backoff with per-operation
+     jitter seed, and strict HTTP idempotency & pre-response stale-socket gating
+     (Fidelity.Transport #23, TR-003, TR-004, TR-025).
+     - GET/HEAD/PUT/DELETE/OPTIONS/TRACE are eligible on 429/503/pre-response stale connection.
+     - POST/PATCH/CONNECT are REFUSED automatic retry unless ExplicitIdempotentOverride = true.
+     - Inline ProofKernel contracts bind directly to HttpMethod values, bytesReceived = 0 for stale
+       retries, retry termination bound (retriesUsed < MaxRetries), and delay bounds [0..MaxRetryDelayMs].
+}///
+module Fidelity.Transport.Http.Client.RetryPolicy
+
+open Fidelity.Transport.Http.Core.HttpTypes
+open Fidelity.Transport.Http.Core.UtcClock
+open Fidelity.Transport.Http.Client.HttpClientTypes
+
+/// Result of evaluating retry eligibility for an HTTP response status or stale transport error.
+type RetryDecision =
+    | RetryAfterDelay of int
+    | DoNotRetry
+
+signature
+    /// True iff `m` is an RFC 9110 Section 9.2.2 idempotent HTTP method.
+    /// Statically proves POST, PATCH, and CONNECT return false.
+    val isMethodIdempotent (m: HttpMethod) : bool
+
+    /// True iff `m` may be automatically retried (idempotent method OR explicit caller override).
+    /// Statically proves POST, PATCH, and CONNECT return false whenever explicitIdempotentOverride = false.
+    val isRetryEligibleMethod (m: HttpMethod) (explicitIdempotentOverride: bool) : bool
+
+    /// Verified stale-connection retry precondition: requires `retryOnStale && wasReused && bytesReceived = 0`.
+    val canRetryStaleConnection (retryOnStale: bool) (wasReused: bool) (bytesReceived: int) : bool
+
+    /// Verified retry termination bound check (`retriesUsed < maxRetries`).
+    val canRetryAttempt (retriesUsed: int) (maxRetries: int) : bool
+
+    /// Verified delay clamping into `[0 .. maxDelayMs]`.
+    val clampRetryDelayMs (delayMs: int) (maxDelayMs: int) : int
+
+    /// Parse an RFC 9110 IMF-fixdate (`Mon, 28 Dec 2026 09:00:05 GMT`) into Unix epoch seconds.
+    val parseImfFixdateEpochSec (value: string) : Option<int>
+
+    /// Parse an obsolete RFC 850 date (`Monday, 28-Dec-26 09:00:05 GMT`) into Unix epoch seconds.
+    val parseRfc850DateEpochSec (value: string) (nowEpochSec: int) : Option<int>
+
+    /// Parse an ANSI C asctime() date (`Mon Dec 28 09:00:05 2026`) into Unix epoch seconds.
+    val parseAsctimeDateEpochSec (value: string) : Option<int>
+
+    /// Parse any RFC 9110 Section 5.6.7 HTTP-date (IMF-fixdate, RFC 850, or asctime).
+    val parseHttpDateEpochSec (value: string) (nowEpochSec: int) : Option<int>
+
+    /// Parse an RFC 9110 Section 10.2.3 `Retry-After` header value (delta-seconds or any HTTP-date)
+    /// into a bounded delay in milliseconds `[0 .. maxDelayMs]`.
+    val parseRetryAfterMs (headerValue: string) (nowEpochSec: int) (maxDelayMs: int) : Option<int>
+
+    /// Compute bounded exponential backoff with per-operation deterministic jitter in `[0 .. cfg.MaxRetryDelayMs]`.
+    val computeBackoffDelayMs (cfg: RetryConfig) (retriesUsed: int) (jitterSeed: int) : int
+
+    /// Decide whether to retry a 429 or 503 response and compute the exact bounded wait delay in ms.
+    val decideRetryForStatus
+        (cfg: RetryConfig)
+        (m: HttpMethod)
+        (explicitIdempotentOverride: bool)
+        (retriesUsed: int)
+        (statusCode: int)
+        (retryAfterHeader: Option<string>)
+        (nowEpochSec: int)
+        (jitterSeed: int) : RetryDecision
+
+    /// Decide whether to retry a transient stale reused-connection error (`PeerReset` / `UnexpectedEof`),
+    /// strictly permitted ONLY when `wasReusedConnection = true` and `bytesReceived = 0`.
+    val decideRetryForStaleConnection
+        (cfg: RetryConfig)
+        (m: HttpMethod)
+        (explicitIdempotentOverride: bool)
+        (retriesUsed: int)
+        (wasReusedConnection: bool)
+        (bytesReceived: int)
+        (err: HttpClientError) : RetryDecision
+end
+
+module RetryPolicy : gradeZero =
+    let isMethodIdempotent (m: HttpMethod) : bool =
+        ensure (fun ok ->
+            ok = (m <> HttpMethod.Post && m <> HttpMethod.Patch && m <> HttpMethod.Connect))
+        m <> HttpMethod.Post && m <> HttpMethod.Patch && m <> HttpMethod.Connect
+
+    let isRetryEligibleMethod (m: HttpMethod) (explicitIdempotentOverride: bool) : bool =
+        ensure (fun ok ->
+            ok = (explicitIdempotentOverride
+                  || (m <> HttpMethod.Post && m <> HttpMethod.Patch && m <> HttpMethod.Connect)))
+        explicitIdempotentOverride
+        || (m <> HttpMethod.Post && m <> HttpMethod.Patch && m <> HttpMethod.Connect)
+
+    let canRetryStaleConnection (retryOnStale: bool) (wasReused: bool) (bytesReceived: int) : bool =
+        require (0 <= bytesReceived)
+        ensure (fun ok -> ok = (retryOnStale && wasReused && bytesReceived = 0))
+        retryOnStale && wasReused && bytesReceived = 0
+
+    let canRetryAttempt (retriesUsed: int) (maxRetries: int) : bool =
+        require (0 <= retriesUsed && 0 <= maxRetries && maxRetries <= 16)
+        ensure (fun ok -> ok = (retriesUsed < maxRetries))
+        retriesUsed < maxRetries
+
+    let clampRetryDelayMs (delayMs: int) (maxDelayMs: int) : int =
+        require (0 <= maxDelayMs)
+        ensure (fun r -> 0 <= r && r <= maxDelayMs)
+        if delayMs <= 0 then 0
+        elif delayMs >= maxDelayMs then maxDelayMs
+        else delayMs
+
+    let isOws (b: int) : bool =
+        b = 32 || b = 9
+
+    let trimSlice (bs: int array) : int * int =
+        let mutable lo = 0
+        let mutable hi = bs.Length
+        while lo < hi && isOws bs.[lo] do
+            lo <- lo + 1
+        while hi > lo && isOws bs.[hi - 1] do
+            hi <- hi - 1
+        (lo, hi)
+
+    let parseTwoDigits (bs: int array) (off: int) : int =
+        require (0 <= off && off + 2 <= bs.Length)
+        ensure (fun r -> -1 <= r && r <= 99)
+        let d0 = bs.[off] - 48
+        let d1 = bs.[off + 1] - 48
+        if d0 >= 0 && d0 <= 9 && d1 >= 0 && d1 <= 9 then d0 * 10 + d1
+        else -1
+
+    let parseAsctimeDay (bs: int array) (off: int) : int =
+        require (0 <= off && off + 2 <= bs.Length)
+        ensure (fun r -> -1 <= r && r <= 99)
+        if bs.[off] = 32 then
+            let d1 = bs.[off + 1] - 48
+            if d1 >= 1 && d1 <= 9 then d1 else -1
+        else
+            parseTwoDigits bs off
+
+    let parseDayOfWeek3 (bs: int array) (off: int) : int =
+        require (0 <= off && off + 3 <= bs.Length)
+        ensure (fun r -> -1 <= r && r <= 6)
+        let a = bs.[off]
+        let b = bs.[off + 1]
+        let c = bs.[off + 2]
+        if a = 83 && b = 117 && c = 110 then 0       // Sun
+        elif a = 77 && b = 111 && c = 110 then 1     // Mon
+        elif a = 84 && b = 117 && c = 101 then 2     // Tue
+        elif a = 87 && b = 101 && c = 100 then 3     // Wed
+        elif a = 84 && b = 104 && c = 117 then 4     // Thu
+        elif a = 70 && b = 114 && c = 105 then 5     // Fri
+        elif a = 83 && b = 97 && c = 116 then 6      // Sat
+        else -1
+
+    let matchesLiteralAt (bs: int array) (off: int) (lit: string) : bool =
+        let lb = String.toBytes lit
+        if off < 0 || off + lb.Length > bs.Length then false
+        else
+            let mutable eq = true
+            let mutable i = 0
+            while i < lb.Length && eq do
+                if bs.[off + i] <> lb.[i] then eq <- false
+                i <- i + 1
+            eq
+
+    /// Parse full RFC 850 day-of-week name (`Sunday` .. `Saturday`), returning `(dow, nameLen)` or `(-1, 0)`.
+    let parseDayOfWeekFull (bs: int array) (off: int) : int * int =
+        if matchesLiteralAt bs off "Sunday" then (0, 6)
+        elif matchesLiteralAt bs off "Monday" then (1, 6)
+        elif matchesLiteralAt bs off "Tuesday" then (2, 7)
+        elif matchesLiteralAt bs off "Wednesday" then (3, 9)
+        elif matchesLiteralAt bs off "Thursday" then (4, 8)
+        elif matchesLiteralAt bs off "Friday" then (5, 6)
+        elif matchesLiteralAt bs off "Saturday" then (6, 8)
+        else (-1, 0)
+
+    let parseMonth3 (bs: int array) (off: int) : int =
+        require (0 <= off && off + 3 <= bs.Length)
+        ensure (fun r -> 0 <= r && r <= 12)
+        let a = bs.[off]
+        let b = bs.[off + 1]
+        let c = bs.[off + 2]
+        if a = 74 && b = 97 && c = 110 then 1        // Jan
+        elif a = 70 && b = 101 && c = 98 then 2      // Feb
+        elif a = 77 && b = 97 && c = 114 then 3      // Mar
+        elif a = 65 && b = 112 && c = 114 then 4     // Apr
+        elif a = 77 && b = 97 && c = 121 then 5      // May
+        elif a = 74 && b = 117 && c = 110 then 6     // Jun
+        elif a = 74 && b = 117 && c = 108 then 7     // Jul
+        elif a = 65 && b = 117 && c = 103 then 8     // Aug
+        elif a = 83 && b = 101 && c = 112 then 9     // Sep
+        elif a = 79 && b = 99 && c = 116 then 10     // Oct
+        elif a = 78 && b = 111 && c = 118 then 11    // Nov
+        elif a = 68 && b = 101 && c = 99 then 12     // Dec
+        else 0
+
+    let isLeapYear (year: int) : bool =
+        (year % 4 = 0 && year % 100 <> 0) || (year % 400 = 0)
+
+    let daysInMonth (year: int) (month: int) : int =
+        if month = 2 then (if isLeapYear year then 29 else 28)
+        elif month = 4 || month = 6 || month = 9 || month = 11 then 30
+        elif month >= 1 && month <= 12 then 31
+        else 0
+
+    let civilToVerifiedEpochSec (dow: int) (year: int) (month: int) (day: int) (hour: int) (minute: int) (second: int) : Option<int> =
+        if dow < 0 || dow > 6 || year < 1970 || year > 9999
+           || month < 1 || month > 12 || day < 1 || day > daysInMonth year month
+           || hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59 then
+            None
+        else
+            let y = if month <= 2 then year - 1 else year
+            let era = y / 400
+            let yoe = y - era * 400
+            let mp = if month > 2 then month - 3 else month + 9
+            let doy = (153 * mp + 2) / 5 + day - 1
+            let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+            let days = era * 146097 + doe - 719468
+            let epochSec = days * 86400 + hour * 3600 + minute * 60 + second
+            if epochSec < 0 || epochSec > UTC_MAX_EPOCH_SEC then
+                None
+            else
+                match UtcClock.decomposeEpochSec epochSec with
+                | Error _ -> None
+                | Ok dt ->
+                    if dt.Year = year && dt.Month = month && dt.Day = day
+                       && dt.Hour = hour && dt.Minute = minute && dt.Second = second
+                       && dt.DayOfWeek = dow then
+                        Some epochSec
+                    else
+                        None
+
+    /// Parse exact 29-byte RFC 9110 Section 5.6.7 IMF-fixdate (`Mon, 28 Dec 2026 09:00:05 GMT`).
+    let parseImfFixdateEpochSec (value: string) : Option<int> =
+        let bs = String.toBytes value
+        let (lo, hi) = trimSlice bs
+        let len = hi - lo
+        if len <> HTTP_DATE_LEN || lo < 0 || lo + HTTP_DATE_LEN > bs.Length then
+            None
+        elif bs.[lo + 3] <> 44 || bs.[lo + 4] <> 32 || bs.[lo + 7] <> 32
+             || bs.[lo + 11] <> 32 || bs.[lo + 16] <> 32
+             || bs.[lo + 19] <> 58 || bs.[lo + 22] <> 58
+             || bs.[lo + 25] <> 32 || bs.[lo + 26] <> 71 || bs.[lo + 27] <> 77 || bs.[lo + 28] <> 84 then
+            None
+        else
+            let dow = parseDayOfWeek3 bs lo
+            let day = parseTwoDigits bs (lo + 5)
+            let month = parseMonth3 bs (lo + 8)
+            let yHi = parseTwoDigits bs (lo + 12)
+            let yLo = parseTwoDigits bs (lo + 14)
+            let hour = parseTwoDigits bs (lo + 17)
+            let minute = parseTwoDigits bs (lo + 20)
+            let second = parseTwoDigits bs (lo + 23)
+            if yHi < 0 || yLo < 0 then None
+            else civilToVerifiedEpochSec dow (yHi * 100 + yLo) month day hour minute second
+
+    let isTimestampAfter
+        (y1: int) (mo1: int) (d1: int) (h1: int) (mi1: int) (s1: int)
+        (y2: int) (mo2: int) (d2: int) (h2: int) (mi2: int) (s2: int) : bool =
+        if y1 <> y2 then y1 > y2
+        elif mo1 <> mo2 then mo1 > mo2
+        elif d1 <> d2 then d1 > d2
+        elif h1 <> h2 then h1 > h2
+        elif mi1 <> mi2 then mi1 > mi2
+        else s1 > s2
+
+    /// Parse obsolete RFC 850 date (`Monday, 28-Dec-26 09:00:05 GMT`) per RFC 9110 Section 5.6.7,
+    /// comparing the complete timestamp against `now + 50 years` at the century rollover boundary.
+    let parseRfc850DateEpochSec (value: string) (nowEpochSec: int) : Option<int> =
+        let bs = String.toBytes value
+        let (lo, hi) = trimSlice bs
+        if lo < 0 || hi > bs.Length || hi - lo < 28 then
+            None
+        else
+            let (dow, dayNameLen) = parseDayOfWeekFull bs lo
+            if dow < 0 then None
+            else
+                // Expect ", DD-Mon-YY HH:MM:SS GMT" (24 bytes after day name)
+                let p = lo + dayNameLen
+                if p < 0 || p + 24 <> hi || p + 24 > bs.Length then
+                    None
+                elif bs.[p] <> 44 || bs.[p + 1] <> 32
+                     || bs.[p + 4] <> 45 || bs.[p + 8] <> 45
+                     || bs.[p + 11] <> 32 || bs.[p + 14] <> 58 || bs.[p + 17] <> 58
+                     || bs.[p + 20] <> 32 || bs.[p + 21] <> 71 || bs.[p + 22] <> 77 || bs.[p + 23] <> 84 then
+                    None
+                else
+                    let day = parseTwoDigits bs (p + 2)
+                    let month = parseMonth3 bs (p + 5)
+                    let yy = parseTwoDigits bs (p + 9)
+                    let hour = parseTwoDigits bs (p + 12)
+                    let minute = parseTwoDigits bs (p + 15)
+                    let second = parseTwoDigits bs (p + 18)
+                    if yy < 0 then None
+                    else
+                        let (nowY, nowMo, nowD, nowH, nowMi, nowS) =
+                            match UtcClock.decomposeEpochSec nowEpochSec with
+                            | Ok dt -> (dt.Year, dt.Month, dt.Day, dt.Hour, dt.Minute, dt.Second)
+                            | Error _ -> (2026, 12, 28, 0, 0, 0)
+                        let cutY = nowY + 50
+                        let cutD =
+                            let dim = daysInMonth cutY nowMo
+                            if nowD > dim then dim else nowD
+                        let baseCentury = (nowY / 100) * 100
+                        let cHi = baseCentury + yy + 100
+                        let cMid = baseCentury + yy
+                        let cLo = baseCentury + yy - 100
+                        let year =
+                            if not (isTimestampAfter cHi month day hour minute second cutY nowMo cutD nowH nowMi nowS) then cHi
+                            elif not (isTimestampAfter cMid month day hour minute second cutY nowMo cutD nowH nowMi nowS) then cMid
+                            else cLo
+                        civilToVerifiedEpochSec dow year month day hour minute second
+
+    /// Parse obsolete ANSI C asctime() date (`Mon Dec 28 09:00:05 2026` or `Mon Dec  8 09:00:05 2026`).
+    let parseAsctimeDateEpochSec (value: string) : Option<int> =
+        let bs = String.toBytes value
+        let (lo, hi) = trimSlice bs
+        let len = hi - lo
+        if len <> 24 || lo < 0 || lo + 24 > bs.Length then
+            None
+        elif bs.[lo + 3] <> 32 || bs.[lo + 7] <> 32 || bs.[lo + 10] <> 32
+             || bs.[lo + 13] <> 58 || bs.[lo + 16] <> 58 || bs.[lo + 19] <> 32 then
+            None
+        else
+            let dow = parseDayOfWeek3 bs lo
+            let month = parseMonth3 bs (lo + 4)
+            let day = parseAsctimeDay bs (lo + 8)
+            let hour = parseTwoDigits bs (lo + 11)
+            let minute = parseTwoDigits bs (lo + 14)
+            let second = parseTwoDigits bs (lo + 17)
+            let yHi = parseTwoDigits bs (lo + 20)
+            let yLo = parseTwoDigits bs (lo + 22)
+            if yHi < 0 || yLo < 0 then None
+            else civilToVerifiedEpochSec dow (yHi * 100 + yLo) month day hour minute second
+
+    /// Parse any of the three RFC 9110 Section 5.6.7 HTTP-date formats.
+    let parseHttpDateEpochSec (value: string) (nowEpochSec: int) : Option<int> =
+        match parseImfFixdateEpochSec value with
+        | Some s -> Some s
+        | None ->
+            match parseRfc850DateEpochSec value nowEpochSec with
+            | Some s -> Some s
+            | None -> parseAsctimeDateEpochSec value
+
+    let parseDeltaSeconds (bs: int array) (lo: int) (hi: int) : Option<int> =
+        if lo >= hi || lo < 0 || hi > bs.Length then
+            None
+        else
+            let mutable ok = true
+            let mutable acc = 0
+            let mutable i = lo
+            let capSec = 1000000000
+            while i < hi && ok do
+                let d = bs.[i] - 48
+                if d < 0 || d > 9 then
+                    ok <- false
+                else
+                    if acc <= capSec then
+                        acc <- acc * 10 + d
+                        if acc > capSec then acc <- capSec
+                i <- i + 1
+            if ok then Some acc else None
+
+    /// Parse RFC 9110 Section 10.2.3 Retry-After (delta-seconds OR any RFC 9110 HTTP-date) into bounded ms.
+    let parseRetryAfterMs (headerValue: string) (nowEpochSec: int) (maxDelayMs: int) : Option<int> =
+        if maxDelayMs < 0 then
+            None
+        else
+            let bs = String.toBytes headerValue
+            let (lo, hi) = trimSlice bs
+            match parseDeltaSeconds bs lo hi with
+            | Some sec ->
+                let maxSec = maxDelayMs / 1000 + 1
+                if sec >= maxSec then
+                    Some (clampRetryDelayMs maxDelayMs maxDelayMs)
+                else
+                    Some (clampRetryDelayMs (sec * 1000) maxDelayMs)
+            | None ->
+                match parseHttpDateEpochSec headerValue nowEpochSec with
+                | None -> None
+                | Some targetSec ->
+                    if targetSec <= nowEpochSec then
+                        Some 0
+                    else
+                        let deltaSec = targetSec - nowEpochSec
+                        let maxSec = maxDelayMs / 1000 + 1
+                        if deltaSec >= maxSec then
+                            Some (clampRetryDelayMs maxDelayMs maxDelayMs)
+                        else
+                            Some (clampRetryDelayMs (deltaSec * 1000) maxDelayMs)
+
+    /// Bounded exponential backoff with per-operation deterministic jitter strictly in `[0 .. cfg.MaxRetryDelayMs]`.
+    let computeBackoffDelayMs (cfg: RetryConfig) (retriesUsed: int) (jitterSeed: int) : int =
+        require (0 <= retriesUsed && retriesUsed <= 16)
+        ensure (fun r -> 0 <= r && r <= cfg.MaxRetryDelayMs)
+        let mutable delay = cfg.BaseDelayMs
+        let mutable step = 0
+        while step < retriesUsed do
+            if delay >= cfg.MaxRetryDelayMs then
+                delay <- cfg.MaxRetryDelayMs
+            else
+                let doubled = delay * 2
+                delay <- if doubled > cfg.MaxRetryDelayMs || doubled < delay then cfg.MaxRetryDelayMs else doubled
+            step <- step + 1
+        let clampedBase = clampRetryDelayMs delay cfg.MaxRetryDelayMs
+        if cfg.JitterPercent = 0 || clampedBase = 0 then
+            clampedBase
+        else
+            let span = (clampedBase * cfg.JitterPercent) / 100
+            if span <= 0 then
+                clampedBase
+            else
+                // Per-operation seed-mixed deterministic jitter in [-span .. +span]
+                let mixed = ((retriesUsed + 1) * 1103515245 + jitterSeed * 2654435761 + 97) &&& 2147483647
+                let span2 = span * 2 + 1
+                let offset = (mixed % span2) - span
+                clampRetryDelayMs (clampedBase + offset) cfg.MaxRetryDelayMs
+
+    let decideRetryForStatus
+        (cfg: RetryConfig)
+        (m: HttpMethod)
+        (explicitIdempotentOverride: bool)
+        (retriesUsed: int)
+        (statusCode: int)
+        (retryAfterHeader: Option<string>)
+        (nowEpochSec: int)
+        (jitterSeed: int) : RetryDecision =
+        if retriesUsed < 0 || retriesUsed > 16 || not (canRetryAttempt retriesUsed cfg.MaxRetries) then
+            DoNotRetry
+        elif not (isRetryEligibleMethod m explicitIdempotentOverride) then
+            DoNotRetry
+        else
+            let eligibleStatus =
+                (statusCode = 429 && cfg.RetryOn429)
+                || (statusCode = 503 && cfg.RetryOn503)
+            if not eligibleStatus then
+                DoNotRetry
+            else
+                match retryAfterHeader with
+                | Some hdrVal ->
+                    match parseRetryAfterMs hdrVal nowEpochSec cfg.MaxRetryDelayMs with
+                    | Some d -> RetryAfterDelay (clampRetryDelayMs d cfg.MaxRetryDelayMs)
+                    | None -> RetryAfterDelay (computeBackoffDelayMs cfg retriesUsed jitterSeed)
+                | None ->
+                    RetryAfterDelay (computeBackoffDelayMs cfg retriesUsed jitterSeed)
+
+    let decideRetryForStaleConnection
+        (cfg: RetryConfig)
+        (m: HttpMethod)
+        (explicitIdempotentOverride: bool)
+        (retriesUsed: int)
+        (wasReusedConnection: bool)
+        (bytesReceived: int)
+        (err: HttpClientError) : RetryDecision =
+        if bytesReceived < 0 || not (canRetryStaleConnection cfg.RetryOnStaleConnection wasReusedConnection bytesReceived) then
+            DoNotRetry
+        elif retriesUsed < 0 || retriesUsed > 16 || not (canRetryAttempt retriesUsed cfg.MaxRetries) then
+            DoNotRetry
+        elif not (isRetryEligibleMethod m explicitIdempotentOverride) then
+            DoNotRetry
+        else
+            match err with
+            | PeerReset -> RetryAfterDelay 0
+            | UnexpectedEof -> RetryAfterDelay 0
+            | _ -> DoNotRetry

@@ -1,0 +1,1193 @@
+///{ Stratum 6 (Http/Client): Promoted Option A2 incremental sans-IO request streaming and
+     framing-driven response completion state machine (Fidelity.Transport #23, TR-003, TR-004,
+     TR-007, TR-019, TR-023, TR-024, TR-025).
+     - Zero full-file memory buffering: streams known-length `StreamingMultipartPart` sources via
+       bounded `PartReadFn` reads (`<= chunkCap`) with precomputed `Content-Length` and persistent
+       cross-chunk RFC 7578 delimiter-collision verification (`MultipartWriteState`).
+     - Globally monotonic composite send progress (`compositeProgress`) enforced through a single
+       ProofKernel-verified transition helper (`checkedProgressTransition`) with zero bypassed writes.
+     - Sticky terminal completion (`EX_PHASE_COMPLETE` / `EX_PHASE_FAILED`) across both send and
+       receive directions (RFC 9112 Section 9.5 early final response halts further send output).
+     - Framing-driven response completion over `Http/Http1/Http1Parser` completing immediately on
+       `BodyNone`, `Content-Length`, or terminating 0-chunk without awaiting EOF.
+}///
+module Fidelity.Transport.Http.Client.MultipartStreamExchange
+
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Http.Core.HttpTypes
+open Fidelity.Transport.Http.Core.RespSpan
+open Fidelity.Transport.Http.Http1.SimdScan
+open Fidelity.Transport.Http.Http1.ChunkedCodec
+open Fidelity.Transport.Http.Http1.Http1Parser
+open Fidelity.Transport.Http.Http1.MultipartCodec
+open Fidelity.Transport.Http.Client.HttpClientTypes
+
+let literal SEND_STAGE_HEAD = 0
+let literal SEND_STAGE_BYTES_BODY = 1
+let literal SEND_STAGE_MP_PART_HDR = 2
+let literal SEND_STAGE_MP_PART_DATA = 3
+let literal SEND_STAGE_MP_PART_CRLF = 4
+let literal SEND_STAGE_MP_CLOSING = 5
+let literal SEND_STAGE_COMPLETE = 6
+
+let literal EX_PHASE_SENDING = 0
+let literal EX_PHASE_READING_HEAD = 1
+let literal EX_PHASE_READING_BODY = 2
+let literal EX_PHASE_COMPLETE = 3
+let literal EX_PHASE_FAILED = 4
+
+/// Outcome of one bounded incremental send-chunk step.
+type SendChunkOutcome =
+    | SendChunkBytes of int
+    | SendFinished
+    | SendFailed of HttpClientError
+
+/// Parsed HTTP/1.1 response assembled by framing-driven completion.
+type FramedHttpResponse = {
+    Head: ParsedResponseHead
+    Headers: HttpHeader array
+    RawBody: int array
+}
+
+/// Outcome of feeding incoming response wire bytes (or EOF) into the sans-IO exchange.
+type ExchangeReadOutcome =
+    | ReadNeedMore
+    | ReadComplete of FramedHttpResponse
+    | ReadFailed of HttpClientError
+
+signature
+    type StreamExchange
+
+    /// Verified bounded chunk take size: `0 < take && take <= rem && take <= chunkCap`.
+    val checkedChunkTake (rem: int) (chunkCap: int) : int
+
+    /// Globally monotonic composite progress metric across `(stage, partIdx, partCount)`:
+    /// 0 (head) -> 1 (bytes body) | [2+3*i (part hdr) -> 3+3*i (part data) -> 4+3*i (part crlf)] ->
+    /// 2+3*N (closing) -> 3+3*N (complete).
+    val compositeProgress (stage: int) (partIdx: int) (partCount: int) : int
+
+    /// Verified STRICT forward composite progress transition (`curProgress < nextProgress <= terminalProgress`).
+    val checkedProgressTransition (curProgress: int) (nextProgress: int) (terminalProgress: int) : int
+
+    /// Verified sticky terminal progress transition (`curProgress <= terminalProgress -> r = terminalProgress`).
+    val checkedTerminalTransition (curProgress: int) (terminalProgress: int) : int
+
+    /// Runtime-checked strict forward progress transition rejecting equal non-terminal or backwards steps.
+    val tryProgressTransition (curProgress: int) (nextProgress: int) (terminalProgress: int) : Result<int, HttpClientError>
+
+    /// Verified bounded send-chunk written byte count (`0 <= written <= chunkCap`).
+    val checkedSendChunkWritten (written: int) (chunkCap: int) : int
+
+    /// Verified multipart part-index advancement (`0 <= curPartIdx < partCount`).
+    val checkedNextPartIndex (curPartIdx: int) (partCount: int) : int
+
+    /// Verified monotonic deadline remaining calculation (`rem >= 0`, `0` once expired).
+    val checkedDeadlineRemainingMs (nowMs: int) (deadlineMs: int) : int
+
+    /// True iff `hdrs` contains a `Connection` header with a `close` token (case-insensitive, RFC 9112 §9.6).
+    val hasConnectionCloseHeader (hdrs: HttpHeader array) : bool
+
+    /// Create a sans-IO incremental Option A2 request/response exchange with precomputed Content-Length
+    /// and bounded chunk scratch capacity (zero full-file input or wire buffering).
+    val createExchange
+        (req: HttpClientRequest)
+        (keepAlive: bool)
+        (chunkCap: int)
+        (maxResponseWireBytes: int)
+        (readDeadlineMs: int)
+        (totalDeadlineMs: int) : Result<StreamExchange, HttpClientError>
+
+    /// Update the active response-read deadline once entering the receive phase (single read-deadline authority).
+    val setReadDeadline (ex: StreamExchange) (readDeadlineMs: int) : unit
+
+    /// Emit the next bounded request wire chunk (`0 <= written <= chunkCap`) into `outScratch`.
+    /// Sticky terminal: returns `SendFinished` (0 bytes) once `EX_PHASE_COMPLETE` (including early final response).
+    val stepSendChunk (ex: StreamExchange) (outScratch: View<int>) (chunkCap: int) (nowMs: int) : SendChunkOutcome
+
+    /// Feed incoming HTTP/1.1 response wire bytes; completes immediately when framing finishes.
+    /// Sticky terminal: returns cached `ReadComplete` / `ReadFailed` once terminal.
+    val feedResponseBytes (ex: StreamExchange) (src: ReadOnlyView<int>) (off: int) (len: int) (nowMs: int) : ExchangeReadOutcome
+
+    /// Signal transport EOF while reading a response (completes close-delimited responses,
+    /// fails closed with UnexpectedEof on truncated headers/Content-Length/chunked bodies).
+    val feedResponseEof (ex: StreamExchange) : ExchangeReadOutcome
+
+    val sendStage (ex: StreamExchange) : int
+    val sendProgress (ex: StreamExchange) : int
+    val partIndex (ex: StreamExchange) : int
+    val phase (ex: StreamExchange) : int
+    val isTerminal (ex: StreamExchange) : bool
+    val isSendFlushed (ex: StreamExchange) : bool
+    val totalBytesSent (ex: StreamExchange) : int
+    val peakChunkWritten (ex: StreamExchange) : int
+    val sendSteps (ex: StreamExchange) : int
+    val headReceived (ex: StreamExchange) : bool
+    /// True iff a final non-1xx HTTP response status head (`>= 200`) has already been parsed
+    /// (even while the response body is still incomplete / returning `ReadNeedMore`, RFC 9112 §9.5).
+    val hasEarlyFinalResponseHead (ex: StreamExchange) : bool
+    /// True iff the response framing has reached terminal completion (`EX_PHASE_COMPLETE`).
+    val isResponseComplete (ex: StreamExchange) : bool
+    val receivedWireBytes (ex: StreamExchange) : int
+    val remainingReadMs (ex: StreamExchange) (nowMs: int) : int
+    val remainingTotalMs (ex: StreamExchange) (nowMs: int) : int
+end
+
+module MultipartStreamExchange : gradeZero =
+    let emptyPartRead (_partIdx: int) (_off: int) (_maxLen: int) (_dst: View<int>) : Result<int, HttpClientError> =
+        Error (InvalidRequest "no streaming multipart reader configured")
+
+    type StreamExchange = {
+        ReqMethod: HttpMethod
+        HeadBytes: int array
+        CrlfBytes: int array
+        MpBoundary: string
+        MpParts: StreamingMultipartPart array
+        PartRead: PartReadFn
+        PartSrcScratch: int array
+        MpClosing: int array
+        BodyBytes: int array
+        IsMultipart: bool
+        ChunkCap: int
+        MaxResponseWireBytes: int
+        mutable ReadDeadlineMs: int
+        TotalDeadlineMs: int
+        mutable SendStage: int
+        mutable SendProgress: int
+        mutable SendOff: int
+        mutable PartIdx: int
+        mutable CurPartHdr: int array
+        mutable PartWriteState: MultipartWriteState
+        mutable TotalBytesSent: int
+        mutable PeakChunkWritten: int
+        mutable SendSteps: int
+        mutable Phase: int
+        mutable TerminalError: HttpClientError
+        mutable RespBuf: int array
+        mutable RespLen: int
+        mutable HeadParsed: bool
+        mutable ParsedHead: ParsedResponseHead
+        mutable ParsedHeaders: HttpHeader array
+        mutable BodyDecoder: ResponseBodyDecoderState
+        mutable BodyOut: int array
+        mutable BodyLen: int
+        mutable HeadConsumed: int
+        Limits: Http1Limits
+        HeaderTable: HeaderSpanTable
+    }
+
+    let checkedChunkTake (rem: int) (chunkCap: int) : int =
+        require (0 < rem && 0 < chunkCap)
+        ensure (fun take -> 0 < take && take <= rem && take <= chunkCap)
+        if rem <= chunkCap then rem else chunkCap
+
+    let compositeProgress (stage: int) (partIdx: int) (partCount: int) : int =
+        require (0 <= stage && stage <= 6
+                 && 0 <= partIdx && 0 <= partCount && partIdx <= partCount && partCount <= 1000000)
+        ensure (fun p -> 0 <= p && p <= 3 + partCount * 3)
+        if stage = 0 then 0
+        elif stage = 1 then 1
+        elif stage = 2 && partIdx < partCount then 2 + partIdx * 3
+        elif stage = 3 && partIdx < partCount then 3 + partIdx * 3
+        elif stage = 4 && partIdx < partCount then 4 + partIdx * 3
+        elif stage = 5 then 2 + partCount * 3
+        else 3 + partCount * 3
+
+    let checkedProgressTransition (curProgress: int) (nextProgress: int) (terminalProgress: int) : int =
+        require (0 <= curProgress
+                 && curProgress < nextProgress
+                 && nextProgress <= terminalProgress)
+        ensure (fun r ->
+            r = nextProgress
+            && curProgress < r
+            && r <= terminalProgress)
+        nextProgress
+
+    let checkedTerminalTransition (curProgress: int) (terminalProgress: int) : int =
+        require (0 <= curProgress && curProgress <= terminalProgress)
+        ensure (fun r -> r = terminalProgress && curProgress <= r)
+        terminalProgress
+
+    let tryProgressTransition (curProgress: int) (nextProgress: int) (terminalProgress: int) : Result<int, HttpClientError> =
+        if curProgress < 0 || curProgress >= nextProgress || nextProgress > terminalProgress then
+            Error (TransportFault FaultKind.FaultProtocolViolation)
+        else
+            Ok (checkedProgressTransition curProgress nextProgress terminalProgress)
+
+    let checkedSendChunkWritten (written: int) (chunkCap: int) : int =
+        require (0 <= written && 0 < chunkCap && written <= chunkCap)
+        ensure (fun r -> r = written && 0 <= r && r <= chunkCap)
+        written
+
+    let checkedNextPartIndex (curPartIdx: int) (partCount: int) : int =
+        require (0 <= curPartIdx && curPartIdx < partCount)
+        ensure (fun nextIdx -> nextIdx = curPartIdx + 1 && nextIdx <= partCount)
+        curPartIdx + 1
+
+    let checkedDeadlineRemainingMs (nowMs: int) (deadlineMs: int) : int =
+        require (0 <= nowMs && 0 <= deadlineMs)
+        ensure (fun rem -> rem >= 0 && (nowMs < deadlineMs || rem = 0))
+        if deadlineMs > nowMs then deadlineMs - nowMs else 0
+
+    /// Centralized send-progress mutation site (all three mutable fields updated exclusively here).
+    let commitSendProgress (ex: StreamExchange) (nextStage: int) (nextPartIdx: int) (nextP: int) : unit =
+        ex.SendStage <- nextStage
+        ex.PartIdx <- nextPartIdx
+        ex.SendProgress <- nextP
+
+    /// Strict forward send-progress transition mutator: rejects equal non-terminal and backwards transitions.
+    let transitionSend (ex: StreamExchange) (nextStage: int) (nextPartIdx: int) : Result<int, HttpClientError> =
+        let partCount = ex.MpParts.Length
+        if nextStage < 0 || nextStage > 6 || nextPartIdx < 0 || nextPartIdx > partCount || partCount > 1000000
+           || (nextStage >= 2 && nextStage <= 4 && nextPartIdx >= partCount)
+           || ex.SendProgress < 0 then
+            Error (TransportFault FaultKind.FaultProtocolViolation)
+        else
+            let termP = 3 + partCount * 3
+            let targetP = compositeProgress nextStage nextPartIdx partCount
+            if ex.SendProgress >= targetP || targetP > termP then
+                Error (TransportFault FaultKind.FaultProtocolViolation)
+            else
+                let nextP = checkedProgressTransition ex.SendProgress targetP termP
+                commitSendProgress ex nextStage nextPartIdx nextP
+                Ok nextP
+
+    /// Sticky terminal send-progress transition mutator (preserves terminal idempotence at SEND_STAGE_COMPLETE).
+    let transitionSendTerminal (ex: StreamExchange) : Result<int, HttpClientError> =
+        let partCount = ex.MpParts.Length
+        if partCount > 1000000 || ex.SendProgress < 0 then
+            Error (TransportFault FaultKind.FaultProtocolViolation)
+        else
+            let termP = 3 + partCount * 3
+            if ex.SendProgress > termP then
+                Error (TransportFault FaultKind.FaultProtocolViolation)
+            else
+                let nextP = checkedTerminalTransition ex.SendProgress termP
+                commitSendProgress ex SEND_STAGE_COMPLETE partCount nextP
+                Ok nextP
+
+    let failExchange (ex: StreamExchange) (err: HttpClientError) : unit =
+        if ex.Phase <> EX_PHASE_COMPLETE && ex.Phase <> EX_PHASE_FAILED then
+            ex.Phase <- EX_PHASE_FAILED
+            ex.TerminalError <- err
+
+    let hasConnectionHeader (hdrs: HttpHeader array) : bool =
+        let mutable found = false
+        let mutable i = 0
+        while i < hdrs.Length && not found do
+            if HttpClientTypes.asciiEqualsIgnoreCase hdrs.[i].Name "Connection" then
+                found <- true
+            i <- i + 1
+        found
+
+    let isCloseTokenSlice (bs: int array) (lo: int) (hi: int) : bool =
+        let mutable a = lo
+        let mutable b = hi
+        while a < b && (bs.[a] = 32 || bs.[a] = 9) do a <- a + 1
+        while b > a && (bs.[b - 1] = 32 || bs.[b - 1] = 9) do b <- b - 1
+        if b - a <> 5 then false
+        else
+            let toLow x = if x >= 65 && x <= 90 then x + 32 else x
+            toLow bs.[a] = 99
+            && toLow bs.[a + 1] = 108
+            && toLow bs.[a + 2] = 111
+            && toLow bs.[a + 3] = 115
+            && toLow bs.[a + 4] = 101
+
+    let hasConnectionCloseHeader (hdrs: HttpHeader array) : bool =
+        let mutable found = false
+        let mutable i = 0
+        while i < hdrs.Length && not found do
+            if HttpClientTypes.asciiEqualsIgnoreCase hdrs.[i].Name "Connection" then
+                let bs = String.toBytes hdrs.[i].Value
+                let mutable start = 0
+                let mutable j = 0
+                while j <= bs.Length && not found do
+                    if j = bs.Length || bs.[j] = 44 then
+                        if isCloseTokenSlice bs start j then
+                            found <- true
+                        start <- j + 1
+                    j <- j + 1
+            i <- i + 1
+        found
+
+    let setReadDeadline (ex: StreamExchange) (readDeadlineMs: int) : unit =
+        if readDeadlineMs >= 0 then
+            ex.ReadDeadlineMs <- readDeadlineMs
+
+    let buildWireHeaders (hdrs: HttpHeader array) (keepAlive: bool) : HttpHeader array =
+        if not keepAlive || hasConnectionHeader hdrs then
+            hdrs
+        else
+            let out : HttpHeader array = Array.create (hdrs.Length + 1) { Name = ""; Value = "" }
+            let mutable i = 0
+            while i < hdrs.Length do
+                out.[i] <- hdrs.[i]
+                i <- i + 1
+            out.[hdrs.Length] <- { Name = "Connection"; Value = "keep-alive" }
+            out
+
+    let emptyParsedHead () : ParsedResponseHead =
+        {
+            Version = HttpVersion.Http11
+            StatusCode = 0
+            HeaderCount = 0
+            BodyStart = 0
+            Framing = BodyFramingKind.BodyNone
+            ContentLength = 0
+            ContentCoding = ContentCodingKind.CodingIdentity
+            KeepAlive = false
+            IsBodyless = true
+            MustClose = false
+            RetryAfterSeconds = -1
+            ConsumedHeadBytes = 0
+        }
+
+    let partMetaOnly (p: StreamingMultipartPart) : MultipartPart =
+        {
+            FieldName = p.FieldName
+            FileName = p.FileName
+            ContentType = p.ContentType
+            Data = Array.zeroCreate 0
+        }
+
+    let materializePartHeader (boundary: string) (part: StreamingMultipartPart) : Result<int array, HttpClientError> =
+        let meta = partMetaOnly part
+        match MultipartCodec.measurePartHeader boundary meta with
+        | Error _ -> Error (InvalidRequest "invalid multipart part header metadata")
+        | Ok hLen ->
+            if hLen <= 0 then
+                Error (InvalidRequest "empty multipart part header")
+            else
+                let buf : int array = Array.zeroCreate hLen
+                let cur = Faults.create hLen
+                match MultipartCodec.writePartHeaderInto boundary meta (View.ofArray buf) cur with
+                | Error _ -> Error (InvalidRequest "failed to encode multipart part header")
+                | Ok cEnd ->
+                    if Faults.isFaulted cEnd || cEnd.Offset <> hLen then
+                        Error (TransportFault cEnd.Fault)
+                    else
+                        Ok buf
+
+    let materializeClosingBoundary (boundary: string) : Result<int array, HttpClientError> =
+        match MultipartCodec.validateBoundary boundary with
+        | Error _ -> Error (InvalidRequest "invalid RFC 2046 multipart boundary")
+        | Ok bLen ->
+            if bLen < 1 || bLen > MULTIPART_MAX_BOUNDARY_LEN then
+                Error (InvalidRequest "invalid RFC 2046 multipart boundary length")
+            else
+                let closeLen = MultipartCodec.closingBoundaryLen bLen
+                let buf : int array = Array.zeroCreate closeLen
+                let cur = Faults.create closeLen
+                match MultipartCodec.writeClosingBoundaryInto boundary (View.ofArray buf) cur with
+                | Error _ -> Error (InvalidRequest "failed to encode multipart closing boundary")
+                | Ok cEnd ->
+                    if Faults.isFaulted cEnd || cEnd.Offset <> closeLen then
+                        Error (TransportFault cEnd.Fault)
+                    else
+                        Ok buf
+
+    /// Compute exact multipart Content-Length strictly from part metadata + TotalLength (zero file buffering).
+    let computeStreamingMultipartBodyLen (boundary: string) (parts: StreamingMultipartPart array) : Result<int, HttpClientError> =
+        match MultipartCodec.validateBoundary boundary with
+        | Error _ -> Error (InvalidRequest "invalid RFC 2046 multipart boundary")
+        | Ok bLen ->
+            if bLen < 1 || bLen > MULTIPART_MAX_BOUNDARY_LEN then
+                Error (InvalidRequest "invalid RFC 2046 multipart boundary length")
+            else
+                let mutable total = 0
+                let mutable errOpt : Result<unit, HttpClientError> = Ok ()
+                let mutable i = 0
+                while i < parts.Length && (match errOpt with | Ok () -> true | Error _ -> false) do
+                    let p = parts.[i]
+                    if p.TotalLength < 0 || p.TotalLength > MULTIPART_MAX_TOTAL_LEN then
+                        errOpt <- Error (InvalidRequest "invalid streaming multipart part TotalLength")
+                    else
+                        match MultipartCodec.measurePartHeader boundary (partMetaOnly p) with
+                        | Error _ -> errOpt <- Error (InvalidRequest "invalid multipart part header metadata")
+                        | Ok hLen ->
+                            if hLen < 0 || total < 0 || total > MULTIPART_MAX_TOTAL_LEN then
+                                errOpt <- Error (InvalidRequest "invalid multipart part header length")
+                            else
+                                let t1 = MultipartCodec.checkedAddMultipartTotal total hLen MULTIPART_MAX_TOTAL_LEN
+                                if t1 < 0 || t1 > MULTIPART_MAX_TOTAL_LEN then
+                                    errOpt <- Error (FramingError HttpError.ResponseTooLarge)
+                                else
+                                    let t2 = MultipartCodec.checkedAddMultipartTotal t1 p.TotalLength MULTIPART_MAX_TOTAL_LEN
+                                    if t2 < 0 || t2 > MULTIPART_MAX_TOTAL_LEN then
+                                        errOpt <- Error (FramingError HttpError.ResponseTooLarge)
+                                    else
+                                        let t3 = MultipartCodec.checkedAddMultipartTotal t2 2 MULTIPART_MAX_TOTAL_LEN
+                                        if t3 < 0 || t3 > MULTIPART_MAX_TOTAL_LEN then
+                                            errOpt <- Error (FramingError HttpError.ResponseTooLarge)
+                                        else
+                                            total <- t3
+                    i <- i + 1
+                match errOpt with
+                | Error e -> Error e
+                | Ok () ->
+                    let closeLen = MultipartCodec.closingBoundaryLen bLen
+                    if total < 0 || total > MULTIPART_MAX_TOTAL_LEN || closeLen < 0 then
+                        Error (FramingError HttpError.ResponseTooLarge)
+                    else
+                        let finalLen = MultipartCodec.checkedAddMultipartTotal total closeLen MULTIPART_MAX_TOTAL_LEN
+                        if finalLen < 0 then Error (FramingError HttpError.ResponseTooLarge)
+                        else Ok finalLen
+
+    let isValidTokenStr (s: string) : bool =
+        let bs = String.toBytes s
+        if bs.Length = 0 then false
+        else
+            let mutable ok = true
+            let mutable i = 0
+            while i < bs.Length && ok do
+                if not (SimdScan.isValidTchar bs.[i]) then ok <- false
+                i <- i + 1
+            ok
+
+    let hasControlOrCrLfStr (s: string) (allowTab: bool) : bool =
+        let bs = String.toBytes s
+        let mutable bad = false
+        let mutable i = 0
+        while i < bs.Length && not bad do
+            let b = bs.[i]
+            if b < 0 || b > 255 || b = 0 || b = 10 || b = 13 || b = 127 then bad <- true
+            elif b < 32 && not (allowTab && b = 9) then bad <- true
+            i <- i + 1
+        bad
+
+    let isValidPathStr (path: string) : bool =
+        let bs = String.toBytes path
+        if bs.Length = 0 || bs.[0] <> 47 then false
+        else
+            let mutable ok = true
+            let mutable i = 0
+            while i < bs.Length && ok do
+                let b = bs.[i]
+                if b <= 32 || b >= 127 || b = 35 then ok <- false
+                i <- i + 1
+            ok
+
+    let isValidHostStr (host: string) : bool =
+        let bs = String.toBytes host
+        if bs.Length = 0 then false
+        else
+            let mutable ok = true
+            let mutable i = 0
+            while i < bs.Length && ok do
+                let b = bs.[i]
+                if b <= 32 || b >= 127 || b = 47 || b = 63 || b = 35 || b = 64 then ok <- false
+                i <- i + 1
+            ok
+
+    let parseDecimalNonNegStr (s: string) : option<int> =
+        let bs = String.toBytes s
+        let mutable lo = 0
+        let mutable hi = bs.Length
+        while lo < hi && (bs.[lo] = 32 || bs.[lo] = 9) do lo <- lo + 1
+        while hi > lo && (bs.[hi - 1] = 32 || bs.[hi - 1] = 9) do hi <- hi - 1
+        if lo >= hi then None
+        else
+            let mutable acc = 0
+            let mutable ok = true
+            let mutable i = lo
+            while i < hi && ok do
+                let d = bs.[i] - 48
+                if d < 0 || d > 9 then ok <- false
+                elif acc <= 461168601842738790 then
+                    acc <- acc * 10 + d
+                else
+                    ok <- false
+                i <- i + 1
+            if ok then Some acc else None
+
+    let decimalDigits (v: int) : int =
+        if v < 10 then 1
+        elif v < 100 then 2
+        elif v < 1000 then 3
+        elif v < 10000 then 4
+        elif v < 100000 then 5
+        elif v < 1000000 then 6
+        else
+            let mutable x = v
+            let mutable d = 0
+            while x > 0 do
+                d <- d + 1
+                x <- x / 10
+            if d < 1 then 1 else d
+
+    /// Build exact HTTP/1.1 request head for streaming multipart without touching any part payload bytes.
+    let buildStreamingMultipartHead
+        (req: HttpClientRequest)
+        (wireHeaders: HttpHeader array)
+        (boundary: string)
+        (bodyLen: int) : Result<int array, HttpClientError> =
+        if req.Port <= 0 || req.Port > 65535 then
+            Error (InvalidRequest "port must be in 1..65535")
+        elif not (isValidHostStr req.Host) then
+            Error (InvalidRequest "invalid req.Host hostname")
+        elif not (isValidPathStr req.Path) then
+            Error (InvalidRequest "request path must start with '/' and contain no whitespace/CTL")
+        else
+            let mutable errOpt : Result<unit, HttpClientError> = Ok ()
+            let mutable hostCount = 0
+            let mutable connCount = 0
+            let mutable hasAcceptEnc = false
+            let mutable clCount = 0
+            let mutable customHdrBytes = 0
+            let mutable i = 0
+            while i < wireHeaders.Length && (match errOpt with | Ok () -> true | Error _ -> false) do
+                let hName = wireHeaders.[i].Name
+                let hVal = wireHeaders.[i].Value
+                if not (isValidTokenStr hName) then
+                    errOpt <- Error (InvalidRequest "invalid HTTP header name")
+                elif hasControlOrCrLfStr hVal true then
+                    errOpt <- Error (InvalidRequest "invalid HTTP header value (CTL/CRLF)")
+                elif HttpClientTypes.asciiEqualsIgnoreCase hName "Transfer-Encoding" then
+                    errOpt <- Error (InvalidRequest "caller Transfer-Encoding header is forbidden")
+                elif HttpClientTypes.asciiEqualsIgnoreCase hName "Content-Type" then
+                    errOpt <- Error (InvalidRequest "caller Content-Type conflicts with streaming multipart")
+                else
+                    customHdrBytes <- customHdrBytes + hName.Length + 2 + hVal.Length + 2
+                    if HttpClientTypes.asciiEqualsIgnoreCase hName "Host" then
+                        hostCount <- hostCount + 1
+                        if hostCount > 1 then errOpt <- Error (InvalidRequest "duplicate Host header")
+                    elif HttpClientTypes.asciiEqualsIgnoreCase hName "Connection" then
+                        connCount <- connCount + 1
+                        if connCount > 1 then errOpt <- Error (InvalidRequest "duplicate Connection header")
+                    elif HttpClientTypes.asciiEqualsIgnoreCase hName "Accept-Encoding" then
+                        hasAcceptEnc <- true
+                    elif HttpClientTypes.asciiEqualsIgnoreCase hName "Content-Length" then
+                        clCount <- clCount + 1
+                        if clCount > 1 then
+                            errOpt <- Error (InvalidRequest "duplicate Content-Length header")
+                        else
+                            match parseDecimalNonNegStr hVal with
+                            | None -> errOpt <- Error (InvalidRequest "invalid caller Content-Length header")
+                            | Some declared ->
+                                if declared <> bodyLen then
+                                    errOpt <- Error (InvalidRequest "caller Content-Length disagrees with streaming multipart length")
+                i <- i + 1
+            match errOpt with
+            | Error e -> Error e
+            | Ok () ->
+                let emitHost = hostCount = 0
+                let emitConn = connCount = 0
+                let emitEnc = not hasAcceptEnc
+                let emitCl = clCount = 0
+                let mStr = HttpTypes.methodToString req.Method
+                let isDefaultPort = (req.UseTls && req.Port = 443) || (not req.UseTls && req.Port = 80)
+                let hostLineLen =
+                    if not emitHost then 0
+                    elif isDefaultPort then 6 + req.Host.Length + 2
+                    else 6 + req.Host.Length + 1 + decimalDigits req.Port + 2
+                let connLineLen = if emitConn then 19 else 0
+                let encLineLen = if emitEnc then 32 else 0
+                let ctLineLen = 44 + boundary.Length + 2
+                let clLineLen = if emitCl then 16 + decimalDigits bodyLen + 2 else 0
+                let totalHead =
+                    mStr.Length + 1 + req.Path.Length + 11
+                    + hostLineLen + connLineLen + encLineLen + ctLineLen + clLineLen
+                    + customHdrBytes + 2
+                let headBuf : int array = Array.zeroCreate totalHead
+                let dst = View.ofArray headBuf
+                let mutable c = RespSpan.writeAscii dst (Faults.create totalHead) mStr
+                c <- Faults.writeOctet dst c 32
+                c <- RespSpan.writeAscii dst c req.Path
+                c <- RespSpan.writeAscii dst c " HTTP/1.1\r\n"
+                if emitHost then
+                    c <- RespSpan.writeAscii dst c "Host: "
+                    c <- RespSpan.writeAscii dst c req.Host
+                    if not isDefaultPort then
+                        c <- Faults.writeOctet dst c 58
+                        c <- RespSpan.writeInt64 dst c req.Port
+                    c <- RespSpan.writeAscii dst c "\r\n"
+                if emitConn then
+                    c <- RespSpan.writeAscii dst c "Connection: close\r\n"
+                if emitEnc then
+                    c <- RespSpan.writeAscii dst c "Accept-Encoding: gzip, deflate\r\n"
+                c <- RespSpan.writeAscii dst c "Content-Type: multipart/form-data; boundary="
+                c <- RespSpan.writeAscii dst c boundary
+                c <- RespSpan.writeAscii dst c "\r\n"
+                if emitCl then
+                    c <- RespSpan.writeContentLengthHeader dst c bodyLen
+                let mutable hi = 0
+                while hi < wireHeaders.Length && Faults.isOk c do
+                    c <- RespSpan.writeHeader dst c wireHeaders.[hi].Name wireHeaders.[hi].Value
+                    hi <- hi + 1
+                c <- RespSpan.writeHeaderEnd dst c
+                if Faults.isFaulted c || c.Offset <> totalHead then
+                    Error (TransportFault c.Fault)
+                else
+                    Ok headBuf
+
+    let createExchange
+        (req: HttpClientRequest)
+        (keepAlive: bool)
+        (chunkCap: int)
+        (maxResponseWireBytes: int)
+        (readDeadlineMs: int)
+        (totalDeadlineMs: int) : Result<StreamExchange, HttpClientError> =
+        if chunkCap < 64 then
+            Error (InvalidConfig "chunkCap must be at least 64 bytes")
+        elif maxResponseWireBytes <= 0 then
+            Error (InvalidConfig "maxResponseWireBytes must be positive")
+        elif readDeadlineMs < 0 || totalDeadlineMs < 0 then
+            Error (InvalidConfig "deadlines must be non-negative")
+        else
+            let wireHeaders = buildWireHeaders req.Headers keepAlive
+            let setupRes : Result<int array * bool * string * StreamingMultipartPart array * PartReadFn * int array * int array, HttpClientError> =
+                match req.Body with
+                | ClientBytesBody b ->
+                    let coreReq : HttpRequest = {
+                        Version = HttpVersion.Http11
+                        Method = req.Method
+                        UseTls = req.UseTls
+                        TlsPolicy = TlsPolicyMode.VerifyPqTrustAnchors
+                        Host = req.Host
+                        Port = req.Port
+                        Path = req.Path
+                        Headers = wireHeaders
+                        Body = BytesBody b
+                        TimeoutMs = if req.TotalTimeoutMs > 0 then req.TotalTimeoutMs else DEFAULT_TOTAL_TIMEOUT_MS
+                        MaxResponseBytes = maxResponseWireBytes
+                    }
+                    match MultipartCodec.measureRequestHead coreReq with
+                    | Error e -> Error (FramingError e)
+                    | Ok headLen ->
+                        if headLen <= 0 then
+                            Error (InvalidRequest "empty serialized HTTP/1.1 request head")
+                        else
+                            let headBuf : int array = Array.zeroCreate headLen
+                            match MultipartCodec.writeRequestHeadInto coreReq (View.ofArray headBuf) (Faults.create headLen) with
+                            | Error e -> Error (FramingError e)
+                            | Ok cEnd ->
+                                if Faults.isFaulted cEnd || cEnd.Offset <> headLen then
+                                    Error (TransportFault cEnd.Fault)
+                                else
+                                    Ok (headBuf, false, "", Array.zeroCreate 0, emptyPartRead, Array.zeroCreate 0, b)
+                | ClientStreamingMultipart (boundary, parts, readPart) ->
+                    match computeStreamingMultipartBodyLen boundary parts with
+                    | Error e -> Error e
+                    | Ok totalBodyLen ->
+                        match materializeClosingBoundary boundary with
+                        | Error e -> Error e
+                        | Ok closingBuf ->
+                            match buildStreamingMultipartHead req wireHeaders boundary totalBodyLen with
+                            | Error e -> Error e
+                            | Ok headBuf ->
+                                let snap : StreamingMultipartPart array =
+                                    Array.create parts.Length { FieldName = ""; FileName = None; ContentType = None; TotalLength = 0 }
+                                let mutable pi = 0
+                                while pi < parts.Length do
+                                    snap.[pi] <- parts.[pi]
+                                    pi <- pi + 1
+                                Ok (headBuf, true, boundary, snap, readPart, closingBuf, Array.zeroCreate 0)
+            match setupRes with
+            | Error e -> Error e
+            | Ok (headBuf, isMp, mpBoundary, mpParts, partRead, mpClosing, bodyBytes) ->
+                let limits : Http1Limits =
+                    match Http1Parser.makeLimits 8192 64 16384 maxResponseWireBytes 256 16 4096 with
+                    | Ok l -> l
+                    | Error _ -> Http1Parser.defaultLimits ()
+                let initRespCap = if maxResponseWireBytes < 4096 then maxResponseWireBytes else 4096
+                let emptyHead = emptyParsedHead ()
+                Ok {
+                    ReqMethod = req.Method
+                    HeadBytes = headBuf
+                    CrlfBytes = String.toBytes "\r\n"
+                    MpBoundary = mpBoundary
+                    MpParts = mpParts
+                    PartRead = partRead
+                    PartSrcScratch = Array.zeroCreate chunkCap
+                    MpClosing = mpClosing
+                    BodyBytes = bodyBytes
+                    IsMultipart = isMp
+                    ChunkCap = chunkCap
+                    MaxResponseWireBytes = maxResponseWireBytes
+                    ReadDeadlineMs = readDeadlineMs
+                    TotalDeadlineMs = totalDeadlineMs
+                    SendStage = SEND_STAGE_HEAD
+                    SendProgress = 0
+                    SendOff = 0
+                    PartIdx = 0
+                    CurPartHdr = Array.zeroCreate 0
+                    PartWriteState = MultipartCodec.createMultipartWriteState ()
+                    TotalBytesSent = 0
+                    PeakChunkWritten = 0
+                    SendSteps = 0
+                    Phase = EX_PHASE_SENDING
+                    TerminalError = Cancelled
+                    RespBuf = Array.zeroCreate initRespCap
+                    RespLen = 0
+                    HeadParsed = false
+                    ParsedHead = emptyHead
+                    ParsedHeaders = Array.zeroCreate 0
+                    BodyDecoder = Http1Parser.createResponseBodyDecoder emptyHead
+                    BodyOut = Array.zeroCreate 0
+                    BodyLen = 0
+                    HeadConsumed = 0
+                    Limits = limits
+                    HeaderTable = Http1Parser.createHeaderTable 64
+                }
+
+    /// Advance send state strictly monotonically through `transitionSend` -> `checkedProgressTransition`.
+    /// Returns `Ok nextProgress` guaranteed >= entry progress.
+    let advanceSendStage (ex: StreamExchange) : Result<int, HttpClientError> =
+        let startP = ex.SendProgress
+        let mutable searching = true
+        let mutable errRes : Result<int, HttpClientError> = Ok startP
+        while searching do
+            if ex.SendStage = SEND_STAGE_HEAD then
+                if ex.SendOff < ex.HeadBytes.Length then
+                    searching <- false
+                else
+                    ex.SendOff <- 0
+                    if ex.IsMultipart then
+                        if ex.MpParts.Length > 0 then
+                            match materializePartHeader ex.MpBoundary ex.MpParts.[0] with
+                            | Error e ->
+                                errRes <- Error e
+                                searching <- false
+                            | Ok hdr ->
+                                ex.CurPartHdr <- hdr
+                                ex.PartWriteState <- MultipartCodec.createMultipartWriteState ()
+                                match transitionSend ex SEND_STAGE_MP_PART_HDR 0 with
+                                | Error te ->
+                                    errRes <- Error te
+                                    searching <- false
+                                | Ok p -> errRes <- Ok p
+                        else
+                            match transitionSend ex SEND_STAGE_MP_CLOSING 0 with
+                            | Error te ->
+                                errRes <- Error te
+                                searching <- false
+                            | Ok p -> errRes <- Ok p
+                    elif ex.BodyBytes.Length > 0 then
+                        match transitionSend ex SEND_STAGE_BYTES_BODY 0 with
+                        | Error te ->
+                            errRes <- Error te
+                            searching <- false
+                        | Ok p -> errRes <- Ok p
+                    else
+                        match transitionSend ex SEND_STAGE_COMPLETE 0 with
+                        | Error te -> errRes <- Error te
+                        | Ok p -> errRes <- Ok p
+                        searching <- false
+            elif ex.SendStage = SEND_STAGE_BYTES_BODY then
+                if ex.SendOff < ex.BodyBytes.Length then
+                    searching <- false
+                else
+                    ex.SendOff <- 0
+                    match transitionSend ex SEND_STAGE_COMPLETE 0 with
+                    | Error te -> errRes <- Error te
+                    | Ok p -> errRes <- Ok p
+                    searching <- false
+            elif ex.SendStage = SEND_STAGE_MP_PART_HDR then
+                if ex.SendOff < ex.CurPartHdr.Length then
+                    searching <- false
+                else
+                    ex.SendOff <- 0
+                    if ex.PartIdx < ex.MpParts.Length && ex.MpParts.[ex.PartIdx].TotalLength > 0 then
+                        match transitionSend ex SEND_STAGE_MP_PART_DATA ex.PartIdx with
+                        | Error te ->
+                            errRes <- Error te
+                            searching <- false
+                        | Ok p -> errRes <- Ok p
+                    else
+                        match transitionSend ex SEND_STAGE_MP_PART_CRLF ex.PartIdx with
+                        | Error te ->
+                            errRes <- Error te
+                            searching <- false
+                        | Ok p -> errRes <- Ok p
+            elif ex.SendStage = SEND_STAGE_MP_PART_DATA then
+                if ex.PartIdx < ex.MpParts.Length && ex.SendOff < ex.MpParts.[ex.PartIdx].TotalLength then
+                    searching <- false
+                else
+                    ex.SendOff <- 0
+                    match transitionSend ex SEND_STAGE_MP_PART_CRLF ex.PartIdx with
+                    | Error te ->
+                        errRes <- Error te
+                        searching <- false
+                    | Ok p -> errRes <- Ok p
+            elif ex.SendStage = SEND_STAGE_MP_PART_CRLF then
+                if ex.SendOff < ex.CrlfBytes.Length then
+                    searching <- false
+                else
+                    ex.SendOff <- 0
+                    if ex.PartIdx >= 0 && ex.PartIdx < ex.MpParts.Length then
+                        let nextIdx = checkedNextPartIndex ex.PartIdx ex.MpParts.Length
+                        if nextIdx < ex.MpParts.Length then
+                            match materializePartHeader ex.MpBoundary ex.MpParts.[nextIdx] with
+                            | Error e ->
+                                errRes <- Error e
+                                searching <- false
+                            | Ok hdr ->
+                                ex.CurPartHdr <- hdr
+                                ex.PartWriteState <- MultipartCodec.createMultipartWriteState ()
+                                // Strictly monotonic: (4, partIdx) -> 4 + 3*partIdx < 2 + 3*(partIdx + 1) = (2, partIdx + 1)
+                                match transitionSend ex SEND_STAGE_MP_PART_HDR nextIdx with
+                                | Error te ->
+                                    errRes <- Error te
+                                    searching <- false
+                                | Ok p -> errRes <- Ok p
+                        else
+                            match transitionSend ex SEND_STAGE_MP_CLOSING ex.MpParts.Length with
+                            | Error te ->
+                                errRes <- Error te
+                                searching <- false
+                            | Ok p -> errRes <- Ok p
+                    else
+                        match transitionSend ex SEND_STAGE_MP_CLOSING ex.MpParts.Length with
+                        | Error te ->
+                            errRes <- Error te
+                            searching <- false
+                        | Ok p -> errRes <- Ok p
+            elif ex.SendStage = SEND_STAGE_MP_CLOSING then
+                if ex.SendOff < ex.MpClosing.Length then
+                    searching <- false
+                else
+                    ex.SendOff <- 0
+                    match transitionSend ex SEND_STAGE_COMPLETE ex.MpParts.Length with
+                    | Error te -> errRes <- Error te
+                    | Ok p -> errRes <- Ok p
+                    searching <- false
+            else
+                searching <- false
+        errRes
+
+    let copySliceToView (src: int array) (srcOff: int) (take: int) (dst: View<int>) : unit =
+        require (0 <= srcOff && 0 < take && srcOff + take <= src.Length && take <= View.length dst)
+        let mutable i = 0
+        while i < take do
+            dst.[i] <- src.[srcOff + i] &&& 255
+            i <- i + 1
+
+    let hasEarlyFinalResponseHead (ex: StreamExchange) : bool =
+        ex.HeadParsed && ex.ParsedHead.StatusCode >= 200
+
+    let isResponseComplete (ex: StreamExchange) : bool =
+        ex.Phase = EX_PHASE_COMPLETE
+
+    let stepSendChunk (ex: StreamExchange) (outScratch: View<int>) (chunkCap: int) (nowMs: int) : SendChunkOutcome =
+        ensure (fun r ->
+            match r with
+            | SendChunkBytes n -> 0 <= n && n <= chunkCap
+            | _ -> true)
+        if ex.Phase = EX_PHASE_COMPLETE || hasEarlyFinalResponseHead ex then
+            // Sticky terminal: early final response head or completion (RFC 9112 §9.5) halts all further request emission!
+            let _ = transitionSendTerminal ex
+            SendFinished
+        elif ex.Phase = EX_PHASE_FAILED then
+            SendFailed ex.TerminalError
+        elif nowMs >= ex.TotalDeadlineMs then
+            failExchange ex TotalTimeout
+            SendFailed TotalTimeout
+        elif chunkCap <= 0 || View.length outScratch < chunkCap then
+            failExchange ex (TransportFault FaultKind.FaultBoundsExceeded)
+            SendFailed (TransportFault FaultKind.FaultBoundsExceeded)
+        else
+            let effCap = if chunkCap <= ex.ChunkCap then chunkCap else ex.ChunkCap
+            if effCap <= 0 || effCap > View.length outScratch || effCap > ex.PartSrcScratch.Length then
+                failExchange ex (TransportFault FaultKind.FaultBoundsExceeded)
+                SendFailed (TransportFault FaultKind.FaultBoundsExceeded)
+            else
+                match advanceSendStage ex with
+                | Error e ->
+                    failExchange ex e
+                    SendFailed e
+                | Ok _ ->
+                    if ex.SendStage = SEND_STAGE_COMPLETE then
+                        if ex.Phase = EX_PHASE_SENDING then
+                            ex.Phase <- EX_PHASE_READING_HEAD
+                        SendFinished
+                    elif ex.SendStage = SEND_STAGE_MP_PART_DATA then
+                        let rem = ex.MpParts.[ex.PartIdx].TotalLength - ex.SendOff
+                        if rem <= 0 then
+                            SendChunkBytes (checkedSendChunkWritten 0 chunkCap)
+                        else
+                            let take = checkedChunkTake rem effCap
+                            let srcScratchView = View.ofArray ex.PartSrcScratch
+                            match ex.PartRead ex.PartIdx ex.SendOff take srcScratchView with
+                            | Error readErr ->
+                                failExchange ex readErr
+                                SendFailed readErr
+                            | Ok got ->
+                                if got <= 0 then
+                                    failExchange ex UnexpectedEof
+                                    SendFailed UnexpectedEof
+                                elif got > take || got > ex.PartSrcScratch.Length then
+                                    failExchange ex (TransportFault FaultKind.FaultBoundsExceeded)
+                                    SendFailed (TransportFault FaultKind.FaultBoundsExceeded)
+                                else
+                                    let ro = View.asReadOnly srcScratchView
+                                    let dstCur = Faults.create effCap
+                                    match MultipartCodec.writePartDataChunkStatefulInto ex.MpBoundary ex.PartWriteState ro 0 got outScratch dstCur with
+                                    | Error MultipartDecodeError.MpErrDelimiterCollision ->
+                                        failExchange ex MultipartDelimiterCollision
+                                        SendFailed MultipartDelimiterCollision
+                                    | Error _ ->
+                                        failExchange ex (InvalidRequest "multipart part data invalid octet or encoding fault")
+                                        SendFailed (InvalidRequest "multipart part data invalid octet or encoding fault")
+                                    | Ok (nextWst, endCur) ->
+                                        let written = endCur.Offset
+                                        if written < 0 || written > effCap || written > chunkCap then
+                                            failExchange ex (TransportFault FaultKind.FaultBoundsExceeded)
+                                            SendFailed (TransportFault FaultKind.FaultBoundsExceeded)
+                                        else
+                                            let verifiedWritten = checkedSendChunkWritten written chunkCap
+                                            ex.PartWriteState <- nextWst
+                                            ex.SendOff <- ex.SendOff + verifiedWritten
+                                            ex.TotalBytesSent <- ex.TotalBytesSent + verifiedWritten
+                                            ex.SendSteps <- ex.SendSteps + 1
+                                            if verifiedWritten > ex.PeakChunkWritten then
+                                                ex.PeakChunkWritten <- verifiedWritten
+                                            SendChunkBytes verifiedWritten
+                    else
+                        let seg =
+                            if ex.SendStage = SEND_STAGE_HEAD then ex.HeadBytes
+                            elif ex.SendStage = SEND_STAGE_BYTES_BODY then ex.BodyBytes
+                            elif ex.SendStage = SEND_STAGE_MP_PART_HDR then ex.CurPartHdr
+                            elif ex.SendStage = SEND_STAGE_MP_PART_CRLF then ex.CrlfBytes
+                            else ex.MpClosing
+                        let rem = seg.Length - ex.SendOff
+                        if rem <= 0 || ex.SendOff < 0 then
+                            SendChunkBytes (checkedSendChunkWritten 0 chunkCap)
+                        else
+                            let take = checkedChunkTake rem effCap
+                            if ex.SendOff + take <= seg.Length && take <= View.length outScratch && take <= chunkCap then
+                                copySliceToView seg ex.SendOff take outScratch
+                                let verifiedTake = checkedSendChunkWritten take chunkCap
+                                ex.SendOff <- ex.SendOff + verifiedTake
+                                ex.TotalBytesSent <- ex.TotalBytesSent + verifiedTake
+                                ex.SendSteps <- ex.SendSteps + 1
+                                if verifiedTake > ex.PeakChunkWritten then
+                                    ex.PeakChunkWritten <- verifiedTake
+                                SendChunkBytes verifiedTake
+                            else
+                                failExchange ex (TransportFault FaultKind.FaultBoundsExceeded)
+                                SendFailed (TransportFault FaultKind.FaultBoundsExceeded)
+
+    let appendRespWire (ex: StreamExchange) (src: ReadOnlyView<int>) (off: int) (len: int) : bool =
+        if off < 0 || len < 0 || off > View.length src || len > View.length src - off then
+            false
+        elif len = 0 then
+            true
+        elif len > ex.MaxResponseWireBytes - ex.RespLen then
+            false
+        else
+            let need = ex.RespLen + len
+            if need > ex.RespBuf.Length then
+                let mutable cap = if ex.RespBuf.Length > 0 then ex.RespBuf.Length else 4096
+                while cap < need do
+                    let d = cap * 2
+                    cap <- if d > ex.MaxResponseWireBytes || d < cap then ex.MaxResponseWireBytes else d
+                let grown : int array = Array.zeroCreate cap
+                let mutable ci = 0
+                while ci < ex.RespLen do
+                    grown.[ci] <- ex.RespBuf.[ci]
+                    ci <- ci + 1
+                ex.RespBuf <- grown
+            let mutable i = 0
+            while i < len do
+                ex.RespBuf.[ex.RespLen + i] <- src.[off + i] &&& 255
+                i <- i + 1
+            ex.RespLen <- need
+            true
+
+    let appendDecodedBody (ex: StreamExchange) (src: int array) (n: int) : bool =
+        if n <= 0 then true
+        elif n > ex.MaxResponseWireBytes - ex.BodyLen then false
+        else
+            let need = ex.BodyLen + n
+            if need > ex.BodyOut.Length then
+                let mutable cap = if ex.BodyOut.Length > 0 then ex.BodyOut.Length else 4096
+                while cap < need do
+                    let d = cap * 2
+                    cap <- if d > ex.MaxResponseWireBytes || d < cap then ex.MaxResponseWireBytes else d
+                let grown : int array = Array.zeroCreate cap
+                let mutable ci = 0
+                while ci < ex.BodyLen do
+                    grown.[ci] <- ex.BodyOut.[ci]
+                    ci <- ci + 1
+                ex.BodyOut <- grown
+            let mutable i = 0
+            while i < n do
+                ex.BodyOut.[ex.BodyLen + i] <- src.[i] &&& 255
+                i <- i + 1
+            ex.BodyLen <- need
+            true
+
+    let sliceToString (buf: int array) (off: int) (len: int) : string =
+        if len <= 0 || off < 0 || off + len > buf.Length then ""
+        else
+            let tmp : int array = Array.zeroCreate len
+            let mutable i = 0
+            while i < len do
+                tmp.[i] <- buf.[off + i] &&& 255
+                i <- i + 1
+            String.fromBytes tmp
+
+    let extractHeaders (buf: int array) (tbl: HeaderSpanTable) : HttpHeader array =
+        let n = tbl.Count
+        if n <= 0 then
+            Array.zeroCreate 0
+        else
+            let out : HttpHeader array = Array.create n { Name = ""; Value = "" }
+            let mutable i = 0
+            while i < n do
+                match Http1Parser.getHeaderSpan tbl i with
+                | Ok sp ->
+                    out.[i] <- {
+                        Name = sliceToString buf sp.NameOff sp.NameLen
+                        Value = sliceToString buf sp.ValOff sp.ValLen
+                    }
+                | Error _ -> ()
+                i <- i + 1
+            out
+
+    let finalizeBodyArray (ex: StreamExchange) : int array =
+        let out : int array = Array.zeroCreate ex.BodyLen
+        let mutable i = 0
+        while i < ex.BodyLen do
+            out.[i] <- ex.BodyOut.[i]
+            i <- i + 1
+        out
+
+    let markComplete (ex: StreamExchange) : ExchangeReadOutcome =
+        ex.Phase <- EX_PHASE_COMPLETE
+        let _ = transitionSendTerminal ex
+        ReadComplete { Head = ex.ParsedHead; Headers = ex.ParsedHeaders; RawBody = finalizeBodyArray ex }
+
+    let pumpBodyDecoder (ex: StreamExchange) : ExchangeReadOutcome =
+        if ex.ParsedHead.Framing = BodyFramingKind.BodyNone || ex.ParsedHead.IsBodyless then
+            markComplete ex
+        elif ex.ParsedHead.Framing = BodyFramingKind.BodyCloseDelimited then
+            let avail = ex.RespLen - ex.HeadConsumed
+            if avail > 0 then
+                let tmp : int array = Array.zeroCreate avail
+                let mutable i = 0
+                while i < avail do
+                    tmp.[i] <- ex.RespBuf.[ex.HeadConsumed + i]
+                    i <- i + 1
+                ex.HeadConsumed <- ex.RespLen
+                if not (appendDecodedBody ex tmp avail) then
+                    failExchange ex (ProtocolError Http1ParseError.ParseErrBodyTooLarge)
+                    ReadFailed (ProtocolError Http1ParseError.ParseErrBodyTooLarge)
+                else
+                    ReadNeedMore
+            else
+                ReadNeedMore
+        else
+            let srcRo = View.asReadOnly (View.ofArray ex.RespBuf)
+            let mutable srcCur = Faults.createAt ex.HeadConsumed ex.RespLen
+            let scratch : int array = Array.zeroCreate 4096
+            let dstView = View.ofArray scratch
+            let mutable pumping = true
+            let mutable outcome : ExchangeReadOutcome = ReadNeedMore
+            while pumping do
+                let dstCur = Faults.create scratch.Length
+                let (stepOut, nextDec, nextSrcCur, nextDstCur) =
+                    Http1Parser.stepDecodeResponseBody ex.Limits ex.BodyDecoder srcRo srcCur dstView dstCur
+                ex.BodyDecoder <- nextDec
+                srcCur <- nextSrcCur
+                ex.HeadConsumed <- nextSrcCur.Offset
+                let produced = nextDstCur.Offset
+                if produced > 0 then
+                    if not (appendDecodedBody ex scratch produced) then
+                        failExchange ex (ProtocolError Http1ParseError.ParseErrBodyTooLarge)
+                        outcome <- ReadFailed (ProtocolError Http1ParseError.ParseErrBodyTooLarge)
+                        pumping <- false
+                if pumping then
+                    match stepOut with
+                    | ChunkComplete _ ->
+                        outcome <- markComplete ex
+                        pumping <- false
+                    | ChunkNeedMore _ ->
+                        outcome <- ReadNeedMore
+                        pumping <- false
+                    | ChunkOutputFull _ ->
+                        ()
+                    | ChunkFailed _ ->
+                        let pErr =
+                            if ex.BodyDecoder.Error <> Http1ParseError.ParseErrNone then ex.BodyDecoder.Error
+                            else Http1ParseError.ParseErrChunkedFault
+                        failExchange ex (ProtocolError pErr)
+                        outcome <- ReadFailed (ProtocolError pErr)
+                        pumping <- false
+            outcome
+
+    let feedResponseBytes (ex: StreamExchange) (src: ReadOnlyView<int>) (off: int) (len: int) (nowMs: int) : ExchangeReadOutcome =
+        if ex.Phase = EX_PHASE_COMPLETE then
+            ReadComplete { Head = ex.ParsedHead; Headers = ex.ParsedHeaders; RawBody = finalizeBodyArray ex }
+        elif ex.Phase = EX_PHASE_FAILED then
+            ReadFailed ex.TerminalError
+        elif nowMs >= ex.TotalDeadlineMs then
+            failExchange ex TotalTimeout
+            ReadFailed TotalTimeout
+        elif nowMs >= ex.ReadDeadlineMs then
+            failExchange ex ReadTimeout
+            ReadFailed ReadTimeout
+        else
+            if ex.Phase = EX_PHASE_SENDING then
+                ex.Phase <- EX_PHASE_READING_HEAD
+            if not (appendRespWire ex src off len) then
+                failExchange ex (ProtocolError Http1ParseError.ParseErrBodyTooLarge)
+                ReadFailed (ProtocolError Http1ParseError.ParseErrBodyTooLarge)
+            elif not ex.HeadParsed then
+                Http1Parser.resetHeaderTable ex.HeaderTable
+                let (parseRes, _) =
+                    Http1Parser.parseFinalResponseHeadArray ex.ReqMethod ex.Limits ex.RespBuf 0 ex.RespLen ex.HeaderTable
+                match parseRes with
+                | RespNeedMore -> ReadNeedMore
+                | RespFailed (pErr, _) ->
+                    failExchange ex (ProtocolError pErr)
+                    ReadFailed (ProtocolError pErr)
+                | RespHeadReady head ->
+                    ex.HeadParsed <- true
+                    ex.ParsedHead <- head
+                    ex.ParsedHeaders <- extractHeaders ex.RespBuf ex.HeaderTable
+                    ex.BodyDecoder <- Http1Parser.createResponseBodyDecoder head
+                    ex.HeadConsumed <- head.BodyStart
+                    ex.Phase <- EX_PHASE_READING_BODY
+                    pumpBodyDecoder ex
+            else
+                pumpBodyDecoder ex
+
+    let feedResponseEof (ex: StreamExchange) : ExchangeReadOutcome =
+        if ex.Phase = EX_PHASE_COMPLETE then
+            ReadComplete { Head = ex.ParsedHead; Headers = ex.ParsedHeaders; RawBody = finalizeBodyArray ex }
+        elif ex.Phase = EX_PHASE_FAILED then
+            ReadFailed ex.TerminalError
+        elif not ex.HeadParsed then
+            failExchange ex UnexpectedEof
+            ReadFailed UnexpectedEof
+        elif ex.ParsedHead.Framing = BodyFramingKind.BodyCloseDelimited then
+            markComplete ex
+        else
+            failExchange ex UnexpectedEof
+            ReadFailed UnexpectedEof
+
+    let sendStage (ex: StreamExchange) : int = ex.SendStage
+    let sendProgress (ex: StreamExchange) : int = ex.SendProgress
+    let partIndex (ex: StreamExchange) : int = ex.PartIdx
+    let phase (ex: StreamExchange) : int = ex.Phase
+    let isTerminal (ex: StreamExchange) : bool = ex.Phase = EX_PHASE_COMPLETE || ex.Phase = EX_PHASE_FAILED
+    let isSendFlushed (ex: StreamExchange) : bool =
+        if ex.SendStage = SEND_STAGE_COMPLETE then true
+        elif ex.SendStage = SEND_STAGE_HEAD then
+            ex.SendOff >= ex.HeadBytes.Length && not ex.IsMultipart && ex.BodyBytes.Length = 0
+        elif ex.SendStage = SEND_STAGE_BYTES_BODY then
+            ex.SendOff >= ex.BodyBytes.Length
+        elif ex.SendStage = SEND_STAGE_MP_CLOSING then
+            ex.SendOff >= ex.MpClosing.Length
+        else
+            false
+    let totalBytesSent (ex: StreamExchange) : int = ex.TotalBytesSent
+    let peakChunkWritten (ex: StreamExchange) : int = ex.PeakChunkWritten
+    let sendSteps (ex: StreamExchange) : int = ex.SendSteps
+    let headReceived (ex: StreamExchange) : bool = ex.HeadParsed
+    let receivedWireBytes (ex: StreamExchange) : int = ex.RespLen
+    let remainingReadMs (ex: StreamExchange) (nowMs: int) : int =
+        if nowMs >= 0 && ex.ReadDeadlineMs >= 0 then checkedDeadlineRemainingMs nowMs ex.ReadDeadlineMs else 0
+    let remainingTotalMs (ex: StreamExchange) (nowMs: int) : int =
+        if nowMs >= 0 && ex.TotalDeadlineMs >= 0 then checkedDeadlineRemainingMs nowMs ex.TotalDeadlineMs else 0

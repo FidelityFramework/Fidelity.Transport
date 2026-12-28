@@ -1,0 +1,1313 @@
+///{ Stratum 6 (Http/Client): Top-level Pure-NTU Option A2 HTTP/1.1 client orchestrating
+     incremental transport lifecycle (Connect -> PQ TLS 1.3 ALPN -> partial-write SendChunk ->
+     incremental RecvChunk -> deterministic CloseSlot retirement), SoA ConnectionPool, zero-buffering
+     MultipartStreamExchange, opt-in RFC 9110 RetryPolicy with enforced monotonic wait hook and global
+     retry budget across redirects, automatic bounded GzipInflate / Deflate decoding, and RFC 3986
+     Section 5.2 / RFC 9110 redirect resolution with method-aware loop detection and header stripping
+     (Fidelity.Transport #23, TR-002, TR-003, TR-004, TR-005, TR-013, TR-023, TR-024, TR-025).
+     Zero FFI, zero OS syscalls, zero runtime ITransport polymorphism, zero classical TLS fallback.
+}///
+module Fidelity.Transport.Http.Client.HttpClient
+
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Net.Tls.Contracts.TlsContracts
+open Fidelity.Transport.Net.Tls.Native.TlsHandshake
+open Fidelity.Transport.Http.Core.HttpTypes
+open Fidelity.Transport.Http.Core.GzipInflate
+open Fidelity.Transport.Http.Core.Uri
+open Fidelity.Transport.Http.Http1.Http1Parser
+open Fidelity.Transport.Http.Client.HttpClientTypes
+open Fidelity.Transport.Http.Client.RetryPolicy
+open Fidelity.Transport.Http.Client.ConnectionPool
+open Fidelity.Transport.Http.Client.MultipartStreamExchange
+
+signature
+    type HttpClient
+
+    /// Verified redirect step bound check (`0 <= redirects <= maxRedirects`).
+    val checkedRedirectAllowed (redirects: int) (maxRedirects: int) : bool
+
+    /// Verified zip-bomb decompression cap check (`0 < cap = maxDecompressedBytes`).
+    val checkedDecompressLimit (maxDecompressedBytes: int) : int
+
+    /// Verified non-vacuous decompression cap enforcer: takes ANY `producedLen >= 0` without assuming
+    /// `producedLen <= maxDecompressedBytes`, rejecting overflow with `DecompressionLimitExceeded`.
+    val checkedDecompressedLen (producedLen: int) (maxDecompressedBytes: int) : Result<int, HttpClientError>
+
+    /// Verified bounded decompression helper enforcing `plain.Length <= maxDecompressedBytes` in postcondition.
+    val decompressBodyBounded
+        (autoDecompress: bool)
+        (maxDecompressedBytes: int)
+        (coding: ContentCodingKind)
+        (rawBody: int array) : Result<int array * bool, HttpClientError>
+
+    /// Filter request headers across a redirect hop per RFC 9110 Section 15.4 (strips cross-origin
+    /// auth/cookie headers, stale Host, and all six content metadata headers on method rewrite to GET).
+    val filterHeadersForRedirect (hdrs: HttpHeader array) (crossOrigin: bool) (dropBodyHeaders: bool) : HttpHeader array
+
+    /// Resolve a redirect `Location` URI reference against `curReq` per RFC 3986 Section 5.2.
+    val resolveRedirectTarget
+        (curReq: HttpClientRequest)
+        (location: string) : Result<bool * string * int * string, HttpClientError>
+
+    /// Apply an RFC 9110 Section 15.4 redirect hop rewrite (301/302/303/307/308) to `curReq`,
+    /// returning `(nextReq, canonicalMethodUrlKey)` with method rewrite, body clearing, and
+    /// cross-origin / 6-header content metadata stripping applied prior to serialization.
+    val applyRedirectHop
+        (curReq: HttpClientRequest)
+        (statusCode: int)
+        (location: string)
+        (defaultTlsAlpn: TlsAlpn) : Result<HttpClientRequest * string, HttpClientError>
+
+    /// Create a validated HttpClient owning an opaque SoA ConnectionPool.
+    val create (cfg: HttpClientConfig) : Result<HttpClient, HttpClientError>
+
+    val pool (client: HttpClient) : ConnectionPool
+    val config (client: HttpClient) : HttpClientConfig
+
+    /// Verify a live Net/Tls/Native `TlsSession` conforms strictly to `policy` and `expectedAlpn` (TR-013):
+    /// connected phase, verified PQ peer identity, admitted PQ group, admitted PQ signature scheme,
+    /// matching ALPN, and supported framing codec. Fails closed with PqPolicyViolation / AlpnMismatch / UnsupportedAlpn.
+    val verifyPqTlsSession
+        (policy: PqTlsClientPolicy)
+        (expectedAlpn: TlsAlpn)
+        (sess: TlsSession) : Result<TlsAlpn * PqGroup * PqSigScheme, HttpClientError>
+
+    /// Validate PQ TLS policy, request ALPN, session negotiated ALPN, and HTTP/1.1 framing codec BEFORE
+    /// streaming an HTTP/1.1 request through `MultipartStreamExchange` in bounded chunks (`<= chunkCap`)
+    /// and encrypting each chunk into TLS 1.3 AEAD records via `TlsHandshake.sendApplicationDataInto`.
+    val encryptRequestChunksOverTls
+        (policy: PqTlsClientPolicy)
+        (sess: TlsSession)
+        (req: HttpClientRequest)
+        (keepAlive: bool)
+        (chunkCap: int)
+        (clockFn: HttpClockFn)
+        (totalDeadlineMs: int)
+        (onRecord: ReadOnlyView<int> -> Result<unit, HttpClientError>) : Result<int * int, HttpClientError>
+
+    /// Execute an HTTP/1.1 request through the complete Option A2 incremental transport lifecycle
+    /// (`HttpTransportHooks`: ConnectSlot -> PQ TLS ALPN -> partial-write SendChunk -> incremental
+    /// RecvChunk -> deterministic CloseSlot retirement + Clock + enforced WaitMs).
+    val sendWithTransport
+        (client: HttpClient)
+        (req: HttpClientRequest)
+        (hooks: HttpTransportHooks) : Result<HttpClientResponse, HttpClientError>
+
+    /// Execute an HTTP/1.1 request through the injected pure `HttpSendFn` seam with explicit
+    /// monotonic `clockFn` and enforced `waitFn`, routed directly through `sendWithTransport`.
+    val send
+        (client: HttpClient)
+        (req: HttpClientRequest)
+        (clockFn: HttpClockFn)
+        (waitFn: HttpWaitFn)
+        (sendFn: HttpSendFn) : Result<HttpClientResponse, HttpClientError>
+end
+
+module HttpClient : gradeZero =
+    type HttpClient = {
+        Config: HttpClientConfig
+        Pool: ConnectionPool
+        mutable NextJitterNonce: int
+    }
+
+    let noopClose (_slotId: int) (_gen: int) : unit = ()
+
+    let checkedRedirectAllowed (redirects: int) (maxRedirects: int) : bool =
+        require (0 <= redirects && 0 <= maxRedirects && maxRedirects <= MAX_ALLOWED_REDIRECTS)
+        ensure (fun ok -> ok = (redirects < maxRedirects))
+        redirects < maxRedirects
+
+    let checkedDecompressLimit (maxDecompressedBytes: int) : int =
+        require (0 < maxDecompressedBytes)
+        ensure (fun r -> 0 < r && r = maxDecompressedBytes)
+        maxDecompressedBytes
+
+    let checkedDecompressedLen (producedLen: int) (maxDecompressedBytes: int) : Result<int, HttpClientError> =
+        require (0 <= producedLen && 0 < maxDecompressedBytes)
+        ensure (fun res ->
+            match res with
+            | Ok n -> n = producedLen && 0 <= n && n <= maxDecompressedBytes
+            | Error _ -> producedLen > maxDecompressedBytes)
+        if producedLen > maxDecompressedBytes then
+            Error (DecompressionLimitExceeded maxDecompressedBytes)
+        else
+            Ok producedLen
+
+    let decompressBodyBounded
+        (autoDecompress: bool)
+        (maxDecompressedBytes: int)
+        (coding: ContentCodingKind)
+        (rawBody: int array) : Result<int array * bool, HttpClientError> =
+        if not autoDecompress || rawBody.Length = 0 || coding = ContentCodingKind.CodingIdentity then
+            Ok (rawBody, false)
+        elif maxDecompressedBytes <= 0 then
+            Error (InvalidConfig "MaxDecompressedBytes must be positive")
+        else
+            let cap = checkedDecompressLimit maxDecompressedBytes
+            let inflateRes =
+                if coding = ContentCodingKind.CodingGzip then
+                    GzipInflate.gunzip rawBody cap
+                else
+                    GzipInflate.inflateZlib rawBody cap
+            match inflateRes with
+            | Ok plain ->
+                if plain.Length < 0 then
+                    Error (DecompressionLimitExceeded maxDecompressedBytes)
+                else
+                    match checkedDecompressedLen plain.Length maxDecompressedBytes with
+                    | Error e -> Error e
+                    | Ok _ -> Ok (plain, true)
+            | Error (HttpError.DecompressionLimitExceeded lim) -> Error (DecompressionLimitExceeded lim)
+            | Error he -> Error (DecompressionFailed he)
+
+    let create (cfg: HttpClientConfig) : Result<HttpClient, HttpClientError> =
+        match HttpClientTypes.validateClientConfig cfg with
+        | Error e -> Error e
+        | Ok () ->
+            match ConnectionPool.create cfg.MaxPoolSlots cfg.IdleTtlMs with
+            | Error e -> Error e
+            | Ok p -> Ok { Config = cfg; Pool = p; NextJitterNonce = 1 }
+
+    let pool (client: HttpClient) : ConnectionPool = client.Pool
+    let config (client: HttpClient) : HttpClientConfig = client.Config
+
+    let verifyPqTlsSession
+        (policy: PqTlsClientPolicy)
+        (expectedAlpn: TlsAlpn)
+        (sess: TlsSession) : Result<TlsAlpn * PqGroup * PqSigScheme, HttpClientError> =
+        match HttpClientTypes.validatePqTlsPolicy policy with
+        | Error e -> Error e
+        | Ok () ->
+            if TlsHandshake.isSessionRetired sess then
+                Error (TlsHandshakeFailed TlsError.ConnectionRetired)
+            elif TlsHandshake.sessionPhase sess <> TlsHandshakePhase.PhaseConnected then
+                Error (TlsHandshakeFailed TlsError.InvalidStateTransition)
+            else
+                match TlsHandshake.sessionPeerIdentity sess with
+                | None -> Error (PqPolicyViolation TlsError.CertificateRequired)
+                | Some pid ->
+                    let grp = TlsHandshake.sessionNegotiatedGroup sess
+                    let alpn = TlsHandshake.sessionNegotiatedAlpn sess
+                    let grpCode = TlsContracts.pqGroupCode grp
+                    let sigCode = TlsContracts.pqSigSchemeCode pid.SigScheme
+                    match HttpClientTypes.validateNegotiatedPqTls policy expectedAlpn grpCode sigCode alpn with
+                    | Error e -> Error e
+                    | Ok () -> Ok (alpn, grp, pid.SigScheme)
+
+    let resolveAlpnWithPolicy (policy: PqTlsClientPolicy) (req: HttpClientRequest) : Result<TlsAlpn, HttpClientError> =
+        if req.UseTls then
+            match HttpClientTypes.validatePqTlsPolicy policy with
+            | Error e -> Error e
+            | Ok () ->
+                let reqAlpn =
+                    if req.Alpn = TlsAlpn.AlpnNone then policy.Alpn
+                    else req.Alpn
+                if reqAlpn <> policy.Alpn then
+                    Error (AlpnMismatch (policy.Alpn, reqAlpn))
+                elif not (HttpClientTypes.isSupportedFramingAlpn reqAlpn) then
+                    Error (UnsupportedAlpn reqAlpn)
+                else
+                    Ok reqAlpn
+        else
+            if req.Alpn <> TlsAlpn.AlpnNone && not (HttpClientTypes.isSupportedFramingAlpn req.Alpn) then
+                Error (UnsupportedAlpn req.Alpn)
+            else
+                Ok TlsAlpn.AlpnNone
+
+    let encryptRequestChunksOverTls
+        (policy: PqTlsClientPolicy)
+        (sess: TlsSession)
+        (req: HttpClientRequest)
+        (keepAlive: bool)
+        (chunkCap: int)
+        (clockFn: HttpClockFn)
+        (totalDeadlineMs: int)
+        (onRecord: ReadOnlyView<int> -> Result<unit, HttpClientError>) : Result<int * int, HttpClientError> =
+        if not req.UseTls then
+            Error (InvalidRequest "encryptRequestChunksOverTls requires a TLS request")
+        else
+            match resolveAlpnWithPolicy policy req with
+            | Error e -> Error e
+            | Ok effAlpn ->
+                match verifyPqTlsSession policy effAlpn sess with
+                | Error e -> Error e
+                | Ok _ ->
+                    let (tStart, _) = clockFn ()
+                    if tStart >= totalDeadlineMs then
+                        Error TotalTimeout
+                    else
+                        let maxPlain = TlsContracts.tlsMaxPlaintextLen
+                        let effCap =
+                            if chunkCap < 64 then 64
+                            elif chunkCap > maxPlain then maxPlain
+                            else chunkCap
+                        match MultipartStreamExchange.createExchange req keepAlive effCap DEFAULT_MAX_RESPONSE_WIRE_BYTES totalDeadlineMs totalDeadlineMs with
+                        | Error e -> Error e
+                        | Ok ex ->
+                            let scratch : int array = Array.zeroCreate effCap
+                            let recBuf : int array = Array.zeroCreate TlsContracts.tlsMaxRecordWireLen
+                            let mutable running = true
+                            let mutable outRes : Result<int * int, HttpClientError> = Ok (0, 0)
+                            while running do
+                                let (curNowMs, _) = clockFn ()
+                                match MultipartStreamExchange.stepSendChunk ex (View.ofArray scratch) effCap curNowMs with
+                                | SendFailed e ->
+                                    outRes <- Error e
+                                    running <- false
+                                | SendFinished ->
+                                    outRes <- Ok (MultipartStreamExchange.totalBytesSent ex, MultipartStreamExchange.peakChunkWritten ex)
+                                    running <- false
+                                | SendChunkBytes n ->
+                                    let (postStepNowMs, _) = clockFn ()
+                                    if postStepNowMs >= totalDeadlineMs then
+                                        outRes <- Error TotalTimeout
+                                        running <- false
+                                    elif n > 0 then
+                                        let plainRo = View.slice 0 (n - 1) (View.asReadOnly (View.ofArray scratch))
+                                        match TlsHandshake.sendApplicationDataInto sess plainRo (View.ofArray recBuf) with
+                                        | Error te ->
+                                            outRes <- Error (TlsHandshakeFailed te)
+                                            running <- false
+                                        | Ok recLen ->
+                                            if recLen <= 0 then
+                                                outRes <- Error (TlsHandshakeFailed TlsError.CryptoFailure)
+                                                running <- false
+                                            else
+                                                let recRo = View.slice 0 (recLen - 1) (View.asReadOnly (View.ofArray recBuf))
+                                                match onRecord recRo with
+                                                | Error cbErr ->
+                                                    outRes <- Error cbErr
+                                                    running <- false
+                                                | Ok () -> ()
+                            outRes
+
+    let findHeaderValue (headers: HttpHeader array) (name: string) : Option<string> =
+        let mutable found : Option<string> = None
+        let mutable i = 0
+        while i < headers.Length && (match found with | None -> true | Some _ -> false) do
+            if HttpClientTypes.asciiEqualsIgnoreCase headers.[i].Name name then
+                found <- Some headers.[i].Value
+            i <- i + 1
+        found
+
+    let isRedirectStatus (code: int) : bool =
+        code = 301 || code = 302 || code = 303 || code = 307 || code = 308
+
+    let sliceStringBytes (buf: int array) (off: int) (len: int) : string =
+        if len <= 0 || off < 0 || off + len > buf.Length then ""
+        else
+            let out : int array = Array.zeroCreate len
+            let mutable i = 0
+            while i < len do
+                out.[i] <- buf.[off + i] &&& 255
+                i <- i + 1
+            String.fromBytes out
+
+    let toLowerString (s: string) : string =
+        let bs = String.toBytes s
+        let out : int array = Array.zeroCreate bs.Length
+        let mutable i = 0
+        while i < bs.Length do
+            let b = bs.[i]
+            out.[i] <- if b >= 65 && b <= 90 then b + 32 else b
+            i <- i + 1
+        String.fromBytes out
+
+    /// Method-aware canonical redirect loop detection key: `(Method, Scheme, Host, Port, Path)`.
+    let canonicalMethodUrlKey (m: HttpMethod) (useTls: bool) (host: string) (port: int) (path: string) : string =
+        let mStr = HttpTypes.methodToString m
+        let scheme = if useTls then "https" else "http"
+        let lowHost = toLowerString host
+        $"{mStr} {scheme}://{lowHost}:{port}{path}"
+
+    let keyAlreadyVisited (visited: string array) (count: int) (key: string) : bool =
+        let mutable found = false
+        let mutable i = 0
+        while i < count && i < visited.Length && not found do
+            if visited.[i] = key then
+                found <- true
+            i <- i + 1
+        found
+
+    /// RFC 9110 Section 15.4 header filtering for redirects:
+    /// - Strips `Authorization`, `Proxy-Authorization`, `Cookie` on cross-origin redirects.
+    /// - Strips `Content-Length`, `Content-Type`, `Content-Encoding`, `Content-Language`,
+    ///   `Content-Location`, and `Transfer-Encoding` when rewriting a body-bearing method to GET.
+    /// - Always strips stale `Host` so the new origin sets its own Host header.
+    let shouldDropRedirectHeader (name: string) (crossOrigin: bool) (dropBodyHeaders: bool) : bool =
+        let dropAuth =
+            crossOrigin
+            && (HttpClientTypes.asciiEqualsIgnoreCase name "Authorization"
+                || HttpClientTypes.asciiEqualsIgnoreCase name "Proxy-Authorization"
+                || HttpClientTypes.asciiEqualsIgnoreCase name "Cookie")
+        let dropBody =
+            dropBodyHeaders
+            && (HttpClientTypes.asciiEqualsIgnoreCase name "Content-Length"
+                || HttpClientTypes.asciiEqualsIgnoreCase name "Content-Type"
+                || HttpClientTypes.asciiEqualsIgnoreCase name "Content-Encoding"
+                || HttpClientTypes.asciiEqualsIgnoreCase name "Content-Language"
+                || HttpClientTypes.asciiEqualsIgnoreCase name "Content-Location"
+                || HttpClientTypes.asciiEqualsIgnoreCase name "Transfer-Encoding")
+        let dropHost = HttpClientTypes.asciiEqualsIgnoreCase name "Host"
+        dropAuth || dropBody || dropHost
+
+    let filterHeadersForRedirect (hdrs: HttpHeader array) (crossOrigin: bool) (dropBodyHeaders: bool) : HttpHeader array =
+        let mutable keepCount = 0
+        let mutable i = 0
+        while i < hdrs.Length do
+            if not (shouldDropRedirectHeader hdrs.[i].Name crossOrigin dropBodyHeaders) then
+                keepCount <- keepCount + 1
+            i <- i + 1
+        let out : HttpHeader array = Array.create keepCount { Name = ""; Value = "" }
+        let mutable oi = 0
+        let mutable j = 0
+        while j < hdrs.Length do
+            if not (shouldDropRedirectHeader hdrs.[j].Name crossOrigin dropBodyHeaders) then
+                out.[oi] <- hdrs.[j]
+                oi <- oi + 1
+            j <- j + 1
+        out
+
+    /// Verbatim RFC 3986 Section 5.2.4 `remove_dot_segments` preserving empty path segments
+    /// (e.g. `/v1/x//y` remains `/v1/x//y`, `/v1/x//../y` resolves to `/v1/x/y`).
+    let removeDotSegments (rawPath: string) : string =
+        let bs = String.toBytes rawPath
+        let n = bs.Length
+        if n = 0 then "/"
+        else
+            let work : int array = Array.zeroCreate n
+            let mutable wi = 0
+            while wi < n do
+                work.[wi] <- bs.[wi]
+                wi <- wi + 1
+            let segStarts : int array = Array.zeroCreate (n + 2)
+            let segLens : int array = Array.zeroCreate (n + 2)
+            let mutable segCount = 0
+            let mutable pos = 0
+            while pos < n do
+                let rem = n - pos
+                // Rule A: "../" or "./"
+                if rem >= 3 && work.[pos] = 46 && work.[pos + 1] = 46 && work.[pos + 2] = 47 then
+                    pos <- pos + 3
+                elif rem >= 2 && work.[pos] = 46 && work.[pos + 1] = 47 then
+                    pos <- pos + 2
+                // Rule B: "/./" or exact "/."
+                elif rem >= 3 && work.[pos] = 47 && work.[pos + 1] = 46 && work.[pos + 2] = 47 then
+                    pos <- pos + 2
+                elif rem = 2 && work.[pos] = 47 && work.[pos + 1] = 46 then
+                    work.[pos + 1] <- 47
+                    pos <- pos + 1
+                // Rule C: "/../" or exact "/.."
+                elif rem >= 4 && work.[pos] = 47 && work.[pos + 1] = 46 && work.[pos + 2] = 46 && work.[pos + 3] = 47 then
+                    if segCount > 0 then segCount <- segCount - 1
+                    pos <- pos + 3
+                elif rem = 3 && work.[pos] = 47 && work.[pos + 1] = 46 && work.[pos + 2] = 46 then
+                    if segCount > 0 then segCount <- segCount - 1
+                    work.[pos + 2] <- 47
+                    pos <- pos + 2
+                // Rule D: exact "." or ".."
+                elif (rem = 1 && work.[pos] = 46)
+                     || (rem = 2 && work.[pos] = 46 && work.[pos + 1] = 46) then
+                    pos <- n
+                // Rule E: move initial "/" (if any) + non-"/" chars up to next "/" or end
+                else
+                    let segStart = pos
+                    if work.[pos] = 47 then
+                        pos <- pos + 1
+                    while pos < n && work.[pos] <> 47 do
+                        pos <- pos + 1
+                    segStarts.[segCount] <- segStart
+                    segLens.[segCount] <- pos - segStart
+                    segCount <- segCount + 1
+            if segCount = 0 then
+                "/"
+            else
+                let mutable outLen = 0
+                let mutable k = 0
+                while k < segCount do
+                    outLen <- outLen + segLens.[k]
+                    k <- k + 1
+                if outLen <= 0 then
+                    "/"
+                else
+                    let needLeadingSlash = work.[segStarts.[0]] <> 47
+                    let totalLen = if needLeadingSlash then outLen + 1 else outLen
+                    let out : int array = Array.zeroCreate totalLen
+                    let mutable oPos = 0
+                    if needLeadingSlash then
+                        out.[0] <- 47
+                        oPos <- 1
+                    let mutable m = 0
+                    while m < segCount do
+                        let sOff = segStarts.[m]
+                        let sLen = segLens.[m]
+                        let mutable c = 0
+                        while c < sLen do
+                            out.[oPos] <- work.[sOff + c]
+                            oPos <- oPos + 1
+                            c <- c + 1
+                        m <- m + 1
+                    String.fromBytes out
+
+    let splitPathAndQuery (target: string) : string * Option<string> =
+        let bs = String.toBytes target
+        let mutable qIdx = -1
+        let mutable i = 0
+        while i < bs.Length && qIdx = -1 do
+            if bs.[i] = 63 then qIdx <- i
+            i <- i + 1
+        if qIdx < 0 then
+            (target, None)
+        else
+            (sliceStringBytes bs 0 qIdx, Some (sliceStringBytes bs (qIdx + 1) (bs.Length - qIdx - 1)))
+
+    let baseDirectoryOfPath (basePath: string) : string =
+        let (pOnly, _) = splitPathAndQuery basePath
+        let bs = String.toBytes pOnly
+        let mutable lastSlash = -1
+        let mutable i = 0
+        while i < bs.Length do
+            if bs.[i] = 47 then lastSlash <- i
+            i <- i + 1
+        if lastSlash < 0 then "/"
+        else sliceStringBytes bs 0 (lastSlash + 1)
+
+    let hasInvalidLocationChars (bs: int array) (len: int) : bool =
+        let mutable bad = false
+        let mutable i = 0
+        while i < len && not bad do
+            let b = bs.[i]
+            if b <= 32 || b >= 127 || b = 92 then bad <- true
+            i <- i + 1
+        bad
+
+    let hasSchemePrefix (bs: int array) (len: int) : bool =
+        let mutable i = 0
+        let mutable colonIdx = -1
+        while i < len && colonIdx = -1 do
+            let b = bs.[i]
+            if b = 58 then colonIdx <- i
+            elif b = 47 || b = 63 || b = 35 then i <- len
+            else i <- i + 1
+        colonIdx > 0 && colonIdx + 2 < len && bs.[colonIdx + 1] = 47 && bs.[colonIdx + 2] = 47
+
+    /// RFC 3986 Section 5.2 relative & absolute URI reference resolution for HTTP redirects.
+    let resolveRedirectTarget
+        (curReq: HttpClientRequest)
+        (location: string) : Result<bool * string * int * string, HttpClientError> =
+        let rawBytes = String.toBytes location
+        // Strip optional #fragment (never transmitted on HTTP wire)
+        let mutable effLen = rawBytes.Length
+        let mutable fi = 0
+        while fi < rawBytes.Length && effLen = rawBytes.Length do
+            if rawBytes.[fi] = 35 then effLen <- fi
+            fi <- fi + 1
+        if effLen = 0 then
+            Error (InvalidRedirectLocation "empty Location header")
+        elif hasInvalidLocationChars rawBytes effLen then
+            Error (InvalidRedirectLocation location)
+        else
+            let locClean = sliceStringBytes rawBytes 0 effLen
+            let cleanBytes = String.toBytes locClean
+            if hasSchemePrefix cleanBytes cleanBytes.Length then
+                // Full absolute URI (http:// or https://)
+                let parsed = Uri.parseUriArray cleanBytes
+                if not (Uri.isOk parsed) || parsed.Form <> UriForm.UriAbsoluteForm then
+                    Error (InvalidRedirectLocation location)
+                else
+                    let scheme = toLowerString (sliceStringBytes cleanBytes parsed.SchemeOff parsed.SchemeLen)
+                    if scheme <> "http" && scheme <> "https" then
+                        Error (InvalidRedirectLocation location)
+                    else
+                        let nextTls = scheme = "https"
+                        let nextHost = sliceStringBytes cleanBytes parsed.HostOff parsed.HostLen
+                        let nextPort = Uri.effectivePort (View.asReadOnly (View.ofArray cleanBytes)) parsed
+                        let rawPath =
+                            if parsed.PathLen > 0 then sliceStringBytes cleanBytes parsed.PathOff parsed.PathLen
+                            else "/"
+                        let normPath = removeDotSegments rawPath
+                        let targetPath =
+                            if parsed.HasQuery then
+                                let q = sliceStringBytes cleanBytes parsed.QueryOff parsed.QueryLen
+                                $"{normPath}?{q}"
+                            else
+                                normPath
+                        if String.length nextHost = 0 || nextPort <= 0 || nextPort > 65535 then
+                            Error (InvalidRedirectLocation location)
+                        else
+                            Ok (nextTls, nextHost, nextPort, targetPath)
+            elif cleanBytes.Length >= 2 && cleanBytes.[0] = 47 && cleanBytes.[1] = 47 then
+                // Scheme-relative / network-path reference: //host[:port][/path][?query]
+                let schemePfx = if curReq.UseTls then "https:" else "http:"
+                let absStr = $"{schemePfx}{locClean}"
+                let absBytes = String.toBytes absStr
+                let parsed = Uri.parseUriArray absBytes
+                if not (Uri.isOk parsed) || parsed.Form <> UriForm.UriAbsoluteForm then
+                    Error (InvalidRedirectLocation location)
+                else
+                    let nextHost = sliceStringBytes absBytes parsed.HostOff parsed.HostLen
+                    let nextPort = Uri.effectivePort (View.asReadOnly (View.ofArray absBytes)) parsed
+                    let rawPath =
+                        if parsed.PathLen > 0 then sliceStringBytes absBytes parsed.PathOff parsed.PathLen
+                        else "/"
+                    let normPath = removeDotSegments rawPath
+                    let targetPath =
+                        if parsed.HasQuery then
+                            let q = sliceStringBytes absBytes parsed.QueryOff parsed.QueryLen
+                            $"{normPath}?{q}"
+                        else
+                            normPath
+                    if String.length nextHost = 0 || nextPort <= 0 || nextPort > 65535 then
+                        Error (InvalidRedirectLocation location)
+                    else
+                        Ok (curReq.UseTls, nextHost, nextPort, targetPath)
+            elif cleanBytes.[0] = 63 then
+                // Query-only reference: ?newquery
+                let (basePathOnly, _) = splitPathAndQuery curReq.Path
+                let targetPath = $"{basePathOnly}{locClean}"
+                let parsed = Uri.parseUriArray (String.toBytes targetPath)
+                if not (Uri.isOk parsed) then Error (InvalidRedirectLocation location)
+                else Ok (curReq.UseTls, curReq.Host, curReq.Port, targetPath)
+            else
+                // Absolute-path (/...) OR relative-path (next, ./next, ../up)
+                let (locPathPart, locQueryOpt) = splitPathAndQuery locClean
+                let mergedRaw =
+                    if cleanBytes.[0] = 47 then locPathPart
+                    else
+                        let baseDir = baseDirectoryOfPath curReq.Path
+                        $"{baseDir}{locPathPart}"
+                let normPath = removeDotSegments mergedRaw
+                let targetPath =
+                    match locQueryOpt with
+                    | Some q -> $"{normPath}?{q}"
+                    | None -> normPath
+                let parsed = Uri.parseUriArray (String.toBytes targetPath)
+                if not (Uri.isOk parsed) || parsed.Form <> UriForm.UriOriginForm then
+                    Error (InvalidRedirectLocation location)
+                else
+                    Ok (curReq.UseTls, curReq.Host, curReq.Port, targetPath)
+
+    /// Resolve and validate consistent ALPN across request, TLS policy, pool key, and HTTP/1.1 framing codec.
+    let resolveAndValidateAlpn (cfg: HttpClientConfig) (req: HttpClientRequest) : Result<TlsAlpn, HttpClientError> =
+        resolveAlpnWithPolicy cfg.TlsPolicy req
+
+    let validateRequest (cfg: HttpClientConfig) (req: HttpClientRequest) : Result<TlsAlpn, HttpClientError> =
+        if String.length req.Host = 0 then
+            Error (InvalidRequest "Host must be non-empty")
+        elif req.Port <= 0 || req.Port > 65535 then
+            Error (InvalidRequest "Port must be in 1..65535")
+        elif String.length req.Path = 0 then
+            Error (InvalidRequest "Path must be non-empty")
+        else
+            let pb = String.toBytes req.Path
+            if pb.[0] <> 47 then
+                Error (InvalidRequest "Path must start with '/'")
+            else
+                resolveAndValidateAlpn cfg req
+
+    /// Enforce monotonic waiting via `waitFn` and verify via `clockFn` that `afterMs >= beforeMs + waitMs`
+    /// and `afterMs < totalDeadlineMs` before allowing the next attempt to dispatch.
+    let enforceWait
+        (clockFn: HttpClockFn)
+        (waitFn: HttpWaitFn)
+        (waitMs: int)
+        (totalDeadlineMs: int) : Result<int * int * int, HttpClientError> =
+        let (beforeMs, beforeEpoch) = clockFn ()
+        if beforeMs >= totalDeadlineMs then
+            Error TotalTimeout
+        elif waitMs <= 0 then
+            Ok (0, beforeMs, beforeEpoch)
+        elif beforeMs + waitMs >= totalDeadlineMs then
+            Error TotalTimeout
+        else
+            let targetMs = beforeMs + waitMs
+            match waitFn waitMs with
+            | Error e -> Error e
+            | Ok () ->
+                let (afterMs, afterEpoch) = clockFn ()
+                if afterMs < targetMs then
+                    Error (WaitFailed "monotonic wait hook returned before target dispatch time")
+                elif afterMs >= totalDeadlineMs then
+                    Error TotalTimeout
+                else
+                    Ok (afterMs - beforeMs, afterMs, afterEpoch)
+
+    let classifyNonRetryableStatusError
+        (cfg: HttpClientConfig)
+        (req: HttpClientRequest)
+        (statusCode: int)
+        (retriesUsed: int) : Option<HttpClientError> =
+        if statusCode <> 429 && statusCode <> 503 then
+            None
+        else
+            let statusEnabled =
+                (statusCode = 429 && cfg.Retry.RetryOn429)
+                || (statusCode = 503 && cfg.Retry.RetryOn503)
+            let methodEligible = RetryPolicy.isRetryEligibleMethod req.Method req.ExplicitIdempotentOverride
+            if statusEnabled && methodEligible && cfg.Retry.MaxRetries > 0 && retriesUsed >= cfg.Retry.MaxRetries then
+                Some (RetryExhausted statusCode)
+            elif statusCode = 429 then
+                Some RateLimited429
+            else
+                Some ServiceUnavailable503
+
+    let normalizeMidBodyError (bytesReceived: int) (err: HttpClientError) : HttpClientError =
+        if bytesReceived > 0 && err = PeerReset then UnexpectedEof
+        else err
+
+    let applyRedirectHop
+        (curReq: HttpClientRequest)
+        (statusCode: int)
+        (location: string)
+        (defaultTlsAlpn: TlsAlpn) : Result<HttpClientRequest * string, HttpClientError> =
+        match resolveRedirectTarget curReq location with
+        | Error locErr -> Error locErr
+        | Ok (nextTls, nextHost, nextPort, nextPath) ->
+            // B10: Compute method rewrite BEFORE loop detection!
+            let rewriteToGet =
+                if statusCode = 303 then
+                    curReq.Method <> HttpMethod.Get && curReq.Method <> HttpMethod.Head
+                elif statusCode = 301 || statusCode = 302 then
+                    curReq.Method = HttpMethod.Post
+                else
+                    false
+            let nextMethod = if rewriteToGet then HttpMethod.Get else curReq.Method
+            let nextLoopKey = canonicalMethodUrlKey nextMethod nextTls nextHost nextPort nextPath
+            let crossOrigin =
+                nextTls <> curReq.UseTls
+                || nextPort <> curReq.Port
+                || not (HttpClientTypes.asciiEqualsIgnoreCase nextHost curReq.Host)
+            let nextBody = if rewriteToGet then ClientBytesBody (Array.zeroCreate 0) else curReq.Body
+            let nextHeaders = filterHeadersForRedirect curReq.Headers crossOrigin rewriteToGet
+            let nextAlpn = if nextTls then defaultTlsAlpn else TlsAlpn.AlpnNone
+            let nextReq : HttpClientRequest = {
+                Method = nextMethod
+                UseTls = nextTls
+                Host = nextHost
+                Port = nextPort
+                Path = nextPath
+                Headers = nextHeaders
+                Body = nextBody
+                Alpn = nextAlpn
+                ExplicitIdempotentOverride = curReq.ExplicitIdempotentOverride
+                JitterSeed = curReq.JitterSeed
+                ConnectTimeoutMs = curReq.ConnectTimeoutMs
+                ReadTimeoutMs = curReq.ReadTimeoutMs
+                TotalTimeoutMs = curReq.TotalTimeoutMs
+                MaxResponseBytes = curReq.MaxResponseBytes
+            }
+            Ok (nextReq, nextLoopKey)
+
+    type EarlyPollOutcome =
+        | EarlyContinueSending
+        | EarlyStopToReadBody
+        | EarlyCompleted of FramedHttpResponse
+        | EarlyFailed of HttpClientError
+
+    /// Non-blocking early-response readiness poll invoked strictly while unsent request bytes remain
+    /// (both during partial writes and between unsent request chunks, RFC 9112 §9.5).
+    /// Halts sending immediately as soon as a final response head (`>= 200`, e.g. 413) or complete
+    /// response arrives, transitioning to Phase 4 to drain any remaining body bytes under `effReadDl`.
+    let pollEarlyResponseDuringSend
+        (hooks: HttpTransportHooks)
+        (lease: PoolLease)
+        (ex: StreamExchange)
+        (rxView: View<int>)
+        (rxRo: ReadOnlyView<int>)
+        (rxCap: int)
+        (totalDeadlineMs: int)
+        (bytesReceivedIn: int) : EarlyPollOutcome * int =
+        let mutable bytesReceived = bytesReceivedIn
+        let mutable polling = true
+        let mutable outcome = EarlyContinueSending
+        while polling do
+            match hooks.RecvChunk lease.SlotId lease.Generation rxView rxCap true with
+            | RecvWouldBlock ->
+                polling <- false
+            | RecvBytes got ->
+                let (tEarlyRx, _) = hooks.Clock ()
+                if tEarlyRx >= totalDeadlineMs then
+                    outcome <- EarlyFailed TotalTimeout
+                    polling <- false
+                elif got <= 0 || got > rxCap then
+                    outcome <- EarlyFailed (TransportFault FaultKind.FaultBoundsExceeded)
+                    polling <- false
+                else
+                    bytesReceived <- bytesReceived + got
+                    match MultipartStreamExchange.feedResponseBytes ex rxRo 0 got tEarlyRx with
+                    | ReadComplete earlyF ->
+                        outcome <- EarlyCompleted earlyF
+                        polling <- false
+                    | ReadFailed rfErr ->
+                        outcome <- EarlyFailed rfErr
+                        polling <- false
+                    | ReadNeedMore ->
+                        if MultipartStreamExchange.hasEarlyFinalResponseHead ex
+                           || MultipartStreamExchange.isResponseComplete ex then
+                            outcome <- EarlyStopToReadBody
+                            polling <- false
+            | RecvEof ->
+                if bytesReceived > 0 then
+                    match MultipartStreamExchange.feedResponseEof ex with
+                    | ReadComplete earlyF ->
+                        outcome <- EarlyCompleted earlyF
+                    | ReadFailed rfErr ->
+                        outcome <- EarlyFailed rfErr
+                    | ReadNeedMore ->
+                        outcome <- EarlyFailed UnexpectedEof
+                else
+                    outcome <- EarlyFailed PeerReset
+                polling <- false
+            | RecvFailed rxErr ->
+                outcome <- EarlyFailed (normalizeMidBodyError bytesReceived rxErr)
+                polling <- false
+            | RecvPartialFailure (partialGot, rxErr) ->
+                if partialGot > 0 then
+                    bytesReceived <- bytesReceived + partialGot
+                outcome <- EarlyFailed (normalizeMidBodyError bytesReceived rxErr)
+                polling <- false
+        (outcome, bytesReceived)
+
+    /// Execute an HTTP/1.1 request through the complete Option A2 incremental transport lifecycle.
+    let sendWithTransport
+        (client: HttpClient)
+        (req: HttpClientRequest)
+        (hooks: HttpTransportHooks) : Result<HttpClientResponse, HttpClientError> =
+        let cfg = client.Config
+        match validateRequest cfg req with
+        | Error e -> Error e
+        | Ok _ ->
+          if cfg.TotalTimeoutMs <= 0 || cfg.TotalTimeoutMs > MAX_TIMEOUT_MS
+             || cfg.ConnectTimeoutMs <= 0 || cfg.ConnectTimeoutMs > MAX_TIMEOUT_MS
+             || cfg.ReadTimeoutMs <= 0 || cfg.ReadTimeoutMs > MAX_TIMEOUT_MS
+             || cfg.MaxResponseWireBytes <= 0 then
+              Error (InvalidConfig "invalid client timeout or response size configuration")
+          else
+            let effTotalTimeout = HttpClientTypes.effectiveTimeoutMs req.TotalTimeoutMs cfg.TotalTimeoutMs
+            let effConnectTimeout = HttpClientTypes.effectiveTimeoutMs req.ConnectTimeoutMs cfg.ConnectTimeoutMs
+            let effReadTimeout = HttpClientTypes.effectiveTimeoutMs req.ReadTimeoutMs cfg.ReadTimeoutMs
+            let effMaxResp = HttpClientTypes.checkedBoundedCap req.MaxResponseBytes cfg.MaxResponseWireBytes
+            let (startNowMs, _) = hooks.Clock ()
+            let totalDeadlineMs = startNowMs + effTotalTimeout
+            // M2: Per-operation monotonic jitter nonce when request JitterSeed = 0 (explicit non-zero seed preserved)
+            let opJitterSeed =
+                if req.JitterSeed <> 0 then req.JitterSeed
+                else
+                    let nonce = client.NextJitterNonce
+                    client.NextJitterNonce <- if nonce >= 2147483000 then 1 else nonce + 1
+                    ((nonce * 2654435761) ^^^ (startNowMs * 1103515245) ^^^ (nonce * 97 + 13)) &&& 2147483647
+            let visited : string array = Array.create (MAX_ALLOWED_REDIRECTS + 2) ""
+            visited.[0] <- canonicalMethodUrlKey req.Method req.UseTls req.Host req.Port req.Path
+            let mutable visitedCount = 1
+            let mutable curReq = req
+            let mutable redirectCount = 0
+            let mutable totalAttempts = 0
+            // Global retry budget preserved across the ENTIRE send operation including across redirects!
+            let mutable retriesUsed = 0
+            let mutable totalWaitMs = 0
+            let mutable finalOutcome : Option<Result<HttpClientResponse, HttpClientError>> = None
+
+            let txScratch : int array = Array.zeroCreate cfg.ChunkScratchCap
+            let rxScratch : int array = Array.zeroCreate cfg.ChunkScratchCap
+
+            while (match finalOutcome with | None -> true | Some _ -> false) do
+                match validateRequest cfg curReq with
+                | Error e -> finalOutcome <- Some (Error e)
+                | Ok effAlpn ->
+                    match HttpClientTypes.makePoolKey curReq.UseTls curReq.Host curReq.Port effAlpn with
+                    | Error e -> finalOutcome <- Some (Error e)
+                    | Ok key ->
+                        let mutable hopDone = false
+                        while not hopDone && (match finalOutcome with | None -> true | Some _ -> false) do
+                            let (loopNowMs, _) = hooks.Clock ()
+                            if loopNowMs >= totalDeadlineMs then
+                                finalOutcome <- Some (Error TotalTimeout)
+                                hopDone <- true
+                            else
+                                // B4: Acquire slot without clobbering any other slot's CloseSlot hook;
+                                // LRU eviction invokes the evicted slot's own stored retirement hook!
+                                match ConnectionPool.acquireWithCloseHook client.Pool key loopNowMs noopClose with
+                                | Error e ->
+                                    finalOutcome <- Some (Error e)
+                                    hopDone <- true
+                                | Ok lease ->
+                                    // B2 / B8: Re-sample clock IMMEDIATELY before dispatch; never invoke ConnectSlot at/past totalDeadlineMs!
+                                    let (tConnStart, _) = hooks.Clock ()
+                                    if tConnStart >= totalDeadlineMs then
+                                        if lease.Reused then
+                                            let _ = ConnectionPool.releaseIdle client.Pool lease tConnStart
+                                            ()
+                                        else
+                                            let _ = ConnectionPool.releaseClose client.Pool lease
+                                            ()
+                                        finalOutcome <- Some (Error TotalTimeout)
+                                        hopDone <- true
+                                    else
+                                        // Bind THIS transport's CloseSlot callback to a newly-allocated slot generation
+                                        if not lease.Reused then
+                                            let _ = ConnectionPool.bindSlotCloseHook client.Pool lease hooks.CloseSlot
+                                            ()
+                                        totalAttempts <- totalAttempts + 1
+                                        let connDl =
+                                            let d = tConnStart + effConnectTimeout
+                                            if d < totalDeadlineMs then d else totalDeadlineMs
+                                        let advReadDl =
+                                            let d = tConnStart + effReadTimeout
+                                            if d < totalDeadlineMs then d else totalDeadlineMs
+                                        let sendCtx : HttpSendContext = {
+                                            SlotId = lease.SlotId
+                                            SlotGeneration = lease.Generation
+                                            LeaseToken = lease.LeaseToken
+                                            ReusedConnection = lease.Reused
+                                            AttemptIndex = totalAttempts - 1
+                                            NowMs = tConnStart
+                                            ConnectDeadlineMs = connDl
+                                            ReadDeadlineMs = advReadDl
+                                            TotalDeadlineMs = totalDeadlineMs
+                                            TlsPolicy = cfg.TlsPolicy
+                                            ExpectedAlpn = effAlpn
+                                        }
+                                        // Phase 1: Connect + PQ TLS 1.3 Handshake (with monotonic clock check)
+                                        match hooks.ConnectSlot curReq sendCtx with
+                                        | Error connFail ->
+                                            let _ = ConnectionPool.evictPoisoned client.Pool lease
+                                            let (tAfterErr, _) = hooks.Clock ()
+                                            if tAfterErr >= totalDeadlineMs || connFail.Error = TotalTimeout then
+                                                finalOutcome <- Some (Error TotalTimeout)
+                                                hopDone <- true
+                                            elif connFail.BytesReceived > 0 then
+                                                // B7: Mid-body failure carried directly without header fabrication; normalize PeerReset -> UnexpectedEof, NEVER retry!
+                                                finalOutcome <- Some (Error (normalizeMidBodyError connFail.BytesReceived connFail.Error))
+                                                hopDone <- true
+                                            elif connFail.Error = ConnectTimeout || tAfterErr >= connDl then
+                                                finalOutcome <- Some (Error ConnectTimeout)
+                                                hopDone <- true
+                                            else
+                                                match RetryPolicy.decideRetryForStaleConnection cfg.Retry curReq.Method curReq.ExplicitIdempotentOverride retriesUsed lease.Reused 0 connFail.Error with
+                                                | RetryAfterDelay waitMs ->
+                                                    match enforceWait hooks.Clock hooks.WaitMs waitMs totalDeadlineMs with
+                                                    | Error wErr ->
+                                                        finalOutcome <- Some (Error wErr)
+                                                        hopDone <- true
+                                                    | Ok (waited, _, _) ->
+                                                        totalWaitMs <- totalWaitMs + waited
+                                                        retriesUsed <- retriesUsed + 1
+                                                | DoNotRetry ->
+                                                    finalOutcome <- Some (Error connFail.Error)
+                                                    hopDone <- true
+                                        | Ok connOut ->
+                                            let (tAfterConn, _) = hooks.Clock ()
+                                            if tAfterConn >= totalDeadlineMs then
+                                                let _ = ConnectionPool.evictPoisoned client.Pool lease
+                                                finalOutcome <- Some (Error TotalTimeout)
+                                                hopDone <- true
+                                            elif tAfterConn >= connDl then
+                                                let _ = ConnectionPool.evictPoisoned client.Pool lease
+                                                finalOutcome <- Some (Error ConnectTimeout)
+                                                hopDone <- true
+                                            else
+                                                // Phase 2: Strict PQ TLS 1.3 + ALPN verification BEFORE sending any byte
+                                                let tlsCheck : Result<unit, HttpClientError> =
+                                                    if not curReq.UseTls then
+                                                        if connOut.NegotiatedAlpn <> TlsAlpn.AlpnNone && connOut.NegotiatedAlpn <> TlsAlpn.AlpnHttp11 then
+                                                            Error (AlpnMismatch (TlsAlpn.AlpnNone, connOut.NegotiatedAlpn))
+                                                        else
+                                                            Ok ()
+                                                    elif not connOut.PeerVerifiedPq then
+                                                        Error (PqPolicyViolation TlsError.ClassicalAlgorithmRejected)
+                                                    else
+                                                        HttpClientTypes.validateNegotiatedPqTls cfg.TlsPolicy effAlpn connOut.PeerPqGroupCode connOut.PeerPqSigSchemeCode connOut.NegotiatedAlpn
+                                                match tlsCheck with
+                                                | Error pqErr ->
+                                                    let _ = ConnectionPool.evictPoisoned client.Pool lease
+                                                    finalOutcome <- Some (Error pqErr)
+                                                    hopDone <- true
+                                                | Ok () ->
+                                                    // Phase 3: Create sans-IO StreamExchange (B8: single read deadline set upon entering Phase 4,
+                                                    // upload phase bounded by totalDeadlineMs) & interleave non-blocking early-response RecvChunk (B11)!
+                                                    match MultipartStreamExchange.createExchange curReq true cfg.ChunkScratchCap effMaxResp totalDeadlineMs totalDeadlineMs with
+                                                    | Error exErr ->
+                                                        let _ = ConnectionPool.evictPoisoned client.Pool lease
+                                                        finalOutcome <- Some (Error exErr)
+                                                        hopDone <- true
+                                                    | Ok ex ->
+                                                        let mutable bytesReceived = 0
+                                                        let mutable sendErrOpt : Option<HttpClientError> = None
+                                                        let mutable earlyFramedOpt : Option<FramedHttpResponse> = None
+                                                        let mutable stoppedSendEarly = false
+                                                        let mutable sending = true
+                                                        let txView = View.ofArray txScratch
+                                                        let txRo = View.asReadOnly txView
+                                                        let rxView = View.ofArray rxScratch
+                                                        let rxRo = View.asReadOnly rxView
+                                                        while sending do
+                                                            let (tTxNow, _) = hooks.Clock ()
+                                                            if tTxNow >= totalDeadlineMs then
+                                                                sendErrOpt <- Some TotalTimeout
+                                                                sending <- false
+                                                            else
+                                                                match MultipartStreamExchange.stepSendChunk ex txView cfg.ChunkScratchCap tTxNow with
+                                                                | SendFailed sfErr ->
+                                                                    sendErrOpt <- Some sfErr
+                                                                    sending <- false
+                                                                | SendFinished ->
+                                                                    sending <- false
+                                                                | SendChunkBytes n ->
+                                                                    let mutable writtenOff = 0
+                                                                    while writtenOff < n && sending do
+                                                                        let (tChunkNow, _) = hooks.Clock ()
+                                                                        if tChunkNow >= totalDeadlineMs then
+                                                                            sendErrOpt <- Some TotalTimeout
+                                                                            sending <- false
+                                                                        else
+                                                                            match hooks.SendChunk lease.SlotId lease.Generation txRo writtenOff (n - writtenOff) with
+                                                                            | Error txErr ->
+                                                                                sendErrOpt <- Some txErr
+                                                                                sending <- false
+                                                                            | Ok sentNow ->
+                                                                                let (tAfterSend, _) = hooks.Clock ()
+                                                                                if tAfterSend >= totalDeadlineMs then
+                                                                                    sendErrOpt <- Some TotalTimeout
+                                                                                    sending <- false
+                                                                                elif sentNow <= 0 || sentNow > (n - writtenOff) then
+                                                                                    sendErrOpt <- Some PeerReset
+                                                                                    sending <- false
+                                                                                else
+                                                                                    writtenOff <- writtenOff + sentNow
+                                                                                    // B11 / RFC 9112 §9.5: Poll non-blocking early response inside partial-write loop!
+                                                                                    if writtenOff < n then
+                                                                                        let (pollRes, newRx) =
+                                                                                            pollEarlyResponseDuringSend hooks lease ex rxView rxRo rxScratch.Length totalDeadlineMs bytesReceived
+                                                                                        bytesReceived <- newRx
+                                                                                        match pollRes with
+                                                                                        | EarlyContinueSending -> ()
+                                                                                        | EarlyStopToReadBody ->
+                                                                                            stoppedSendEarly <- true
+                                                                                            sending <- false
+                                                                                        | EarlyCompleted earlyF ->
+                                                                                            earlyFramedOpt <- Some earlyF
+                                                                                            stoppedSendEarly <- true
+                                                                                            sending <- false
+                                                                                        | EarlyFailed rfErr ->
+                                                                                            sendErrOpt <- Some rfErr
+                                                                                            sending <- false
+                                                                    if sending then
+                                                                        if MultipartStreamExchange.isSendFlushed ex then
+                                                                            // B8: All request bytes are flushed -> exit send loop immediately into Phase 4
+                                                                            // so Phase 4 ALWAYS establishes and enforces `effReadDl` for normal responses!
+                                                                            sending <- false
+                                                                        else
+                                                                            // B11 / RFC 9112 §9.5: Unsent request chunks remain -> poll non-blocking early response!
+                                                                            let (pollRes, newRx) =
+                                                                                pollEarlyResponseDuringSend hooks lease ex rxView rxRo rxScratch.Length totalDeadlineMs bytesReceived
+                                                                            bytesReceived <- newRx
+                                                                            match pollRes with
+                                                                            | EarlyContinueSending -> ()
+                                                                            | EarlyStopToReadBody ->
+                                                                                stoppedSendEarly <- true
+                                                                                sending <- false
+                                                                            | EarlyCompleted earlyF ->
+                                                                                earlyFramedOpt <- Some earlyF
+                                                                                stoppedSendEarly <- true
+                                                                                sending <- false
+                                                                            | EarlyFailed rfErr ->
+                                                                                sendErrOpt <- Some rfErr
+                                                                                sending <- false
+
+                                                        // Resolve Phase 3/4 outcome into a single `Result<FramedHttpResponse, HttpClientError>`
+                                                        let mutable framedRes : Result<FramedHttpResponse, HttpClientError> = Error UnexpectedEof
+                                                        match earlyFramedOpt, sendErrOpt with
+                                                        | Some earlyF, _ ->
+                                                            framedRes <- Ok earlyF
+                                                        | None, Some txErr ->
+                                                            framedRes <- Error (normalizeMidBodyError bytesReceived txErr)
+                                                        | None, None ->
+                                                            // Phase 4: Incremental RecvChunk loop with ONE consistent read deadline synchronized into `ex` (B8)
+                                                            let (tReadStart, _) = hooks.Clock ()
+                                                            let effReadDl =
+                                                                let d = tReadStart + effReadTimeout
+                                                                if d < totalDeadlineMs then d else totalDeadlineMs
+                                                            MultipartStreamExchange.setReadDeadline ex effReadDl
+                                                            let mutable reading = true
+                                                            while reading do
+                                                                let (tRxBefore, _) = hooks.Clock ()
+                                                                if tRxBefore >= totalDeadlineMs then
+                                                                    framedRes <- Error TotalTimeout
+                                                                    reading <- false
+                                                                elif tRxBefore >= effReadDl then
+                                                                    framedRes <- Error ReadTimeout
+                                                                    reading <- false
+                                                                else
+                                                                    match hooks.RecvChunk lease.SlotId lease.Generation rxView rxScratch.Length false with
+                                                                    | RecvWouldBlock ->
+                                                                        let (tWbAfter, _) = hooks.Clock ()
+                                                                        if tWbAfter >= totalDeadlineMs then
+                                                                            framedRes <- Error TotalTimeout
+                                                                            reading <- false
+                                                                        elif tWbAfter >= effReadDl then
+                                                                            framedRes <- Error ReadTimeout
+                                                                            reading <- false
+                                                                    | RecvFailed rxErr ->
+                                                                        let (tRxAfterErr, _) = hooks.Clock ()
+                                                                        if tRxAfterErr >= totalDeadlineMs then
+                                                                            framedRes <- Error TotalTimeout
+                                                                        elif rxErr = ReadTimeout || tRxAfterErr >= effReadDl then
+                                                                            framedRes <- Error ReadTimeout
+                                                                        else
+                                                                            framedRes <- Error (normalizeMidBodyError bytesReceived rxErr)
+                                                                        reading <- false
+                                                                    | RecvPartialFailure (partialGot, rxErr) ->
+                                                                        if partialGot > 0 then
+                                                                            bytesReceived <- bytesReceived + partialGot
+                                                                        let (tRxAfterErr, _) = hooks.Clock ()
+                                                                        if tRxAfterErr >= totalDeadlineMs then
+                                                                            framedRes <- Error TotalTimeout
+                                                                        elif rxErr = ReadTimeout || tRxAfterErr >= effReadDl then
+                                                                            framedRes <- Error ReadTimeout
+                                                                        else
+                                                                            framedRes <- Error (normalizeMidBodyError bytesReceived rxErr)
+                                                                        reading <- false
+                                                                    | RecvEof ->
+                                                                        let (tEofAfter, _) = hooks.Clock ()
+                                                                        if tEofAfter >= totalDeadlineMs then
+                                                                            framedRes <- Error TotalTimeout
+                                                                            reading <- false
+                                                                        elif tEofAfter >= effReadDl then
+                                                                            framedRes <- Error ReadTimeout
+                                                                            reading <- false
+                                                                        else
+                                                                            match MultipartStreamExchange.feedResponseEof ex with
+                                                                            | ReadComplete f ->
+                                                                                framedRes <- Ok f
+                                                                                reading <- false
+                                                                            | ReadFailed rfErr ->
+                                                                                framedRes <- Error rfErr
+                                                                                reading <- false
+                                                                            | ReadNeedMore ->
+                                                                                framedRes <- Error UnexpectedEof
+                                                                                reading <- false
+                                                                    | RecvBytes got ->
+                                                                        let (tRxAfter, _) = hooks.Clock ()
+                                                                        if tRxAfter >= totalDeadlineMs then
+                                                                            framedRes <- Error TotalTimeout
+                                                                            reading <- false
+                                                                        elif tRxAfter >= effReadDl then
+                                                                            framedRes <- Error ReadTimeout
+                                                                            reading <- false
+                                                                        elif got = 0 then
+                                                                            match MultipartStreamExchange.feedResponseEof ex with
+                                                                            | ReadComplete f ->
+                                                                                framedRes <- Ok f
+                                                                                reading <- false
+                                                                            | ReadFailed rfErr ->
+                                                                                framedRes <- Error rfErr
+                                                                                reading <- false
+                                                                            | ReadNeedMore ->
+                                                                                framedRes <- Error UnexpectedEof
+                                                                                reading <- false
+                                                                        elif got < 0 || got > rxScratch.Length then
+                                                                            framedRes <- Error (TransportFault FaultKind.FaultBoundsExceeded)
+                                                                            reading <- false
+                                                                        else
+                                                                            bytesReceived <- bytesReceived + got
+                                                                            match MultipartStreamExchange.feedResponseBytes ex rxRo 0 got tRxAfter with
+                                                                            | ReadComplete f ->
+                                                                                framedRes <- Ok f
+                                                                                reading <- false
+                                                                            | ReadFailed rfErr ->
+                                                                                framedRes <- Error rfErr
+                                                                                reading <- false
+                                                                            | ReadNeedMore -> ()
+
+                                                        match framedRes with
+                                                        | Error rErr ->
+                                                            let _ = ConnectionPool.evictPoisoned client.Pool lease
+                                                            let (tFailNow, _) = hooks.Clock ()
+                                                            if tFailNow >= totalDeadlineMs || rErr = TotalTimeout then
+                                                                finalOutcome <- Some (Error TotalTimeout)
+                                                                hopDone <- true
+                                                            else
+                                                                let normErr = normalizeMidBodyError bytesReceived rErr
+                                                                // B7: Stale-socket retry strictly ONLY when lease.Reused && bytesReceived = 0!
+                                                                match RetryPolicy.decideRetryForStaleConnection cfg.Retry curReq.Method curReq.ExplicitIdempotentOverride retriesUsed lease.Reused bytesReceived normErr with
+                                                                | RetryAfterDelay waitMs ->
+                                                                    match enforceWait hooks.Clock hooks.WaitMs waitMs totalDeadlineMs with
+                                                                    | Error wErr ->
+                                                                        finalOutcome <- Some (Error wErr)
+                                                                        hopDone <- true
+                                                                    | Ok (waited, _, _) ->
+                                                                        totalWaitMs <- totalWaitMs + waited
+                                                                        retriesUsed <- retriesUsed + 1
+                                                                | DoNotRetry ->
+                                                                    finalOutcome <- Some (Error normErr)
+                                                                    hopDone <- true
+                                                        | Ok framed ->
+                                                            // Phase 5: Return healthy keep-alive slot OR close cleanly (honoring request Connection: close AND early-response stop!)
+                                                            let (tDoneNow, curEpochSec) = hooks.Clock ()
+                                                            let reqClose = MultipartStreamExchange.hasConnectionCloseHeader curReq.Headers
+                                                            if not stoppedSendEarly
+                                                               && not reqClose
+                                                               && connOut.KeepAliveAllowed
+                                                               && framed.Head.KeepAlive
+                                                               && not framed.Head.MustClose then
+                                                                let _ = ConnectionPool.releaseIdle client.Pool lease tDoneNow
+                                                                ()
+                                                            else
+                                                                let _ = ConnectionPool.releaseClose client.Pool lease
+                                                                ()
+                                                            // Phase 6: Evaluate RFC 9110 RetryPolicy (429 / 503 + Retry-After + global budget)
+                                                            let raOpt = findHeaderValue framed.Headers "Retry-After"
+                                                            let jitterSeed = opJitterSeed + retriesUsed
+                                                            match RetryPolicy.decideRetryForStatus cfg.Retry curReq.Method curReq.ExplicitIdempotentOverride retriesUsed framed.Head.StatusCode raOpt curEpochSec jitterSeed with
+                                                            | RetryAfterDelay waitMs ->
+                                                                match enforceWait hooks.Clock hooks.WaitMs waitMs totalDeadlineMs with
+                                                                | Error wErr ->
+                                                                    finalOutcome <- Some (Error wErr)
+                                                                    hopDone <- true
+                                                                | Ok (waited, _, _) ->
+                                                                    totalWaitMs <- totalWaitMs + waited
+                                                                    retriesUsed <- retriesUsed + 1
+                                                            | DoNotRetry ->
+                                                                // B5: Exact-error contract for retry-ineligible or exhausted 429 / 503!
+                                                                match classifyNonRetryableStatusError cfg curReq framed.Head.StatusCode retriesUsed with
+                                                                | Some exactErr ->
+                                                                    finalOutcome <- Some (Error exactErr)
+                                                                    hopDone <- true
+                                                                | None ->
+                                                                    // Phase 7: Evaluate RFC 9110 redirects (301/302/303/307/308)
+                                                                    let finalizeOk () : Result<HttpClientResponse, HttpClientError> =
+                                                                        match decompressBodyBounded cfg.AutoDecompress cfg.MaxDecompressedBytes framed.Head.ContentCoding framed.RawBody with
+                                                                        | Error de -> Error de
+                                                                        | Ok (bodyOut, wasDec) ->
+                                                                            // B2 / B8: Final total deadline check BEFORE returning successful response!
+                                                                            let (tFinalNow, _) = hooks.Clock ()
+                                                                            if tFinalNow >= totalDeadlineMs then
+                                                                                Error TotalTimeout
+                                                                            else
+                                                                                Ok {
+                                                                                    Version = framed.Head.Version
+                                                                                    StatusCode = framed.Head.StatusCode
+                                                                                    Headers = framed.Headers
+                                                                                    Body = bodyOut
+                                                                                    ContentCoding = framed.Head.ContentCoding
+                                                                                    WasDecompressed = wasDec
+                                                                                    NegotiatedAlpn = connOut.NegotiatedAlpn
+                                                                                    ReusedConnection = lease.Reused
+                                                                                    RedirectCount = redirectCount
+                                                                                    Attempts = totalAttempts
+                                                                                    TotalWaitMs = totalWaitMs
+                                                                                    ConnectionSlotId = lease.SlotId
+                                                                                }
+                                                                    if cfg.FollowRedirects && isRedirectStatus framed.Head.StatusCode then
+                                                                        match findHeaderValue framed.Headers "Location" with
+                                                                        | None ->
+                                                                            finalOutcome <- Some (finalizeOk ())
+                                                                            hopDone <- true
+                                                                        | Some loc ->
+                                                                            if not (checkedRedirectAllowed redirectCount cfg.MaxRedirects) then
+                                                                                finalOutcome <- Some (Error (TooManyRedirects cfg.MaxRedirects))
+                                                                                hopDone <- true
+                                                                            else
+                                                                                // Honor optional Retry-After on redirect responses (RFC 9110 §10.2.3)
+                                                                                let redirWaitRes : Result<unit, HttpClientError> =
+                                                                                    match raOpt with
+                                                                                    | None -> Ok ()
+                                                                                    | Some hdrVal ->
+                                                                                        match RetryPolicy.parseRetryAfterMs hdrVal curEpochSec cfg.Retry.MaxRetryDelayMs with
+                                                                                        | Some wMs when wMs > 0 ->
+                                                                                            match enforceWait hooks.Clock hooks.WaitMs wMs totalDeadlineMs with
+                                                                                            | Error wErr -> Error wErr
+                                                                                            | Ok (waited, _, _) ->
+                                                                                                totalWaitMs <- totalWaitMs + waited
+                                                                                                Ok ()
+                                                                                        | _ -> Ok ()
+                                                                                match redirWaitRes with
+                                                                                | Error wErr ->
+                                                                                    finalOutcome <- Some (Error wErr)
+                                                                                    hopDone <- true
+                                                                                | Ok () ->
+                                                                                    match applyRedirectHop curReq framed.Head.StatusCode loc cfg.TlsPolicy.Alpn with
+                                                                                    | Error locErr ->
+                                                                                        finalOutcome <- Some (Error locErr)
+                                                                                        hopDone <- true
+                                                                                    | Ok (nextReq, nextLoopKey) ->
+                                                                                        if keyAlreadyVisited visited visitedCount nextLoopKey then
+                                                                                            finalOutcome <- Some (Error (RedirectLoopDetected nextLoopKey))
+                                                                                            hopDone <- true
+                                                                                        else
+                                                                                            if visitedCount < visited.Length then
+                                                                                                visited.[visitedCount] <- nextLoopKey
+                                                                                                visitedCount <- visitedCount + 1
+                                                                                            redirectCount <- redirectCount + 1
+                                                                                            curReq <- nextReq
+                                                                                            hopDone <- true
+                                                                    else
+                                                                        finalOutcome <- Some (finalizeOk ())
+                                                                        hopDone <- true
+            match finalOutcome with
+            | Some r -> r
+            | None -> Error Cancelled
+
+    /// Route the pure single-exchange `HttpSendFn` seam directly through `sendWithTransport`
+    /// without fabricating HTTP headers or TLS metadata (B7) and without double-counting elapsed time (B8).
+    let send
+        (client: HttpClient)
+        (req: HttpClientRequest)
+        (clockFn: HttpClockFn)
+        (waitFn: HttpWaitFn)
+        (sendFn: HttpSendFn) : Result<HttpClientResponse, HttpClientError> =
+        let mutable elapsedBumpMs = 0
+        let mutable curWire : int array = Array.zeroCreate 0
+        let mutable curWireOff = 0
+
+        let wrappedClock : HttpClockFn = fun () ->
+            let (ms, ep) = clockFn ()
+            (ms + elapsedBumpMs, ep + (elapsedBumpMs / 1000))
+
+        let hooks : HttpTransportHooks = {
+            ConnectSlot = fun r ctx ->
+                curWire <- Array.zeroCreate 0
+                curWireOff <- 0
+                let (beforeRawMs, _) = clockFn ()
+                let res = sendFn r ctx
+                let (afterRawMs, _) = clockFn ()
+                let rawDelta = if afterRawMs > beforeRawMs then afterRawMs - beforeRawMs else 0
+                match res with
+                | Ok w ->
+                    if w.ElapsedMs > rawDelta then
+                        elapsedBumpMs <- elapsedBumpMs + (w.ElapsedMs - rawDelta)
+                    curWire <- w.RawResponseWire
+                    Ok {
+                        NegotiatedAlpn = w.NegotiatedAlpn
+                        PeerPqGroupCode = w.PeerPqGroupCode
+                        PeerPqSigSchemeCode = w.PeerPqSigSchemeCode
+                        PeerVerifiedPq = w.PeerVerifiedPq
+                        KeepAliveAllowed = w.KeepAliveAllowed
+                    }
+                | Error fail ->
+                    if fail.ElapsedMs > rawDelta then
+                        elapsedBumpMs <- elapsedBumpMs + (fail.ElapsedMs - rawDelta)
+                    Error fail
+            SendChunk = fun _slot _gen _src _off len ->
+                Ok len
+            RecvChunk = fun _slot _gen dst dstCap nonBlocking ->
+                if nonBlocking then
+                    RecvWouldBlock
+                else
+                    let rem = curWire.Length - curWireOff
+                    if rem <= 0 then
+                        RecvEof
+                    else
+                        let take = if rem < dstCap then rem else dstCap
+                        let mutable i = 0
+                        while i < take do
+                            dst.[i] <- curWire.[curWireOff + i] &&& 255
+                            i <- i + 1
+                        curWireOff <- curWireOff + take
+                        RecvBytes take
+            CloseSlot = noopClose
+            Clock = wrappedClock
+            WaitMs = waitFn
+        }
+        sendWithTransport client req hooks

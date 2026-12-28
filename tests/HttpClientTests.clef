@@ -1,0 +1,2378 @@
+///{ Executable Pure-NTU test suite for Fidelity.Transport.Http.Client (Issue #23,
+     TR-002, TR-003, TR-004, TR-005, TR-013, TR-018, TR-023, TR-024, TR-025).
+     Covers all Cycle 1 + Cycle 2 audit remediations (B1-B12, M1-M3):
+     - B1: Stale lease rejection after idle reuse (4-step counterexample).
+     - B2: Enforced monotonic Retry-After wait hook + pre-dispatch and pre-completion total deadline checks.
+     - B3: True zero-full-file-buffering 64 KiB procedural streaming multipart upload & streaming decode/checksum.
+     - B4: Per-slot CloseSlot retirement callback ownership across transports + request-side Connection: close.
+     - B5: Exact-error contract for retry-ineligible & exhausted 429/503 (RateLimited429, ServiceUnavailable503, RetryExhausted).
+     - B6: Strict opt-in retry defaults + global retry budget preserved across redirects.
+     - B7: Mid-body failure preservation without header fabrication (`MaxResponseBytes=32` + `sendFailAfter`) + mid-body `PeerReset` -> `UnexpectedEof`.
+     - B8: Single read deadline (45ms upload + 40ms ReadTimeout succeeds) + single elapsed-time authority (no double-counting).
+     - B9: Consistent ALPN binding across `send`, `sendWithTransport`, AND `encryptRequestChunksOverTls` + strict PQ TLS 1.3.
+     - B10: RFC 3986 §5.2.4 preserving empty segments (`x//y` -> `/v1/x//y`), method-aware loops, discriminating 6-header stripping.
+     - B11: Live interleaved early 413 halting send loop + strict progress advancement rejecting equal non-terminal steps.
+     - B12: Mandatory end-to-end Http/Client <-> Http/Server positive control with full multipart verification, real slot/CloseSlot
+            tracking, plus exact negative controls (`DnsResolutionFailed`, `PoolExhausted`, `TooManyRedirects`, `PATCH` retry refusal).
+     - M1: Complete-timestamp RFC 850 century rollover (`Friday, 31-Dec-76 12:00:00 GMT` -> 1976) + asctime/IMF-fixdate.
+     - M2: Per-client monotonic jitter nonce so two default-constructed requests yield distinct jittered backoff delays.
+     - M3: Cross-chunk split `\r\n--<boundary>` RFC 7578 delimiter-collision rejection.
+}///
+module Fidelity.Transport.HttpClientTests
+
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Net.Tls.Contracts.TlsContracts
+open Fidelity.Transport.Net.Tls.Native.TlsHandshake
+open Fidelity.Transport.Http.Core.HttpTypes
+open Fidelity.Transport.Http.Core.GzipInflate
+open Fidelity.Transport.Http.Core.UtcClock
+open Fidelity.Transport.Http.Http1.ChunkedCodec
+open Fidelity.Transport.Http.Http1.Http1Parser
+open Fidelity.Transport.Http.Http1.MultipartCodec
+open Fidelity.Transport.Http.Server.ServerHandles
+open Fidelity.Transport.Http.Server.TxArenaCoalescer
+open Fidelity.Transport.Http.Server.ConnectionTableSoA
+open Fidelity.Transport.Http.Server.PerRequestArena
+open Fidelity.Transport.Http.Client.HttpClientTypes
+open Fidelity.Transport.Http.Client.RetryPolicy
+open Fidelity.Transport.Http.Client.ConnectionPool
+open Fidelity.Transport.Http.Client.MultipartStreamExchange
+open Fidelity.Transport.Http.Client.HttpClient
+open Fidelity.Cryptography.Signature.VerifyContracts
+open Fidelity.Cryptography.Signature.MlDsa
+
+// =========================================================================
+// Deterministic Helpers & Monotonic Test Clock / Wait Fixture
+// =========================================================================
+
+type MockClock = {
+    mutable NowMs: int
+    mutable EpochSec: int
+    mutable WaitCalls: int
+    mutable LastWaitMs: int
+    mutable TotalWaitedMs: int
+}
+
+let createMockClock (startMs: int) (startEpochSec: int) : MockClock =
+    {
+        NowMs = startMs
+        EpochSec = startEpochSec
+        WaitCalls = 0
+        LastWaitMs = 0
+        TotalWaitedMs = 0
+    }
+
+let clockFnOf (mc: MockClock) : HttpClockFn =
+    fun () -> (mc.NowMs, mc.EpochSec)
+
+let waitFnOf (mc: MockClock) : HttpWaitFn =
+    fun ms ->
+        mc.WaitCalls <- mc.WaitCalls + 1
+        mc.LastWaitMs <- ms
+        mc.TotalWaitedMs <- mc.TotalWaitedMs + ms
+        mc.NowMs <- mc.NowMs + ms
+        mc.EpochSec <- mc.EpochSec + (ms / 1000)
+        Ok ()
+
+let fillPattern (arr: int array) (seed: int) : unit =
+    let mutable i = 0
+    while i < arr.Length do
+        arr.[i] <- (i * 37 + seed * 13 + 7) &&& 255
+        i <- i + 1
+
+let arraysEqual (a: int array) (b: int array) : bool =
+    if a.Length <> b.Length then false
+    else
+        let mutable eq = true
+        let mutable i = 0
+        while i < a.Length && eq do
+            if (a.[i] &&& 255) <> (b.[i] &&& 255) then eq <- false
+            i <- i + 1
+        eq
+
+let concatBytes (a: int array) (b: int array) : int array =
+    let out : int array = Array.zeroCreate (a.Length + b.Length)
+    let mutable i = 0
+    while i < a.Length do
+        out.[i] <- a.[i] &&& 255
+        i <- i + 1
+    let mutable j = 0
+    while j < b.Length do
+        out.[a.Length + j] <- b.[j] &&& 255
+        j <- j + 1
+    out
+
+let makeHttp11Response (statusLine: string) (extraHeaders: string) (bodyBytes: int array) : int array =
+    let headStr = $"HTTP/1.1 {statusLine}\r\nContent-Length: {bodyBytes.Length}\r\n{extraHeaders}\r\n"
+    concatBytes (String.toBytes headStr) bodyBytes
+
+let makeOkPqWire (rawResp: int array) (keepAlive: bool) : HttpWireOutcome =
+    {
+        RawResponseWire = rawResp
+        NegotiatedAlpn = TlsAlpn.AlpnHttp11
+        PeerPqGroupCode = TlsContracts.pqGroupCode PqGroup.GroupX25519MlKem768
+        PeerPqSigSchemeCode = TlsContracts.pqSigSchemeCode PqSigScheme.SigMlDsa65
+        PeerVerifiedPq = true
+        KeepAliveAllowed = keepAlive
+        ElapsedMs = 5
+    }
+
+let makeStoredGzip (plain: int array) : int array =
+    let n = plain.Length
+    let total = 10 + 5 + n + 8
+    let out : int array = Array.zeroCreate total
+    out.[0] <- 0x1F
+    out.[1] <- 0x8B
+    out.[2] <- 8
+    out.[3] <- 0
+    out.[4] <- 0
+    out.[5] <- 0
+    out.[6] <- 0
+    out.[7] <- 0
+    out.[8] <- 0
+    out.[9] <- 255
+    out.[10] <- 1
+    out.[11] <- n &&& 255
+    out.[12] <- (n >>> 8) &&& 255
+    let nlen = (n ^^^ 65535) &&& 65535
+    out.[13] <- nlen &&& 255
+    out.[14] <- (nlen >>> 8) &&& 255
+    let mutable i = 0
+    while i < n do
+        out.[15 + i] <- plain.[i] &&& 255
+        i <- i + 1
+    let crc = GzipInflate.ieeeCrc32 plain 0 n
+    let tOff = 15 + n
+    out.[tOff] <- crc &&& 255
+    out.[tOff + 1] <- (crc >>> 8) &&& 255
+    out.[tOff + 2] <- (crc >>> 16) &&& 255
+    out.[tOff + 3] <- (crc >>> 24) &&& 255
+    out.[tOff + 4] <- n &&& 255
+    out.[tOff + 5] <- (n >>> 8) &&& 255
+    out.[tOff + 6] <- (n >>> 16) &&& 255
+    out.[tOff + 7] <- (n >>> 24) &&& 255
+    out
+
+let hasHeaderNamed (hdrs: HttpHeader array) (name: string) : bool =
+    let mutable found = false
+    let mutable i = 0
+    while i < hdrs.Length && not found do
+        if HttpClientTypes.asciiEqualsIgnoreCase hdrs.[i].Name name then
+            found <- true
+        i <- i + 1
+    found
+
+let optInConfig (maxRetries: int) : HttpClientConfig =
+    match HttpClientTypes.optInRetryConfig maxRetries with
+    | Ok rc -> { HttpClientTypes.defaultClientConfig () with Retry = rc }
+    | Error _ -> HttpClientTypes.defaultClientConfig ()
+
+let proceduralFileByte (idx: int) : int =
+    65 + ((idx * 31 + 7) % 26)
+
+let rollingChecksumStep (acc: int) (b: int) : int =
+    ((acc * 131 + (b &&& 255) + 17) &&& 2147483647)
+
+let sliceAsciiBytes (buf: int array) (off: int) (len: int) : string =
+    if len <= 0 || off < 0 || off + len > buf.Length then ""
+    else
+        let tmp : int array = Array.zeroCreate len
+        let mutable i = 0
+        while i < len do
+            tmp.[i] <- buf.[off + i] &&& 255
+            i <- i + 1
+        String.fromBytes tmp
+
+/// Dynamically parse the `boundary=...` parameter from the received `Content-Type` header
+/// per RFC 7578 §4.1 / RFC 2046 §5.1.1 (never hardcoding an expected boundary string).
+let extractMultipartBoundaryFromHeaderTable (buf: int array) (tbl: HeaderSpanTable) : Option<string> =
+    let mutable found : Option<string> = None
+    let mutable hi = 0
+    while hi < tbl.Count && (match found with | None -> true | Some _ -> false) do
+        match Http1Parser.getHeaderSpan tbl hi with
+        | Error _ -> ()
+        | Ok sp ->
+            let hName = sliceAsciiBytes buf sp.NameOff sp.NameLen
+            if HttpClientTypes.asciiEqualsIgnoreCase hName "Content-Type" then
+                let vEnd = sp.ValOff + sp.ValLen
+                let mutable semi = sp.ValOff
+                while semi < vEnd && buf.[semi] <> 59 do
+                    semi <- semi + 1
+                let mutable mtLo = sp.ValOff
+                let mutable mtHi = semi
+                while mtLo < mtHi && (buf.[mtLo] = 32 || buf.[mtLo] = 9) do mtLo <- mtLo + 1
+                while mtHi > mtLo && (buf.[mtHi - 1] = 32 || buf.[mtHi - 1] = 9) do mtHi <- mtHi - 1
+                let mediaType = sliceAsciiBytes buf mtLo (mtHi - mtLo)
+                if HttpClientTypes.asciiEqualsIgnoreCase mediaType "multipart/form-data" then
+                    let mutable pos = semi + 1
+                    while pos < vEnd && (match found with | None -> true | Some _ -> false) do
+                        let mutable nextSemi = pos
+                        while nextSemi < vEnd && buf.[nextSemi] <> 59 do
+                            nextSemi <- nextSemi + 1
+                        let mutable eqPos = pos
+                        while eqPos < nextSemi && buf.[eqPos] <> 61 do
+                            eqPos <- eqPos + 1
+                        if eqPos < nextSemi then
+                            let mutable kLo = pos
+                            let mutable kHi = eqPos
+                            while kLo < kHi && (buf.[kLo] = 32 || buf.[kLo] = 9) do kLo <- kLo + 1
+                            while kHi > kLo && (buf.[kHi - 1] = 32 || buf.[kHi - 1] = 9) do kHi <- kHi - 1
+                            let paramName = sliceAsciiBytes buf kLo (kHi - kLo)
+                            if HttpClientTypes.asciiEqualsIgnoreCase paramName "boundary" then
+                                let mutable vLo = eqPos + 1
+                                let mutable vHi = nextSemi
+                                while vLo < vHi && (buf.[vLo] = 32 || buf.[vLo] = 9) do vLo <- vLo + 1
+                                while vHi > vLo && (buf.[vHi - 1] = 32 || buf.[vHi - 1] = 9) do vHi <- vHi - 1
+                                if vHi - vLo >= 2 && buf.[vLo] = 34 && buf.[vHi - 1] = 34 then
+                                    vLo <- vLo + 1
+                                    vHi <- vHi - 1
+                                let cand = sliceAsciiBytes buf vLo (vHi - vLo)
+                                if MultipartCodec.isValidBoundaryDecode cand then
+                                    found <- Some cand
+                        pos <- nextSemi + 1
+        hi <- hi + 1
+    found
+
+// =========================================================================
+// B1 & B4: Stale Lease Rejection After Idle Reuse + Eviction CloseSlot Retirement
+// =========================================================================
+
+let testB1StaleLeaseAndB4EvictionRetirement () : int =
+    let mutable fails = 0
+    let mutable closedCount = 0
+    let mutable lastClosedSlot = -1
+    let mutable lastClosedGen = -1
+    let onClose (slotId: int) (gen: int) : unit =
+        closedCount <- closedCount + 1
+        lastClosedSlot <- slotId
+        lastClosedGen <- gen
+
+    // B1 exact 4-step counterexample: acquire A -> releaseIdle A -> acquire B -> releaseClose A
+    match ConnectionPool.createWithCloseHook 1 5000 onClose with
+    | Error _ -> fails <- fails + 1
+    | Ok pool ->
+        match HttpClientTypes.makePoolKey true "api.example.com" 443 TlsAlpn.AlpnHttp11 with
+        | Error _ -> fails <- fails + 1
+        | Ok key ->
+            match ConnectionPool.acquire pool key 1000 with
+            | Error _ -> fails <- fails + 1
+            | Ok leaseA ->
+                if leaseA.SlotId <> 0 || leaseA.Generation <> 1 || leaseA.Reused then fails <- fails + 1
+                match ConnectionPool.releaseIdle pool leaseA 1010 with
+                | Error _ -> fails <- fails + 1
+                | Ok () ->
+                    if ConnectionPool.isLiveLease pool leaseA then fails <- fails + 1
+                    match ConnectionPool.acquire pool key 1020 with
+                    | Error _ -> fails <- fails + 1
+                    | Ok leaseB ->
+                        if leaseB.SlotId <> 0 || not leaseB.Reused || leaseB.LeaseToken = leaseA.LeaseToken then
+                            fails <- fails + 1
+                        // Step 4: stale releaseClose A MUST be rejected without mutating B or ActiveCount!
+                        match ConnectionPool.releaseClose pool leaseA with
+                        | Ok () -> fails <- fails + 1
+                        | Error (InvalidRequest _) ->
+                            if not (ConnectionPool.isLiveLease pool leaseB) then fails <- fails + 1
+                            if ConnectionPool.activeCount pool <> 1 || ConnectionPool.idleCount pool <> 0 then
+                                fails <- fails + 1
+                            if ConnectionPool.slotState pool 0 <> SLOT_ACTIVE then fails <- fails + 1
+                            if closedCount <> 0 then fails <- fails + 1
+                        | Error _ -> fails <- fails + 1
+                        // Stale releaseIdle A and evictPoisoned A also rejected!
+                        match ConnectionPool.releaseIdle pool leaseA 1025, ConnectionPool.evictPoisoned pool leaseA with
+                        | Error (InvalidRequest _), Error (InvalidRequest _) -> ()
+                        | _ -> fails <- fails + 1
+                        // Now release B to idle and expire it via evictExpiredIdle -> MUST notify CloseSlot(0, 1)!
+                        match ConnectionPool.releaseIdle pool leaseB 1030 with
+                        | Error _ -> fails <- fails + 1
+                        | Ok () ->
+                            let evicted = ConnectionPool.evictExpiredIdle pool 7000
+                            if evicted <> 1 || ConnectionPool.idleCount pool <> 0 then fails <- fails + 1
+                            if closedCount <> 1 || lastClosedSlot <> 0 || lastClosedGen <> 1 then
+                                fails <- fails + 1
+                            if ConnectionPool.totalRetiredSlots pool <> 1 then fails <- fails + 1
+
+    // B4 Counterexample (a): 1-slot pool with Transport A idle -> Transport B triggers LRU eviction
+    // -> Transport A's CloseSlot (NOT B's) MUST be invoked for slot 0!
+    // Then switching to HttpClient.send triggers LRU eviction -> Transport B's CloseSlot MUST be invoked!
+    let oneSlotCfg = { HttpClientTypes.defaultClientConfig () with MaxPoolSlots = 1 }
+    match HttpClient.create oneSlotCfg with
+    | Error _ -> fails <- fails + 1
+    | Ok poolClient ->
+        let mc = createMockClock 1000 1798448400
+        let mutable closeACount = 0
+        let mutable closeASlot = -1
+        let mutable closeAGen = -1
+        let mutable closeBCount = 0
+        let mutable closeBSlot = -1
+        let mutable closeBGen = -1
+        let ok200Ka = makeHttp11Response "200 OK" "Connection: keep-alive\r\n" (String.toBytes "ok")
+        let makeSimpleHooks (onCloseFn: int -> int -> unit) : HttpTransportHooks =
+            let mutable rxOff = 0
+            {
+                ConnectSlot = fun _ _ ->
+                    rxOff <- 0
+                    Ok {
+                        NegotiatedAlpn = TlsAlpn.AlpnHttp11
+                        PeerPqGroupCode = TlsContracts.pqGroupCode PqGroup.GroupX25519MlKem768
+                        PeerPqSigSchemeCode = TlsContracts.pqSigSchemeCode PqSigScheme.SigMlDsa65
+                        PeerVerifiedPq = true
+                        KeepAliveAllowed = true
+                    }
+                SendChunk = fun _ _ _ _ len -> Ok len
+                RecvChunk = fun _ _ dst dstCap nonBlocking ->
+                    if nonBlocking then RecvWouldBlock
+                    else
+                        let rem = ok200Ka.Length - rxOff
+                        if rem <= 0 then RecvEof
+                        else
+                            let take = if rem < dstCap then rem else dstCap
+                            let mutable i = 0
+                            while i < take do
+                                dst.[i] <- ok200Ka.[rxOff + i]
+                                i <- i + 1
+                            rxOff <- rxOff + take
+                            RecvBytes take
+                CloseSlot = onCloseFn
+                Clock = clockFnOf mc
+                WaitMs = waitFnOf mc
+            }
+        let hooksA = makeSimpleHooks (fun s g -> closeACount <- closeACount + 1; closeASlot <- s; closeAGen <- g)
+        let hooksB = makeSimpleHooks (fun s g -> closeBCount <- closeBCount + 1; closeBSlot <- s; closeBGen <- g)
+        let reqA = HttpClientTypes.makeGetRequest true "origin-a.example.com" 443 "/a"
+        let reqB = HttpClientTypes.makeGetRequest true "origin-b.example.com" 443 "/b"
+        let reqC = HttpClientTypes.makeGetRequest true "origin-c.example.com" 443 "/c"
+        match HttpClient.sendWithTransport poolClient reqA hooksA with
+        | Ok rA when rA.StatusCode = 200 ->
+            if closeACount <> 0 || ConnectionPool.idleCount (HttpClient.pool poolClient) <> 1 then fails <- fails + 1
+            match HttpClient.sendWithTransport poolClient reqB hooksB with
+            | Ok rB when rB.StatusCode = 200 ->
+                // LRU eviction of A's slot 0 MUST have invoked Transport A's callback, NOT B's!
+                if closeACount <> 1 || closeASlot <> 0 || closeAGen <> 1 || closeBCount <> 0 then
+                    fails <- fails + 1
+                // Switching to HttpClient.send for origin C evicts B's idle slot -> B's callback MUST run!
+                // Gen sequence on slot 0: 0 -> 1 (A) -> 2 (evicted A) -> 3 (B) -> 4 (evicted B).
+                match HttpClient.send poolClient reqC (clockFnOf mc) (waitFnOf mc) (fun _ _ -> Ok (makeOkPqWire ok200Ka true)) with
+                | Ok rC when rC.StatusCode = 200 ->
+                    if closeBCount <> 1 || closeBSlot <> 0 || closeBGen <> 3 then fails <- fails + 1
+                | _ -> fails <- fails + 1
+            | _ -> fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        // B4 Counterexample (b): Request-side `Connection: close` (RFC 9112 §9.6) retires the slot even when server responds keep-alive!
+        let mutable closeReqCount = 0
+        let hooksCloseReq = makeSimpleHooks (fun _ _ -> closeReqCount <- closeReqCount + 1)
+        let reqWithClose =
+            { HttpClientTypes.makeGetRequest true "close-req.example.com" 443 "/bye" with
+                Headers = [ { Name = "Connection"; Value = "keep-alive, Close" } ] }
+        match HttpClient.sendWithTransport poolClient reqWithClose hooksCloseReq with
+        | Ok resp when resp.StatusCode = 200 ->
+            if closeReqCount <> 1 || ConnectionPool.idleCount (HttpClient.pool poolClient) <> 0 || ConnectionPool.activeCount (HttpClient.pool poolClient) <> 0 then
+                fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        // B12 Negative control: PoolExhausted when all 1 slots are actively leased!
+        match HttpClientTypes.makePoolKey true "busy.example.com" 443 TlsAlpn.AlpnHttp11 with
+        | Error _ -> fails <- fails + 1
+        | Ok busyKey ->
+            match ConnectionPool.acquire (HttpClient.pool poolClient) busyKey 2000 with
+            | Error _ -> fails <- fails + 1
+            | Ok heldLease ->
+                match HttpClient.send poolClient reqA (clockFnOf mc) (waitFnOf mc) (fun _ _ -> Ok (makeOkPqWire ok200Ka true)) with
+                | Error PoolExhausted -> ()
+                | _ -> fails <- fails + 1
+                let _ = ConnectionPool.releaseClose (HttpClient.pool poolClient) heldLease
+                ()
+    fails
+
+// =========================================================================
+// B3, B11, M3: True Zero-Full-File-Buffering 64 KiB Procedural Streaming Multipart,
+//              Strict Composite Monotonicity, Sticky Early Final 413, Cross-Chunk Collision
+// =========================================================================
+
+let testB3StreamingMultipartB11MonotonicityM3Collision () : int =
+    let mutable fails = 0
+    let fileLen = 65536
+    let metaBytes = String.toBytes "upload-metadata-v1"
+    let boundary = "FidelityBoundary9110"
+    let parts : StreamingMultipartPart array = [
+        { FieldName = "meta"; FileName = None; ContentType = Some "text/plain"; TotalLength = metaBytes.Length }
+        { FieldName = "file"; FileName = Some "payload.bin"; ContentType = Some "application/octet-stream"; TotalLength = fileLen }
+    ]
+
+    // Procedural on-the-fly PartReadFn: ZERO 65,536-byte source array allocated anywhere!
+    let proceduralRead : PartReadFn = fun partIdx off maxLen dst ->
+        if partIdx = 0 then
+            let rem = metaBytes.Length - off
+            let n = if rem < maxLen then rem else maxLen
+            let mutable i = 0
+            while i < n do
+                dst.[i] <- metaBytes.[off + i]
+                i <- i + 1
+            Ok n
+        elif partIdx = 1 then
+            let rem = fileLen - off
+            let n = if rem < maxLen then rem else maxLen
+            let mutable i = 0
+            while i < n do
+                dst.[i] <- proceduralFileByte (off + i)
+                i <- i + 1
+            Ok n
+        else
+            Error (InvalidRequest "unknown part index")
+
+    let expectedChecksum =
+        let mutable c = 1
+        let mutable idx = 0
+        while idx < fileLen do
+            c <- rollingChecksumStep c (proceduralFileByte idx)
+            idx <- idx + 1
+        c
+
+    let req = HttpClientTypes.makePostStreamingMultipartRequest true "upload.example.com" 443 "/v1/upload" boundary parts proceduralRead
+    let chunkCap = 1024
+    match MultipartStreamExchange.createExchange req true chunkCap 131072 10000 30000 with
+    | Error _ -> fails <- fails + 1
+    | Ok ex ->
+        let scratch : int array = Array.zeroCreate chunkCap
+        // Bounded incremental HTTP/1.1 head buffer (2 KiB) + bounded multipart decode buffer (4 KiB): ZERO full-wire buffer!
+        let headBuf : int array = Array.zeroCreate 2048
+        let mutable headBufLen = 0
+        let mutable headParsed = false
+        let mutable expectedBodyLen = -1
+        let mutable bodyBytesFed = 0
+        let decodeInBuf : int array = Array.zeroCreate 4096
+        let mutable decodeInLen = 0
+        let decScratch : int array = Array.zeroCreate 2048
+        let mutable decSt = MultipartCodec.createMultipartDecoder ()
+        let mpLim =
+            match MultipartCodec.makeMultipartLimits 4096 131072 8 with
+            | Ok l -> l
+            | Error _ -> MultipartCodec.defaultMultipartLimits ()
+        let mutable curPart = -1
+        let mutable partsCompleted = 0
+        let mutable mpFinished = false
+        let mutable recoveredFileLen = 0
+        let mutable recoveredChecksum = 1
+        let mutable prevProgress = MultipartStreamExchange.sendProgress ex
+        let mutable sawPart0Hdr = false
+        let mutable sawPart1Hdr = false
+
+        let feedBodyChunk (src: int array) (srcOff: int) (srcLen: int) : unit =
+            let mutable p = 0
+            while p < srcLen do
+                let space = decodeInBuf.Length - decodeInLen
+                let take = if srcLen - p < space then srcLen - p else space
+                let mutable k = 0
+                while k < take do
+                    decodeInBuf.[decodeInLen + k] <- src.[srcOff + p + k]
+                    k <- k + 1
+                decodeInLen <- decodeInLen + take
+                p <- p + take
+                bodyBytesFed <- bodyBytesFed + take
+                let srcRo = View.asReadOnly (View.ofArray decodeInBuf)
+                let mutable srcCur = Faults.createAt 0 decodeInLen
+                let decView = View.ofArray decScratch
+                let mutable pumping = true
+                while pumping do
+                    let prevOff = srcCur.Offset
+                    let prevPh = decSt.Phase
+                    let dstCur = Faults.create decScratch.Length
+                    let (ev, nextSt, nextSrc, nextDst) =
+                        MultipartCodec.stepMultipartDecode boundary mpLim decSt srcRo srcCur decView dstCur
+                    decSt <- nextSt
+                    srcCur <- nextSrc
+                    match ev with
+                    | MpPartBegin desc -> curPart <- desc.PartIndex
+                    | MpPartData n ->
+                        if curPart = 1 && n > 0 then
+                            let mutable di = 0
+                            while di < n do
+                                recoveredChecksum <- rollingChecksumStep recoveredChecksum decScratch.[di]
+                                recoveredFileLen <- recoveredFileLen + 1
+                                di <- di + 1
+                    | MpOutputFull _ ->
+                        if curPart = 1 && nextDst.Offset > 0 then
+                            let mutable di = 0
+                            while di < nextDst.Offset do
+                                recoveredChecksum <- rollingChecksumStep recoveredChecksum decScratch.[di]
+                                recoveredFileLen <- recoveredFileLen + 1
+                                di <- di + 1
+                    | MpPartEnd _ -> partsCompleted <- partsCompleted + 1
+                    | MpFinished ->
+                        mpFinished <- true
+                        pumping <- false
+                    | MpNeedMore _ ->
+                        if nextSrc.Offset = prevOff && nextSt.Phase = prevPh then
+                            pumping <- false
+                    | MpFailed _ ->
+                        fails <- fails + 1
+                        pumping <- false
+                // Compact unconsumed tail bytes in bounded 4 KiB decodeInBuf
+                let rem = decodeInLen - srcCur.Offset
+                if rem > 0 && srcCur.Offset > 0 then
+                    let mutable ci = 0
+                    while ci < rem do
+                        decodeInBuf.[ci] <- decodeInBuf.[srcCur.Offset + ci]
+                        ci <- ci + 1
+                decodeInLen <- rem
+
+        let hdrTbl = Http1Parser.createHeaderTable 32
+        let limits =
+            match Http1Parser.makeLimits 8192 32 16384 131072 256 16 4096 with
+            | Ok l -> l
+            | Error _ -> Http1Parser.defaultLimits ()
+
+        let mutable streaming = true
+        while streaming do
+            match MultipartStreamExchange.stepSendChunk ex (View.ofArray scratch) chunkCap 1000 with
+            | SendFailed _ ->
+                fails <- fails + 1
+                streaming <- false
+            | SendFinished ->
+                let endP = MultipartStreamExchange.sendProgress ex
+                if endP < prevProgress then fails <- fails + 1
+                prevProgress <- endP
+                streaming <- false
+            | SendChunkBytes n ->
+                // B11: assert strict non-decreasing composite progress across BOTH parts!
+                let curP = MultipartStreamExchange.sendProgress ex
+                if curP < prevProgress then fails <- fails + 1
+                if curP = 2 then sawPart0Hdr <- true
+                if curP = 5 then sawPart1Hdr <- true
+                prevProgress <- curP
+                if n > chunkCap || n < 0 then
+                    fails <- fails + 1
+                    streaming <- false
+                elif not headParsed then
+                    let mutable ci = 0
+                    while ci < n && headBufLen < headBuf.Length do
+                        headBuf.[headBufLen] <- scratch.[ci]
+                        headBufLen <- headBufLen + 1
+                        ci <- ci + 1
+                    Http1Parser.resetHeaderTable hdrTbl
+                    let (pRes, _) = Http1Parser.parseRequestHeadArray limits headBuf 0 headBufLen hdrTbl
+                    match pRes with
+                    | ReqHeadReady head ->
+                        headParsed <- true
+                        expectedBodyLen <- head.ContentLength
+                        if head.Method <> HttpMethod.Post then fails <- fails + 1
+                        if headBufLen > head.BodyStart then
+                            feedBodyChunk headBuf head.BodyStart (headBufLen - head.BodyStart)
+                    | ReqNeedMore -> ()
+                    | ReqFailed _ ->
+                        fails <- fails + 1
+                        streaming <- false
+                else
+                    feedBodyChunk scratch 0 n
+
+        if MultipartStreamExchange.peakChunkWritten ex <> chunkCap then fails <- fails + 1
+        if MultipartStreamExchange.sendStage ex <> SEND_STAGE_COMPLETE then fails <- fails + 1
+        if MultipartStreamExchange.sendProgress ex <> 9 then fails <- fails + 1
+        if not sawPart0Hdr || not sawPart1Hdr then fails <- fails + 1
+        if MultipartStreamExchange.sendSteps ex < 64 then fails <- fails + 1
+        if not headParsed || not mpFinished || partsCompleted <> 2 then fails <- fails + 1
+        if bodyBytesFed <> expectedBodyLen then fails <- fails + 1
+        if recoveredFileLen <> fileLen || recoveredChecksum <> expectedChecksum then fails <- fails + 1
+
+    // B11: Sticky terminal completion on early final HTTP 413 response (RFC 9112 §9.5)
+    match MultipartStreamExchange.createExchange req true chunkCap 131072 10000 30000 with
+    | Error _ -> fails <- fails + 1
+    | Ok exEarly ->
+        let scratch : int array = Array.zeroCreate chunkCap
+        match MultipartStreamExchange.stepSendChunk exEarly (View.ofArray scratch) chunkCap 1000 with
+        | SendChunkBytes n when n > 0 ->
+            // Server sends early final 413 Payload Too Large mid-upload
+            let early413 = makeHttp11Response "413 Payload Too Large" "Connection: close\r\n" (String.toBytes "too big")
+            let ro413 = View.asReadOnly (View.ofArray early413)
+            match MultipartStreamExchange.feedResponseBytes exEarly ro413 0 early413.Length 1005 with
+            | ReadComplete framed when framed.Head.StatusCode = 413 ->
+                if not (MultipartStreamExchange.isTerminal exEarly) then fails <- fails + 1
+                let sentBefore = MultipartStreamExchange.totalBytesSent exEarly
+                // Subsequent stepSendChunk MUST return SendFinished emitting 0 bytes!
+                match MultipartStreamExchange.stepSendChunk exEarly (View.ofArray scratch) chunkCap 1010 with
+                | SendFinished ->
+                    if MultipartStreamExchange.totalBytesSent exEarly <> sentBefore then fails <- fails + 1
+                    if MultipartStreamExchange.phase exEarly <> EX_PHASE_COMPLETE then fails <- fails + 1
+                | _ -> fails <- fails + 1
+            | _ -> fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+    // B11 Counterexample (a): Live `sendWithTransport` streaming multi-chunk multipart upload where server sends
+    // early `413 Payload Too Large` + `Connection: close` right after chunk 1 -> client MUST stop sending
+    // immediately (never reading remaining multipart chunks!), return 413, and close/retire the slot!
+    match HttpClient.create { HttpClientTypes.defaultClientConfig () with ChunkScratchCap = 512 } with
+    | Error _ -> fails <- fails + 1
+    | Ok earlyClient ->
+        let mcEarly = createMockClock 1000 1798448400
+        let mutable earlyBytesReadFromPart = 0
+        let earlyParts : StreamingMultipartPart array = [
+            { FieldName = "big"; FileName = Some "huge.bin"; ContentType = Some "application/octet-stream"; TotalLength = 16384 }
+        ]
+        let earlyPartReader : PartReadFn = fun _partIdx off maxLen dst ->
+            let rem = 16384 - off
+            let n = if rem < maxLen then rem else maxLen
+            let mutable i = 0
+            while i < n do
+                dst.[i] <- proceduralFileByte (off + i)
+                i <- i + 1
+            earlyBytesReadFromPart <- earlyBytesReadFromPart + n
+            Ok n
+        let earlyReq = HttpClientTypes.makePostStreamingMultipartRequest true "upload.example.com" 443 "/v1/early413" boundary earlyParts earlyPartReader
+        let early413Wire = makeHttp11Response "413 Payload Too Large" "Connection: close\r\n" (String.toBytes "payload-rejected")
+        let mutable earlySendCalls = 0
+        let mutable earlyRxOff = 0
+        let mutable earlyCloseCalls = 0
+        let earlyHooks : HttpTransportHooks = {
+            ConnectSlot = fun _ _ ->
+                earlySendCalls <- 0
+                earlyRxOff <- 0
+                Ok {
+                    NegotiatedAlpn = TlsAlpn.AlpnHttp11
+                    PeerPqGroupCode = TlsContracts.pqGroupCode PqGroup.GroupX25519MlKem768
+                    PeerPqSigSchemeCode = TlsContracts.pqSigSchemeCode PqSigScheme.SigMlDsa65
+                    PeerVerifiedPq = true
+                    KeepAliveAllowed = true
+                }
+            SendChunk = fun _ _ _ _ len ->
+                earlySendCalls <- earlySendCalls + 1
+                Ok len
+            RecvChunk = fun _ _ dst dstCap nonBlocking ->
+                // Server emits early 413 immediately after receiving chunk 1 (request head)
+                if earlySendCalls >= 1 then
+                    let rem = early413Wire.Length - earlyRxOff
+                    if rem <= 0 then RecvEof
+                    else
+                        let cap32 = if dstCap < 32 then dstCap else 32
+                        let take = if rem < cap32 then rem else cap32
+                        let mutable i = 0
+                        while i < take do
+                            dst.[i] <- early413Wire.[earlyRxOff + i]
+                            i <- i + 1
+                        earlyRxOff <- earlyRxOff + take
+                        RecvBytes take
+                elif nonBlocking then
+                    RecvWouldBlock
+                else
+                    RecvEof
+            CloseSlot = fun _ _ -> earlyCloseCalls <- earlyCloseCalls + 1
+            Clock = clockFnOf mcEarly
+            WaitMs = waitFnOf mcEarly
+        }
+        match HttpClient.sendWithTransport earlyClient earlyReq earlyHooks with
+        | Ok resp ->
+            if resp.StatusCode <> 413 then fails <- fails + 1
+            // Remaining 16 KiB multipart payload was NEVER read or transmitted!
+            if earlyBytesReadFromPart <> 0 || earlySendCalls <> 1 then fails <- fails + 1
+            if earlyCloseCalls <> 1 || ConnectionPool.idleCount (HttpClient.pool earlyClient) <> 0 || ConnectionPool.activeCount (HttpClient.pool earlyClient) <> 0 then
+                fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+
+        // B11 Cycle 3 exact Codex counterexample (RFC 9112 §9.5):
+        // Server returns a complete 413 response HEAD (`Connection: close`, `Content-Length: 12`)
+        // followed by `RecvWouldBlock` BEFORE its body `"too large!!!"` arrives on Phase 4 read ->
+        // client MUST stop sending immediately (`earlyHeadBytesRead = 0`, `earlyHeadSendCalls = 1`),
+        // drain `"too large!!!"` in Phase 4, return 413 with full body, and force `CloseSlot` (`earlyHeadCloseCalls = 1`)!
+        let mcEarlyHead = createMockClock 2000 1798448400
+        let mutable earlyHeadBytesRead = 0
+        let earlyHeadReader : PartReadFn = fun _partIdx off maxLen dst ->
+            let rem = 16384 - off
+            let n = if rem < maxLen then rem else maxLen
+            let mutable i = 0
+            while i < n do
+                dst.[i] <- proceduralFileByte (off + i)
+                i <- i + 1
+            earlyHeadBytesRead <- earlyHeadBytesRead + n
+            Ok n
+        let earlyHeadReq = HttpClientTypes.makePostStreamingMultipartRequest true "upload-head413.example.com" 443 "/v1/early413head" boundary earlyParts earlyHeadReader
+        let head413Only = String.toBytes "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 12\r\nConnection: close\r\n\r\n"
+        let body413Only = String.toBytes "too large!!!"
+        let mutable ehSendCalls = 0
+        let mutable ehHeadSent = false
+        let mutable ehWouldBlockPolls = 0
+        let mutable ehBodySent = false
+        let mutable ehCloseCalls = 0
+        let earlyHeadHooks : HttpTransportHooks = {
+            ConnectSlot = fun _ _ ->
+                ehSendCalls <- 0
+                ehHeadSent <- false
+                ehWouldBlockPolls <- 0
+                ehBodySent <- false
+                Ok {
+                    NegotiatedAlpn = TlsAlpn.AlpnHttp11
+                    PeerPqGroupCode = TlsContracts.pqGroupCode PqGroup.GroupX25519MlKem768
+                    PeerPqSigSchemeCode = TlsContracts.pqSigSchemeCode PqSigScheme.SigMlDsa65
+                    PeerVerifiedPq = true
+                    KeepAliveAllowed = true
+                }
+            SendChunk = fun _ _ _ _ len ->
+                ehSendCalls <- ehSendCalls + 1
+                Ok len
+            RecvChunk = fun _ _ dst dstCap nonBlocking ->
+                if ehSendCalls >= 1 then
+                    if not ehHeadSent then
+                        ehHeadSent <- true
+                        let take = if head413Only.Length < dstCap then head413Only.Length else dstCap
+                        let mutable i = 0
+                        while i < take do
+                            dst.[i] <- head413Only.[i]
+                            i <- i + 1
+                        RecvBytes take
+                    elif ehWouldBlockPolls = 0 then
+                        // First receive after the 413 HEAD returns RecvWouldBlock regardless of nonBlocking mode!
+                        ehWouldBlockPolls <- ehWouldBlockPolls + 1
+                        RecvWouldBlock
+                    elif not ehBodySent then
+                        // Body arrives on the subsequent Phase 4 read after the intervening RecvWouldBlock poll!
+                        ehBodySent <- true
+                        let take = if body413Only.Length < dstCap then body413Only.Length else dstCap
+                        let mutable i = 0
+                        while i < take do
+                            dst.[i] <- body413Only.[i]
+                            i <- i + 1
+                        RecvBytes take
+                    else
+                        RecvEof
+                elif nonBlocking then
+                    RecvWouldBlock
+                else
+                    RecvEof
+            CloseSlot = fun _ _ -> ehCloseCalls <- ehCloseCalls + 1
+            Clock = clockFnOf mcEarlyHead
+            WaitMs = waitFnOf mcEarlyHead
+        }
+        match HttpClient.sendWithTransport earlyClient earlyHeadReq earlyHeadHooks with
+        | Ok resp ->
+            if resp.StatusCode <> 413 || not (arraysEqual resp.Body body413Only) then fails <- fails + 1
+            if earlyHeadBytesRead <> 0 || ehSendCalls <> 1 || ehWouldBlockPolls <> 1 || ehCloseCalls <> 1 then fails <- fails + 1
+            if ConnectionPool.idleCount (HttpClient.pool earlyClient) <> 0 || ConnectionPool.activeCount (HttpClient.pool earlyClient) <> 0 then
+                fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+
+        // B11 partial-write interleaved early 413 HEAD: SendChunk accepts only 32 bytes (partial write!),
+        // server immediately emits 413 HEAD + RecvWouldBlock before body -> stops mid-chunk without a second SendChunk!
+        let mcPw413 = createMockClock 3000 1798448400
+        let mutable pwBytesRead = 0
+        let pwReader : PartReadFn = fun _partIdx off maxLen dst ->
+            let rem = 16384 - off
+            let n = if rem < maxLen then rem else maxLen
+            let mutable i = 0
+            while i < n do
+                dst.[i] <- proceduralFileByte (off + i)
+                i <- i + 1
+            pwBytesRead <- pwBytesRead + n
+            Ok n
+        let pwReq = HttpClientTypes.makePostStreamingMultipartRequest true "upload-pw413.example.com" 443 "/v1/pw413" boundary earlyParts pwReader
+        let mutable pwSendCalls = 0
+        let mutable pwHeadSent = false
+        let mutable pwWouldBlockPolls = 0
+        let mutable pwBodySent = false
+        let mutable pwCloseCalls = 0
+        let pwHooks : HttpTransportHooks = {
+            ConnectSlot = fun _ _ ->
+                pwSendCalls <- 0
+                pwHeadSent <- false
+                pwWouldBlockPolls <- 0
+                pwBodySent <- false
+                Ok {
+                    NegotiatedAlpn = TlsAlpn.AlpnHttp11
+                    PeerPqGroupCode = TlsContracts.pqGroupCode PqGroup.GroupX25519MlKem768
+                    PeerPqSigSchemeCode = TlsContracts.pqSigSchemeCode PqSigScheme.SigMlDsa65
+                    PeerVerifiedPq = true
+                    KeepAliveAllowed = true
+                }
+            SendChunk = fun _ _ _ _ len ->
+                pwSendCalls <- pwSendCalls + 1
+                // Deliberate partial write (32 bytes < head length) so early poll MUST fire inside the partial-write loop!
+                Ok (if len < 32 then len else 32)
+            RecvChunk = fun _ _ dst dstCap nonBlocking ->
+                if pwSendCalls >= 1 then
+                    if not pwHeadSent then
+                        pwHeadSent <- true
+                        let take = if head413Only.Length < dstCap then head413Only.Length else dstCap
+                        let mutable i = 0
+                        while i < take do
+                            dst.[i] <- head413Only.[i]
+                            i <- i + 1
+                        RecvBytes take
+                    elif pwWouldBlockPolls = 0 then
+                        pwWouldBlockPolls <- pwWouldBlockPolls + 1
+                        RecvWouldBlock
+                    elif not pwBodySent then
+                        pwBodySent <- true
+                        let take = if body413Only.Length < dstCap then body413Only.Length else dstCap
+                        let mutable i = 0
+                        while i < take do
+                            dst.[i] <- body413Only.[i]
+                            i <- i + 1
+                        RecvBytes take
+                    else
+                        RecvEof
+                elif nonBlocking then
+                    RecvWouldBlock
+                else
+                    RecvEof
+            CloseSlot = fun _ _ -> pwCloseCalls <- pwCloseCalls + 1
+            Clock = clockFnOf mcPw413
+            WaitMs = waitFnOf mcPw413
+        }
+        match HttpClient.sendWithTransport earlyClient pwReq pwHooks with
+        | Ok resp ->
+            if resp.StatusCode <> 413 || not (arraysEqual resp.Body body413Only) then fails <- fails + 1
+            if pwBytesRead <> 0 || pwSendCalls <> 1 || pwWouldBlockPolls <> 1 || pwCloseCalls <> 1 then fails <- fails + 1
+            if ConnectionPool.idleCount (HttpClient.pool earlyClient) <> 0 || ConnectionPool.activeCount (HttpClient.pool earlyClient) <> 0 then
+                fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+
+    // B11 Counterexample (b): Strict forward progress advancement rejects equal non-terminal progress (3 -> 3)
+    // and backwards steps (3 -> 2), while accepting strictly increasing (3 -> 4) and terminal idempotence (6 -> 6)!
+    match MultipartStreamExchange.tryProgressTransition 3 3 6,
+          MultipartStreamExchange.tryProgressTransition 3 2 6,
+          MultipartStreamExchange.tryProgressTransition 3 4 6 with
+    | Error (TransportFault FaultKind.FaultProtocolViolation),
+      Error (TransportFault FaultKind.FaultProtocolViolation),
+      Ok 4 ->
+        if MultipartStreamExchange.checkedTerminalTransition 6 6 <> 6 then fails <- fails + 1
+    | _ -> fails <- fails + 1
+
+    // M3: Cross-chunk split `\r\n--<boundary>` delimiter collision rejected with exact MultipartDelimiterCollision!
+    let collPrefix = String.toBytes "safe-data-prefix-0123456789\r\n--Fidelity"
+    let collSuffix = String.toBytes "Boundary9110-trailing-data"
+    let collTotal = collPrefix.Length + collSuffix.Length
+    let collParts : StreamingMultipartPart array = [
+        { FieldName = "evil"; FileName = Some "split.bin"; ContentType = Some "application/octet-stream"; TotalLength = collTotal }
+    ]
+    let splitReader : PartReadFn = fun _partIdx off maxLen dst ->
+        if off < collPrefix.Length then
+            // Deliberately end chunk 1 right after "\r\n--Fidelity"
+            let rem = collPrefix.Length - off
+            let take = if rem < maxLen then rem else maxLen
+            let mutable i = 0
+            while i < take do
+                dst.[i] <- collPrefix.[off + i]
+                i <- i + 1
+            Ok take
+        else
+            let sOff = off - collPrefix.Length
+            let rem = collSuffix.Length - sOff
+            let take = if rem < maxLen then rem else maxLen
+            let mutable i = 0
+            while i < take do
+                dst.[i] <- collSuffix.[sOff + i]
+                i <- i + 1
+            Ok take
+    let collReq = HttpClientTypes.makePostStreamingMultipartRequest true "upload.example.com" 443 "/v1/collide" boundary collParts splitReader
+    match MultipartStreamExchange.createExchange collReq true 128 65536 10000 30000 with
+    | Error _ -> fails <- fails + 1
+    | Ok exColl ->
+        let sc : int array = Array.zeroCreate 128
+        let mutable sawCollision = false
+        let mutable looping = true
+        while looping do
+            match MultipartStreamExchange.stepSendChunk exColl (View.ofArray sc) 128 1000 with
+            | SendFailed MultipartDelimiterCollision ->
+                sawCollision <- true
+                looping <- false
+            | SendFailed _ ->
+                looping <- false
+            | SendFinished ->
+                looping <- false
+            | SendChunkBytes _ -> ()
+        if not sawCollision || not (MultipartStreamExchange.isTerminal exColl) then fails <- fails + 1
+    fails
+
+// =========================================================================
+// B2, B5, B6, M1, M2: Enforced Wait, Exact 429/503/RetryExhausted Errors,
+//                     Opt-In Default & Global Budget Across Redirects,
+//                     RFC 850 / asctime Dates, Per-Operation JitterSeed
+// =========================================================================
+
+let testB2WaitB5ErrorsB6BudgetM1DatesM2Jitter () : int =
+    let mutable fails = 0
+
+    // B6: defaultRetryConfig is strictly opt-in (all false, MaxRetries = 0)
+    let defR = HttpClientTypes.defaultRetryConfig ()
+    if defR.MaxRetries <> 0 || defR.RetryOn429 || defR.RetryOn503 || defR.RetryOnStaleConnection then
+        fails <- fails + 1
+
+    // B5: Retry-ineligible 429 & 503 under default opt-in config return exact RateLimited429 / ServiceUnavailable503 (0 leaked slots)
+    match HttpClient.create (HttpClientTypes.defaultClientConfig ()) with
+    | Error _ -> fails <- fails + 1
+    | Ok nrClient ->
+        let pl = HttpClient.pool nrClient
+        let mc = createMockClock 1000 1798448400
+        let req = HttpClientTypes.makeGetRequest true "api.example.com" 443 "/rate"
+        let r429 = makeHttp11Response "429 Too Many Requests" "Retry-After: 1\r\nConnection: keep-alive\r\n" (String.toBytes "slow")
+        let r503 = makeHttp11Response "503 Service Unavailable" "Retry-After: 1\r\nConnection: keep-alive\r\n" (String.toBytes "busy")
+        let mutable c429 = 0
+        let mutable c503 = 0
+        match HttpClient.send nrClient req (clockFnOf mc) (waitFnOf mc) (fun _ _ -> c429 <- c429 + 1; Ok (makeOkPqWire r429 true)),
+              HttpClient.send nrClient req (clockFnOf mc) (waitFnOf mc) (fun _ _ -> c503 <- c503 + 1; Ok (makeOkPqWire r503 true)) with
+        | Error RateLimited429, Error ServiceUnavailable503 ->
+            if c429 <> 1 || c503 <> 1 || mc.WaitCalls <> 0 || ConnectionPool.activeCount pl <> 0 then
+                fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+    // B2: 429 + Retry-After: 2 invokes waitFn >= 2000ms and dispatches attempt 2 ONLY at t >= t0 + 2000
+    match HttpClient.create (optInConfig 3) with
+    | Error _ -> fails <- fails + 1
+    | Ok client ->
+        let mc = createMockClock 10000 1798448402
+        let dispatchTimes : int array = Array.zeroCreate 4
+        let mutable calls = 0
+        let send429Delta : HttpSendFn = fun _req ctx ->
+            if calls < 4 then dispatchTimes.[calls] <- ctx.NowMs
+            calls <- calls + 1
+            if calls = 1 then
+                let r = makeHttp11Response "429 Too Many Requests" "Retry-After: 2\r\nConnection: keep-alive\r\n" (String.toBytes "wait")
+                Ok (makeOkPqWire r true)
+            else
+                let r = makeHttp11Response "200 OK" "Connection: keep-alive\r\n" (String.toBytes "recovered-delta")
+                Ok (makeOkPqWire r true)
+        let getReq = HttpClientTypes.makeGetRequest true "api.example.com" 443 "/retry-delta"
+        match HttpClient.send client getReq (clockFnOf mc) (waitFnOf mc) send429Delta with
+        | Ok resp ->
+            if resp.StatusCode <> 200 || resp.Attempts <> 2 || resp.TotalWaitMs < 2000 then fails <- fails + 1
+            if mc.WaitCalls <> 1 || mc.LastWaitMs <> 2000 then fails <- fails + 1
+            if dispatchTimes.[1] - dispatchTimes.[0] < 2000 then fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+
+        // B2 negative: wait hook under-waits (advances clock by 500ms instead of 2000ms) -> dispatch REFUSED!
+        let mcUnder = createMockClock 20000 1798448402
+        let mutable underCalls = 0
+        let underWait : HttpWaitFn = fun _ms ->
+            mcUnder.NowMs <- mcUnder.NowMs + 500
+            Ok ()
+        match HttpClient.send client getReq (clockFnOf mcUnder) underWait (fun _ _ ->
+            underCalls <- underCalls + 1
+            Ok (makeOkPqWire (makeHttp11Response "429 Too Many Requests" "Retry-After: 2\r\n" (String.toBytes "w")) true)) with
+        | Error (WaitFailed _) ->
+            if underCalls <> 1 then fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        // B2 negative: wait hook fails (Cancelled) -> dispatch REFUSED!
+        let mcFailW = createMockClock 30000 1798448402
+        let mutable failWCalls = 0
+        match HttpClient.send client getReq (clockFnOf mcFailW) (fun _ -> Error Cancelled) (fun _ _ ->
+            failWCalls <- failWCalls + 1
+            Ok (makeOkPqWire (makeHttp11Response "429 Too Many Requests" "Retry-After: 2\r\n" (String.toBytes "w")) true)) with
+        | Error Cancelled ->
+            if failWCalls <> 1 then fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        // B2 negative: wait exceeds TotalTimeoutMs -> dispatch REFUSED with TotalTimeout!
+        let mcOver = createMockClock 40000 1798448402
+        let mutable overCalls = 0
+        let shortReq = { getReq with TotalTimeoutMs = 1500 }
+        match HttpClient.send client shortReq (clockFnOf mcOver) (waitFnOf mcOver) (fun _ _ ->
+            overCalls <- overCalls + 1
+            Ok (makeOkPqWire (makeHttp11Response "429 Too Many Requests" "Retry-After: 2\r\n" (String.toBytes "w")) true)) with
+        | Error TotalTimeout ->
+            if overCalls <> 1 || mcOver.WaitCalls <> 0 then fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        // B5: Non-idempotent POST receiving 429 -> returns exact Error RateLimited429 (1 attempt, 0 wait, 0 leaked slots)
+        let mcPost = createMockClock 50000 1798448402
+        let mutable postCalls = 0
+        let postReq = HttpClientTypes.makePostBytesRequest true "api.example.com" 443 "/charge" (String.toBytes "amount=100")
+        match HttpClient.send client postReq (clockFnOf mcPost) (waitFnOf mcPost) (fun _ _ ->
+            postCalls <- postCalls + 1
+            Ok (makeOkPqWire (makeHttp11Response "429 Too Many Requests" "Retry-After: 2\r\nConnection: keep-alive\r\n" (String.toBytes "no")) true)) with
+        | Error RateLimited429 ->
+            if postCalls <> 1 || mcPost.WaitCalls <> 0 || ConnectionPool.activeCount (HttpClient.pool client) <> 0 then
+                fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        // POST with ExplicitIdempotentOverride = true IS allowed to retry
+        let mcOvr = createMockClock 60000 1798448402
+        let mutable ovrCalls = 0
+        match HttpClient.send client { postReq with ExplicitIdempotentOverride = true } (clockFnOf mcOvr) (waitFnOf mcOvr) (fun _ _ ->
+            ovrCalls <- ovrCalls + 1
+            if ovrCalls = 1 then
+                Ok (makeOkPqWire (makeHttp11Response "429 Too Many Requests" "Retry-After: 1\r\nConnection: keep-alive\r\n" (String.toBytes "w")) true)
+            else
+                Ok (makeOkPqWire (makeHttp11Response "200 OK" "Connection: keep-alive\r\n" (String.toBytes "ok-ovr")) true)) with
+        | Ok resp when resp.StatusCode = 200 && resp.Attempts = 2 && resp.TotalWaitMs >= 1000 -> ()
+        | _ -> fails <- fails + 1
+
+        // B12 Negative control: PATCH automatic retry refusal (429 & 503) + ExplicitIdempotentOverride = true!
+        if RetryPolicy.isMethodIdempotent HttpMethod.Patch then fails <- fails + 1
+        if RetryPolicy.isRetryEligibleMethod HttpMethod.Patch false then fails <- fails + 1
+        if not (RetryPolicy.isRetryEligibleMethod HttpMethod.Patch true) then fails <- fails + 1
+        let mcPatch = createMockClock 65000 1798448402
+        let mutable patch429Calls = 0
+        let mutable patch503Calls = 0
+        let patchReq = { postReq with Method = HttpMethod.Patch; Path = "/patch-item" }
+        match HttpClient.send client patchReq (clockFnOf mcPatch) (waitFnOf mcPatch) (fun _ _ ->
+            patch429Calls <- patch429Calls + 1
+            Ok (makeOkPqWire (makeHttp11Response "429 Too Many Requests" "Retry-After: 1\r\nConnection: keep-alive\r\n" (String.toBytes "no")) true)),
+              HttpClient.send client patchReq (clockFnOf mcPatch) (waitFnOf mcPatch) (fun _ _ ->
+            patch503Calls <- patch503Calls + 1
+            Ok (makeOkPqWire (makeHttp11Response "503 Service Unavailable" "Retry-After: 1\r\nConnection: keep-alive\r\n" (String.toBytes "no")) true)) with
+        | Error RateLimited429, Error ServiceUnavailable503 ->
+            if patch429Calls <> 1 || patch503Calls <> 1 || mcPatch.WaitCalls <> 0 then fails <- fails + 1
+        | _ -> fails <- fails + 1
+        let mcPatchOvr = createMockClock 68000 1798448402
+        let mutable patchOvrCalls = 0
+        match HttpClient.send client { patchReq with ExplicitIdempotentOverride = true } (clockFnOf mcPatchOvr) (waitFnOf mcPatchOvr) (fun _ _ ->
+            patchOvrCalls <- patchOvrCalls + 1
+            if patchOvrCalls = 1 then
+                Ok (makeOkPqWire (makeHttp11Response "429 Too Many Requests" "Retry-After: 1\r\nConnection: keep-alive\r\n" (String.toBytes "w")) true)
+            else
+                Ok (makeOkPqWire (makeHttp11Response "200 OK" "Connection: keep-alive\r\n" (String.toBytes "patch-ok")) true)) with
+        | Ok resp when resp.StatusCode = 200 && resp.Attempts = 2 && resp.TotalWaitMs >= 1000 -> ()
+        | _ -> fails <- fails + 1
+
+        // B12 Cycle 3: PATCH explicit override recovery for 503 Service Unavailable as well!
+        let mcPatchOvr503 = createMockClock 69000 1798448402
+        let mutable patchOvr503Calls = 0
+        match HttpClient.send client { patchReq with ExplicitIdempotentOverride = true } (clockFnOf mcPatchOvr503) (waitFnOf mcPatchOvr503) (fun _ _ ->
+            patchOvr503Calls <- patchOvr503Calls + 1
+            if patchOvr503Calls = 1 then
+                Ok (makeOkPqWire (makeHttp11Response "503 Service Unavailable" "Retry-After: 1\r\nConnection: keep-alive\r\n" (String.toBytes "busy")) true)
+            else
+                Ok (makeOkPqWire (makeHttp11Response "200 OK" "Connection: keep-alive\r\n" (String.toBytes "patch-503-ok")) true)) with
+        | Ok resp when resp.StatusCode = 200 && resp.Attempts = 2 && resp.TotalWaitMs >= 1000 && arraysEqual resp.Body (String.toBytes "patch-503-ok") -> ()
+        | _ -> fails <- fails + 1
+
+        // B12 Negative control: DnsResolutionFailed propagates cleanly without retry or leaked slot!
+        let mcDns = createMockClock 70000 1798448402
+        let mutable dnsCalls = 0
+        let dnsReq = HttpClientTypes.makeGetRequest true "nxdomain.invalid" 443 "/missing"
+        match HttpClient.send client dnsReq (clockFnOf mcDns) (waitFnOf mcDns) (fun _ _ ->
+            dnsCalls <- dnsCalls + 1
+            Error (HttpClientTypes.sendFail (DnsResolutionFailed "nxdomain.invalid"))) with
+        | Error (DnsResolutionFailed host) ->
+            if host <> "nxdomain.invalid" || dnsCalls <> 1 || ConnectionPool.activeCount (HttpClient.pool client) <> 0 then
+                fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        // B2 / B8 exact Codex counterexample: retry finishes waiting at 2000ms with 2001ms total deadline,
+        // next clock sample `tConnStart = 2001` -> MUST return Error TotalTimeout WITHOUT invoking ConnectSlot!
+        let mutable b2ClockNow = 0
+        let mutable b2AfterWaitReads = 0
+        let mutable b2WaitRan = false
+        let mutable b2ConnectCalls = 0
+        let mutable b2RxOff = 0
+        let wire429Wait2 = makeHttp11Response "429 Too Many Requests" "Retry-After: 2\r\nConnection: keep-alive\r\n" (String.toBytes "w")
+        let b2Hooks : HttpTransportHooks = {
+            ConnectSlot = fun _ _ ->
+                b2ConnectCalls <- b2ConnectCalls + 1
+                b2RxOff <- 0
+                Ok {
+                    NegotiatedAlpn = TlsAlpn.AlpnHttp11
+                    PeerPqGroupCode = TlsContracts.pqGroupCode PqGroup.GroupX25519MlKem768
+                    PeerPqSigSchemeCode = TlsContracts.pqSigSchemeCode PqSigScheme.SigMlDsa65
+                    PeerVerifiedPq = true
+                    KeepAliveAllowed = true
+                }
+            SendChunk = fun _ _ _ _ len -> Ok len
+            RecvChunk = fun _ _ dst dstCap nonBlocking ->
+                if nonBlocking then RecvWouldBlock
+                else
+                    let rem = wire429Wait2.Length - b2RxOff
+                    if rem <= 0 then RecvEof
+                    else
+                        let take = if rem < dstCap then rem else dstCap
+                        let mutable i = 0
+                        while i < take do
+                            dst.[i] <- wire429Wait2.[b2RxOff + i]
+                            i <- i + 1
+                        b2RxOff <- b2RxOff + take
+                        RecvBytes take
+            CloseSlot = fun _ _ -> ()
+            Clock = fun () ->
+                if b2WaitRan then
+                    b2AfterWaitReads <- b2AfterWaitReads + 1
+                    // Read 1: enforceWait afterMs = 2000; Read 2: loopNowMs = 2000; Read 3: tConnStart = 2001!
+                    if b2AfterWaitReads >= 3 then b2ClockNow <- 2001
+                (b2ClockNow, 1798448402 + (b2ClockNow / 1000))
+            WaitMs = fun ms ->
+                b2ClockNow <- b2ClockNow + ms
+                b2WaitRan <- true
+                Ok ()
+        }
+        let b2DeadlineReq = { HttpClientTypes.makeGetRequest true "edge-deadline.example.com" 443 "/edge" with TotalTimeoutMs = 2001 }
+        match HttpClient.sendWithTransport client b2DeadlineReq b2Hooks with
+        | Error TotalTimeout ->
+            if b2ConnectCalls <> 1 || ConnectionPool.activeCount (HttpClient.pool client) <> 0 then
+                fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        // B2 / B8 final completion deadline check (Cycle 3 discriminating control):
+        // Clock stays at 0 through `tRxAfter` (post-rx sample 1, so framing completes!) and `tDoneNow` (post-rx sample 2,
+        // releasing idle slot cleanly after framing!), then advances to `totalDeadlineMs = 50` SPECIFICALLY at `tFinalNow`
+        // (post-rx sample 3, inside `finalizeOk` AFTER decompression) -> removing `finalizeOk`'s deadline check MUST fail this test!
+        let mutable finPostRxSamples = 0
+        let mutable finRxOff = 0
+        let finWire = makeHttp11Response "200 OK" "Connection: keep-alive\r\n" (String.toBytes "done")
+        let finHooks : HttpTransportHooks = {
+            ConnectSlot = fun _ _ ->
+                finRxOff <- 0
+                finPostRxSamples <- 0
+                Ok {
+                    NegotiatedAlpn = TlsAlpn.AlpnHttp11
+                    PeerPqGroupCode = TlsContracts.pqGroupCode PqGroup.GroupX25519MlKem768
+                    PeerPqSigSchemeCode = TlsContracts.pqSigSchemeCode PqSigScheme.SigMlDsa65
+                    PeerVerifiedPq = true
+                    KeepAliveAllowed = true
+                }
+            SendChunk = fun _ _ _ _ len -> Ok len
+            RecvChunk = fun _ _ dst dstCap nonBlocking ->
+                if nonBlocking then RecvWouldBlock
+                else
+                    let rem = finWire.Length - finRxOff
+                    if rem <= 0 then RecvEof
+                    else
+                        let take = if rem < dstCap then rem else dstCap
+                        let mutable i = 0
+                        while i < take do
+                            dst.[i] <- finWire.[finRxOff + i]
+                            i <- i + 1
+                        finRxOff <- finRxOff + take
+                        RecvBytes take
+            CloseSlot = fun _ _ -> ()
+            Clock = fun () ->
+                let t =
+                    if finRxOff >= finWire.Length then
+                        finPostRxSamples <- finPostRxSamples + 1
+                        // Post-rx sample 1 = tRxAfter (0 < 50: framing runs!),
+                        // Post-rx sample 2 = tDoneNow (0 < 50: Phase 5 completes after framing!),
+                        // Post-rx sample 3 = tFinalNow (50 >= 50: finalizeOk deadline check triggers TotalTimeout!)
+                        if finPostRxSamples >= 3 then 50 else 0
+                    else
+                        0
+                (t, 1798448402)
+            WaitMs = fun _ -> Ok ()
+        }
+        let finReq = { HttpClientTypes.makeGetRequest true "final-deadline.example.com" 443 "/fin" with TotalTimeoutMs = 50 }
+        match HttpClient.sendWithTransport client finReq finHooks with
+        | Error TotalTimeout ->
+            if finPostRxSamples <> 3 || ConnectionPool.activeCount (HttpClient.pool client) <> 0 then fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+    // B6 exact Codex counterexample: MaxRetries = 1 on GET /a -> 503 -> 302 /b -> 503 -> 200 MUST return Error (RetryExhausted 503)!
+    match HttpClient.create (optInConfig 1) with
+    | Error _ -> fails <- fails + 1
+    | Ok b6Client ->
+        let mc = createMockClock 1000 1798448400
+        let mutable step = 0
+        let b6Send : HttpSendFn = fun req _ctx ->
+            step <- step + 1
+            if step = 1 && req.Path = "/a" then
+                Ok (makeOkPqWire (makeHttp11Response "503 Service Unavailable" "Retry-After: 1\r\nConnection: keep-alive\r\n" (String.toBytes "busy1")) true)
+            elif step = 2 && req.Path = "/a" then
+                Ok (makeOkPqWire (makeHttp11Response "302 Found" "Location: /b\r\nConnection: keep-alive\r\n" (Array.zeroCreate 0)) true)
+            elif step = 3 && req.Path = "/b" then
+                Ok (makeOkPqWire (makeHttp11Response "503 Service Unavailable" "Retry-After: 1\r\nConnection: keep-alive\r\n" (String.toBytes "busy2")) true)
+            else
+                Ok (makeOkPqWire (makeHttp11Response "200 OK" "Connection: keep-alive\r\n" (String.toBytes "should-not-reach")) true)
+        let reqA = HttpClientTypes.makeGetRequest true "api.example.com" 443 "/a"
+        match HttpClient.send b6Client reqA (clockFnOf mc) (waitFnOf mc) b6Send with
+        | Error (RetryExhausted 503) ->
+            if step <> 3 || ConnectionPool.activeCount (HttpClient.pool b6Client) <> 0 then fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+    // M1: All three RFC 9110 §5.6.7 HTTP-date formats (IMF-fixdate, obsolete RFC 850, ANSI C asctime)
+    match RetryPolicy.parseImfFixdateEpochSec "Mon, 28 Dec 2026 09:00:02 GMT" with
+    | None -> fails <- fails + 1
+    | Some nowSec ->
+        match RetryPolicy.parseImfFixdateEpochSec "Mon, 28 Dec 2026 09:00:05 GMT",
+              RetryPolicy.parseRfc850DateEpochSec "Monday, 28-Dec-26 09:00:05 GMT" nowSec,
+              RetryPolicy.parseAsctimeDateEpochSec "Mon Dec 28 09:00:05 2026" with
+        | Some tImf, Some t850, Some tAsc ->
+            if tImf <> nowSec + 3 || t850 <> tImf || tAsc <> tImf then fails <- fails + 1
+            match RetryPolicy.parseRetryAfterMs "Monday, 28-Dec-26 09:00:05 GMT" nowSec 30000,
+                  RetryPolicy.parseRetryAfterMs "Mon Dec 28 09:00:05 2026" nowSec 30000 with
+            | Some 3000, Some 3000 -> ()
+            | _ -> fails <- fails + 1
+        | _ -> fails <- fails + 1
+        // Single-digit day with leading space in asctime()
+        match RetryPolicy.parseAsctimeDateEpochSec "Tue Dec  8 09:00:05 2026" with
+        | Some _ -> ()
+        | None -> fails <- fails + 1
+        // M1 exact Codex counterexample: RFC 850 complete-timestamp century rollover on 28 Dec 2026!
+        // `Friday, 31-Dec-76 12:00:00 GMT` is > 50 years ahead of 28 Dec 2026 if 2076 -> MUST resolve to 1976!
+        match RetryPolicy.parseRfc850DateEpochSec "Friday, 31-Dec-76 12:00:00 GMT" nowSec with
+        | Some t76 ->
+            match UtcClock.decomposeEpochSec t76 with
+            | Ok dt76 ->
+                if dt76.Year <> 1976 || dt76.Month <> 12 || dt76.Day <> 31 || dt76.Hour <> 12 || dt76.DayOfWeek <> 5 then
+                    fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+        | None -> fails <- fails + 1
+
+    // M2: Two independently default-constructed requests yield DISTINCT jittered backoff delays on the same client!
+    match HttpClient.create (optInConfig 2) with
+    | Error _ -> fails <- fails + 1
+    | Ok jitterClient ->
+        let reqDef1 = HttpClientTypes.makeGetRequest true "jitter.example.com" 443 "/j"
+        let reqDef2 = HttpClientTypes.makeGetRequest true "jitter.example.com" 443 "/j"
+        if reqDef1.JitterSeed <> 0 || reqDef2.JitterSeed <> 0 then fails <- fails + 1
+        let mcJ1 = createMockClock 1000 1798448400
+        let mcJ2 = createMockClock 1000 1798448400
+        let mutable j1Calls = 0
+        let mutable j2Calls = 0
+        let r503NoRa = makeHttp11Response "503 Service Unavailable" "Connection: keep-alive\r\n" (String.toBytes "busy")
+        let r200Ok = makeHttp11Response "200 OK" "Connection: keep-alive\r\n" (String.toBytes "ok")
+        match HttpClient.send jitterClient reqDef1 (clockFnOf mcJ1) (waitFnOf mcJ1) (fun _ _ ->
+            j1Calls <- j1Calls + 1
+            if j1Calls = 1 then Ok (makeOkPqWire r503NoRa true) else Ok (makeOkPqWire r200Ok true)),
+              HttpClient.send jitterClient reqDef2 (clockFnOf mcJ2) (waitFnOf mcJ2) (fun _ _ ->
+            j2Calls <- j2Calls + 1
+            if j2Calls = 1 then Ok (makeOkPqWire r503NoRa true) else Ok (makeOkPqWire r200Ok true)) with
+        | Ok _, Ok _ ->
+            if mcJ1.LastWaitMs < 200 || mcJ1.LastWaitMs > 300 || mcJ2.LastWaitMs < 200 || mcJ2.LastWaitMs > 300 then
+                fails <- fails + 1
+            if mcJ1.LastWaitMs = mcJ2.LastWaitMs then fails <- fails + 1
+        | _ -> fails <- fails + 1
+    // Also verify explicit non-zero JitterSeed remains deterministic
+    match HttpClientTypes.optInRetryConfig 3 with
+    | Error _ -> fails <- fails + 1
+    | Ok jCfg ->
+        let d1 = RetryPolicy.computeBackoffDelayMs jCfg 0 11
+        let d1Repeat = RetryPolicy.computeBackoffDelayMs jCfg 0 11
+        let d2 = RetryPolicy.computeBackoffDelayMs jCfg 0 999
+        let d3 = RetryPolicy.computeBackoffDelayMs jCfg 0 424242
+        if d1 <> d1Repeat then fails <- fails + 1
+        if d1 = d2 && d2 = d3 then fails <- fails + 1
+    fails
+
+// =========================================================================
+// B7 & B8: Mid-Body Transport Failure Classification + Connect/Read/Total Timeouts
+// =========================================================================
+
+let testB7MidBodyAndB8Timeouts () : int =
+    let mutable fails = 0
+
+    // B7a: Truncated body bytes on reused GET -> Error UnexpectedEof, NO retry, poisoned slot evicted
+    match HttpClient.create (optInConfig 3) with
+    | Error _ -> fails <- fails + 1
+    | Ok client ->
+        let pl = HttpClient.pool client
+        let mc = createMockClock 1000 1798448400
+        let req = HttpClientTypes.makeGetRequest true "stream.example.com" 443 "/data"
+        match HttpClient.send client req (clockFnOf mc) (waitFnOf mc) (fun _ _ ->
+            Ok (makeOkPqWire (makeHttp11Response "200 OK" "Connection: keep-alive\r\n" (String.toBytes "warm")) true)) with
+        | Error _ -> fails <- fails + 1
+        | Ok r1 ->
+            let genBefore = ConnectionPool.slotGeneration pl r1.ConnectionSlotId
+            let mutable truncAttempts = 0
+            let truncatedWire = String.toBytes "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: keep-alive\r\n\r\npartial-10"
+            match HttpClient.send client req (clockFnOf mc) (waitFnOf mc) (fun _ _ ->
+                truncAttempts <- truncAttempts + 1
+                Ok (makeOkPqWire truncatedWire true)) with
+            | Error UnexpectedEof ->
+                if truncAttempts <> 1 || ConnectionPool.activeCount pl <> 0 || ConnectionPool.idleCount pl <> 0 then
+                    fails <- fails + 1
+                if ConnectionPool.slotGeneration pl r1.ConnectionSlotId <= genBefore then fails <- fails + 1
+            | _ -> fails <- fails + 1
+
+            // B7b: Exact Codex counterexample: MaxResponseBytes = 32 + sendFailAfter UnexpectedEof 1 5
+            // MUST return Error UnexpectedEof (NOT ResponseTooLarge / ProtocolError) and NEVER retry!
+            match HttpClient.send client req (clockFnOf mc) (waitFnOf mc) (fun _ _ ->
+                Ok (makeOkPqWire (makeHttp11Response "200 OK" "Connection: keep-alive\r\n" (String.toBytes "warm2")) true)) with
+            | Error _ -> fails <- fails + 1
+            | Ok _ ->
+                let mutable midErrAttempts = 0
+                let reqCap32 = { req with MaxResponseBytes = 32 }
+                match HttpClient.send client reqCap32 (clockFnOf mc) (waitFnOf mc) (fun _ ctx ->
+                    midErrAttempts <- midErrAttempts + 1
+                    if ctx.ReusedConnection then
+                        Error (HttpClientTypes.sendFailAfter UnexpectedEof 1 5)
+                    else
+                        Ok (makeOkPqWire (makeHttp11Response "200 OK" "" (String.toBytes "should-not-retry")) true)) with
+                | Error UnexpectedEof ->
+                    if midErrAttempts <> 1 || ConnectionPool.activeCount pl <> 0 || ConnectionPool.idleCount pl <> 0 then
+                        fails <- fails + 1
+                | _ -> fails <- fails + 1
+
+            // B7c: Mid-body PeerReset after partial response bytes MUST normalize to UnexpectedEof,
+            // evict poisoned slot, and NEVER retry (tested on BOTH HttpClient.send AND sendWithTransport)!
+            match HttpClient.send client req (clockFnOf mc) (waitFnOf mc) (fun _ _ ->
+                Ok (makeOkPqWire (makeHttp11Response "200 OK" "Connection: keep-alive\r\n" (String.toBytes "warm-rst")) true)) with
+            | Error _ -> fails <- fails + 1
+            | Ok _ ->
+                let mutable rstSendAttempts = 0
+                let reqCap32 = { req with MaxResponseBytes = 32 }
+                match HttpClient.send client reqCap32 (clockFnOf mc) (waitFnOf mc) (fun _ ctx ->
+                    rstSendAttempts <- rstSendAttempts + 1
+                    if ctx.ReusedConnection then
+                        Error (HttpClientTypes.sendFailAfter PeerReset 5 5)
+                    else
+                        Ok (makeOkPqWire (makeHttp11Response "200 OK" "" (String.toBytes "no")) true)) with
+                | Error UnexpectedEof ->
+                    if rstSendAttempts <> 1 || ConnectionPool.activeCount pl <> 0 || ConnectionPool.idleCount pl <> 0 then
+                        fails <- fails + 1
+                | _ -> fails <- fails + 1
+
+            let mutable rstIncAttempts = 0
+            let mutable rstIncClosed = 0
+            let mutable rstDeliveredPart = false
+            let partialWire = String.toBytes "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npart"
+            let midRstHooks : HttpTransportHooks = {
+                ConnectSlot = fun _ _ ->
+                    rstIncAttempts <- rstIncAttempts + 1
+                    rstDeliveredPart <- false
+                    Ok {
+                        NegotiatedAlpn = TlsAlpn.AlpnHttp11
+                        PeerPqGroupCode = TlsContracts.pqGroupCode PqGroup.GroupX25519MlKem768
+                        PeerPqSigSchemeCode = TlsContracts.pqSigSchemeCode PqSigScheme.SigMlDsa65
+                        PeerVerifiedPq = true
+                        KeepAliveAllowed = true
+                    }
+                SendChunk = fun _ _ _ _ len -> Ok len
+                RecvChunk = fun _ _ dst dstCap nonBlocking ->
+                    if nonBlocking then RecvWouldBlock
+                    elif not rstDeliveredPart then
+                        rstDeliveredPart <- true
+                        let take = if partialWire.Length < dstCap then partialWire.Length else dstCap
+                        let mutable i = 0
+                        while i < take do
+                            dst.[i] <- partialWire.[i]
+                            i <- i + 1
+                        RecvBytes take
+                    else
+                        RecvFailed PeerReset
+                CloseSlot = fun _ _ -> rstIncClosed <- rstIncClosed + 1
+                Clock = clockFnOf mc
+                WaitMs = waitFnOf mc
+            }
+            match HttpClient.sendWithTransport client req midRstHooks with
+            | Error UnexpectedEof ->
+                if rstIncAttempts <> 1 || rstIncClosed <> 1 || ConnectionPool.activeCount pl <> 0 || ConnectionPool.idleCount pl <> 0 then
+                    fails <- fails + 1
+            | _ -> fails <- fails + 1
+
+            // B7d: Pre-response stale reused socket (bytesReceived = 0 + PeerReset) DOES retry once on fresh slot!
+            match HttpClient.send client req (clockFnOf mc) (waitFnOf mc) (fun _ _ ->
+                Ok (makeOkPqWire (makeHttp11Response "200 OK" "Connection: keep-alive\r\n" (String.toBytes "warm3")) true)) with
+            | Error _ -> fails <- fails + 1
+            | Ok _ ->
+                let mutable staleHits = 0
+                match HttpClient.send client req (clockFnOf mc) (waitFnOf mc) (fun _ ctx ->
+                    staleHits <- staleHits + 1
+                    if ctx.ReusedConnection then
+                        Error (HttpClientTypes.sendFail PeerReset)
+                    else
+                        Ok (makeOkPqWire (makeHttp11Response "200 OK" "Connection: keep-alive\r\n" (String.toBytes "fresh-ok")) true)) with
+                | Ok resp ->
+                    if resp.StatusCode <> 200 || resp.Attempts <> 2 || resp.ReusedConnection || staleHits <> 2 then
+                        fails <- fails + 1
+                | Error _ -> fails <- fails + 1
+
+    // B8a exact Codex counterexample: reused connection fails after 45ms under 50ms TotalTimeoutMs,
+    // fresh retry takes 10ms -> MUST fail with Error TotalTimeout (NOT Ok after 55ms)!
+    match HttpClient.create (optInConfig 2) with
+    | Error _ -> fails <- fails + 1
+    | Ok tClient ->
+        let mc = createMockClock 1000 1798448400
+        let baseReq = HttpClientTypes.makeGetRequest true "slow.example.com" 443 "/deadline"
+        // Prime idle slot
+        match HttpClient.send tClient baseReq (clockFnOf mc) (waitFnOf mc) (fun _ _ ->
+            Ok (makeOkPqWire (makeHttp11Response "200 OK" "Connection: keep-alive\r\n" (String.toBytes "prime")) true)) with
+        | Error _ -> fails <- fails + 1
+        | Ok _ ->
+            let req50 = { baseReq with TotalTimeoutMs = 50; ConnectTimeoutMs = 50; ReadTimeoutMs = 50 }
+            let mutable attemptNo = 0
+            match HttpClient.send tClient req50 (clockFnOf mc) (waitFnOf mc) (fun _ ctx ->
+                attemptNo <- attemptNo + 1
+                if ctx.ReusedConnection then
+                    Error (HttpClientTypes.sendFailAfter PeerReset 0 45)
+                else
+                    Ok { makeOkPqWire (makeHttp11Response "200 OK" "" (String.toBytes "too-late")) true with ElapsedMs = 10 }) with
+            | Error TotalTimeout ->
+                if attemptNo <> 2 || ConnectionPool.activeCount (HttpClient.pool tClient) <> 0 then fails <- fails + 1
+            | _ -> fails <- fails + 1
+
+        // B8b: Real clock-driven ConnectTimeout via HttpTransportHooks (ConnectSlot advances clock past ConnectTimeoutMs)
+        let mcConn = createMockClock 5000 1798448400
+        let mutable connSendCalled = false
+        let mutable connClosed = 0
+        let slowConnHooks : HttpTransportHooks = {
+            ConnectSlot = fun _req _ctx ->
+                mcConn.NowMs <- mcConn.NowMs + 40
+                Ok {
+                    NegotiatedAlpn = TlsAlpn.AlpnHttp11
+                    PeerPqGroupCode = TlsContracts.pqGroupCode PqGroup.GroupX25519MlKem768
+                    PeerPqSigSchemeCode = TlsContracts.pqSigSchemeCode PqSigScheme.SigMlDsa65
+                    PeerVerifiedPq = true
+                    KeepAliveAllowed = true
+                }
+            SendChunk = fun _ _ _ _ len ->
+                connSendCalled <- true
+                Ok len
+            RecvChunk = fun _ _ _ _ nonBlocking ->
+                if nonBlocking then RecvWouldBlock else RecvEof
+            CloseSlot = fun _ _ -> connClosed <- connClosed + 1
+            Clock = clockFnOf mcConn
+            WaitMs = waitFnOf mcConn
+        }
+        let reqConnTo = { baseReq with ConnectTimeoutMs = 30; ReadTimeoutMs = 100; TotalTimeoutMs = 200 }
+        match HttpClient.sendWithTransport tClient reqConnTo slowConnHooks with
+        | Error ConnectTimeout ->
+            if connSendCalled || connClosed <> 1 || ConnectionPool.activeCount (HttpClient.pool tClient) <> 0 then
+                fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        // B8c: Real clock-driven ReadTimeout via HttpTransportHooks (RecvChunk advances clock past ReadTimeoutMs)
+        let mcRead = createMockClock 8000 1798448400
+        let mutable readClosed = 0
+        let slowReadHooks : HttpTransportHooks = {
+            ConnectSlot = fun _req _ctx ->
+                mcRead.NowMs <- mcRead.NowMs + 5
+                Ok {
+                    NegotiatedAlpn = TlsAlpn.AlpnHttp11
+                    PeerPqGroupCode = TlsContracts.pqGroupCode PqGroup.GroupX25519MlKem768
+                    PeerPqSigSchemeCode = TlsContracts.pqSigSchemeCode PqSigScheme.SigMlDsa65
+                    PeerVerifiedPq = true
+                    KeepAliveAllowed = true
+                }
+            SendChunk = fun _ _ _ _ len -> Ok len
+            RecvChunk = fun _ _ _ _ nonBlocking ->
+                if nonBlocking then RecvWouldBlock
+                else
+                    mcRead.NowMs <- mcRead.NowMs + 50
+                    RecvEof
+            CloseSlot = fun _ _ -> readClosed <- readClosed + 1
+            Clock = clockFnOf mcRead
+            WaitMs = waitFnOf mcRead
+        }
+        let reqReadTo = { baseReq with ConnectTimeoutMs = 50; ReadTimeoutMs = 40; TotalTimeoutMs = 200 }
+        match HttpClient.sendWithTransport tClient reqReadTo slowReadHooks with
+        | Error ReadTimeout ->
+            if readClosed <> 1 || ConnectionPool.activeCount (HttpClient.pool tClient) <> 0 then
+                fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        // B8d exact Codex counterexample: 45ms upload + 40ms ReadTimeoutMs + immediate response under 200ms TotalTimeoutMs SUCCEEDS!
+        let mcUp = createMockClock 12000 1798448400
+        let upOkWire = makeHttp11Response "200 OK" "Connection: keep-alive\r\n" (String.toBytes "upload-ok")
+        let mutable upRxOff = 0
+        let mutable upDidDelay = false
+        let slowUploadFastRespHooks : HttpTransportHooks = {
+            ConnectSlot = fun _ _ ->
+                upRxOff <- 0
+                upDidDelay <- false
+                Ok {
+                    NegotiatedAlpn = TlsAlpn.AlpnHttp11
+                    PeerPqGroupCode = TlsContracts.pqGroupCode PqGroup.GroupX25519MlKem768
+                    PeerPqSigSchemeCode = TlsContracts.pqSigSchemeCode PqSigScheme.SigMlDsa65
+                    PeerVerifiedPq = true
+                    KeepAliveAllowed = true
+                }
+            SendChunk = fun _ _ _ _ len ->
+                if not upDidDelay then
+                    upDidDelay <- true
+                    mcUp.NowMs <- mcUp.NowMs + 45
+                Ok len
+            RecvChunk = fun _ _ dst dstCap nonBlocking ->
+                if nonBlocking then RecvWouldBlock
+                else
+                    let rem = upOkWire.Length - upRxOff
+                    if rem <= 0 then RecvEof
+                    else
+                        let take = if rem < dstCap then rem else dstCap
+                        let mutable i = 0
+                        while i < take do
+                            dst.[i] <- upOkWire.[upRxOff + i]
+                            i <- i + 1
+                        upRxOff <- upRxOff + take
+                        RecvBytes take
+            CloseSlot = fun _ _ -> ()
+            Clock = clockFnOf mcUp
+            WaitMs = waitFnOf mcUp
+        }
+        let reqSlowUp =
+            { HttpClientTypes.makePostBytesRequest true "upload-fast.example.com" 443 "/up" (String.toBytes "payload") with
+                ConnectTimeoutMs = 50; ReadTimeoutMs = 40; TotalTimeoutMs = 200 }
+        match HttpClient.sendWithTransport tClient reqSlowUp slowUploadFastRespHooks with
+        | Ok resp when resp.StatusCode = 200 && arraysEqual resp.Body (String.toBytes "upload-ok") -> ()
+        | _ -> fails <- fails + 1
+
+        // B8e exact Codex counterexample: live advancing clock (30ms advance inside sendFn + 30ms ElapsedMs under 50ms TotalTimeoutMs)
+        // MUST NOT double-count to 60ms -> SUCCEEDS!
+        let mcLive = createMockClock 15000 1798448400
+        let reqNoDouble = { HttpClientTypes.makeGetRequest true "live-clock.example.com" 443 "/ok" with ConnectTimeoutMs = 50; ReadTimeoutMs = 50; TotalTimeoutMs = 50 }
+        match HttpClient.send tClient reqNoDouble (clockFnOf mcLive) (waitFnOf mcLive) (fun _ _ ->
+            mcLive.NowMs <- mcLive.NowMs + 30
+            Ok { makeOkPqWire (makeHttp11Response "200 OK" "Connection: keep-alive\r\n" (String.toBytes "no-double")) true with ElapsedMs = 30 }) with
+        | Ok resp when resp.StatusCode = 200 && arraysEqual resp.Body (String.toBytes "no-double") -> ()
+        | _ -> fails <- fails + 1
+
+        // B8f Cycle 3 exact Codex counterexample (1): Continuously readable response after request flush
+        // MUST enter Phase 4 and enforce `effReadDl` (ReadTimeoutMs = 40 < TotalTimeoutMs = 200), NEVER draining under TotalTimeoutMs in Phase 3!
+        let mcPhase4 = createMockClock 20000 1798448400
+        let mutable p4NonBlockingCalls = 0
+        let mutable p4BlockingCalls = 0
+        let mutable p4RxOff = 0
+        let p4Wire = makeHttp11Response "200 OK" "Connection: keep-alive\r\n" (String.toBytes "slow-readable-response-body")
+        let p4Hooks : HttpTransportHooks = {
+            ConnectSlot = fun _ _ ->
+                p4RxOff <- 0
+                Ok {
+                    NegotiatedAlpn = TlsAlpn.AlpnHttp11
+                    PeerPqGroupCode = TlsContracts.pqGroupCode PqGroup.GroupX25519MlKem768
+                    PeerPqSigSchemeCode = TlsContracts.pqSigSchemeCode PqSigScheme.SigMlDsa65
+                    PeerVerifiedPq = true
+                    KeepAliveAllowed = true
+                }
+            SendChunk = fun _ _ _ _ len -> Ok len
+            RecvChunk = fun _ _ dst dstCap nonBlocking ->
+                if nonBlocking then
+                    p4NonBlockingCalls <- p4NonBlockingCalls + 1
+                else
+                    p4BlockingCalls <- p4BlockingCalls + 1
+                // Continuously readable (ignores nonBlocking!), but slow: each chunk takes 50ms (> ReadTimeoutMs=40, < TotalTimeoutMs=200)!
+                mcPhase4.NowMs <- mcPhase4.NowMs + 50
+                let rem = p4Wire.Length - p4RxOff
+                if rem <= 0 then RecvEof
+                else
+                    let take = if rem < dstCap then rem else dstCap
+                    let mutable i = 0
+                    while i < take do
+                        dst.[i] <- p4Wire.[p4RxOff + i]
+                        i <- i + 1
+                    p4RxOff <- p4RxOff + take
+                    RecvBytes take
+            CloseSlot = fun _ _ -> ()
+            Clock = clockFnOf mcPhase4
+            WaitMs = waitFnOf mcPhase4
+        }
+        let reqPhase4 = { HttpClientTypes.makeGetRequest true "phase4-dl.example.com" 443 "/p4" with ConnectTimeoutMs = 50; ReadTimeoutMs = 40; TotalTimeoutMs = 200 }
+        match HttpClient.sendWithTransport tClient reqPhase4 p4Hooks with
+        | Error ReadTimeout ->
+            if p4NonBlockingCalls <> 0 || p4BlockingCalls < 1 || ConnectionPool.activeCount (HttpClient.pool tClient) <> 0 then
+                fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        // B8g Cycle 3 exact Codex counterexample (2): >16 consecutive `RecvWouldBlock` polls while `nowMs < effReadDl`
+        // MUST NOT falsely fail with `ReadTimeout` -> SUCCEEDS when response bytes arrive on poll 20!
+        let mcPolls = createMockClock 25000 1798448400
+        let mutable wbPolls = 0
+        let mutable pollRxOff = 0
+        let pollWire = makeHttp11Response "200 OK" "Connection: keep-alive\r\n" (String.toBytes "arrived-on-poll-20")
+        let poll20Hooks : HttpTransportHooks = {
+            ConnectSlot = fun _ _ ->
+                wbPolls <- 0
+                pollRxOff <- 0
+                Ok {
+                    NegotiatedAlpn = TlsAlpn.AlpnHttp11
+                    PeerPqGroupCode = TlsContracts.pqGroupCode PqGroup.GroupX25519MlKem768
+                    PeerPqSigSchemeCode = TlsContracts.pqSigSchemeCode PqSigScheme.SigMlDsa65
+                    PeerVerifiedPq = true
+                    KeepAliveAllowed = true
+                }
+            SendChunk = fun _ _ _ _ len -> Ok len
+            RecvChunk = fun _ _ dst dstCap nonBlocking ->
+                if nonBlocking then RecvWouldBlock
+                else
+                    wbPolls <- wbPolls + 1
+                    if wbPolls < 20 then
+                        // 19 consecutive RecvWouldBlock polls with UNCHANGED monotonic clock (well before effReadDl)!
+                        RecvWouldBlock
+                    else
+                        let rem = pollWire.Length - pollRxOff
+                        if rem <= 0 then RecvEof
+                        else
+                            let take = if rem < dstCap then rem else dstCap
+                            let mutable i = 0
+                            while i < take do
+                                dst.[i] <- pollWire.[pollRxOff + i]
+                                i <- i + 1
+                            pollRxOff <- pollRxOff + take
+                            RecvBytes take
+            CloseSlot = fun _ _ -> ()
+            Clock = clockFnOf mcPolls
+            WaitMs = waitFnOf mcPolls
+        }
+        let reqPoll20 = { HttpClientTypes.makeGetRequest true "poll20.example.com" 443 "/poll20" with ConnectTimeoutMs = 50; ReadTimeoutMs = 100; TotalTimeoutMs = 200 }
+        match HttpClient.sendWithTransport tClient reqPoll20 poll20Hooks with
+        | Ok resp ->
+            if resp.StatusCode <> 200 || wbPolls <> 20 || not (arraysEqual resp.Body (String.toBytes "arrived-on-poll-20")) then
+                fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+    fails
+
+// =========================================================================
+// B9: Consistent ALPN Binding + Strict PQ TLS 1.3 (Zero Classical Fallback)
+// =========================================================================
+
+let testB9AlpnBindingAndPqPolicy () : int =
+    let mutable fails = 0
+    let mc = createMockClock 1000 1798448400
+
+    // Classical key exchange / signature policy disabled -> PqPolicyViolation
+    let badKexPol = { HttpClientTypes.defaultPqTlsPolicy () with RequirePqKeyExchange = false }
+    match HttpClient.create { HttpClientTypes.defaultClientConfig () with TlsPolicy = badKexPol } with
+    | Error (PqPolicyViolation TlsError.ClassicalGroupRejected) -> ()
+    | _ -> fails <- fails + 1
+
+    let badSigPol = { HttpClientTypes.defaultPqTlsPolicy () with RequirePqSignature = false }
+    match HttpClient.create { HttpClientTypes.defaultClientConfig () with TlsPolicy = badSigPol } with
+    | Error (PqPolicyViolation TlsError.ClassicalSignatureRejected) -> ()
+    | _ -> fails <- fails + 1
+
+    match HttpClient.create (HttpClientTypes.defaultClientConfig ()) with
+    | Error _ -> fails <- fails + 1
+    | Ok client ->
+        let req = HttpClientTypes.makeGetRequest true "api.example.com" 443 "/alpn"
+
+        // B9 Counterexample 1: Request AlpnH2 under default AlpnHttp11 policy -> AlpnMismatch BEFORE Connect/Send!
+        let mutable txAttempted1 = false
+        let reqH2 = { req with Alpn = TlsAlpn.AlpnH2 }
+        match HttpClient.send client reqH2 (clockFnOf mc) (waitFnOf mc) (fun _ _ ->
+            txAttempted1 <- true
+            Ok (makeOkPqWire (makeHttp11Response "200 OK" "" (Array.zeroCreate 0)) true)) with
+        | Error (AlpnMismatch (TlsAlpn.AlpnHttp11, TlsAlpn.AlpnH2)) ->
+            if txAttempted1 then fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        // B9 Negotiated ALPN mismatch: policy & request are AlpnHttp11, peer negotiates AlpnH2 -> AlpnMismatch BEFORE SendChunk!
+        let mutable sentAnyByte = false
+        let mismatchHooks : HttpTransportHooks = {
+            ConnectSlot = fun _ _ ->
+                Ok {
+                    NegotiatedAlpn = TlsAlpn.AlpnH2
+                    PeerPqGroupCode = TlsContracts.pqGroupCode PqGroup.GroupX25519MlKem768
+                    PeerPqSigSchemeCode = TlsContracts.pqSigSchemeCode PqSigScheme.SigMlDsa65
+                    PeerVerifiedPq = true
+                    KeepAliveAllowed = true
+                }
+            SendChunk = fun _ _ _ _ len ->
+                sentAnyByte <- true
+                Ok len
+            RecvChunk = fun _ _ _ _ nonBlocking ->
+                if nonBlocking then RecvWouldBlock else RecvEof
+            CloseSlot = fun _ _ -> ()
+            Clock = clockFnOf mc
+            WaitMs = waitFnOf mc
+        }
+        match HttpClient.sendWithTransport client req mismatchHooks with
+        | Error (AlpnMismatch (TlsAlpn.AlpnHttp11, TlsAlpn.AlpnH2)) ->
+            if sentAnyByte then fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        // Classical X25519 group (0x001D) / ECDSA P-256 (0x0403) / unverified PQ -> PqPolicyViolation
+        let classicalKex = { makeOkPqWire (makeHttp11Response "200 OK" "" (String.toBytes "no")) true with PeerPqGroupCode = 0x001D }
+        let classicalSig = { makeOkPqWire (makeHttp11Response "200 OK" "" (String.toBytes "no")) true with PeerPqSigSchemeCode = 0x0403 }
+        let unverifiedPq = { makeOkPqWire (makeHttp11Response "200 OK" "" (String.toBytes "no")) true with PeerVerifiedPq = false }
+        match HttpClient.send client req (clockFnOf mc) (waitFnOf mc) (fun _ _ -> Ok classicalKex),
+              HttpClient.send client req (clockFnOf mc) (waitFnOf mc) (fun _ _ -> Ok classicalSig),
+              HttpClient.send client req (clockFnOf mc) (waitFnOf mc) (fun _ _ -> Ok unverifiedPq) with
+        | Error (PqPolicyViolation TlsError.ClassicalGroupRejected),
+          Error (PqPolicyViolation TlsError.ClassicalSignatureRejected),
+          Error (PqPolicyViolation TlsError.ClassicalAlgorithmRejected) -> ()
+        | _ -> fails <- fails + 1
+
+    // B9 Counterexample 2: Configure TlsPolicy.Alpn = AlpnH2 and request AlpnH2 -> UnsupportedAlpn BEFORE entering HTTP/1.1 framing!
+    let h2Pol = { HttpClientTypes.defaultPqTlsPolicy () with Alpn = TlsAlpn.AlpnH2 }
+    match HttpClient.create { HttpClientTypes.defaultClientConfig () with TlsPolicy = h2Pol } with
+    | Error _ -> fails <- fails + 1
+    | Ok h2Client ->
+        let mutable sentH2 = false
+        let reqH2 = { HttpClientTypes.makeGetRequest true "h2.example.com" 443 "/v2" with Alpn = TlsAlpn.AlpnH2 }
+        match HttpClient.send h2Client reqH2 (clockFnOf mc) (waitFnOf mc) (fun _ _ ->
+            sentH2 <- true
+            Ok { makeOkPqWire (makeHttp11Response "200 OK" "" (Array.zeroCreate 0)) true with NegotiatedAlpn = TlsAlpn.AlpnH2 }) with
+        | Error (UnsupportedAlpn TlsAlpn.AlpnH2) ->
+            if sentH2 then fails <- fails + 1
+        | _ -> fails <- fails + 1
+    fails
+
+// =========================================================================
+// B10: RFC 3986 §5.2 Redirect Resolution, Method-Aware Loop Detection,
+//      Content Metadata Stripping, Cross-Origin Auth Stripping, Redirect Retry-After
+// =========================================================================
+
+let testB10Redirects () : int =
+    let mutable fails = 0
+    match HttpClient.create (HttpClientTypes.defaultClientConfig ()) with
+    | Error _ -> fails <- fails + 1
+    | Ok client ->
+        // B10 Counterexample 1: GET /v1/start + Location: next -> /v1/next (plus ../up and //other.example.net/rel)
+        let mc1 = createMockClock 1000 1798448400
+        let mutable seenPath1 = ""
+        let mutable seenPath2 = ""
+        let mutable seenHost3 = ""
+        let mutable seenPath3 = ""
+        let sendRel : HttpSendFn = fun req _ctx ->
+            if req.Path = "/v1/start" then
+                Ok (makeOkPqWire (makeHttp11Response "302 Found" "Location: next\r\nConnection: keep-alive\r\n" (Array.zeroCreate 0)) true)
+            elif req.Path = "/v1/next" then
+                seenPath1 <- req.Path
+                Ok (makeOkPqWire (makeHttp11Response "302 Found" "Location: ../v2/item?k=1\r\nConnection: keep-alive\r\n" (Array.zeroCreate 0)) true)
+            elif req.Path = "/v2/item?k=1" then
+                seenPath2 <- req.Path
+                Ok (makeOkPqWire (makeHttp11Response "302 Found" "Location: //cdn.example.net/final\r\nRetry-After: 1\r\nConnection: keep-alive\r\n" (Array.zeroCreate 0)) true)
+            else
+                seenHost3 <- req.Host
+                seenPath3 <- req.Path
+                Ok (makeOkPqWire (makeHttp11Response "200 OK" "Connection: keep-alive\r\n" (String.toBytes "rel-ok")) true)
+        let reqRel = HttpClientTypes.makeGetRequest true "api.example.com" 443 "/v1/start"
+        match HttpClient.send client reqRel (clockFnOf mc1) (waitFnOf mc1) sendRel with
+        | Ok resp ->
+            if resp.StatusCode <> 200 || resp.RedirectCount <> 3 then fails <- fails + 1
+            if seenPath1 <> "/v1/next" || seenPath2 <> "/v2/item?k=1" then fails <- fails + 1
+            if seenHost3 <> "cdn.example.net" || seenPath3 <> "/final" then fails <- fails + 1
+            // Redirect Retry-After: 1 was honored via wait hook!
+            if mc1.WaitCalls <> 1 || resp.TotalWaitMs < 1000 then fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+
+        // B10 Counterexample 2: POST /a -> 307 /b -> 303 /a SUCCEEDS as GET /a!
+        let mc2 = createMockClock 2000 1798448400
+        let mutable hop3MethodIsGet = false
+        let mutable hop3Path = ""
+        let sendMethodLoopOk : HttpSendFn = fun req _ctx ->
+            if req.Method = HttpMethod.Post && req.Path = "/a" then
+                Ok (makeOkPqWire (makeHttp11Response "307 Temporary Redirect" "Location: /b\r\nConnection: keep-alive\r\n" (Array.zeroCreate 0)) true)
+            elif req.Method = HttpMethod.Post && req.Path = "/b" then
+                Ok (makeOkPqWire (makeHttp11Response "303 See Other" "Location: /a\r\nConnection: keep-alive\r\n" (Array.zeroCreate 0)) true)
+            else
+                hop3MethodIsGet <- req.Method = HttpMethod.Get
+                hop3Path <- req.Path
+                Ok (makeOkPqWire (makeHttp11Response "200 OK" "Connection: keep-alive\r\n" (String.toBytes "post-307-303-ok")) true)
+        let reqPostA = HttpClientTypes.makePostBytesRequest true "api.example.com" 443 "/a" (String.toBytes "body")
+        match HttpClient.send client reqPostA (clockFnOf mc2) (waitFnOf mc2) sendMethodLoopOk with
+        | Ok resp ->
+            if resp.StatusCode <> 200 || resp.RedirectCount <> 2 || not hop3MethodIsGet || hop3Path <> "/a" then
+                fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+
+        // GET /a -> 302 /b -> 302 /a STILL triggers RedirectLoopDetected!
+        let sendGetLoop : HttpSendFn = fun req _ctx ->
+            let loc = if req.Path = "/a" then "/b" else "/a"
+            Ok (makeOkPqWire (makeHttp11Response "302 Found" $"Location: {loc}\r\nConnection: keep-alive\r\n" (Array.zeroCreate 0)) true)
+        let reqGetA = HttpClientTypes.makeGetRequest true "api.example.com" 443 "/a"
+        match HttpClient.send client reqGetA (clockFnOf mc2) (waitFnOf mc2) sendGetLoop with
+        | Error (RedirectLoopDetected _) -> ()
+        | _ -> fails <- fails + 1
+
+        // B10 Counterexample 1b: RFC 3986 §5.2.4 preserves empty URI segments (`GET /v1/start` + `Location: x//y` -> `/v1/x//y`)!
+        let reqEmptySeg = HttpClientTypes.makeGetRequest true "api.example.com" 443 "/v1/start"
+        match HttpClient.resolveRedirectTarget reqEmptySeg "x//y",
+              HttpClient.resolveRedirectTarget reqEmptySeg "x//../y" with
+        | Ok (_, _, _, pKeepEmpty), Ok (_, _, _, pPopEmpty) ->
+            if pKeepEmpty <> "/v1/x//y" || pPopEmpty <> "/v1/x/y" then fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        // B10 Counterexample 3: Discriminating 6-header removal control on 303 + direct filterHeadersForRedirect!
+        let mc3 = createMockClock 3000 1798448400
+        let mutable hop2Clean = false
+        let sendStrip : HttpSendFn = fun req _ctx ->
+            if req.Path = "/upload" then
+                Ok (makeOkPqWire (makeHttp11Response "303 See Other" "Location: https://other.example.net/result\r\nConnection: keep-alive\r\n" (Array.zeroCreate 0)) true)
+            else
+                let bodyEmpty = match req.Body with | ClientBytesBody b -> b.Length = 0 | _ -> false
+                hop2Clean <-
+                    req.Method = HttpMethod.Get
+                    && bodyEmpty
+                    && not (hasHeaderNamed req.Headers "Content-Encoding")
+                    && not (hasHeaderNamed req.Headers "Content-Language")
+                    && not (hasHeaderNamed req.Headers "Content-Location")
+                    && not (hasHeaderNamed req.Headers "Content-Type")
+                    && not (hasHeaderNamed req.Headers "Content-Length")
+                    && not (hasHeaderNamed req.Headers "Transfer-Encoding")
+                    && not (hasHeaderNamed req.Headers "Authorization")
+                    && not (hasHeaderNamed req.Headers "Proxy-Authorization")
+                    && not (hasHeaderNamed req.Headers "Cookie")
+                    && hasHeaderNamed req.Headers "X-Trace"
+                Ok (makeOkPqWire (makeHttp11Response "200 OK" "Connection: keep-alive\r\n" (String.toBytes "stripped")) true)
+        let reqRichPost =
+            { HttpClientTypes.makePostBytesRequest true "api.example.com" 443 "/upload" (String.toBytes "gz-data") with
+                Headers = [
+                    { Name = "Content-Length"; Value = "7" }
+                    { Name = "Content-Encoding"; Value = "gzip" }
+                    { Name = "Content-Language"; Value = "en" }
+                    { Name = "Content-Location"; Value = "/upload/1" }
+                    { Name = "Content-Type"; Value = "application/octet-stream" }
+                    { Name = "Authorization"; Value = "Bearer secret" }
+                    { Name = "Proxy-Authorization"; Value = "Basic c2VjcmV0" }
+                    { Name = "Cookie"; Value = "sid=abc" }
+                    { Name = "X-Trace"; Value = "trace-42" }
+                ] }
+        match HttpClient.send client reqRichPost (clockFnOf mc3) (waitFnOf mc3) sendStrip with
+        | Ok resp when resp.StatusCode = 200 && resp.RedirectCount = 1 && hop2Clean -> ()
+        | _ -> fails <- fails + 1
+
+        // B10 Cycle 3 exact Codex control: Exercise the production 303 redirect rewrite (`applyRedirectHop`,
+        // directly called by `sendWithTransport`) through a pre-serialization fixture supplying ALL SIX
+        // content headers (Content-Length, Content-Type, Content-Encoding, Content-Language, Content-Location,
+        // AND Transfer-Encoding) + cross-origin sensitive headers without introducing conflicting wire framing!
+        let req303AllSix =
+            { HttpClientTypes.makePostBytesRequest true "api.example.com" 443 "/upload" (String.toBytes "gz-data") with
+                Headers = [
+                    { Name = "Content-Length"; Value = "7" }
+                    { Name = "Content-Type"; Value = "application/octet-stream" }
+                    { Name = "Content-Encoding"; Value = "gzip" }
+                    { Name = "Content-Language"; Value = "en" }
+                    { Name = "Content-Location"; Value = "/upload/1" }
+                    { Name = "Transfer-Encoding"; Value = "chunked" }
+                    { Name = "Authorization"; Value = "Bearer secret" }
+                    { Name = "Proxy-Authorization"; Value = "Basic c2VjcmV0" }
+                    { Name = "Cookie"; Value = "sid=abc" }
+                    { Name = "Host"; Value = "api.example.com" }
+                    { Name = "X-Trace"; Value = "trace-303-all6" }
+                ] }
+        match HttpClient.applyRedirectHop req303AllSix 303 "https://other.example.net/result" TlsAlpn.AlpnHttp11 with
+        | Ok (next303, _) ->
+            let body303Empty = match next303.Body with | ClientBytesBody b -> b.Length = 0 | _ -> false
+            if next303.Method <> HttpMethod.Get
+               || not body303Empty
+               || next303.Host <> "other.example.net"
+               || next303.Path <> "/result"
+               || next303.Headers.Length <> 1
+               || hasHeaderNamed next303.Headers "Content-Length"
+               || hasHeaderNamed next303.Headers "Content-Type"
+               || hasHeaderNamed next303.Headers "Content-Encoding"
+               || hasHeaderNamed next303.Headers "Content-Language"
+               || hasHeaderNamed next303.Headers "Content-Location"
+               || hasHeaderNamed next303.Headers "Transfer-Encoding"
+               || hasHeaderNamed next303.Headers "Authorization"
+               || hasHeaderNamed next303.Headers "Proxy-Authorization"
+               || hasHeaderNamed next303.Headers "Cookie"
+               || hasHeaderNamed next303.Headers "Host"
+               || not (hasHeaderNamed next303.Headers "X-Trace") then
+                fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+        // Positive control on the same production `applyRedirectHop` with 307 same-origin: preserves POST, body, and all 6 content headers!
+        match HttpClient.applyRedirectHop req303AllSix 307 "/upload-v2" TlsAlpn.AlpnHttp11 with
+        | Ok (next307, _) ->
+            let body307Kept = match next307.Body with | ClientBytesBody b -> b.Length = 7 | _ -> false
+            if next307.Method <> HttpMethod.Post
+               || not body307Kept
+               || next307.Headers.Length <> 10
+               || not (hasHeaderNamed next307.Headers "Content-Length")
+               || not (hasHeaderNamed next307.Headers "Content-Type")
+               || not (hasHeaderNamed next307.Headers "Content-Encoding")
+               || not (hasHeaderNamed next307.Headers "Content-Language")
+               || not (hasHeaderNamed next307.Headers "Content-Location")
+               || not (hasHeaderNamed next307.Headers "Transfer-Encoding")
+               || hasHeaderNamed next307.Headers "Host" then
+                fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+
+        // Direct discriminating test of all 6 content headers INCLUDING Transfer-Encoding + positive control (dropBodyHeaders=false)
+        let allSixHdrs : HttpHeader array = [
+            { Name = "Content-Length"; Value = "7" }
+            { Name = "Content-Type"; Value = "application/octet-stream" }
+            { Name = "Content-Encoding"; Value = "gzip" }
+            { Name = "Content-Language"; Value = "en" }
+            { Name = "Content-Location"; Value = "/upload/1" }
+            { Name = "Transfer-Encoding"; Value = "chunked" }
+            { Name = "Authorization"; Value = "Bearer secret" }
+            { Name = "Proxy-Authorization"; Value = "Basic p" }
+            { Name = "Cookie"; Value = "c=1" }
+            { Name = "Host"; Value = "api.example.com" }
+            { Name = "X-Trace"; Value = "keep-me" }
+        ]
+        let strippedAll = HttpClient.filterHeadersForRedirect allSixHdrs true true
+        let keptBody = HttpClient.filterHeadersForRedirect allSixHdrs false false
+        if strippedAll.Length <> 1 || not (hasHeaderNamed strippedAll "X-Trace") then fails <- fails + 1
+        if keptBody.Length <> 10
+           || not (hasHeaderNamed keptBody "Content-Length")
+           || not (hasHeaderNamed keptBody "Transfer-Encoding")
+           || not (hasHeaderNamed keptBody "Content-Type")
+           || not (hasHeaderNamed keptBody "Content-Encoding")
+           || not (hasHeaderNamed keptBody "Content-Language")
+           || not (hasHeaderNamed keptBody "Content-Location")
+           || hasHeaderNamed keptBody "Host" then
+            fails <- fails + 1
+
+    // B12 Negative control: TooManyRedirects when redirect chain exceeds MaxRedirects = 2!
+    match HttpClient.create { HttpClientTypes.defaultClientConfig () with MaxRedirects = 2 } with
+    | Error _ -> fails <- fails + 1
+    | Ok limClient ->
+        let mcLim = createMockClock 4000 1798448400
+        let sendChain : HttpSendFn = fun req _ctx ->
+            let nextLoc =
+                if req.Path = "/hop0" then "/hop1"
+                elif req.Path = "/hop1" then "/hop2"
+                elif req.Path = "/hop2" then "/hop3"
+                else "/done"
+            Ok (makeOkPqWire (makeHttp11Response "302 Found" $"Location: {nextLoc}\r\nConnection: keep-alive\r\n" (Array.zeroCreate 0)) true)
+        match HttpClient.send limClient (HttpClientTypes.makeGetRequest true "api.example.com" 443 "/hop0") (clockFnOf mcLim) (waitFnOf mcLim) sendChain with
+        | Error (TooManyRedirects 2) ->
+            if ConnectionPool.activeCount (HttpClient.pool limClient) <> 0 then fails <- fails + 1
+        | _ -> fails <- fails + 1
+    fails
+
+// =========================================================================
+// B12 & B4: Mandatory End-to-End Http/Client <-> Http/Server Positive Control
+//           over Real Net/Tls/Native PQ TLS 1.3 (X25519MLKEM768 + ML-DSA-65 + ALPN "http/1.1")
+//           exercising ConnectionTableSoA, TxArenaCoalescer, PerRequestArena,
+//           partial writes, incremental reads, CRUD, pooled keep-alive reuse,
+//           streaming multipart upload, and gzip response decoding + zip-bomb cap!
+// =========================================================================
+
+let testB12EndToEndHttpServerPqTlsPositiveControl () : int =
+    let mutable fails = 0
+    // 1. Provision real ML-DSA-65 server identity and complete real 3-flight PQ TLS 1.3 handshake
+    let seed : int array = Array.zeroCreate 32
+    let signRnd : int array = Array.zeroCreate 32
+    fillPattern seed 77
+    fillPattern signRnd 88
+    let pk : int array = Array.zeroCreate 1952
+    let sk : int array = Array.zeroCreate 4032
+    match MlDsa.keygenInternal MlDsa65Param (View.asReadOnly (View.ofArray seed)) (View.ofArray pk) (View.ofArray sk) with
+    | Error _ -> fails <- fails + 1
+    | Ok () ->
+        let pkRo = View.asReadOnly (View.ofArray pk)
+        let skRo = View.asReadOnly (View.ofArray sk)
+        let rndRo = View.asReadOnly (View.ofArray signRnd)
+        let sniBytes = String.toBytes "srv.fidelity.dev"
+        let sniRo = View.asReadOnly (View.ofArray sniBytes)
+        let nowSec = 1798448400
+        let srvId = ServerMlDsaIdentity (PqSigScheme.SigMlDsa65, TlsCredentialFormat.CredentialRawPublicKeyOnly, pkRo, pkRo, skRo, rndRo)
+        let cliVerify = PeerVerifyPinnedRawPq (PqSigScheme.SigMlDsa65, pkRo, nowSec)
+        let grpPol = TlsContracts.defaultPqGroupPolicy ()
+        let sigPol = TlsContracts.defaultPqSigPolicy ()
+
+        // 2. Provision genuine Http/Server components: ConnectionTableSoA + TxSlab + PerRequestArena + HttpDateCache
+        match TlsHandshake.createClientSession grpPol sigPol PqGroup.GroupX25519MlKem768 TlsCipherSuite.TlsAes256GcmSha384 TlsAlpn.AlpnHttp11 sniRo cliVerify,
+              TlsHandshake.createServerSession grpPol sigPol TlsCipherSuite.TlsAes256GcmSha384 TlsAlpn.AlpnHttp11 srvId,
+              ConnectionTableSoA.createTable 8,
+              TxArenaCoalescer.createTxSlab 8 16384,
+              PerRequestArena.createPerRequestArena 32768 with
+        | Ok cliSess, Ok srvSess, Ok connTbl, Ok txSlab, Ok reqArena ->
+            let cliRand : int array = Array.zeroCreate 32
+            let srvRand : int array = Array.zeroCreate 32
+            let cliEnt : int array = Array.zeroCreate 96
+            let srvEnt : int array = Array.zeroCreate 64
+            let dummyEnt : int array = Array.zeroCreate 4
+            fillPattern cliRand 11
+            fillPattern srvRand 22
+            fillPattern cliEnt 33
+            fillPattern srvEnt 44
+            let chWire : int array = Array.zeroCreate 4096
+            let shFlight : int array = Array.zeroCreate 24576
+            let cfWire : int array = Array.zeroCreate 512
+            let appScratch : int array = Array.zeroCreate 2048
+
+            match TlsHandshake.clientBuildHelloInto cliSess (View.asReadOnly (View.ofArray cliRand)) (View.ofArray cliEnt) (View.ofArray chWire) with
+            | Error _ -> fails <- fails + 1
+            | Ok st1 ->
+                let chRo = View.slice 0 (st1.OutWireBytes - 1) (View.asReadOnly (View.ofArray chWire))
+                match TlsHandshake.processIncomingInto srvSess chRo (View.asReadOnly (View.ofArray srvRand)) (View.ofArray srvEnt) (View.ofArray shFlight) (View.ofArray appScratch) with
+                | Error _ -> fails <- fails + 1
+                | Ok st2 ->
+                    let shRo = View.slice 0 (st2.OutWireBytes - 1) (View.asReadOnly (View.ofArray shFlight))
+                    match TlsHandshake.processIncomingInto cliSess shRo (View.asReadOnly (View.ofArray srvRand)) (View.ofArray dummyEnt) (View.ofArray cfWire) (View.ofArray appScratch) with
+                    | Error _ -> fails <- fails + 1
+                    | Ok st3 ->
+                        let cfRo = View.slice 0 (st3.OutWireBytes - 1) (View.asReadOnly (View.ofArray cfWire))
+                        match TlsHandshake.processIncomingInto srvSess cfRo (View.asReadOnly (View.ofArray srvRand)) (View.ofArray dummyEnt) (View.ofArray chWire) (View.ofArray appScratch) with
+                        | Error _ -> fails <- fails + 1
+                        | Ok st4 ->
+                            if not st3.HandshakeCompleted || not st4.HandshakeCompleted then fails <- fails + 1
+                            let cfg = { HttpClientTypes.defaultClientConfig () with ChunkScratchCap = 512 }
+                            match HttpClient.verifyPqTlsSession cfg.TlsPolicy TlsAlpn.AlpnHttp11 cliSess,
+                                  ConnectionTableSoA.allocSlot connTbl 1001 1000 6000,
+                                  HttpClient.create cfg with
+                            | Ok (alpn, grp, sigSch), Ok srvConnHandle, Ok client ->
+                                match TxArenaCoalescer.reserveSlice txSlab srvConnHandle with
+                                | Error _ -> fails <- fails + 1
+                                | Ok initTxSlice ->
+                                    let mutable curTxSlice = initTxSlice
+                                    let dateCache = UtcClock.createHttpDateCache ()
+                                    let mc = createMockClock 1000 nowSec
+                                    let srvRxBuf : int array = Array.zeroCreate 32768
+                                    let mutable srvRxLen = 0
+                                    let srvTxPlain : int array = Array.zeroCreate 16384
+                                    let mutable srvTxLen = 0
+                                    let mutable srvTxReadOff = 0
+                                    let mutable srvResponded = false
+                                    let mutable srvRequestsHandled = 0
+                                    let mutable partialWriteSteps = 0
+                                    let mutable partialReadSteps = 0
+                                    let tmpWire : int array = Array.zeroCreate 1024
+                                    let tmpApp : int array = Array.zeroCreate 4096
+                                    let recBuf : int array = Array.zeroCreate TlsContracts.tlsMaxRecordWireLen
+                                    let srvHdrTbl = Http1Parser.createHeaderTable 32
+                                    let srvLimits =
+                                        match Http1Parser.makeLimits 8192 32 16384 32768 256 16 4096 with
+                                        | Ok l -> l
+                                        | Error _ -> Http1Parser.defaultLimits ()
+                                    let gzipPlain = String.toBytes "HttpServer-TxArenaCoalescer-Gzip-Payload-2026!"
+                                    let gzipWire = makeStoredGzip gzipPlain
+                                    let expectedUploadChecksum =
+                                        let mutable c = 1
+                                        let mutable ci = 0
+                                        while ci < 2048 do
+                                            c <- rollingChecksumStep c (proceduralFileByte ci)
+                                            ci <- ci + 1
+                                        c
+                                    // Real per-slot connection tracking + CloseSlot retirement telemetry
+                                    let srvSlotOpen : bool array = Array.create 8 false
+                                    let srvSlotGen : int array = Array.zeroCreate 8
+                                    let mutable srvCloseSlotCalls = 0
+                                    let mutable srvLastClosedSlot = -1
+                                    let mutable srvLastClosedGen = -1
+
+                                    let tryHandleServerRequest () : Result<unit, HttpClientError> =
+                                        if srvResponded then Ok ()
+                                        else
+                                            Http1Parser.resetHeaderTable srvHdrTbl
+                                            let (pRes, _) = Http1Parser.parseRequestHeadArray srvLimits srvRxBuf 0 srvRxLen srvHdrTbl
+                                            match pRes with
+                                            | ReqNeedMore -> Ok ()
+                                            | ReqFailed pe -> Error (ProtocolError pe)
+                                            | ReqHeadReady head ->
+                                                let totalReqNeeded = head.BodyStart + head.ContentLength
+                                                if srvRxLen < totalReqNeeded then
+                                                    Ok ()
+                                                else
+                                                    // Copy parsed request into PerRequestArena, update ConnectionTableSoA,
+                                                    // format response through TxArenaCoalescer.appendHttp1Response,
+                                                    // encrypt over real PQ TLS 1.3 srvSess -> decrypt on cliSess!
+                                                    let _ = PerRequestArena.resetArena reqArena
+                                                    match PerRequestArena.copyIntoArena reqArena (View.asReadOnly (View.ofArray srvRxBuf)) 0 totalReqNeeded with
+                                                    | Error _ -> Error (InvalidRequest "PerRequestArena copy failed")
+                                                    | Ok _arenaSlice ->
+                                                        let _ = ConnectionTableSoA.touchActivity connTbl srvConnHandle mc.NowMs
+                                                        let _ = ConnectionTableSoA.incrementKeepAlive connTbl srvConnHandle
+                                                        srvRequestsHandled <- srvRequestsHandled + 1
+                                                        // Extract target path bytes from request line
+                                                        let pathStr =
+                                                            let pArr : int array = Array.zeroCreate head.TargetLen
+                                                            let mutable pi = 0
+                                                            while pi < head.TargetLen do
+                                                                pArr.[pi] <- srvRxBuf.[head.TargetOff + pi]
+                                                                pi <- pi + 1
+                                                            String.fromBytes pArr
+                                                        let (statusCode, extraHdrs, respBody) =
+                                                            if pathStr = "/gzip" then
+                                                                (200, [ { Name = "Connection"; Value = "keep-alive" }; { Name = "Content-Encoding"; Value = "gzip" } ], gzipWire)
+                                                            elif pathStr = "/upload" then
+                                                                // B12 Cycle 3 (RFC 7578 §4.1): Parse boundary dynamically from the received `Content-Type` header
+                                                                // (NEVER hardcoding the expected boundary!) so a corrupted advertised boundary fails decoding!
+                                                                match extractMultipartBoundaryFromHeaderTable srvRxBuf srvHdrTbl with
+                                                                | None ->
+                                                                    (400, [ { Name = "Connection"; Value = "close" } ], String.toBytes "mp-missing-boundary")
+                                                                | Some parsedBoundary ->
+                                                                    let mpLim =
+                                                                        match MultipartCodec.makeMultipartLimits 4096 32768 4 with
+                                                                        | Ok l -> l
+                                                                        | Error _ -> MultipartCodec.defaultMultipartLimits ()
+                                                                    let mutable decSt = MultipartCodec.createMultipartDecoder ()
+                                                                    let mpRo = View.asReadOnly (View.ofArray srvRxBuf)
+                                                                    let mutable mpCur = Faults.createAt head.BodyStart totalReqNeeded
+                                                                    let mpOut : int array = Array.zeroCreate 1024
+                                                                    let mpOutView = View.ofArray mpOut
+                                                                    let mutable mpPartsDone = 0
+                                                                    let mutable mpFinished = false
+                                                                    let mutable mpFailed = false
+                                                                    let mutable mpDataLen = 0
+                                                                    let mutable mpChecksum = 1
+                                                                    let mutable mpPumping = true
+                                                                    while mpPumping do
+                                                                        let prevO = mpCur.Offset
+                                                                        let prevP = decSt.Phase
+                                                                        let dstCur = Faults.create mpOut.Length
+                                                                        let (ev, nextSt, nextSrc, nextDst) =
+                                                                            MultipartCodec.stepMultipartDecode parsedBoundary mpLim decSt mpRo mpCur mpOutView dstCur
+                                                                        decSt <- nextSt
+                                                                        mpCur <- nextSrc
+                                                                        match ev with
+                                                                        | MpPartBegin _ -> ()
+                                                                        | MpPartData n ->
+                                                                            let mutable di = 0
+                                                                            while di < n do
+                                                                                mpChecksum <- rollingChecksumStep mpChecksum mpOut.[di]
+                                                                                mpDataLen <- mpDataLen + 1
+                                                                                di <- di + 1
+                                                                        | MpOutputFull _ ->
+                                                                            let mutable di = 0
+                                                                            while di < nextDst.Offset do
+                                                                                mpChecksum <- rollingChecksumStep mpChecksum mpOut.[di]
+                                                                                mpDataLen <- mpDataLen + 1
+                                                                                di <- di + 1
+                                                                        | MpPartEnd _ -> mpPartsDone <- mpPartsDone + 1
+                                                                        | MpFinished ->
+                                                                            mpFinished <- true
+                                                                            mpPumping <- false
+                                                                        | MpNeedMore _ ->
+                                                                            if nextSrc.Offset = prevO && nextSt.Phase = prevP then mpPumping <- false
+                                                                        | MpFailed _ ->
+                                                                            mpFailed <- true
+                                                                            mpPumping <- false
+                                                                    if mpFinished && not mpFailed && mpPartsDone = 1 && mpDataLen = 2048 && mpChecksum = expectedUploadChecksum then
+                                                                        let msg = String.toBytes $"mp-verified:{mpDataLen}:{mpChecksum}"
+                                                                        (201, [ { Name = "Connection"; Value = "keep-alive" } ], msg)
+                                                                    else
+                                                                        (400, [ { Name = "Connection"; Value = "close" } ], String.toBytes "mp-invalid")
+                                                            elif head.Method = HttpMethod.Get then
+                                                                (200, [ { Name = "Connection"; Value = "keep-alive" } ], String.toBytes "srv-get-ok")
+                                                            elif head.Method = HttpMethod.Post then
+                                                                (201, [ { Name = "Connection"; Value = "keep-alive" } ], String.toBytes "srv-post-ok")
+                                                            elif head.Method = HttpMethod.Put then
+                                                                (200, [ { Name = "Connection"; Value = "keep-alive" } ], String.toBytes "srv-put-ok")
+                                                            elif head.Method = HttpMethod.Delete then
+                                                                (200, [ { Name = "Connection"; Value = "keep-alive" } ], String.toBytes "srv-del-ok")
+                                                            else
+                                                                (200, [ { Name = "Connection"; Value = "keep-alive" } ], String.toBytes "srv-other")
+                                                        match TxArenaCoalescer.resetSlice txSlab srvConnHandle curTxSlice with
+                                                        | Error _ -> Error (InvalidRequest "TxSlab reset failed")
+                                                        | Ok resetSl ->
+                                                            curTxSlice <- resetSl
+                                                            match TxArenaCoalescer.appendHttp1Response txSlab srvConnHandle curTxSlice HttpVersion.Http11 statusCode mc.EpochSec dateCache "application/octet-stream" extraHdrs (View.asReadOnly (View.ofArray respBody)) 0 respBody.Length with
+                                                            | Error _ -> Error (InvalidRequest "TxSlab appendHttp1Response failed")
+                                                            | Ok (appSl, _) ->
+                                                                curTxSlice <- appSl
+                                                                match TxArenaCoalescer.beginWriteBatch txSlab srvConnHandle curTxSlice with
+                                                                | Error _ -> Error (InvalidRequest "TxSlab beginWriteBatch failed")
+                                                                | Ok batch ->
+                                                                    let rawRespBuf : int array = Array.zeroCreate batch.Len
+                                                                    match TxArenaCoalescer.copyBatchTo txSlab srvConnHandle batch (View.ofArray rawRespBuf) 0 with
+                                                                    | Error _ -> Error (InvalidRequest "TxSlab copyBatchTo failed")
+                                                                    | Ok copied ->
+                                                                        match TxArenaCoalescer.commitWrittenBytes txSlab srvConnHandle curTxSlice copied with
+                                                                        | Error _ -> Error (InvalidRequest "TxSlab commit failed")
+                                                                        | Ok commSl ->
+                                                                            curTxSlice <- commSl
+                                                                            // Encrypt server response over real PQ TLS 1.3 and decrypt into client rx stream
+                                                                            let plainRo = View.slice 0 (copied - 1) (View.asReadOnly (View.ofArray rawRespBuf))
+                                                                            match TlsHandshake.sendApplicationDataInto srvSess plainRo (View.ofArray recBuf) with
+                                                                            | Error te -> Error (TlsHandshakeFailed te)
+                                                                            | Ok srvRecLen ->
+                                                                                let srvRecRo = View.slice 0 (srvRecLen - 1) (View.asReadOnly (View.ofArray recBuf))
+                                                                                match TlsHandshake.processIncomingInto cliSess srvRecRo (View.asReadOnly (View.ofArray srvRand)) (View.ofArray dummyEnt) (View.ofArray tmpWire) (View.ofArray srvTxPlain) with
+                                                                                | Error te -> Error (TlsHandshakeFailed te)
+                                                                                | Ok cliRx ->
+                                                                                    srvTxLen <- cliRx.OutAppBytes
+                                                                                    srvTxReadOff <- 0
+                                                                                    srvRxLen <- 0
+                                                                                    srvResponded <- true
+                                                                                    Ok ()
+
+                                    // Full Option A2 incremental HttpTransportHooks over real PQ TLS 1.3 + Http/Server
+                                    // with partial writes (<= 64B/call), incremental reads (<= 48B/call), and REAL slot/gen/CloseSlot tracking!
+                                    let srvHooks : HttpTransportHooks = {
+                                        ConnectSlot = fun _req ctx ->
+                                            if ctx.SlotId < 0 || ctx.SlotId >= srvSlotOpen.Length then
+                                                Error (HttpClientTypes.sendFail (TransportFault FaultKind.FaultProtocolViolation))
+                                            else
+                                                if not ctx.ReusedConnection then
+                                                    srvSlotOpen.[ctx.SlotId] <- true
+                                                    srvSlotGen.[ctx.SlotId] <- ctx.SlotGeneration
+                                                elif not srvSlotOpen.[ctx.SlotId] || srvSlotGen.[ctx.SlotId] <> ctx.SlotGeneration then
+                                                    srvSlotOpen.[ctx.SlotId] <- false
+                                                if not srvSlotOpen.[ctx.SlotId] then
+                                                    Error (HttpClientTypes.sendFail (TransportFault FaultKind.FaultProtocolViolation))
+                                                else
+                                                    srvRxLen <- 0
+                                                    srvTxLen <- 0
+                                                    srvTxReadOff <- 0
+                                                    srvResponded <- false
+                                                    mc.NowMs <- mc.NowMs + 2
+                                                    Ok {
+                                                        NegotiatedAlpn = alpn
+                                                        PeerPqGroupCode = TlsContracts.pqGroupCode grp
+                                                        PeerPqSigSchemeCode = TlsContracts.pqSigSchemeCode sigSch
+                                                        PeerVerifiedPq = true
+                                                        KeepAliveAllowed = true
+                                                    }
+                                        SendChunk = fun slot gen src off len ->
+                                            if slot < 0 || slot >= srvSlotOpen.Length || not srvSlotOpen.[slot] || srvSlotGen.[slot] <> gen then
+                                                Error (TransportFault FaultKind.FaultProtocolViolation)
+                                            else
+                                                // Deliberate partial write cap (64 bytes per SendChunk call) to prove Option A2 partial-write loop!
+                                                let take = if len < 64 then len else 64
+                                                partialWriteSteps <- partialWriteSteps + 1
+                                                let sliceRo = View.slice off (off + take - 1) src
+                                                match TlsHandshake.sendApplicationDataInto cliSess sliceRo (View.ofArray recBuf) with
+                                                | Error te -> Error (TlsHandshakeFailed te)
+                                                | Ok cRecLen ->
+                                                    let cRecRo = View.slice 0 (cRecLen - 1) (View.asReadOnly (View.ofArray recBuf))
+                                                    match TlsHandshake.processIncomingInto srvSess cRecRo (View.asReadOnly (View.ofArray srvRand)) (View.ofArray dummyEnt) (View.ofArray tmpWire) (View.ofArray tmpApp) with
+                                                    | Error te -> Error (TlsHandshakeFailed te)
+                                                    | Ok sRx ->
+                                                        let mutable k = 0
+                                                        while k < sRx.OutAppBytes && srvRxLen < srvRxBuf.Length do
+                                                            srvRxBuf.[srvRxLen] <- tmpApp.[k]
+                                                            srvRxLen <- srvRxLen + 1
+                                                            k <- k + 1
+                                                        match tryHandleServerRequest () with
+                                                        | Error e -> Error e
+                                                        | Ok () -> Ok take
+                                        RecvChunk = fun slot gen dst dstCap nonBlocking ->
+                                            if slot < 0 || slot >= srvSlotOpen.Length || not srvSlotOpen.[slot] || srvSlotGen.[slot] <> gen then
+                                                RecvFailed (TransportFault FaultKind.FaultProtocolViolation)
+                                            elif not srvResponded then
+                                                if nonBlocking then RecvWouldBlock
+                                                else
+                                                    match tryHandleServerRequest () with
+                                                    | Error e -> RecvFailed e
+                                                    | Ok () -> RecvEof
+                                            else
+                                                let rem = srvTxLen - srvTxReadOff
+                                                if rem <= 0 then
+                                                    if nonBlocking then RecvWouldBlock else RecvEof
+                                                else
+                                                    // Deliberate incremental read cap (48 bytes per RecvChunk call)!
+                                                    let cap48 = if dstCap < 48 then dstCap else 48
+                                                    let take = if rem < cap48 then rem else cap48
+                                                    partialReadSteps <- partialReadSteps + 1
+                                                    let mutable i = 0
+                                                    while i < take do
+                                                        dst.[i] <- srvTxPlain.[srvTxReadOff + i]
+                                                        i <- i + 1
+                                                    srvTxReadOff <- srvTxReadOff + take
+                                                    RecvBytes take
+                                        CloseSlot = fun slot gen ->
+                                            if slot >= 0 && slot < srvSlotOpen.Length && srvSlotOpen.[slot] && srvSlotGen.[slot] = gen then
+                                                srvSlotOpen.[slot] <- false
+                                                srvCloseSlotCalls <- srvCloseSlotCalls + 1
+                                                srvLastClosedSlot <- slot
+                                                srvLastClosedGen <- gen
+                                        Clock = clockFnOf mc
+                                        WaitMs = waitFnOf mc
+                                    }
+
+                                    // Drive GET, POST, PUT, DELETE + Gzip + Streaming Multipart over pooled keep-alive PQ TLS 1.3 + Http/Server!
+                                    let rGet = HttpClientTypes.makeGetRequest true "srv.fidelity.dev" 443 "/items"
+                                    let rPost = HttpClientTypes.makePostBytesRequest true "srv.fidelity.dev" 443 "/items" (String.toBytes "{\"k\":1}")
+                                    let rPut = { rPost with Method = HttpMethod.Put; Path = "/items/1" }
+                                    let rDel = { rGet with Method = HttpMethod.Delete; Path = "/items/1" }
+                                    let rGz = HttpClientTypes.makeGetRequest true "srv.fidelity.dev" 443 "/gzip"
+                                    let mpParts : StreamingMultipartPart array = [
+                                        { FieldName = "note"; FileName = Some "hi.txt"; ContentType = Some "text/plain"; TotalLength = 2048 }
+                                    ]
+                                    let mpReader : PartReadFn = fun _ off maxLen dst ->
+                                        let rem = 2048 - off
+                                        let n = if rem < maxLen then rem else maxLen
+                                        let mutable i = 0
+                                        while i < n do
+                                            dst.[i] <- proceduralFileByte (off + i)
+                                            i <- i + 1
+                                        Ok n
+                                    let rMp = HttpClientTypes.makePostStreamingMultipartRequest true "srv.fidelity.dev" 443 "/upload" "SrvBnd2026" mpParts mpReader
+
+                                    // B9 exact Codex counterexample: encryptRequestChunksOverTls with HTTP/1.1 TLS session + AlpnH2 request
+                                    // MUST fail closed with AlpnMismatch / UnsupportedAlpn and 0 bytes transmitted!
+                                    let mutable encCalls1 = 0
+                                    let mutable encCalls2 = 0
+                                    let reqH2Enc = { rGet with Alpn = TlsAlpn.AlpnH2 }
+                                    let h2PolEnc = { cfg.TlsPolicy with Alpn = TlsAlpn.AlpnH2 }
+                                    match HttpClient.encryptRequestChunksOverTls cfg.TlsPolicy cliSess reqH2Enc true 512 (clockFnOf mc) 10000 (fun _ -> encCalls1 <- encCalls1 + 1; Ok ()),
+                                          HttpClient.encryptRequestChunksOverTls h2PolEnc cliSess reqH2Enc true 512 (clockFnOf mc) 10000 (fun _ -> encCalls2 <- encCalls2 + 1; Ok ()) with
+                                    | Error (AlpnMismatch (TlsAlpn.AlpnHttp11, TlsAlpn.AlpnH2)),
+                                      Error (UnsupportedAlpn TlsAlpn.AlpnH2) ->
+                                        if encCalls1 <> 0 || encCalls2 <> 0 then fails <- fails + 1
+                                    | _ -> fails <- fails + 1
+
+                                    // B12 non-vacuous checkedDecompressedLen direct control
+                                    match HttpClient.checkedDecompressedLen 100 64, HttpClient.checkedDecompressedLen 64 64 with
+                                    | Error (DecompressionLimitExceeded 64), Ok 64 -> ()
+                                    | _ -> fails <- fails + 1
+
+                                    let expectedMpReply = String.toBytes $"mp-verified:2048:{expectedUploadChecksum}"
+                                    match HttpClient.sendWithTransport client rGet srvHooks,
+                                          HttpClient.sendWithTransport client rPost srvHooks,
+                                          HttpClient.sendWithTransport client rPut srvHooks,
+                                          HttpClient.sendWithTransport client rDel srvHooks,
+                                          HttpClient.sendWithTransport client rGz srvHooks,
+                                          HttpClient.sendWithTransport client rMp srvHooks with
+                                    | Ok g, Ok p, Ok u, Ok d, Ok gz, Ok mp ->
+                                        if g.StatusCode <> 200 || g.ReusedConnection || not (arraysEqual g.Body (String.toBytes "srv-get-ok")) then fails <- fails + 1
+                                        if p.StatusCode <> 201 || not p.ReusedConnection || not (arraysEqual p.Body (String.toBytes "srv-post-ok")) then fails <- fails + 1
+                                        if u.StatusCode <> 200 || not u.ReusedConnection || not (arraysEqual u.Body (String.toBytes "srv-put-ok")) then fails <- fails + 1
+                                        if d.StatusCode <> 200 || not d.ReusedConnection || not (arraysEqual d.Body (String.toBytes "srv-del-ok")) then fails <- fails + 1
+                                        if gz.StatusCode <> 200 || not gz.WasDecompressed || not (arraysEqual gz.Body gzipPlain) then fails <- fails + 1
+                                        if mp.StatusCode <> 201 || not mp.ReusedConnection || not (arraysEqual mp.Body expectedMpReply) then fails <- fails + 1
+                                        if srvRequestsHandled <> 6 || partialWriteSteps < 30 || partialReadSteps < 10 then fails <- fails + 1
+                                        let pl = HttpClient.pool client
+                                        if ConnectionPool.totalReused pl <> 5 || ConnectionPool.activeCount pl <> 0 || ConnectionPool.idleCount pl <> 1 then
+                                            fails <- fails + 1
+                                        // Verify Http/Server ConnectionTableSoA recorded all 6 keep-alive requests
+                                        match ConnectionTableSoA.getKeepAliveCount connTbl srvConnHandle with
+                                        | Ok ka when ka = 6 -> ()
+                                        | _ -> fails <- fails + 1
+                                        // Verify REAL CloseSlot retirement fires on idle TTL eviction for exact (slot 0, gen 1)!
+                                        let evictedLive = ConnectionPool.evictExpiredIdle pl (mc.NowMs + 120000)
+                                        if evictedLive <> 1 || srvCloseSlotCalls <> 1 || srvLastClosedSlot <> 0 || srvLastClosedGen <> 1 || srvSlotOpen.[0] then
+                                            fails <- fails + 1
+                                    | _ -> fails <- fails + 1
+
+                                    // Also test zip-bomb cap rejection against the live Http/Server gzip endpoint
+                                    let smallCapCfg = { cfg with MaxDecompressedBytes = 16 }
+                                    match HttpClient.create smallCapCfg with
+                                    | Ok capClient ->
+                                        match HttpClient.sendWithTransport capClient rGz srvHooks with
+                                        | Error (DecompressionLimitExceeded 16) ->
+                                            if ConnectionPool.activeCount (HttpClient.pool capClient) <> 0 then fails <- fails + 1
+                                        | _ -> fails <- fails + 1
+                                    | Error _ -> fails <- fails + 1
+
+                                    // B9/B8 Cycle 3 exact Codex counterexample (run on live cliSess after synchronized server exchanges):
+                                    // (a) `PartRead` advances the clock past `totalDeadlineMs` -> `encryptRequestChunksOverTls` MUST abort
+                                    //     immediately with `Error TotalTimeout` WITHOUT encrypting or emitting that chunk to `onRecord`!
+                                    // (b) Clock advances past `totalDeadlineMs` on first post-`stepSendChunk` check -> `Error TotalTimeout` with 0 total records!
+                                    let mcEncDl = createMockClock 1000 nowSec
+                                    let mutable encPartExpired = false
+                                    let mutable encPartCalls = 0
+                                    let mutable encRecordsAfterExpiry = 0
+                                    let slowPartReader : PartReadFn = fun _ off maxLen dst ->
+                                        encPartCalls <- encPartCalls + 1
+                                        let rem = 2048 - off
+                                        let n = if rem < maxLen then rem else maxLen
+                                        let mutable i = 0
+                                        while i < n do
+                                            dst.[i] <- proceduralFileByte (off + i)
+                                            i <- i + 1
+                                        // Advance clock right past totalDeadlineMs (1050) inside PartRead!
+                                        mcEncDl.NowMs <- 1050
+                                        encPartExpired <- true
+                                        Ok n
+                                    let reqSlowPart = HttpClientTypes.makePostStreamingMultipartRequest true "srv.fidelity.dev" 443 "/upload" "EncBnd2026" mpParts slowPartReader
+                                    match HttpClient.encryptRequestChunksOverTls cfg.TlsPolicy cliSess reqSlowPart true 512 (clockFnOf mcEncDl) 1050 (fun _ ->
+                                        if encPartExpired then encRecordsAfterExpiry <- encRecordsAfterExpiry + 1
+                                        Ok ()) with
+                                    | Error TotalTimeout ->
+                                        if encPartCalls <> 1 || encRecordsAfterExpiry <> 0 then fails <- fails + 1
+                                    | _ -> fails <- fails + 1
+
+                                    let mutable encFirstClockSamples = 0
+                                    let mutable encFirstRecs = 0
+                                    let postStepClock : HttpClockFn = fun () ->
+                                        encFirstClockSamples <- encFirstClockSamples + 1
+                                        // Sample 1 = tStart (0 < 50), Sample 2 = curNowMs (0 < 50), Sample 3 = postStepNowMs (50 >= 50)!
+                                        let t = if encFirstClockSamples >= 3 then 50 else 0
+                                        (t, nowSec)
+                                    match HttpClient.encryptRequestChunksOverTls cfg.TlsPolicy cliSess rGet true 512 postStepClock 50 (fun _ ->
+                                        encFirstRecs <- encFirstRecs + 1
+                                        Ok ()) with
+                                    | Error TotalTimeout ->
+                                        if encFirstRecs <> 0 || encFirstClockSamples <> 3 then fails <- fails + 1
+                                    | _ -> fails <- fails + 1
+
+                                    let _ = TxArenaCoalescer.releaseSlice txSlab srvConnHandle curTxSlice
+                                    let _ = ConnectionTableSoA.freeSlot connTbl srvConnHandle
+                                    ()
+                            | _ -> fails <- fails + 1
+            TlsHandshake.retireSession cliSess
+            TlsHandshake.retireSession srvSess
+            if not (TlsHandshake.isSessionZeroed cliSess) || not (TlsHandshake.isSessionZeroed srvSess) then
+                fails <- fails + 1
+        | _ -> fails <- fails + 1
+    fails
+
+// =========================================================================
+// Main Entrypoint
+// =========================================================================
+
+[<EntryPoint>]
+let main (_args: string array) : int =
+    let f1 = testB1StaleLeaseAndB4EvictionRetirement ()
+    let f2 = testB3StreamingMultipartB11MonotonicityM3Collision ()
+    let f3 = testB2WaitB5ErrorsB6BudgetM1DatesM2Jitter ()
+    let f4 = testB7MidBodyAndB8Timeouts ()
+    let f5 = testB9AlpnBindingAndPqPolicy ()
+    let f6 = testB10Redirects ()
+    let f7 = testB12EndToEndHttpServerPqTlsPositiveControl ()
+    let totalFails = f1 + f2 + f3 + f4 + f5 + f6 + f7
+    if totalFails = 0 then
+        Console.writeln "HttpClientTests: ALL PASSED (B1-B12, M1-M3, Http/Server PQ TLS 1.3 end-to-end)"
+        0
+    else
+        Console.ewriteln $"HttpClientTests: FAILED ({totalFails} failures: b1b4={f1} b3b11m3={f2} b2b5b6m1m2={f3} b7b8={f4} b9={f5} b10={f6} b12srv={f7})"
+        1
