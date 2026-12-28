@@ -1,0 +1,549 @@
+///{ Stratum 3: RFC 8446 section 5 TLS 1.3 AEAD Record Layer
+     (Fidelity.Transport #15, TR-002, TR-003, TR-004, TR-013).
+     - Pure-NTU Zone A core over Fidelity.Cryptography.{Core,Symmetric} (zero SafeSSL,
+       zero OS/FFI, gradeZero, signature-sealed).
+     - Supports TLS_AES_256_GCM_SHA384 (0x1302), TLS_CHACHA20_POLY1305_SHA256 (0x1303),
+       and TLS_AES_128_GCM_SHA256 (0x1301).
+     - Authoritative RFC 8446 sections 5.1-5.5 record bounds unified with TlsContracts:
+         * TLSPlaintext.length <= 16384
+         * TLSInnerPlaintext (content + content_type(1) + padding) <= 16385
+         * TLSCiphertext.encrypted_record <= 16640
+         * AES-GCM rekey threshold tracking per RFC 8446 section 5.5
+     - Zero-copy caller-buffer encryption/decryption (seals directly into outRecord and opens
+       directly from wireRecord slices into outPlaintext without intermediate ciphertext/tag copies),
+       exact 64-bit sequence nonce XOR, fail-closed BadRecordMac retirement, and immediate
+       Octets.zeroize erasure of keys and scratch buffers on every exit/error.
+}///
+module Fidelity.Transport.Net.Tls.Native.TlsRecordLayer
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Symmetric.Aes256Gcm
+open Fidelity.Cryptography.Symmetric.AesAmberModes
+open Fidelity.Cryptography.Symmetric.ChaCha20Poly1305
+open Fidelity.Transport.Net.Tls.Contracts.TlsContracts
+
+signature
+    type RecordCipherState
+
+    val checkedPlaintextLen (len: int) : Result<int, TlsError>
+    val checkedInnerPlaintextLen (plaintextLen: int) (paddingLen: int) : Result<int, TlsError>
+    val checkedCiphertextLen (innerLen: int) : Result<int, TlsError>
+
+    val encodePlaintextRecordInto
+        (ct: TlsContentType)
+        (legacyVer: int)
+        (payload: ReadOnlyView<int>)
+        (outRecord: View<int>) : Result<int, TlsError>
+
+    val decodePlaintextRecordInto
+        (wireRecord: ReadOnlyView<int>)
+        (outPayload: View<int>) : Result<TlsRecordHeader, TlsError>
+
+    val createCipherState
+        (suite: TlsCipherSuite)
+        (key: ReadOnlyView<int>)
+        (iv12: ReadOnlyView<int>) : Result<RecordCipherState, TlsError>
+
+    val rekeyCipherState
+        (st: RecordCipherState)
+        (newKey: ReadOnlyView<int>)
+        (newIv12: ReadOnlyView<int>) : Result<unit, TlsError>
+
+    val encryptRecordInPlace
+        (st: RecordCipherState)
+        (innerType: TlsContentType)
+        (plaintextLen: int)
+        (paddingLen: int)
+        (recordBuf: View<int>) : Result<int, TlsError>
+
+    val encryptRecordInto
+        (st: RecordCipherState)
+        (innerType: TlsContentType)
+        (plaintext: ReadOnlyView<int>)
+        (paddingLen: int)
+        (outRecord: View<int>) : Result<int, TlsError>
+
+    /// Zero-copy direct-output decryption requires outPlaintext.Length >= ciphertextLen - 16
+    /// (equivalently wireRecord.Length - 21, covering plaintext + inner content_type + padding).
+    /// When outPlaintext.Length < ciphertextLen - 16, compatibility staging via InnerBuf is used.
+    val decryptRecordInto
+        (st: RecordCipherState)
+        (wireRecord: ReadOnlyView<int>)
+        (outPlaintext: View<int>) : Result<TlsContentType * int, TlsError>
+
+    val retireCipherState (st: RecordCipherState) : unit
+    val isCipherStateRetired (st: RecordCipherState) : bool
+    val isCipherStateZeroed (st: RecordCipherState) : bool
+    val cipherStateEpoch (st: RecordCipherState) : int
+    val cipherStateSeqLo (st: RecordCipherState) : int
+    val cipherStateNeedsKeyUpdate (st: RecordCipherState) : bool
+end
+
+module TlsRecordLayer : gradeZero =
+    let literal HDR_LEN = 5
+    let literal TAG_LEN = 16
+    let literal IV_LEN = 12
+    let literal MAX_SEQ_WORD = 4294967295
+
+    type RecordCipherState = {
+        Suite: TlsCipherSuite
+        KeyLen: int
+        RekeyThreshold: int
+        KeyBuf: int array
+        IvBuf: int array
+        NonceBuf: int array
+        AadBuf: int array
+        InnerBuf: int array
+        mutable SeqHi: int
+        mutable SeqLo: int
+        mutable Epoch: int
+        mutable NeedsKeyUpdate: bool
+        mutable Retired: bool
+    }
+
+    let isAllZeroArr (a: int array) : bool =
+        let mutable ok = true
+        let mutable i = 0
+        while i < a.Length && ok do
+            if a.[i] <> 0 then ok <- false
+            i <- i + 1
+        ok
+
+    /// RFC 8446 section 5.1 plaintext content length check (<= 16384), backed by ProofKernel contract.
+    let checkedPlaintextLen (len: int) : Result<int, TlsError> =
+        if len < 0 then Error DecodeError
+        else
+            let v = TlsContracts.checkedPlaintextLenOrNeg len
+            if v < 0 then Error RecordOverflow
+            else Ok v
+
+    /// RFC 8446 section 5.4 TLSInnerPlaintext length check (content + type(1) + padding <= 16385).
+    let checkedInnerPlaintextLen (plaintextLen: int) (paddingLen: int) : Result<int, TlsError> =
+        if plaintextLen < 0 || paddingLen < 0 then Error DecodeError
+        else
+            let v = TlsContracts.checkedInnerPlaintextLenOrNeg plaintextLen paddingLen
+            if v < 0 then Error RecordOverflow
+            else Ok v
+
+    /// RFC 8446 section 5.2 TLSCiphertext fragment length check (innerLen + 16 <= 16640).
+    let checkedCiphertextLen (innerLen: int) : Result<int, TlsError> =
+        let v = TlsContracts.checkedCiphertextLenOrNeg innerLen
+        if v < 0 then Error RecordOverflow
+        else Ok v
+
+    let wipeScratch (st: RecordCipherState) : unit =
+        Octets.zeroize (View.ofArray st.NonceBuf)
+        Octets.zeroize (View.ofArray st.AadBuf)
+        Octets.zeroize (View.ofArray st.InnerBuf)
+
+    let retireCipherState (st: RecordCipherState) : unit =
+        st.Retired <- true
+        st.NeedsKeyUpdate <- false
+        Octets.zeroize (View.ofArray st.KeyBuf)
+        Octets.zeroize (View.ofArray st.IvBuf)
+        wipeScratch st
+
+    let isCipherStateRetired (st: RecordCipherState) : bool = st.Retired
+
+    let isCipherStateZeroed (st: RecordCipherState) : bool =
+        st.Retired
+        && isAllZeroArr st.KeyBuf
+        && isAllZeroArr st.IvBuf
+        && isAllZeroArr st.NonceBuf
+        && isAllZeroArr st.AadBuf
+        && isAllZeroArr st.InnerBuf
+
+    let cipherStateEpoch (st: RecordCipherState) : int = st.Epoch
+    let cipherStateSeqLo (st: RecordCipherState) : int = st.SeqLo
+    let cipherStateNeedsKeyUpdate (st: RecordCipherState) : bool = st.NeedsKeyUpdate
+
+    let encodePlaintextRecordInto
+        (ct: TlsContentType)
+        (legacyVer: int)
+        (payload: ReadOnlyView<int>)
+        (outRecord: View<int>) : Result<int, TlsError> =
+        let pLen = View.length payload
+        if legacyVer < 0 || legacyVer > 65535 then
+            Error DecodeError
+        else
+            match checkedPlaintextLen pLen with
+            | Error e -> Error e
+            | Ok validLen ->
+                if View.length outRecord < HDR_LEN + validLen then
+                    Error BufferTooSmall
+                elif not (Octets.allOctetsValid payload) then
+                    Error InvalidOctet
+                else
+                    outRecord.[0] <- int ct
+                    outRecord.[1] <- (legacyVer >>> 8) &&& 255
+                    outRecord.[2] <- legacyVer &&& 255
+                    outRecord.[3] <- (validLen >>> 8) &&& 255
+                    outRecord.[4] <- validLen &&& 255
+                    let mutable i = 0
+                    while i < validLen do
+                        outRecord.[HDR_LEN + i] <- payload.[i]
+                        i <- i + 1
+                    Ok (HDR_LEN + validLen)
+
+    /// Decodes a plaintext TLS record. Ignores legacy_record_version per RFC 8446 section 5.1.
+    let decodePlaintextRecordInto
+        (wireRecord: ReadOnlyView<int>)
+        (outPayload: View<int>) : Result<TlsRecordHeader, TlsError> =
+        let total = View.length wireRecord
+        if total < HDR_LEN then
+            Error DecodeError
+        elif not (Octets.allOctetsValid wireRecord) then
+            Error InvalidOctet
+        else
+            let ctCode = wireRecord.[0]
+            let ver = (wireRecord.[1] <<< 8) ||| wireRecord.[2]
+            let fragLen = (wireRecord.[3] <<< 8) ||| wireRecord.[4]
+            match checkedPlaintextLen fragLen with
+            | Error e -> Error e
+            | Ok validLen ->
+                if HDR_LEN + validLen <> total then
+                    Error DecodeError
+                elif View.length outPayload < validLen then
+                    Error BufferTooSmall
+                else
+                    match TlsContracts.parseContentType ctCode with
+                    | Error e -> Error e
+                    | Ok ct ->
+                        let mutable i = 0
+                        while i < validLen do
+                            outPayload.[i] <- wireRecord.[HDR_LEN + i]
+                            i <- i + 1
+                        TlsContracts.makeRecordHeader ct ver validLen
+
+    let createCipherState
+        (suite: TlsCipherSuite)
+        (key: ReadOnlyView<int>)
+        (iv12: ReadOnlyView<int>) : Result<RecordCipherState, TlsError> =
+        let kLen = TlsContracts.cipherSuiteKeyLen suite
+        if View.length key <> kLen || View.length iv12 <> IV_LEN then
+            Error IllegalParameter
+        elif not (Octets.allOctetsValid key) || not (Octets.allOctetsValid iv12) then
+            Error InvalidOctet
+        else
+            let keyBuf : int array = Array.zeroCreate 32
+            let ivBuf : int array = Array.zeroCreate IV_LEN
+            let mutable i = 0
+            while i < kLen do
+                keyBuf.[i] <- key.[i]
+                i <- i + 1
+            let mutable j = 0
+            while j < IV_LEN do
+                ivBuf.[j] <- iv12.[j]
+                j <- j + 1
+            Ok {
+                Suite = suite
+                KeyLen = kLen
+                RekeyThreshold = TlsContracts.aeadRekeyThreshold suite
+                KeyBuf = keyBuf
+                IvBuf = ivBuf
+                NonceBuf = Array.zeroCreate IV_LEN
+                AadBuf = Array.zeroCreate HDR_LEN
+                InnerBuf = Array.zeroCreate TlsContracts.tlsMaxInnerPlaintextLen
+                SeqHi = 0
+                SeqLo = 0
+                Epoch = 0
+                NeedsKeyUpdate = false
+                Retired = false
+            }
+
+    let rekeyCipherState
+        (st: RecordCipherState)
+        (newKey: ReadOnlyView<int>)
+        (newIv12: ReadOnlyView<int>) : Result<unit, TlsError> =
+        if st.Retired then
+            Error ConnectionRetired
+        elif View.length newKey <> st.KeyLen || View.length newIv12 <> IV_LEN then
+            retireCipherState st
+            Error IllegalParameter
+        elif not (Octets.allOctetsValid newKey) || not (Octets.allOctetsValid newIv12) then
+            retireCipherState st
+            Error InvalidOctet
+        else
+            Octets.zeroize (View.ofArray st.KeyBuf)
+            Octets.zeroize (View.ofArray st.IvBuf)
+            let mutable i = 0
+            while i < st.KeyLen do
+                st.KeyBuf.[i] <- newKey.[i]
+                i <- i + 1
+            let mutable j = 0
+            while j < IV_LEN do
+                st.IvBuf.[j] <- newIv12.[j]
+                j <- j + 1
+            st.SeqHi <- 0
+            st.SeqLo <- 0
+            st.NeedsKeyUpdate <- false
+            st.Epoch <- st.Epoch + 1
+            Ok ()
+
+    let computePerRecordNonce (st: RecordCipherState) : unit =
+        let mutable i = 0
+        while i < IV_LEN do
+            st.NonceBuf.[i] <- st.IvBuf.[i]
+            i <- i + 1
+        st.NonceBuf.[4] <- st.NonceBuf.[4] ^^^ ((st.SeqHi >>> 24) &&& 255)
+        st.NonceBuf.[5] <- st.NonceBuf.[5] ^^^ ((st.SeqHi >>> 16) &&& 255)
+        st.NonceBuf.[6] <- st.NonceBuf.[6] ^^^ ((st.SeqHi >>> 8) &&& 255)
+        st.NonceBuf.[7] <- st.NonceBuf.[7] ^^^ (st.SeqHi &&& 255)
+        st.NonceBuf.[8] <- st.NonceBuf.[8] ^^^ ((st.SeqLo >>> 24) &&& 255)
+        st.NonceBuf.[9] <- st.NonceBuf.[9] ^^^ ((st.SeqLo >>> 16) &&& 255)
+        st.NonceBuf.[10] <- st.NonceBuf.[10] ^^^ ((st.SeqLo >>> 8) &&& 255)
+        st.NonceBuf.[11] <- st.NonceBuf.[11] ^^^ (st.SeqLo &&& 255)
+
+    let advanceSeq (st: RecordCipherState) : unit =
+        if st.SeqLo = MAX_SEQ_WORD then
+            st.SeqLo <- 0
+            st.SeqHi <- st.SeqHi + 1
+        else
+            st.SeqLo <- st.SeqLo + 1
+        if st.SeqHi > 0 || st.SeqLo >= st.RekeyThreshold then
+            st.NeedsKeyUpdate <- true
+
+    let aeadSealDirect
+        (st: RecordCipherState)
+        (ptRo: ReadOnlyView<int>)
+        (ctOut: View<int>)
+        (tagOut16: View<int>) : Result<unit, CryptoError> =
+        let keyRo = View.slice 0 (st.KeyLen - 1) (View.asReadOnly (View.ofArray st.KeyBuf))
+        let nonceRo = View.asReadOnly (View.ofArray st.NonceBuf)
+        let aadRo = View.asReadOnly (View.ofArray st.AadBuf)
+        if st.Suite = TlsCipherSuite.TlsAes256GcmSha384 then
+            Aes256Gcm.sealInto keyRo nonceRo aadRo ptRo ctOut tagOut16
+        elif st.Suite = TlsCipherSuite.TlsChaCha20Poly1305Sha256 then
+            ChaCha20Poly1305.sealInto keyRo nonceRo aadRo ptRo ctOut tagOut16
+        else
+            AesAmberModes.sealAes128GcmInto keyRo nonceRo aadRo ptRo ctOut tagOut16
+
+    let aeadOpenDirect
+        (st: RecordCipherState)
+        (ctRo: ReadOnlyView<int>)
+        (tagRo: ReadOnlyView<int>)
+        (ptOut: View<int>) : Result<unit, CryptoError> =
+        let keyRo = View.slice 0 (st.KeyLen - 1) (View.asReadOnly (View.ofArray st.KeyBuf))
+        let nonceRo = View.asReadOnly (View.ofArray st.NonceBuf)
+        let aadRo = View.asReadOnly (View.ofArray st.AadBuf)
+        if st.Suite = TlsCipherSuite.TlsAes256GcmSha384 then
+            Aes256Gcm.openInto keyRo nonceRo aadRo ctRo tagRo ptOut
+        elif st.Suite = TlsCipherSuite.TlsChaCha20Poly1305Sha256 then
+            ChaCha20Poly1305.openInto keyRo nonceRo aadRo ctRo tagRo ptOut
+        else
+            AesAmberModes.openAes128GcmInto keyRo nonceRo aadRo ctRo tagRo ptOut
+
+    /// ProofKernel-verified TLS record wire length helper (RFC 8446 sections 5.1, 5.2, 5.4).
+    let computeEncryptedRecordWireLen (ptLen: int) (padLen: int) : int =
+        require (0 <= ptLen && ptLen <= 16384 && 0 <= padLen && padLen <= 16384 - ptLen)
+        ensure (fun wireLen -> 22 <= wireLen && wireLen <= 16645 && wireLen = 5 + ptLen + 1 + padLen + 16)
+        let innerLen = ptLen + 1 + padLen
+        let ctLen = innerLen + 16
+        HDR_LEN + ctLen
+
+    /// ProofKernel-verified RFC 8446 section 5.4 inner padding stripper index.
+    let findInnerContentTypeIndex (ptTarget: View<int>) (innerLen: int) : int =
+        require (1 <= innerLen && innerLen <= 16385 && innerLen <= View.length ptTarget)
+        ensure (fun idx -> -1 <= idx && idx < innerLen)
+        let mutable idx = innerLen - 1
+        while idx >= 0 && ptTarget.[idx] = 0 do
+            decreases (idx + 1)
+            idx <- idx - 1
+        idx
+
+    /// Zero-copy in-place sealing (B15-09): caller places plaintext directly at
+    /// recordBuf.[5 .. 5 + plaintextLen - 1] with headroom for content_type(1) + padding + tag(16).
+    /// Seals directly in-place inside recordBuf with ZERO staging copy into InnerBuf.
+    let encryptRecordInPlace
+        (st: RecordCipherState)
+        (innerType: TlsContentType)
+        (plaintextLen: int)
+        (paddingLen: int)
+        (recordBuf: View<int>) : Result<int, TlsError> =
+        if st.Retired then
+            Error ConnectionRetired
+        elif st.SeqHi = MAX_SEQ_WORD && st.SeqLo = MAX_SEQ_WORD then
+            Error SequenceExhausted
+        elif plaintextLen < 0 || paddingLen < 0 then
+            Error DecodeError
+        elif plaintextLen > 16384 || paddingLen > 16384 - plaintextLen then
+            Error RecordOverflow
+        else
+            let wireLen = computeEncryptedRecordWireLen plaintextLen paddingLen
+            let innerLen = plaintextLen + 1 + paddingLen
+            let ctLen = innerLen + TAG_LEN
+            if View.length recordBuf < wireLen then
+                Error BufferTooSmall
+            elif plaintextLen > 0 && not (Octets.allOctetsValid (View.slice HDR_LEN (HDR_LEN + plaintextLen - 1) (View.asReadOnly recordBuf))) then
+                Error InvalidOctet
+            else
+                // Append inner content_type and zero padding directly behind caller's plaintext
+                recordBuf.[HDR_LEN + plaintextLen] <- int innerType
+                let mutable p = 0
+                while p < paddingLen do
+                    decreases (paddingLen - p)
+                    recordBuf.[HDR_LEN + plaintextLen + 1 + p] <- 0
+                    p <- p + 1
+
+                // RFC 8446 section 5.2 AAD = TLSCiphertext header (type=23, ver=0x0303, len=ctLen)
+                st.AadBuf.[0] <- 23
+                st.AadBuf.[1] <- 3
+                st.AadBuf.[2] <- 3
+                st.AadBuf.[3] <- (ctLen >>> 8) &&& 255
+                st.AadBuf.[4] <- ctLen &&& 255
+
+                recordBuf.[0] <- 23
+                recordBuf.[1] <- 3
+                recordBuf.[2] <- 3
+                recordBuf.[3] <- (ctLen >>> 8) &&& 255
+                recordBuf.[4] <- ctLen &&& 255
+
+                let ctDst = View.slice HDR_LEN (HDR_LEN + innerLen - 1) recordBuf
+                let innerRo = View.asReadOnly ctDst
+                let tagDst = View.slice (HDR_LEN + innerLen) (HDR_LEN + innerLen + TAG_LEN - 1) recordBuf
+
+                computePerRecordNonce st
+                match aeadSealDirect st innerRo ctDst tagDst with
+                | Error _ ->
+                    Octets.zeroize (View.slice 0 (wireLen - 1) recordBuf)
+                    retireCipherState st
+                    Error CryptoFailure
+                | Ok () ->
+                    advanceSeq st
+                    wipeScratch st
+                    Ok wireLen
+
+    /// Direct-output sealing: copies plaintext once directly into outRecord.[5..] and seals in-place
+    /// without staging through InnerBuf (B15-09).
+    let encryptRecordInto
+        (st: RecordCipherState)
+        (innerType: TlsContentType)
+        (plaintext: ReadOnlyView<int>)
+        (paddingLen: int)
+        (outRecord: View<int>) : Result<int, TlsError> =
+        if st.Retired then
+            Error ConnectionRetired
+        elif st.SeqHi = MAX_SEQ_WORD && st.SeqLo = MAX_SEQ_WORD then
+            Error SequenceExhausted
+        elif not (Octets.allOctetsValid plaintext) then
+            Error InvalidOctet
+        else
+            let ptLen = View.length plaintext
+            if ptLen < 0 || paddingLen < 0 then
+                Error DecodeError
+            elif ptLen > 16384 || paddingLen > 16384 - ptLen then
+                Error RecordOverflow
+            else
+                let wireLen = computeEncryptedRecordWireLen ptLen paddingLen
+                if View.length outRecord < wireLen then
+                    Error BufferTooSmall
+                else
+                    let mutable i = 0
+                    while i < ptLen do
+                        decreases (ptLen - i)
+                        outRecord.[HDR_LEN + i] <- plaintext.[i]
+                        i <- i + 1
+                    encryptRecordInPlace st innerType ptLen paddingLen outRecord
+
+    /// Zero-copy record decryption: reads ciphertext and tag directly from wireRecord slices
+    /// and decrypts directly into outPlaintext when outPlaintext.Length >= ciphertextLen - 16
+    /// (equivalently wireRecord.Length - 21, covering plaintext + inner content_type + padding)
+    /// with zero intermediate copies. When caller capacity excludes the inner content_type byte
+    /// (outPlaintext.Length < ciphertextLen - 16), compatibility staging via InnerBuf is used.
+    let decryptRecordInto
+        (st: RecordCipherState)
+        (wireRecord: ReadOnlyView<int>)
+        (outPlaintext: View<int>) : Result<TlsContentType * int, TlsError> =
+        let total = View.length wireRecord
+        if st.Retired then
+            Error ConnectionRetired
+        elif st.SeqHi = MAX_SEQ_WORD && st.SeqLo = MAX_SEQ_WORD then
+            Error SequenceExhausted
+        elif total < HDR_LEN then
+            retireCipherState st
+            Error DecodeError
+        elif not (Octets.allOctetsValid wireRecord) then
+            retireCipherState st
+            Error InvalidOctet
+        else
+            let outerType = wireRecord.[0]
+            let ver = (wireRecord.[1] <<< 8) ||| wireRecord.[2]
+            let fragLen = (wireRecord.[3] <<< 8) ||| wireRecord.[4]
+            if outerType <> 23 then
+                retireCipherState st
+                Error UnexpectedMessage
+            elif ver <> TlsContracts.tlsLegacyVersion12 then
+                retireCipherState st
+                Error IllegalParameter
+            elif fragLen > TlsContracts.tlsMaxCiphertextLen then
+                retireCipherState st
+                Error RecordOverflow
+            elif fragLen < TAG_LEN + 1 || HDR_LEN + fragLen <> total then
+                retireCipherState st
+                Error DecodeError
+            else
+                let innerLen = fragLen - TAG_LEN
+                if innerLen > TlsContracts.tlsMaxInnerPlaintextLen then
+                    // RFC 8446 section 5.4: TLSInnerPlaintext MUST NOT exceed 2^14 + 1 (16385)
+                    retireCipherState st
+                    Error RecordOverflow
+                else
+                    st.AadBuf.[0] <- outerType
+                    st.AadBuf.[1] <- wireRecord.[1]
+                    st.AadBuf.[2] <- wireRecord.[2]
+                    st.AadBuf.[3] <- wireRecord.[3]
+                    st.AadBuf.[4] <- wireRecord.[4]
+
+                    let ctRo = View.slice HDR_LEN (HDR_LEN + innerLen - 1) wireRecord
+                    let tagRo = View.slice (HDR_LEN + innerLen) (HDR_LEN + innerLen + TAG_LEN - 1) wireRecord
+                    let directOut = View.length outPlaintext >= innerLen
+                    let ptTarget =
+                        if directOut then View.slice 0 (innerLen - 1) outPlaintext
+                        else View.slice 0 (innerLen - 1) (View.ofArray st.InnerBuf)
+
+                    computePerRecordNonce st
+                    match aeadOpenDirect st ctRo tagRo ptTarget with
+                    | Error _ ->
+                        if directOut then Octets.zeroize ptTarget
+                        retireCipherState st
+                        Error BadRecordMac
+                    | Ok () ->
+                        // Strip trailing zero padding per RFC 8446 section 5.4 (ProofKernel-verified bound)
+                        let idx =
+                            if 1 <= innerLen && innerLen <= 16385 && innerLen <= View.length ptTarget then
+                                findInnerContentTypeIndex ptTarget innerLen
+                            else -1
+                        if idx < 0 then
+                            if directOut then Octets.zeroize ptTarget
+                            retireCipherState st
+                            Error UnexpectedMessage
+                        else
+                            let innerTypeCode = ptTarget.[idx]
+                            let ptLen = idx
+                            if directOut then
+                                // Wipe content_type byte so caller buffer contains only plaintext bytes
+                                ptTarget.[idx] <- 0
+                            if ptLen > TlsContracts.tlsMaxPlaintextLen then
+                                if directOut then Octets.zeroize ptTarget
+                                retireCipherState st
+                                Error RecordOverflow
+                            elif View.length outPlaintext < ptLen then
+                                Octets.zeroize outPlaintext
+                                wipeScratch st
+                                Error BufferTooSmall
+                            else
+                                match TlsContracts.parseContentType innerTypeCode with
+                                | Error e ->
+                                    if directOut then Octets.zeroize ptTarget
+                                    retireCipherState st
+                                    Error e
+                                | Ok ct ->
+                                    if not directOut then
+                                        let mutable k = 0
+                                        while k < ptLen do
+                                            outPlaintext.[k] <- st.InnerBuf.[k]
+                                            k <- k + 1
+                                    advanceSeq st
+                                    wipeScratch st
+                                    Ok (ct, ptLen)
