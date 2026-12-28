@@ -1,0 +1,623 @@
+///{ Stratum 3: Linux signalfd graceful shutdown drain integrating POSIX signal masking
+     (mandatory SIGTERM, SIGINT, and SIGPIPE blocked) with Contracts/Lifecycle DrainState
+     (Fidelity.Transport #12, TR-002, TR-003, TR-004, TR-005, TR-011, TR-025).
+
+     Signature-sealed (CCS8461): external callers cannot forge blocked signal masks or
+     revert monotonic DrainPhase transitions.
+}///
+module Fidelity.Transport.Net.Sockets.SignalFdDrain
+
+open Fidelity.Transport.Contracts.Lifecycle
+open Fidelity.Transport.Net.Sockets.SocketTypes
+
+let literal MAX_SIGNALS_PER_POLL = 64
+let literal MAX_DRAIN_SIGNAL_COUNT = 1000000000
+
+signature
+    /// Sealed opaque signalfd graceful drain handle (CCS8461).
+    type SignalFdDrain
+
+    val create (ops: SignalFdOps) (requestedMask: int) (gracePeriodNs: int) : Result<SignalFdDrain, SocketError>
+    val signalFd (s: SignalFdDrain) : int
+    val blockedMask (s: SignalFdDrain) : int
+    val drainState (s: SignalFdDrain) : DrainState
+    val drainPhase (s: SignalFdDrain) : DrainPhase
+    val inFlightCount (s: SignalFdDrain) : int
+    val lastSignal (s: SignalFdDrain) : int
+    val drainSignalCount (s: SignalFdDrain) : int
+    val isClosed (s: SignalFdDrain) : bool
+    val isDrainingOrClosed (s: SignalFdDrain) : bool
+
+    val admitWork (s: SignalFdDrain) : Result<SignalFdDrain, SocketError>
+    val completeWork (s: SignalFdDrain) : Result<SignalFdDrain, SocketError>
+    val drainSignals (ops: SignalFdOps) (s: SignalFdDrain) (nowNs: int) : Result<int * SignalFdDrain, SocketError * SignalFdDrain>
+    val pollSignalAndAdvanceDrain (ops: SignalFdOps) (s: SignalFdDrain) (nowNs: int) : Result<SignalFdDrain, SocketError * SignalFdDrain>
+    val close (ops: SignalFdOps) (s: SignalFdDrain) : SignalFdDrain
+end
+module SignalFdDrain : gradeZero =
+    /// M4: Exact bijective bit-decomposition invariant on BlockedMask enforcing containment of
+    /// SIGINT (bit 1 = 2), SIGPIPE (bit 12 = 4096), and SIGTERM (bit 14 = 16384), i.e. 20482:
+    ///   BlockedMask = 20482 + MaskBit0 + 4*MaskBits2To11 + 8192*MaskBit13 + 32768*MaskHighBits
+    /// with non-overlapping bit ranges [0..1], [0..1023], [0..1], [0..).
+    /// Any mask missing any required drain bit (e.g. 32768) is mathematically unsatisfiable and
+    /// statically refuted by the type invariant itself. Zero redundant mirror field!
+    type SignalFdDrain : struct = {
+        SignalFd: int
+        BlockedMask: int
+        MaskBit0: int
+        MaskBits2To11: int
+        MaskBit13: int
+        MaskHighBits: int
+        Drain: DrainState
+        PhaseCode: int
+        LastSignal: int
+        DrainSignalCount: int
+        GracePeriodNs: int
+        Closed: bool
+    }
+        invariant (
+            SignalFd >= -1
+            && GracePeriodNs >= 0
+            && 0 <= DrainSignalCount && DrainSignalCount <= 1000000000
+            && 0 <= PhaseCode && PhaseCode <= 3
+            && 0 <= MaskBit0 && MaskBit0 <= 1
+            && 0 <= MaskBits2To11 && MaskBits2To11 <= 1023
+            && 0 <= MaskBit13 && MaskBit13 <= 1
+            && 0 <= MaskHighBits
+            && BlockedMask = 20482 + MaskBit0 + (4 * MaskBits2To11) + (8192 * MaskBit13) + (32768 * MaskHighBits)
+        )
+
+    let phaseToCode (p: DrainPhase) : int =
+        ensure (fun r -> 0 <= r && r <= 3)
+        if p = DrainPhase.DrainOpen then 0
+        elif p = DrainPhase.DrainDraining then 1
+        elif p = DrainPhase.DrainHalfClosed then 2
+        else 3
+
+    let nextMonotonicPhaseCode (cur: int) (target: int) : int =
+        require (0 <= cur && cur <= 3 && 0 <= target && target <= 3)
+        ensure (fun r -> 0 <= r && r <= 3 && r >= cur && (cur <> 3 || r = 3))
+        if target < cur then cur
+        else target
+
+    let buildDrainHandle
+        (sfd: int)
+        (mask: int)
+        (bit0: int)
+        (bits2To11: int)
+        (bit13: int)
+        (highBits: int)
+        (drain: DrainState)
+        (phaseCode: int)
+        (lastSig: int)
+        (sigCnt: int)
+        (grace: int)
+        (closed: bool) : SignalFdDrain =
+        require (
+            sfd >= -1
+            && grace >= 0
+            && 0 <= sigCnt && sigCnt <= MAX_DRAIN_SIGNAL_COUNT
+            && 0 <= phaseCode && phaseCode <= 3
+            && 0 <= bit0 && bit0 <= 1
+            && 0 <= bits2To11 && bits2To11 <= 1023
+            && 0 <= bit13 && bit13 <= 1
+            && 0 <= highBits
+            && mask = 20482 + bit0 + (4 * bits2To11) + (8192 * bit13) + (32768 * highBits)
+        )
+        ensure (fun r ->
+            r.SignalFd = sfd
+            && r.BlockedMask = mask
+            && r.Drain.Phase = drain.Phase
+            && r.PhaseCode = phaseCode
+            && 0 <= r.PhaseCode && r.PhaseCode <= 3
+            && r.DrainSignalCount = sigCnt
+            && 0 <= r.DrainSignalCount && r.DrainSignalCount <= MAX_DRAIN_SIGNAL_COUNT
+            && r.Closed = closed)
+        {
+            SignalFd = sfd
+            BlockedMask = mask
+            MaskBit0 = bit0
+            MaskBits2To11 = bits2To11
+            MaskBit13 = bit13
+            MaskHighBits = highBits
+            Drain = drain
+            PhaseCode = phaseCode
+            LastSignal = lastSig
+            DrainSignalCount = sigCnt
+            GracePeriodNs = grace
+            Closed = closed
+        }
+
+    let makeDrainHandle
+        (sfd: int)
+        (mask: int)
+        (drain: DrainState)
+        (phaseCode: int)
+        (lastSig: int)
+        (sigCnt: int)
+        (grace: int)
+        (closed: bool) : Result<SignalFdDrain, SocketError> =
+        let checkedMask = SocketTypes.checkedRequiredDrainMask mask
+        if sfd < -1 || grace < 0 || sigCnt < 0 || sigCnt > MAX_DRAIN_SIGNAL_COUNT || phaseCode < 0 || phaseCode > 3 || checkedMask < 0 then
+            Error SocketError.InvalidConfig
+        else
+            let bit0 = mask &&& 1
+            let bits2To11 = (mask >>> 2) &&& 1023
+            let bit13 = (mask >>> 13) &&& 1
+            let highBits = mask / 32768
+            if 0 <= bit0 && bit0 <= 1
+               && 0 <= bits2To11 && bits2To11 <= 1023
+               && 0 <= bit13 && bit13 <= 1
+               && 0 <= highBits
+               && mask = 20482 + bit0 + (4 * bits2To11) + (8192 * bit13) + (32768 * highBits) then
+                Ok (buildDrainHandle sfd mask bit0 bits2To11 bit13 highBits drain phaseCode lastSig sigCnt grace closed)
+            else
+                Error SocketError.InvalidConfig
+
+    let create (ops: SignalFdOps) (requestedMask: int) (gracePeriodNs: int) : Result<SignalFdDrain, SocketError> =
+        if gracePeriodNs < 0 then
+            Error SocketError.InvalidConfig
+        elif not (SocketTypes.hasRequiredDrainSignals requestedMask) then
+            // SIGTERM, SIGINT, AND SIGPIPE MUST all be blocked — reject incomplete mask immediately.
+            Error SocketError.InvalidConfig
+        else
+            match ops.BlockSignals requestedMask with
+            | Error e -> Error (SocketTypes.mapPosixErrno e)
+            | Ok appliedMask ->
+                if not (SocketTypes.hasRequiredDrainSignals appliedMask) then
+                    Error SocketError.InvalidConfig
+                else
+                    let flags = SFD_NONBLOCK ||| SFD_CLOEXEC
+                    match ops.CreateSignalFd appliedMask flags with
+                    | Error e -> Error (SocketTypes.mapPosixErrno e)
+                    | Ok sfd ->
+                        if sfd < 0 then
+                            Error SocketError.BadFileDescriptor
+                        else
+                            makeDrainHandle sfd appliedMask (Lifecycle.openDrain ()) 0 0 0 gracePeriodNs false
+
+    let signalFd (s: SignalFdDrain) : int = s.SignalFd
+    let blockedMask (s: SignalFdDrain) : int = s.BlockedMask
+    let drainState (s: SignalFdDrain) : DrainState = s.Drain
+    let drainPhase (s: SignalFdDrain) : DrainPhase = s.Drain.Phase
+    let inFlightCount (s: SignalFdDrain) : int = s.Drain.InFlight
+    let lastSignal (s: SignalFdDrain) : int = s.LastSignal
+    let drainSignalCount (s: SignalFdDrain) : int = s.DrainSignalCount
+    let isClosed (s: SignalFdDrain) : bool = s.Closed
+    let isDrainingOrClosed (s: SignalFdDrain) : bool = s.Drain.Phase <> DrainPhase.DrainOpen
+
+    let admitWork (s: SignalFdDrain) : Result<SignalFdDrain, SocketError> =
+        if s.Closed then
+            Error SocketError.ReactorClosed
+        else
+            match Lifecycle.admitWork s.Drain with
+            | Error _ -> Error SocketError.InvalidState
+            | Ok nextDrain ->
+                makeDrainHandle s.SignalFd s.BlockedMask nextDrain (phaseToCode nextDrain.Phase) s.LastSignal s.DrainSignalCount s.GracePeriodNs s.Closed
+
+    let completeWork (s: SignalFdDrain) : Result<SignalFdDrain, SocketError> =
+        match Lifecycle.completeWork s.Drain with
+        | Error _ -> Error SocketError.InvalidState
+        | Ok nextDrain ->
+            makeDrainHandle s.SignalFd s.BlockedMask nextDrain (phaseToCode nextDrain.Phase) s.LastSignal s.DrainSignalCount s.GracePeriodNs s.Closed
+
+    type DrainTransition : struct = {
+        Drain: DrainState
+        PhaseCode: int
+    }
+        invariant (0 <= PhaseCode && PhaseCode <= 3)
+
+    let applySignalToDrain (drain: DrainState) (curCode: int) (nowNs: int) (gracePeriodNs: int) : Result<DrainTransition, SocketError> =
+        require (0 <= curCode && curCode <= 3)
+        ensure (fun res ->
+            match res with
+            | Ok t ->
+                0 <= t.PhaseCode && t.PhaseCode <= 3
+                && t.PhaseCode >= curCode
+                && (curCode <> 3 || t.PhaseCode = 3)
+            | Error _ -> true)
+        if curCode >= 1 || drain.Phase = DrainPhase.DrainClosed || drain.Phase = DrainPhase.DrainHalfClosed || drain.Phase = DrainPhase.DrainDraining then
+            let monoCode = nextMonotonicPhaseCode curCode curCode
+            let tr : DrainTransition = { Drain = drain; PhaseCode = monoCode }
+            Ok tr
+        else
+            match Lifecycle.deadlineAfter nowNs gracePeriodNs with
+            | Error _ -> Error SocketError.InvalidArgument
+            | Ok dl ->
+                match Lifecycle.beginDrain drain dl with
+                | Error _ -> Error SocketError.InvalidState
+                | Ok d1 ->
+                    let nextCode = phaseToCode d1.Phase
+                    let monoCode = nextMonotonicPhaseCode curCode nextCode
+                    if monoCode <> nextCode then
+                        Error SocketError.InvalidState
+                    else
+                        let tr : DrainTransition = { Drain = d1; PhaseCode = monoCode }
+                        Ok tr
+
+    type SignalPollStep : struct = {
+        Drain: DrainState
+        PhaseCode: int
+        LastSignal: int
+        DrainSignalCount: int
+        ConsumedCount: int
+        Done: bool
+        Failed: bool
+        Err: SocketError
+    }
+        invariant (
+            0 <= PhaseCode && PhaseCode <= 3
+            && 0 <= DrainSignalCount && DrainSignalCount <= 1000000000
+            && 0 <= ConsumedCount && ConsumedCount <= 64
+        )
+
+    /// Pure monotonic single-signal transition step (B9: proved statically with zero opaque I/O havoc).
+    let stepOneSignalPure (readRes: Result<Option<int>, int>) (nowNs: int) (gracePeriodNs: int) (st: SignalPollStep) : SignalPollStep =
+        require (
+            0 <= st.PhaseCode && st.PhaseCode <= 3
+            && 0 <= st.DrainSignalCount && st.DrainSignalCount <= MAX_DRAIN_SIGNAL_COUNT
+            && 0 <= st.ConsumedCount && st.ConsumedCount < MAX_SIGNALS_PER_POLL
+        )
+        ensure (fun r ->
+            0 <= r.PhaseCode && r.PhaseCode <= 3
+            && r.PhaseCode >= st.PhaseCode
+            && (st.PhaseCode <> 3 || r.PhaseCode = 3)
+            && r.DrainSignalCount >= st.DrainSignalCount
+            && r.DrainSignalCount <= MAX_DRAIN_SIGNAL_COUNT
+            && r.ConsumedCount >= st.ConsumedCount
+            && r.ConsumedCount <= st.ConsumedCount + 1)
+        match readRes with
+        | Error e ->
+            if e = ERRNO_EAGAIN || e = ERRNO_EWOULDBLOCK then
+                { Drain = st.Drain; PhaseCode = st.PhaseCode; LastSignal = st.LastSignal; DrainSignalCount = st.DrainSignalCount; ConsumedCount = st.ConsumedCount; Done = true; Failed = st.Failed; Err = st.Err }
+            elif e = ERRNO_EINTR then
+                st
+            else
+                { Drain = st.Drain; PhaseCode = st.PhaseCode; LastSignal = st.LastSignal; DrainSignalCount = st.DrainSignalCount; ConsumedCount = st.ConsumedCount; Done = st.Done; Failed = true; Err = SocketTypes.mapPosixErrno e }
+        | Ok None ->
+            { Drain = st.Drain; PhaseCode = st.PhaseCode; LastSignal = st.LastSignal; DrainSignalCount = st.DrainSignalCount; ConsumedCount = st.ConsumedCount; Done = true; Failed = st.Failed; Err = st.Err }
+        | Ok (Some signum) ->
+            let nextConsumed = st.ConsumedCount + 1
+            if signum = SIGTERM || signum = SIGINT then
+                match applySignalToDrain st.Drain st.PhaseCode nowNs gracePeriodNs with
+                | Error se ->
+                    { Drain = st.Drain; PhaseCode = st.PhaseCode; LastSignal = signum; DrainSignalCount = st.DrainSignalCount; ConsumedCount = nextConsumed; Done = st.Done; Failed = true; Err = se }
+                | Ok tr ->
+                    let nextSigCnt = if st.DrainSignalCount < MAX_DRAIN_SIGNAL_COUNT then st.DrainSignalCount + 1 else st.DrainSignalCount
+                    { Drain = tr.Drain; PhaseCode = tr.PhaseCode; LastSignal = signum; DrainSignalCount = nextSigCnt; ConsumedCount = nextConsumed; Done = st.Done; Failed = st.Failed; Err = st.Err }
+            else
+                { Drain = st.Drain; PhaseCode = st.PhaseCode; LastSignal = signum; DrainSignalCount = st.DrainSignalCount; ConsumedCount = nextConsumed; Done = st.Done; Failed = st.Failed; Err = st.Err }
+
+    let stepOneSignal (ops: SignalFdOps) (sfd: int) (nowNs: int) (gracePeriodNs: int) (st: SignalPollStep) : SignalPollStep =
+        require (
+            0 <= st.PhaseCode && st.PhaseCode <= 3
+            && 0 <= st.DrainSignalCount && st.DrainSignalCount <= MAX_DRAIN_SIGNAL_COUNT
+            && 0 <= st.ConsumedCount && st.ConsumedCount < MAX_SIGNALS_PER_POLL
+        )
+        ensure (fun r ->
+            0 <= r.PhaseCode && r.PhaseCode <= 3
+            && r.DrainSignalCount <= MAX_DRAIN_SIGNAL_COUNT
+            && r.ConsumedCount <= MAX_SIGNALS_PER_POLL)
+        let curDrain = st.Drain
+        let curCode = st.PhaseCode
+        let curLastSig = st.LastSignal
+        let curSigCnt = st.DrainSignalCount
+        let curConsumed = st.ConsumedCount
+        let curDone = st.Done
+        let curFailed = st.Failed
+        let curErr = st.Err
+        let readRes = ops.ReadSignalNonBlocking sfd
+        let snap : SignalPollStep = {
+            Drain = curDrain
+            PhaseCode = curCode
+            LastSignal = curLastSig
+            DrainSignalCount = curSigCnt
+            ConsumedCount = curConsumed
+            Done = curDone
+            Failed = curFailed
+            Err = curErr
+        }
+        stepOneSignalPure readRes nowNs gracePeriodNs snap
+
+    let advanceClosedIfDrained (drain: DrainState) (curCode: int) (nowNs: int) : DrainTransition =
+        require (0 <= curCode && curCode <= 3)
+        ensure (fun r ->
+            0 <= r.PhaseCode && r.PhaseCode <= 3
+            && r.PhaseCode >= curCode
+            && (curCode <> 3 || r.PhaseCode = 3))
+        if drain.Phase = DrainPhase.DrainDraining && Lifecycle.isDrained drain nowNs then
+            let finished = Lifecycle.finishClose drain
+            let nextCode = phaseToCode finished.Phase
+            let monoCode = nextMonotonicPhaseCode curCode nextCode
+            if monoCode = nextCode then { Drain = finished; PhaseCode = monoCode }
+            else { Drain = drain; PhaseCode = curCode }
+        else
+            { Drain = drain; PhaseCode = curCode }
+
+    type DrainLoopOutcome : struct = {
+        Consumed: int
+        Drain: DrainState
+        PhaseCode: int
+        LastSignal: int
+        DrainSignalCount: int
+        Failed: bool
+        Err: SocketError
+    }
+
+    let buildDrainHandleChecked
+        (sfd: int)
+        (bit0: int)
+        (bits2To11: int)
+        (bit13: int)
+        (highBits: int)
+        (drain: DrainState)
+        (phaseCode: int)
+        (lastSig: int)
+        (sigCnt: int)
+        (grace: int)
+        (closed: bool) : SignalFdDrain =
+        require (
+            sfd >= -1
+            && grace >= 0
+            && 0 <= sigCnt && sigCnt <= MAX_DRAIN_SIGNAL_COUNT
+            && 0 <= phaseCode && phaseCode <= 3
+            && 0 <= bit0 && bit0 <= 1
+            && 0 <= bits2To11 && bits2To11 <= 1023
+            && 0 <= bit13 && bit13 <= 1
+            && 0 <= highBits
+        )
+        ensure (fun r ->
+            r.SignalFd = sfd
+            && r.Drain.Phase = drain.Phase
+            && r.PhaseCode = phaseCode
+            && 0 <= r.PhaseCode && r.PhaseCode <= 3
+            && r.DrainSignalCount = sigCnt
+            && 0 <= r.DrainSignalCount && r.DrainSignalCount <= MAX_DRAIN_SIGNAL_COUNT
+            && r.Closed = closed)
+        let computedMask = 20482 + bit0 + (4 * bits2To11) + (8192 * bit13) + (32768 * highBits)
+        if computedMask = 20482 + bit0 + (4 * bits2To11) + (8192 * bit13) + (32768 * highBits) then
+            buildDrainHandle sfd computedMask bit0 bits2To11 bit13 highBits drain phaseCode lastSig sigCnt grace closed
+        else
+            buildDrainHandle sfd 20482 0 0 0 0 drain phaseCode lastSig sigCnt grace closed
+
+    let finalizeMonotonicDrainHandle
+        (s: SignalFdDrain)
+        (dFin: DrainState)
+        (phaseCode: int)
+        (lastSig: int)
+        (sigCnt: int) : SignalFdDrain =
+        require (
+            0 <= phaseCode && phaseCode <= 3
+            && phaseCode >= s.PhaseCode
+            && 0 <= sigCnt && sigCnt <= MAX_DRAIN_SIGNAL_COUNT
+            && sigCnt >= s.DrainSignalCount
+        )
+        ensure (fun nextS ->
+            (nextS.Drain.Phase = s.Drain.Phase
+             || ((s.Drain.Phase <> DrainPhase.DrainDraining || nextS.Drain.Phase <> DrainPhase.DrainOpen)
+                 && (s.Drain.Phase <> DrainPhase.DrainHalfClosed || nextS.Drain.Phase = DrainPhase.DrainHalfClosed || nextS.Drain.Phase = DrainPhase.DrainClosed)
+                 && (s.Drain.Phase <> DrainPhase.DrainClosed || nextS.Drain.Phase = DrainPhase.DrainClosed)))
+            && nextS.PhaseCode = phaseCode
+            && 0 <= nextS.PhaseCode && nextS.PhaseCode <= 3
+            && nextS.DrainSignalCount = sigCnt
+            && nextS.DrainSignalCount <= MAX_DRAIN_SIGNAL_COUNT)
+        let b0 = if 0 <= s.MaskBit0 && s.MaskBit0 <= 1 then s.MaskBit0 else 0
+        let b2 = if 0 <= s.MaskBits2To11 && s.MaskBits2To11 <= 1023 then s.MaskBits2To11 else 0
+        let b13 = if 0 <= s.MaskBit13 && s.MaskBit13 <= 1 then s.MaskBit13 else 0
+        let bHi = if 0 <= s.MaskHighBits then s.MaskHighBits else 0
+        let safeSfd = if s.SignalFd >= -1 then s.SignalFd else -1
+        let safeG = if s.GracePeriodNs >= 0 then s.GracePeriodNs else 0
+        if s.Drain.Phase = DrainPhase.DrainOpen then
+            buildDrainHandleChecked safeSfd b0 b2 b13 bHi dFin phaseCode lastSig sigCnt safeG false
+        elif s.Drain.Phase = DrainPhase.DrainDraining then
+            if dFin.Phase = DrainPhase.DrainDraining || dFin.Phase = DrainPhase.DrainHalfClosed || dFin.Phase = DrainPhase.DrainClosed then
+                buildDrainHandleChecked safeSfd b0 b2 b13 bHi dFin phaseCode lastSig sigCnt safeG false
+            else
+                buildDrainHandleChecked safeSfd b0 b2 b13 bHi s.Drain phaseCode lastSig sigCnt safeG false
+        elif s.Drain.Phase = DrainPhase.DrainHalfClosed then
+            if dFin.Phase = DrainPhase.DrainHalfClosed then
+                buildDrainHandleChecked safeSfd b0 b2 b13 bHi dFin phaseCode lastSig sigCnt safeG false
+            elif dFin.Phase = DrainPhase.DrainClosed then
+                buildDrainHandleChecked safeSfd b0 b2 b13 bHi dFin phaseCode lastSig sigCnt safeG false
+            else
+                buildDrainHandleChecked safeSfd b0 b2 b13 bHi s.Drain phaseCode lastSig sigCnt safeG false
+        elif s.Drain.Phase = DrainPhase.DrainClosed then
+            if dFin.Phase = DrainPhase.DrainClosed then
+                buildDrainHandleChecked safeSfd b0 b2 b13 bHi dFin phaseCode lastSig sigCnt safeG false
+            else
+                buildDrainHandleChecked safeSfd b0 b2 b13 bHi s.Drain phaseCode lastSig sigCnt safeG false
+        else
+            buildDrainHandleChecked safeSfd b0 b2 b13 bHi s.Drain phaseCode lastSig sigCnt safeG false
+
+    let drainSignalsLoop
+        (ops: SignalFdOps)
+        (sfd: int)
+        (grace: int)
+        (initDrain: DrainState)
+        (initPhase: int)
+        (initLastSig: int)
+        (initSigCnt: int)
+        (nowNs: int) : DrainLoopOutcome =
+        require (
+            sfd >= 0
+            && grace >= 0
+            && nowNs >= 0
+            && 0 <= initPhase && initPhase <= 3
+            && 0 <= initSigCnt && initSigCnt <= MAX_DRAIN_SIGNAL_COUNT
+        )
+        ensure (fun o ->
+            0 <= o.Consumed && o.Consumed <= MAX_SIGNALS_PER_POLL
+            && o.PhaseCode >= initPhase
+            && 0 <= o.PhaseCode && o.PhaseCode <= 3
+            && o.DrainSignalCount >= initSigCnt
+            && 0 <= o.DrainSignalCount && o.DrainSignalCount <= MAX_DRAIN_SIGNAL_COUNT)
+        let mutable curDrain = initDrain
+        let mutable curPhase = initPhase
+        let mutable curLastSig = initLastSig
+        let mutable curSigCnt = initSigCnt
+        let mutable curConsumed = 0
+        let mutable isDone = false
+        let mutable isFailed = false
+        let mutable errCode = SocketError.ProtocolViolation
+        let mutable step = 0
+        while step < MAX_SIGNALS_PER_POLL && not isDone && not isFailed do
+            invariant (
+                0 <= step && step <= MAX_SIGNALS_PER_POLL
+                && 0 <= curConsumed && curConsumed <= step
+                && 0 <= curPhase && curPhase <= 3
+                && initPhase <= curPhase
+                && 0 <= curSigCnt
+                && initSigCnt <= curSigCnt
+                && curSigCnt <= MAX_DRAIN_SIGNAL_COUNT
+            )
+            decreases (MAX_SIGNALS_PER_POLL - step)
+            let stIn : SignalPollStep = {
+                Drain = curDrain
+                PhaseCode = curPhase
+                LastSignal = curLastSig
+                DrainSignalCount = curSigCnt
+                ConsumedCount = curConsumed
+                Done = isDone
+                Failed = isFailed
+                Err = errCode
+            }
+            let nextSt = stepOneSignal ops sfd nowNs grace stIn
+            let nextCode = if 0 <= nextSt.PhaseCode && nextSt.PhaseCode <= 3 then nextSt.PhaseCode else curPhase
+            let monoPhase = nextMonotonicPhaseCode curPhase nextCode
+            let monoSigCnt =
+                if nextSt.DrainSignalCount < curSigCnt then curSigCnt
+                elif nextSt.DrainSignalCount > MAX_DRAIN_SIGNAL_COUNT then MAX_DRAIN_SIGNAL_COUNT
+                else nextSt.DrainSignalCount
+            let boundedConsumed =
+                if nextSt.ConsumedCount < 0 then 0
+                elif nextSt.ConsumedCount <= step + 1 then nextSt.ConsumedCount
+                else step + 1
+            curDrain <- nextSt.Drain
+            curPhase <- monoPhase
+            curLastSig <- nextSt.LastSignal
+            curSigCnt <- monoSigCnt
+            curConsumed <- boundedConsumed
+            isDone <- nextSt.Done
+            isFailed <- nextSt.Failed
+            errCode <- nextSt.Err
+            step <- step + 1
+        let finalTr = advanceClosedIfDrained curDrain curPhase nowNs
+        let res : DrainLoopOutcome = {
+            Consumed = curConsumed
+            Drain = finalTr.Drain
+            PhaseCode = finalTr.PhaseCode
+            LastSignal = curLastSig
+            DrainSignalCount = curSigCnt
+            Failed = isFailed
+            Err = errCode
+        }
+        res
+
+    /// Drains pending Linux signalfd signals and advances DrainState monotonically.
+    /// B8: Preserves all committed drain progress (including SIGTERM/SIGINT transitions) even when
+    /// a subsequent non-blocking read fails with EBADF or another POSIX errno.
+    /// B9: Direct postcondition proves Drain.Phase monotonicity and signal count bounds on BOTH Ok and Error branches.
+    let drainSignals (ops: SignalFdOps) (s: SignalFdDrain) (nowNs: int) : Result<int * SignalFdDrain, SocketError * SignalFdDrain> =
+        ensure (fun res ->
+            match res with
+            | Ok (cnt, nextS) ->
+                0 <= cnt && cnt <= MAX_SIGNALS_PER_POLL
+                && (nextS.Drain.Phase = s.Drain.Phase
+                    || ((s.Drain.Phase <> DrainPhase.DrainDraining || nextS.Drain.Phase <> DrainPhase.DrainOpen)
+                        && (s.Drain.Phase <> DrainPhase.DrainHalfClosed || nextS.Drain.Phase = DrainPhase.DrainHalfClosed || nextS.Drain.Phase = DrainPhase.DrainClosed)
+                        && (s.Drain.Phase <> DrainPhase.DrainClosed || nextS.Drain.Phase = DrainPhase.DrainClosed)))
+                && nextS.PhaseCode >= s.PhaseCode
+                && 0 <= nextS.PhaseCode && nextS.PhaseCode <= 3
+                && nextS.DrainSignalCount >= s.DrainSignalCount
+                && nextS.DrainSignalCount <= MAX_DRAIN_SIGNAL_COUNT
+            | Error (_, nextS) ->
+                (nextS.Drain.Phase = s.Drain.Phase
+                 || ((s.Drain.Phase <> DrainPhase.DrainDraining || nextS.Drain.Phase <> DrainPhase.DrainOpen)
+                     && (s.Drain.Phase <> DrainPhase.DrainHalfClosed || nextS.Drain.Phase = DrainPhase.DrainHalfClosed || nextS.Drain.Phase = DrainPhase.DrainClosed)
+                     && (s.Drain.Phase <> DrainPhase.DrainClosed || nextS.Drain.Phase = DrainPhase.DrainClosed)))
+                && nextS.PhaseCode >= s.PhaseCode
+                && 0 <= nextS.PhaseCode && nextS.PhaseCode <= 3
+                && nextS.DrainSignalCount >= s.DrainSignalCount
+                && nextS.DrainSignalCount <= MAX_DRAIN_SIGNAL_COUNT)
+        if s.Closed || s.SignalFd < 0 then
+            Error (SocketError.ReactorClosed, s)
+        elif nowNs < 0 then
+            Error (SocketError.InvalidArgument, s)
+        else
+            let o = drainSignalsLoop ops s.SignalFd s.GracePeriodNs s.Drain s.PhaseCode s.LastSignal s.DrainSignalCount nowNs
+            let nextS = finalizeMonotonicDrainHandle s o.Drain o.PhaseCode o.LastSignal o.DrainSignalCount
+            if o.Failed then
+                Error (o.Err, nextS)
+            else
+                Ok (o.Consumed, nextS)
+
+    let pollSignalAndAdvanceDrain (ops: SignalFdOps) (s: SignalFdDrain) (nowNs: int) : Result<SignalFdDrain, SocketError * SignalFdDrain> =
+        ensure (fun res ->
+            match res with
+            | Ok nextS ->
+                (nextS.Drain.Phase = s.Drain.Phase
+                 || ((s.Drain.Phase <> DrainPhase.DrainDraining || nextS.Drain.Phase <> DrainPhase.DrainOpen)
+                     && (s.Drain.Phase <> DrainPhase.DrainHalfClosed || nextS.Drain.Phase = DrainPhase.DrainHalfClosed || nextS.Drain.Phase = DrainPhase.DrainClosed)
+                     && (s.Drain.Phase <> DrainPhase.DrainClosed || nextS.Drain.Phase = DrainPhase.DrainClosed)))
+                && nextS.PhaseCode >= s.PhaseCode
+                && 0 <= nextS.PhaseCode && nextS.PhaseCode <= 3
+                && nextS.DrainSignalCount >= s.DrainSignalCount
+                && nextS.DrainSignalCount <= MAX_DRAIN_SIGNAL_COUNT
+            | Error (_, nextS) ->
+                (nextS.Drain.Phase = s.Drain.Phase
+                 || ((s.Drain.Phase <> DrainPhase.DrainDraining || nextS.Drain.Phase <> DrainPhase.DrainOpen)
+                     && (s.Drain.Phase <> DrainPhase.DrainHalfClosed || nextS.Drain.Phase = DrainPhase.DrainHalfClosed || nextS.Drain.Phase = DrainPhase.DrainClosed)
+                     && (s.Drain.Phase <> DrainPhase.DrainClosed || nextS.Drain.Phase = DrainPhase.DrainClosed)))
+                && nextS.PhaseCode >= s.PhaseCode
+                && 0 <= nextS.PhaseCode && nextS.PhaseCode <= 3
+                && nextS.DrainSignalCount >= s.DrainSignalCount
+                && nextS.DrainSignalCount <= MAX_DRAIN_SIGNAL_COUNT)
+        if s.Closed || s.SignalFd < 0 then
+            Error (SocketError.ReactorClosed, s)
+        elif nowNs < 0 then
+            Error (SocketError.InvalidArgument, s)
+        else
+            let o = drainSignalsLoop ops s.SignalFd s.GracePeriodNs s.Drain s.PhaseCode s.LastSignal s.DrainSignalCount nowNs
+            let nextS = finalizeMonotonicDrainHandle s o.Drain o.PhaseCode o.LastSignal o.DrainSignalCount
+            if o.Failed then
+                Error (o.Err, nextS)
+            else
+                Ok nextS
+
+    let finalizeClosedHandle (s: SignalFdDrain) (closedDrain: DrainState) : SignalFdDrain =
+        ensure (fun r ->
+            r.Closed = true
+            && r.SignalFd = -1
+            && 0 <= r.PhaseCode && r.PhaseCode <= 3
+            && r.PhaseCode >= s.PhaseCode
+            && (s.PhaseCode <> 3 || r.PhaseCode = 3))
+        let finalCode = nextMonotonicPhaseCode s.PhaseCode (phaseToCode closedDrain.Phase)
+        {
+            SignalFd = -1
+            BlockedMask = s.BlockedMask
+            MaskBit0 = s.MaskBit0
+            MaskBits2To11 = s.MaskBits2To11
+            MaskBit13 = s.MaskBit13
+            MaskHighBits = s.MaskHighBits
+            Drain = closedDrain
+            PhaseCode = finalCode
+            LastSignal = s.LastSignal
+            DrainSignalCount = s.DrainSignalCount
+            GracePeriodNs = s.GracePeriodNs
+            Closed = true
+        }
+
+    let close (ops: SignalFdOps) (s: SignalFdDrain) : SignalFdDrain =
+        ensure (fun r ->
+            r.Closed = true
+            && r.SignalFd = -1
+            && 0 <= r.PhaseCode && r.PhaseCode <= 3)
+        let sfd = s.SignalFd
+        let curDrain = s.Drain
+        let closedDrain =
+            if s.Closed then curDrain
+            else
+                if sfd >= 0 then
+                    ops.CloseFd sfd
+                Lifecycle.finishClose curDrain
+        finalizeClosedHandle s closedDrain

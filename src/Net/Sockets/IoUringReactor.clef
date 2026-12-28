@@ -1,0 +1,2717 @@
+///{ Stratum 3: Multi-ring Linux io_uring reactor cherry-picked and generalized from
+     twelve-dollar-server-challenge (Fidelity.Transport #12, TR-002, TR-003, TR-004, TR-005,
+     TR-011, TR-023, TR-025).
+
+     - Unique monotonic ReactorIncarnationId stamped into every TxSlabLease and OwnedFd (B1).
+     - Bound TX slab arena with refcounted in-flight ownership (Free/Leased/InFlight) and strict
+       SEND CQE correlation preventing premature release or overwrite (B2).
+     - Strictly unique monotonic OpUserData per submission with descriptor incarnation and
+       descriptor-kind gating (B3).
+     - Automatic multishot re-arming on -ENOBUFS replenishment inside recycleProvidedBuffer,
+       full error propagation, and TCP 0-byte EOF vs 0-byte UDP datagram distinction (B4).
+     - Checked PBUF_RING payload seam, required IORING_CQE_F_BUFFER flag, and Linux
+       io_uring_recvmsg_out metadata header normalization (B5).
+     - Clean drain admission stop, queued-CQE accounting on closeReactor, and idempotent
+       non-double-closing ring teardown (B6).
+     - Direct inline ProofKernel contracts binding runtime arrays and counters (B9).
+     - Independent per-op multishot re-arm telemetry and 65,536 tracked fd capacity (B10, B11).
+     - Signature-sealed opaque IoUringReactor, TxSlabLease, and OwnedFd (CCS8461).
+}///
+module Fidelity.Transport.Net.Sockets.IoUringReactor
+
+open Fidelity.Transport.Contracts.Lifecycle
+open Fidelity.Transport.Net.Sockets.SocketTypes
+
+let literal PBUF_RING_MIN = 16
+let literal PBUF_RING_MAX = 4096
+let literal TX_SLAB_MIN = 1
+let literal TX_SLAB_MAX = 1024
+let literal MAX_TX_ARENA_BYTES = 67108864
+let literal MAX_WORKERS = 256
+let literal MAX_TRACKED_FDS = 65536
+let literal MAX_CLOSE_DRAIN_CQES = 65536
+let literal MAX_REACTOR_INCARNATION = 1073741823 // 2^30 - 1: strictly monotonic, never wraps; upper 30 bits of 64-bit UserData
+let literal MAX_OP_SEQ = 4294967295              // 2^32 - 1: strictly monotonic per reactor, never wraps; lower 32 bits of UserData
+let literal OP_USERDATA_SHIFT_MUL = 4294967296   // 2^32
+let literal MAX_TX_SLOT_GEN = 4611686018427387903 // 2^62 - 1: strictly monotonic per slot, never wraps
+
+let literal BUF_KERNEL_OWNED = 0
+let literal BUF_APP_OWNED = 1
+
+let literal TX_SLAB_FREE = 0
+let literal TX_SLAB_LEASED = 1
+let literal TX_SLAB_IN_FLIGHT = 2
+
+let literal TX_META_STRIDE = 8
+let literal TX_OFF_STATE = 0
+let literal TX_OFF_GEN = 1
+let literal TX_OFF_TOKEN = 2
+let literal TX_OFF_REFCOUNT = 3
+let literal TX_OFF_OPID = 4
+let literal TX_OFF_OPKIND = 5
+let literal TX_OFF_FD = 6
+let literal TX_OFF_FDINC = 7
+
+/// Per-worker io_uring reactor configuration.
+type IoUringConfig : struct = {
+    WorkerId: int
+    WorkerCount: int
+    SqEntries: int
+    CqEntries: int
+    SetupFlags: int
+    PbufBgid: int
+    PbufRingSize: int
+    PbufBytes: int
+    TxSlabCount: int
+    TxSlabBytes: int
+    MaxTrackedFds: int
+    SocketOpts: SocketOptions
+}
+
+signature
+    /// Sealed opaque per-worker io_uring reactor (CCS8461).
+    type IoUringReactor
+
+    /// Sealed opaque incarnation- and generation-tagged TX slab lease (CCS8461).
+    type TxSlabLease
+
+    /// Sealed opaque typed descriptor handle bound to (Fd, Incarnation, Kind, ReactorId) (CCS8461, B1, B3, B11).
+    type OwnedFd
+
+    /// Event decoded from a processed io_uring CQE (zero heap allocation).
+    type IoUringEvent =
+        | AcceptedConn of OwnedFd * SocketAddr * bool
+        | AcceptedConnRearmFailed of OwnedFd * SocketAddr * SocketError
+        | RecvCompleted of OwnedFd * int * int * bool
+        | RecvCompletedRearmFailed of OwnedFd * int * int * SocketError
+        | RecvEof of OwnedFd
+        | RecvDatagramCompleted of OwnedFd * int * int * int * SocketAddr * int * bool
+        | RecvDatagramRearmFailed of OwnedFd * int * int * int * SocketAddr * int * SocketError
+        | SendCompleted of int * int * int
+        | OpIgnored
+
+    // Configuration & power-of-two helpers
+    val isPowerOfTwo (n: int) : bool
+    val defaultWorkerConfig (workerId: int) (workerCount: int) (pbufRingSize: int) (txSlabCount: int) : Result<IoUringConfig, SocketError>
+
+    // Lifecycle & state inspection
+    val createWorkerRing (ops: IoUringOps) (cfg: IoUringConfig) : Result<IoUringReactor, SocketError>
+    val reactorId (r: IoUringReactor) : int
+    val workerId (r: IoUringReactor) : int
+    val workerCount (r: IoUringReactor) : int
+    val ringFd (r: IoUringReactor) : int
+    val pbufRingSize (r: IoUringReactor) : int
+    val pbufBytes (r: IoUringReactor) : int
+    val kernelOwnedCount (r: IoUringReactor) : int
+    val appOwnedCount (r: IoUringReactor) : int
+    val txSlabCount (r: IoUringReactor) : int
+    val txActiveCount (r: IoUringReactor) : int
+    val txInFlightCount (r: IoUringReactor) : int
+    val maxTrackedFds (r: IoUringReactor) : int
+    val trackedFdCount (r: IoUringReactor) : int
+    val isMultishotArmed (r: IoUringReactor) (fdHandle: OwnedFd) : bool
+    val isFdEof (r: IoUringReactor) (fdHandle: OwnedFd) : bool
+    val hasPendingRearm (r: IoUringReactor) (fdHandle: OwnedFd) : bool
+    val acceptRearmCount (r: IoUringReactor) : int
+    val recvRearmCount (r: IoUringReactor) : int
+    val recvMsgRearmCount (r: IoUringReactor) : int
+    val multishotRearmCount (r: IoUringReactor) : int
+    val isClosed (r: IoUringReactor) : bool
+    val drainState (r: IoUringReactor) : DrainState
+
+    // Sealed OwnedFd accessors
+    val ownedFdRaw (h: OwnedFd) : int
+    val ownedFdIncarnation (h: OwnedFd) : int
+    val ownedFdKind (h: OwnedFd) : FdKind
+    val ownedFdReactorId (h: OwnedFd) : int
+
+    // Sealed TxSlabLease accessors
+    val leaseReactorId (lease: TxSlabLease) : int
+    val leaseSlotId (lease: TxSlabLease) : int
+    val leaseGeneration (lease: TxSlabLease) : int
+    val leaseToken (lease: TxSlabLease) : int
+    val leaseByteOffset (lease: TxSlabLease) : int
+    val leaseUsedBytes (lease: TxSlabLease) : int
+
+    // Provided Buffer Ring (PBUF_RING) checked payload access & ownership transitions
+    val isBufferAppOwned (r: IoUringReactor) (bufId: int) : bool
+    val providedBufferPayloadLen (r: IoUringReactor) (bufId: int) : int
+    val copyProvidedBufferPayload
+        (ops: IoUringOps)
+        (r: IoUringReactor)
+        (bufId: int)
+        (relOff: int)
+        (dst: View<int>)
+        (dstOff: int)
+        (len: int) : Result<int, SocketError>
+    val recycleProvidedBuffer (ops: IoUringOps) (r: IoUringReactor) (bufId: int) : Result<IoUringReactor, SocketError * IoUringReactor>
+
+    // Fixed bound TX Slab Pool (zero hot-path allocations, refcounted in-flight ownership)
+    val acquireTxSlab (r: IoUringReactor) (reqBytes: int) : Result<TxSlabLease * IoUringReactor, SocketError>
+    val writeTxSlabBytes (r: IoUringReactor) (lease: TxSlabLease) (dstOff: int) (src: ReadOnlyView<int>) (srcOff: int) (len: int) : Result<int, SocketError>
+    val copyProvidedBufferToTxSlab
+        (ops: IoUringOps)
+        (r: IoUringReactor)
+        (bufId: int)
+        (rxOff: int)
+        (lease: TxSlabLease)
+        (txOff: int)
+        (len: int) : Result<int, SocketError>
+    val releaseTxSlab (r: IoUringReactor) (lease: TxSlabLease) : Result<IoUringReactor, SocketError>
+    val copyInFlightTxBytes (r: IoUringReactor) (opUserData: int) (off: int) (dst: View<int>) (dstOff: int) (len: int) : Result<int, SocketError>
+
+    // Socket & multishot operations (returning unique monotonic OpUserData + updated reactor)
+    val openTcpListener (ops: IoUringOps) (r: IoUringReactor) (addr: SocketAddr) (opts: SocketOptions) (backlog: int) : Result<OwnedFd * IoUringReactor, SocketError>
+    val openUdpSocket (ops: IoUringOps) (r: IoUringReactor) (addr: SocketAddr) (opts: SocketOptions) : Result<OwnedFd * IoUringReactor, SocketError>
+    val registerAcceptedFd (r: IoUringReactor) (fd: int) : Result<OwnedFd * IoUringReactor, SocketError>
+    val closeTrackedFd (ops: IoUringOps) (r: IoUringReactor) (fdHandle: OwnedFd) : Result<IoUringReactor, SocketError>
+    val submitMultishotAccept (ops: IoUringOps) (r: IoUringReactor) (listenFd: OwnedFd) : Result<int * IoUringReactor, SocketError>
+    val submitMultishotRecv (ops: IoUringOps) (r: IoUringReactor) (fdHandle: OwnedFd) : Result<int * IoUringReactor, SocketError>
+    val submitRecvDatagram (ops: IoUringOps) (r: IoUringReactor) (fdHandle: OwnedFd) (nameCap: int) (ctrlCap: int) : Result<int * IoUringReactor, SocketError>
+    val submitSendFromSlab (ops: IoUringOps) (r: IoUringReactor) (fdHandle: OwnedFd) (lease: TxSlabLease) : Result<int * IoUringReactor, SocketError>
+    val submitSendDatagramFromSlab
+        (ops: IoUringOps)
+        (r: IoUringReactor)
+        (fdHandle: OwnedFd)
+        (dst: SocketAddr)
+        (lease: TxSlabLease)
+        (gsoSegSize: int) : Result<int * IoUringReactor, SocketError>
+
+    // CQE processing, multishot re-arming, drain & close
+    val processCqe (ops: IoUringOps) (r: IoUringReactor) (cqe: IoUringCqe) : Result<IoUringEvent * IoUringReactor, SocketError * IoUringReactor>
+    val pollOneCqe (ops: IoUringOps) (r: IoUringReactor) (minComplete: int) (nowNs: int) (deadline: DeadlineNs) (maxTimeoutMs: int) : Result<Option<IoUringEvent> * IoUringReactor, SocketError * IoUringReactor>
+    val beginDrain (r: IoUringReactor) (deadline: DeadlineNs) : Result<IoUringReactor, SocketError>
+    val closeReactorWithDrainLimit (ops: IoUringOps) (r: IoUringReactor) (maxDrainSteps: int) : Result<IoUringReactor, SocketError * IoUringReactor>
+    val closeReactor (ops: IoUringOps) (r: IoUringReactor) : Result<IoUringReactor, SocketError * IoUringReactor>
+end
+module IoUringReactor : gradeZero =
+    // B1 + B2: Injectively packs (ReactorId, OpSeq) into a strictly positive 63-bit UserData
+    // with zero wrapping and zero shared mutable globals.
+    let encodeOpUserData (reactorId: int) (opSeq: int) : int =
+        require (1 <= reactorId && reactorId <= MAX_REACTOR_INCARNATION && 1 <= opSeq && opSeq <= MAX_OP_SEQ)
+        ensure (fun ud -> ud >= 4294967297)
+        let hi = reactorId * 4294967296
+        let ud = hi + opSeq
+        if ud >= 4294967297 then ud else 4294967297
+
+    let decodeOpReactorId (ud: int) : int =
+        require (ud >= 0)
+        ensure (fun rid -> rid = ud / 4294967296 && rid >= 0)
+        ud / 4294967296
+
+    let allocValidatedReactorId (ops: IoUringOps) : Result<int, SocketError> =
+        ensure (fun res ->
+            match res with
+            | Ok rid -> 1 <= rid && rid <= MAX_REACTOR_INCARNATION
+            | Error e -> e = SocketError.CapacityExceeded)
+        match ops.AllocIncarnationId () with
+        | Error _ -> Error SocketError.CapacityExceeded
+        | Ok rid ->
+            if rid < 1 || rid > MAX_REACTOR_INCARNATION then
+                Error SocketError.CapacityExceeded
+            else
+                Ok rid
+
+    type TxSlabLease : struct = {
+        ReactorId: int
+        SlotId: int
+        SlotBase: int
+        SlotGenIdx: int
+        SlotTokIdx: int
+        SlotRefIdx: int
+        SlotOpIdx: int
+        SlotKindIdx: int
+        SlotFdIdx: int
+        Generation: int
+        LeaseToken: int
+        ByteOffset: int
+        CapacityBytes: int
+        UsedBytes: int
+    }
+        invariant (
+            1 <= ReactorId
+            && 0 <= SlotId
+            && 0 <= SlotBase
+            && SlotGenIdx = SlotBase + 1
+            && SlotTokIdx = SlotBase + 2
+            && SlotRefIdx = SlotBase + 3
+            && SlotOpIdx = SlotBase + 4
+            && SlotKindIdx = SlotBase + 5
+            && SlotFdIdx = SlotBase + 6
+            && 1 <= Generation
+            && 1 <= LeaseToken
+            && 0 <= ByteOffset
+            && 0 <= UsedBytes
+            && UsedBytes <= CapacityBytes
+        )
+
+    type OwnedFd : struct = {
+        Fd: int
+        Incarnation: int
+        Kind: FdKind
+        ReactorId: int
+    }
+        invariant (0 <= Fd && 1 <= Incarnation && 1 <= ReactorId)
+
+    type IoUringEvent =
+        | AcceptedConn of OwnedFd * SocketAddr * bool
+        | AcceptedConnRearmFailed of OwnedFd * SocketAddr * SocketError
+        | RecvCompleted of OwnedFd * int * int * bool
+        | RecvCompletedRearmFailed of OwnedFd * int * int * SocketError
+        | RecvEof of OwnedFd
+        | RecvDatagramCompleted of OwnedFd * int * int * int * SocketAddr * int * bool
+        | RecvDatagramRearmFailed of OwnedFd * int * int * int * SocketAddr * int * SocketError
+        | SendCompleted of int * int * int
+        | OpIgnored
+
+    type IoUringReactor = {
+        ReactorId: int
+        WorkerId: int
+        WorkerCount: int
+        RingFd: int
+        RingClosedFlag: int array
+        PbufBgid: int
+        PbufRingSize: int
+        PbufBytes: int
+        KernelOwnedCount: int
+        AppOwnedCount: int
+        BufOwner: int array
+        BufPayloadOffset: int array
+        BufPayloadLen: int array
+        CloseReclaimPending: int array
+        RecvMsgHdrScratch: int array
+        TxSlabCount: int
+        TxSlabBytes: int
+        TxActiveCount: int
+        TxInFlightCount: int
+        NextLeaseToken: int
+        NextTxCursor: int
+        TxArena: int array
+        TxSlotMeta: int array
+        MaxTrackedFds: int
+        TrackedFdCount: int
+        NextFdIncarnation: int
+        NextOpId: int
+        TrackedFds: int array
+        TrackedKind: int array
+        TrackedIncarnation: int array
+        TrackedEof: int array
+        MultishotArmed: int array
+        MultishotOp: int array
+        MultishotUserData: int array
+        PendingRearmOp: int array
+        RecvMsgNameCap: int array
+        RecvMsgCtrlCap: int array
+        AcceptRearmCount: int
+        RecvRearmCount: int
+        RecvMsgRearmCount: int
+        MultishotRearmCount: int
+        Drain: DrainState
+        Closed: bool
+    }
+
+    type PbufCounts : struct = {
+        KernelOwned: int
+        AppOwned: int
+    }
+
+    // ProofKernel inline ownership transition guards (no dummy prove lemmas, TR-025)
+    let pbufTransitionAcquire (kernelOwned: int) (appOwned: int) (ringSize: int) : PbufCounts =
+        require (ringSize >= 16 && 0 < kernelOwned && 0 <= appOwned && kernelOwned + appOwned = ringSize)
+        ensure (fun r -> 0 <= r.KernelOwned && 0 < r.AppOwned && r.KernelOwned + r.AppOwned = ringSize && r.KernelOwned = kernelOwned - 1 && r.AppOwned = appOwned + 1)
+        { KernelOwned = kernelOwned - 1; AppOwned = appOwned + 1 }
+
+    let pbufTransitionRecycle (kernelOwned: int) (appOwned: int) (ringSize: int) : PbufCounts =
+        require (ringSize >= 16 && 0 <= kernelOwned && 0 < appOwned && kernelOwned + appOwned = ringSize)
+        ensure (fun r -> 0 < r.KernelOwned && 0 <= r.AppOwned && r.KernelOwned + r.AppOwned = ringSize && r.KernelOwned = kernelOwned + 1 && r.AppOwned = appOwned - 1)
+        { KernelOwned = kernelOwned + 1; AppOwned = appOwned - 1 }
+
+    let txTransitionAcquire (active: int) (cap: int) : int =
+        require (cap >= 1 && 0 <= active && active < cap)
+        ensure (fun r -> 0 < r && r <= cap && r = active + 1)
+        active + 1
+
+    let txTransitionRelease (active: int) (cap: int) : int =
+        require (cap >= 1 && 0 < active && active <= cap)
+        ensure (fun r -> 0 <= r && r < cap && r = active - 1)
+        active - 1
+
+    let setBufOwnerSlot (bufOwner: int array) (bufId: int) (owner: int) : int array =
+        require (0 <= bufId && bufId < bufOwner.Length && (owner = BUF_KERNEL_OWNED || owner = BUF_APP_OWNED))
+        ensure (fun arr -> arr.Length = bufOwner.Length && arr.[bufId] = owner)
+        bufOwner.[bufId] <- owner
+        bufOwner
+
+    let txInFlightIncrement (inFlight: int) (active: int) : int =
+        require (0 <= inFlight && inFlight < active)
+        ensure (fun r -> 0 < r && r <= active && r = inFlight + 1)
+        inFlight + 1
+
+    let txInFlightDecrement (inFlight: int) (active: int) : int =
+        require (0 < inFlight && inFlight <= active)
+        ensure (fun r -> 0 <= r && r < active && r = inFlight - 1)
+        inFlight - 1
+
+    let fdKindToInt (k: FdKind) : int =
+        if k = FdKind.FdKindTcpListener then 1
+        elif k = FdKind.FdKindTcpStream then 2
+        elif k = FdKind.FdKindUdpSocket then 3
+        else 0
+
+    let intToFdKind (code: int) : FdKind =
+        if code = 1 then FdKind.FdKindTcpListener
+        elif code = 2 then FdKind.FdKindTcpStream
+        elif code = 3 then FdKind.FdKindUdpSocket
+        else FdKind.FdKindNone
+
+    let isPowerOfTwo (n: int) : bool =
+        n > 0 && (n &&& (n - 1)) = 0
+
+    let defaultWorkerConfig (workerId: int) (workerCount: int) (pbufRingSize: int) (txSlabCount: int) : Result<IoUringConfig, SocketError> =
+        if workerCount < 1 || workerCount > MAX_WORKERS || workerId < 0 || workerId >= workerCount then
+            Error SocketError.InvalidConfig
+        elif not (isPowerOfTwo pbufRingSize) || pbufRingSize < PBUF_RING_MIN || pbufRingSize > PBUF_RING_MAX then
+            Error SocketError.InvalidConfig
+        elif txSlabCount < TX_SLAB_MIN || txSlabCount > TX_SLAB_MAX then
+            Error SocketError.InvalidConfig
+        else
+            let mandatoryFlags =
+                IORING_SETUP_SINGLE_ISSUER
+                ||| IORING_SETUP_DEFER_TASKRUN
+                ||| IORING_SETUP_CQSIZE
+                ||| IORING_SETUP_SUBMIT_ALL
+            Ok {
+                WorkerId = workerId
+                WorkerCount = workerCount
+                SqEntries = 256
+                CqEntries = 1024
+                SetupFlags = mandatoryFlags
+                PbufBgid = 0
+                PbufRingSize = pbufRingSize
+                PbufBytes = 2048
+                TxSlabCount = txSlabCount
+                TxSlabBytes = 4096
+                MaxTrackedFds = 256
+                SocketOpts = SocketTypes.defaultTcpOptions true
+            }
+
+    let createWorkerRing (ops: IoUringOps) (cfg: IoUringConfig) : Result<IoUringReactor, SocketError> =
+        ensure (fun res ->
+            match res with
+            | Ok r ->
+                r.ReactorId >= 1
+                && r.KernelOwnedCount = r.PbufRingSize
+                && r.AppOwnedCount = 0
+                && r.KernelOwnedCount + r.AppOwnedCount = r.PbufRingSize
+                && r.TxActiveCount = 0
+                && r.TxInFlightCount = 0
+                && r.Closed = false
+            | Error _ -> true)
+        if cfg.WorkerCount < 1 || cfg.WorkerCount > MAX_WORKERS || cfg.WorkerId < 0 || cfg.WorkerId >= cfg.WorkerCount then
+            Error SocketError.InvalidConfig
+        elif not (isPowerOfTwo cfg.PbufRingSize) || cfg.PbufRingSize < PBUF_RING_MIN || cfg.PbufRingSize > PBUF_RING_MAX then
+            Error SocketError.InvalidConfig
+        elif cfg.PbufBytes < 64 || cfg.PbufBytes > 65536 then
+            Error SocketError.InvalidConfig
+        elif cfg.TxSlabCount < TX_SLAB_MIN || cfg.TxSlabCount > TX_SLAB_MAX then
+            Error SocketError.InvalidConfig
+        elif cfg.TxSlabBytes < 64 || cfg.TxSlabBytes > 4194304 then
+            Error SocketError.InvalidConfig
+        elif cfg.TxSlabCount > MAX_TX_ARENA_BYTES / cfg.TxSlabBytes then
+            Error SocketError.InvalidConfig
+        elif cfg.SqEntries < 1 || cfg.SqEntries > 32768 || cfg.CqEntries < cfg.SqEntries || cfg.CqEntries > 65536 then
+            Error SocketError.InvalidConfig
+        elif cfg.MaxTrackedFds < 1 || cfg.MaxTrackedFds > MAX_TRACKED_FDS then
+            Error SocketError.InvalidConfig
+        elif cfg.PbufBgid < 0 || cfg.PbufBgid > 65535 then
+            Error SocketError.InvalidConfig
+        elif (cfg.SetupFlags &&& IORING_SETUP_SINGLE_ISSUER) <> IORING_SETUP_SINGLE_ISSUER then
+            Error SocketError.InvalidConfig
+        elif (cfg.SetupFlags &&& IORING_SETUP_DEFER_TASKRUN) <> IORING_SETUP_DEFER_TASKRUN then
+            Error SocketError.InvalidConfig
+        elif cfg.WorkerCount > 1 && not cfg.SocketOpts.ReusePort then
+            // Multi-core worker rings require SO_REUSEPORT sharding.
+            Error SocketError.InvalidConfig
+        else
+            match ops.IoUringSetup cfg.SqEntries cfg.CqEntries cfg.SetupFlags with
+            | Error e ->
+                // Exact EPERM -> IoUringUnavailable with ZERO silent fallback to PollReactor.
+                Error (SocketTypes.mapIoUringSetupErrno e)
+            | Ok rfd ->
+                if rfd < 0 then
+                    Error SocketError.BadFileDescriptor
+                else
+                    match ops.RegisterPbufRing rfd cfg.PbufBgid cfg.PbufRingSize cfg.PbufBytes with
+                    | Error e ->
+                        ops.CloseRing rfd
+                        Error (SocketTypes.mapPosixErrno e)
+                    | Ok () ->
+                        match allocValidatedReactorId ops with
+                        | Error allocErr ->
+                            ops.CloseRing rfd
+                            Error allocErr
+                        | Ok incarnationId ->
+                            let arenaBytes = cfg.TxSlabCount * cfg.TxSlabBytes
+                            let bufOwner : int array = Array.zeroCreate cfg.PbufRingSize
+                            let bufPayloadOff : int array = Array.zeroCreate cfg.PbufRingSize
+                            let bufPayloadLen : int array = Array.zeroCreate cfg.PbufRingSize
+                            let hdrScratch : int array = Array.zeroCreate IORING_RECVMSG_OUT_HDR_BYTES
+                            let txArena : int array = Array.zeroCreate arenaBytes
+                            let slabCnt = cfg.TxSlabCount
+                            let txMetaLen = slabCnt * TX_META_STRIDE
+                            let txMeta : int array = Array.zeroCreate txMetaLen
+                            if slabCnt >= 1 then
+                                let mutable i = 0
+                                while i < slabCnt do
+                                    invariant (0 <= i && i <= slabCnt)
+                                    decreases (slabCnt - i)
+                                    let b = i * 8
+                                    if b >= 0 && b + 7 < txMeta.Length then
+                                        txMeta.[b + 1] <- 1
+                                        txMeta.[b + 6] <- -1
+                                    i <- i + 1
+                            let trackedFds : int array = Array.zeroCreate cfg.MaxTrackedFds
+                            let trackedKind : int array = Array.zeroCreate cfg.MaxTrackedFds
+                            let trackedInc : int array = Array.zeroCreate cfg.MaxTrackedFds
+                            let trackedEof : int array = Array.zeroCreate cfg.MaxTrackedFds
+                            let msArmed : int array = Array.zeroCreate cfg.MaxTrackedFds
+                            let msOp : int array = Array.zeroCreate cfg.MaxTrackedFds
+                            let msUd : int array = Array.zeroCreate cfg.MaxTrackedFds
+                            let pendRearm : int array = Array.zeroCreate cfg.MaxTrackedFds
+                            let recvMsgNameCap : int array = Array.zeroCreate cfg.MaxTrackedFds
+                            let recvMsgCtrlCap : int array = Array.zeroCreate cfg.MaxTrackedFds
+                            let mutable j = 0
+                            while j < cfg.MaxTrackedFds do
+                                invariant (0 <= j && j <= cfg.MaxTrackedFds)
+                                decreases (cfg.MaxTrackedFds - j)
+                                trackedFds.[j] <- -1
+                                j <- j + 1
+                            let created : IoUringReactor = {
+                                ReactorId = incarnationId
+                                WorkerId = cfg.WorkerId
+                                WorkerCount = cfg.WorkerCount
+                                RingFd = rfd
+                                RingClosedFlag = Array.zeroCreate 1
+                                PbufBgid = cfg.PbufBgid
+                                PbufRingSize = cfg.PbufRingSize
+                                PbufBytes = cfg.PbufBytes
+                                KernelOwnedCount = cfg.PbufRingSize
+                                AppOwnedCount = 0
+                                BufOwner = bufOwner
+                                BufPayloadOffset = bufPayloadOff
+                                BufPayloadLen = bufPayloadLen
+                                CloseReclaimPending = Array.zeroCreate cfg.PbufRingSize
+                                RecvMsgHdrScratch = hdrScratch
+                                TxSlabCount = cfg.TxSlabCount
+                                TxSlabBytes = cfg.TxSlabBytes
+                                TxActiveCount = 0
+                                TxInFlightCount = 0
+                                NextLeaseToken = 1
+                                NextTxCursor = 0
+                                TxArena = txArena
+                                TxSlotMeta = txMeta
+                                MaxTrackedFds = cfg.MaxTrackedFds
+                                TrackedFdCount = 0
+                                NextFdIncarnation = 1
+                                NextOpId = 1
+                                TrackedFds = trackedFds
+                                TrackedKind = trackedKind
+                                TrackedIncarnation = trackedInc
+                                TrackedEof = trackedEof
+                                MultishotArmed = msArmed
+                                MultishotOp = msOp
+                                MultishotUserData = msUd
+                                PendingRearmOp = pendRearm
+                                RecvMsgNameCap = recvMsgNameCap
+                                RecvMsgCtrlCap = recvMsgCtrlCap
+                                AcceptRearmCount = 0
+                                RecvRearmCount = 0
+                                RecvMsgRearmCount = 0
+                                MultishotRearmCount = 0
+                                Drain = Lifecycle.openDrain ()
+                                Closed = false
+                            }
+                            Ok created
+
+    let reactorId (r: IoUringReactor) : int = r.ReactorId
+    let workerId (r: IoUringReactor) : int = r.WorkerId
+    let workerCount (r: IoUringReactor) : int = r.WorkerCount
+    let ringFd (r: IoUringReactor) : int = r.RingFd
+    let pbufRingSize (r: IoUringReactor) : int = r.PbufRingSize
+    let pbufBytes (r: IoUringReactor) : int = r.PbufBytes
+    let kernelOwnedCount (r: IoUringReactor) : int = r.KernelOwnedCount
+    let appOwnedCount (r: IoUringReactor) : int = r.AppOwnedCount
+    let txSlabCount (r: IoUringReactor) : int = r.TxSlabCount
+    let txActiveCount (r: IoUringReactor) : int = r.TxActiveCount
+    let txInFlightCount (r: IoUringReactor) : int = r.TxInFlightCount
+    let maxTrackedFds (r: IoUringReactor) : int = r.MaxTrackedFds
+    let trackedFdCount (r: IoUringReactor) : int = r.TrackedFdCount
+    let acceptRearmCount (r: IoUringReactor) : int = r.AcceptRearmCount
+    let recvRearmCount (r: IoUringReactor) : int = r.RecvRearmCount
+    let recvMsgRearmCount (r: IoUringReactor) : int = r.RecvMsgRearmCount
+    let multishotRearmCount (r: IoUringReactor) : int = r.MultishotRearmCount
+    let isClosed (r: IoUringReactor) : bool = r.Closed || (r.RingClosedFlag.Length > 0 && r.RingClosedFlag.[0] <> 0)
+    let drainState (r: IoUringReactor) : DrainState = r.Drain
+
+    let ownedFdRaw (h: OwnedFd) : int = h.Fd
+    let ownedFdIncarnation (h: OwnedFd) : int = h.Incarnation
+    let ownedFdKind (h: OwnedFd) : FdKind = h.Kind
+    let ownedFdReactorId (h: OwnedFd) : int = h.ReactorId
+
+    let leaseReactorId (lease: TxSlabLease) : int = lease.ReactorId
+    let leaseSlotId (lease: TxSlabLease) : int = lease.SlotId
+    let leaseGeneration (lease: TxSlabLease) : int = lease.Generation
+    let leaseToken (lease: TxSlabLease) : int = lease.LeaseToken
+    let leaseByteOffset (lease: TxSlabLease) : int = lease.ByteOffset
+    let leaseUsedBytes (lease: TxSlabLease) : int = lease.UsedBytes
+
+    let isBufferAppOwned (r: IoUringReactor) (bufId: int) : bool =
+        if bufId < 0 || bufId >= r.PbufRingSize || bufId >= r.BufOwner.Length then false
+        else r.BufOwner.[bufId] = BUF_APP_OWNED
+
+    let providedBufferPayloadLen (r: IoUringReactor) (bufId: int) : int =
+        if bufId < 0 || bufId >= r.PbufRingSize || bufId >= r.BufOwner.Length || bufId >= r.BufPayloadLen.Length then -1
+        elif r.BufOwner.[bufId] <> BUF_APP_OWNED then -1
+        else r.BufPayloadLen.[bufId]
+
+    let findTrackedFd (r: IoUringReactor) (fd: int) : int =
+        ensure (fun idx -> -1 <= idx && idx < r.TrackedFds.Length)
+        let n = r.TrackedFds.Length
+        let lim =
+            if r.TrackedFdCount < 0 then 0
+            elif r.TrackedFdCount < n then r.TrackedFdCount
+            else n
+        let mutable i = 0
+        let mutable found = -1
+        while i < lim && found = -1 do
+            invariant (0 <= i && i <= lim && -1 <= found && found < lim)
+            decreases (lim - i)
+            if r.TrackedFds.[i] = fd then
+                found <- i
+            i <- i + 1
+        found
+
+    let findOwnedFd (r: IoUringReactor) (h: OwnedFd) : int =
+        ensure (fun idx -> -1 <= idx && idx < r.TrackedFds.Length)
+        if h.ReactorId <> r.ReactorId then -1
+        else
+            let idx = findTrackedFd r h.Fd
+            if idx < 0 || idx >= r.TrackedIncarnation.Length || idx >= r.TrackedKind.Length then -1
+            elif r.TrackedIncarnation.[idx] <> h.Incarnation then -1
+            elif r.TrackedKind.[idx] <> fdKindToInt h.Kind then -1
+            else idx
+
+    let isMultishotArmed (r: IoUringReactor) (fdHandle: OwnedFd) : bool =
+        let idx = findOwnedFd r fdHandle
+        if idx < 0 || idx >= r.MultishotArmed.Length then false
+        else r.MultishotArmed.[idx] = 1
+
+    let isFdEof (r: IoUringReactor) (fdHandle: OwnedFd) : bool =
+        let idx = findOwnedFd r fdHandle
+        if idx < 0 || idx >= r.TrackedEof.Length then false
+        else r.TrackedEof.[idx] = 1
+
+    let hasPendingRearm (r: IoUringReactor) (fdHandle: OwnedFd) : bool =
+        let idx = findOwnedFd r fdHandle
+        if idx < 0 || idx >= r.PendingRearmOp.Length then false
+        else r.PendingRearmOp.[idx] <> 0
+
+    let findInFlightTxSlot (r: IoUringReactor) (opId: int) : int =
+        ensure (fun s -> -1 <= s && (r.TxSlabCount <= 0 || s < r.TxSlabCount))
+        let capByLen = r.TxSlotMeta.Length / 8
+        let lim =
+            if opId <= 0 || r.TxSlabCount <= 0 then 0
+            elif r.TxSlabCount < capByLen then r.TxSlabCount
+            else capByLen
+        let mutable i = 0
+        let mutable found = -1
+        while i < lim && found = -1 do
+            invariant (0 <= i && i <= lim && -1 <= found && found < lim)
+            decreases (lim - i)
+            let b = i * 8
+            if b >= 0 && b + 7 < r.TxSlotMeta.Length && r.TxSlotMeta.[b + TX_OFF_STATE] = TX_SLAB_IN_FLIGHT && r.TxSlotMeta.[b + TX_OFF_OPID] = opId then
+                found <- i
+            i <- i + 1
+        if found >= 0 && found < r.TxSlabCount then found else -1
+
+    let addTrackedFd (r: IoUringReactor) (fd: int) (kind: FdKind) : Result<OwnedFd * IoUringReactor, SocketError> =
+        if isClosed r then
+            Error SocketError.ReactorClosed
+        elif r.ReactorId < 1 then
+            Error SocketError.InvalidState
+        elif fd < 0 then
+            Error SocketError.BadFileDescriptor
+        elif findTrackedFd r fd <> -1 then
+            Error SocketError.DuplicateFd
+        elif r.TrackedFdCount < 0
+             || r.TrackedFdCount >= r.MaxTrackedFds
+             || r.TrackedFdCount >= r.TrackedFds.Length
+             || r.TrackedFdCount >= r.TrackedKind.Length
+             || r.TrackedFdCount >= r.TrackedIncarnation.Length
+             || r.TrackedFdCount >= r.TrackedEof.Length
+             || r.TrackedFdCount >= r.MultishotArmed.Length
+             || r.TrackedFdCount >= r.MultishotOp.Length
+             || r.TrackedFdCount >= r.MultishotUserData.Length
+             || r.TrackedFdCount >= r.PendingRearmOp.Length
+             || r.TrackedFdCount >= r.RecvMsgNameCap.Length
+             || r.TrackedFdCount >= r.RecvMsgCtrlCap.Length then
+            Error SocketError.CapacityExceeded
+        else
+            let idx = r.TrackedFdCount
+            let inc = if r.NextFdIncarnation < 1 then 1 else r.NextFdIncarnation
+            let kindCode = fdKindToInt kind
+            r.TrackedFds.[idx] <- fd
+            r.TrackedKind.[idx] <- kindCode
+            r.TrackedIncarnation.[idx] <- inc
+            r.TrackedEof.[idx] <- 0
+            r.MultishotArmed.[idx] <- 0
+            r.MultishotOp.[idx] <- 0
+            r.MultishotUserData.[idx] <- 0
+            r.PendingRearmOp.[idx] <- 0
+            r.RecvMsgNameCap.[idx] <- 0
+            r.RecvMsgCtrlCap.[idx] <- 0
+            let handle : OwnedFd = {
+                Fd = fd
+                Incarnation = inc
+                Kind = kind
+                ReactorId = r.ReactorId
+            }
+            Ok (handle, { r with TrackedFdCount = r.TrackedFdCount + 1; NextFdIncarnation = inc + 1 })
+
+    /// B5: Checked provided-buffer payload access seam validating app ownership and exact payload slice bounds.
+    let copyProvidedBufferPayload
+        (ops: IoUringOps)
+        (r: IoUringReactor)
+        (bufId: int)
+        (relOff: int)
+        (dst: View<int>)
+        (dstOff: int)
+        (len: int) : Result<int, SocketError> =
+        ensure (fun res ->
+            match res with
+            | Ok copied -> copied = len && 0 <= relOff && 0 <= len && 0 <= bufId
+            | Error _ -> true)
+        let dstLen = View.length dst
+        if isClosed r then
+            Error SocketError.ReactorClosed
+        elif bufId < 0
+             || bufId >= r.PbufRingSize
+             || bufId >= r.BufOwner.Length
+             || bufId >= r.BufPayloadOffset.Length
+             || bufId >= r.BufPayloadLen.Length then
+            Error SocketError.InvalidBufferId
+        elif r.BufOwner.[bufId] <> BUF_APP_OWNED then
+            Error SocketError.InvalidState
+        else
+            let pOff = r.BufPayloadOffset.[bufId]
+            let pLen = r.BufPayloadLen.[bufId]
+            if pOff < 0 || pLen < 0 || pOff > r.PbufBytes || pLen > r.PbufBytes - pOff then
+                Error SocketError.ProtocolViolation
+            elif relOff < 0 || len < 0 || relOff > pLen || len > pLen - relOff then
+                Error SocketError.InvalidArgument
+            elif dstOff < 0 || dstOff > dstLen || len > dstLen - dstOff then
+                Error SocketError.InvalidArgument
+            elif len = 0 then
+                Ok 0
+            else
+                match ops.ReadPbufBytes r.RingFd r.PbufBgid bufId (pOff + relOff) dst dstOff len with
+                | Error e -> Error (SocketTypes.mapPosixErrno e)
+                | Ok copied ->
+                    if copied <> len then Error SocketError.ProtocolViolation
+                    else Ok copied
+
+    type RearmStepOutcome = {
+        Reactor: IoUringReactor
+        OutK: int
+        OutA: int
+        OutRingSz: int
+        OutPbufB: int
+        Failed: bool
+        Err: SocketError
+    }
+
+    let rearmOnePendingFd
+        (ops: IoUringOps)
+        (r: IoUringReactor)
+        (idx: int)
+        (expK: int)
+        (expA: int)
+        (expRingSz: int)
+        (expPbufB: int) : RearmStepOutcome =
+        require (expK >= 0 && expA >= 0 && expK + expA = expRingSz)
+        ensure (fun o ->
+            o.OutK >= 0 && o.OutA >= 0
+            && o.OutK = expK && o.OutA = expA && o.OutRingSz = expRingSz && o.OutPbufB = expPbufB
+            && o.OutK + o.OutA = o.OutRingSz)
+        if idx < 0
+           || idx >= r.TrackedFds.Length
+           || idx >= r.TrackedEof.Length
+           || idx >= r.MultishotArmed.Length
+           || idx >= r.MultishotOp.Length
+           || idx >= r.MultishotUserData.Length
+           || idx >= r.PendingRearmOp.Length
+           || idx >= r.RecvMsgNameCap.Length
+           || idx >= r.RecvMsgCtrlCap.Length then
+            let keptR = { r with KernelOwnedCount = expK; AppOwnedCount = expA; PbufRingSize = expRingSz; PbufBytes = expPbufB }
+            { Reactor = keptR; OutK = expK; OutA = expA; OutRingSz = expRingSz; OutPbufB = expPbufB; Failed = false; Err = SocketError.ProtocolViolation }
+        else
+            let pendOp = r.PendingRearmOp.[idx]
+            let fd = r.TrackedFds.[idx]
+            if pendOp <> 0 && fd >= 0 && r.MultishotArmed.[idx] = 0 && r.TrackedEof.[idx] = 0 then
+                let opSeq = r.NextOpId
+                if r.ReactorId < 1 || r.ReactorId > MAX_REACTOR_INCARNATION || opSeq < 1 || opSeq > MAX_OP_SEQ then
+                    let keptR = { r with KernelOwnedCount = expK; AppOwnedCount = expA; PbufRingSize = expRingSz; PbufBytes = expPbufB }
+                    { Reactor = keptR; OutK = expK; OutA = expA; OutRingSz = expRingSz; OutPbufB = expPbufB; Failed = true; Err = SocketError.CapacityExceeded }
+                else
+                    let ud = encodeOpUserData r.ReactorId opSeq
+                    if pendOp = IORING_OP_RECV then
+                        match ops.SubmitMultishotRecv r.RingFd fd r.PbufBgid ud with
+                        | Ok () ->
+                            r.MultishotArmed.[idx] <- 1
+                            r.MultishotOp.[idx] <- IORING_OP_RECV
+                            r.MultishotUserData.[idx] <- ud
+                            r.PendingRearmOp.[idx] <- 0
+                            let nextR = {
+                                r with
+                                    KernelOwnedCount = expK
+                                    AppOwnedCount = expA
+                                    PbufRingSize = expRingSz
+                                    PbufBytes = expPbufB
+                                    NextOpId = opSeq + 1
+                                    RecvRearmCount = r.RecvRearmCount + 1
+                                    MultishotRearmCount = r.MultishotRearmCount + 1
+                            }
+                            { Reactor = nextR; OutK = expK; OutA = expA; OutRingSz = expRingSz; OutPbufB = expPbufB; Failed = false; Err = SocketError.ProtocolViolation }
+                        | Error e ->
+                            r.PendingRearmOp.[idx] <- IORING_OP_RECV
+                            let keptR = { r with KernelOwnedCount = expK; AppOwnedCount = expA; PbufRingSize = expRingSz; PbufBytes = expPbufB }
+                            { Reactor = keptR; OutK = expK; OutA = expA; OutRingSz = expRingSz; OutPbufB = expPbufB; Failed = true; Err = SocketTypes.mapPosixErrno e }
+                    elif pendOp = IORING_OP_RECVMSG then
+                        let nCap = r.RecvMsgNameCap.[idx]
+                        let cCap = r.RecvMsgCtrlCap.[idx]
+                        match ops.SubmitRecvMsgDatagram r.RingFd fd r.PbufBgid nCap cCap ud with
+                        | Ok () ->
+                            r.MultishotArmed.[idx] <- 1
+                            r.MultishotOp.[idx] <- IORING_OP_RECVMSG
+                            r.MultishotUserData.[idx] <- ud
+                            r.PendingRearmOp.[idx] <- 0
+                            let nextR = {
+                                r with
+                                    KernelOwnedCount = expK
+                                    AppOwnedCount = expA
+                                    PbufRingSize = expRingSz
+                                    PbufBytes = expPbufB
+                                    NextOpId = opSeq + 1
+                                    RecvMsgRearmCount = r.RecvMsgRearmCount + 1
+                                    MultishotRearmCount = r.MultishotRearmCount + 1
+                            }
+                            { Reactor = nextR; OutK = expK; OutA = expA; OutRingSz = expRingSz; OutPbufB = expPbufB; Failed = false; Err = SocketError.ProtocolViolation }
+                        | Error e ->
+                            r.PendingRearmOp.[idx] <- IORING_OP_RECVMSG
+                            let keptR = { r with KernelOwnedCount = expK; AppOwnedCount = expA; PbufRingSize = expRingSz; PbufBytes = expPbufB }
+                            { Reactor = keptR; OutK = expK; OutA = expA; OutRingSz = expRingSz; OutPbufB = expPbufB; Failed = true; Err = SocketTypes.mapPosixErrno e }
+                    else
+                        r.PendingRearmOp.[idx] <- 0
+                        let keptR = { r with KernelOwnedCount = expK; AppOwnedCount = expA; PbufRingSize = expRingSz; PbufBytes = expPbufB }
+                        { Reactor = keptR; OutK = expK; OutA = expA; OutRingSz = expRingSz; OutPbufB = expPbufB; Failed = false; Err = SocketError.ProtocolViolation }
+            else
+                let keptR = { r with KernelOwnedCount = expK; AppOwnedCount = expA; PbufRingSize = expRingSz; PbufBytes = expPbufB }
+                { Reactor = keptR; OutK = expK; OutA = expA; OutRingSz = expRingSz; OutPbufB = expPbufB; Failed = false; Err = SocketError.ProtocolViolation }
+
+    let rearmPendingDepletedFds
+        (ops: IoUringOps)
+        (r: IoUringReactor)
+        (expK: int)
+        (expA: int)
+        (expRingSz: int)
+        (expPbufB: int)
+        (checkedBufId: int) : RearmStepOutcome =
+        require (expK >= 0 && expA >= 0 && expPbufB >= 0 && expK + expA = expRingSz && 0 <= checkedBufId && checkedBufId < expRingSz)
+        ensure (fun o ->
+            o.OutK >= 0 && o.OutA >= 0 && o.OutPbufB >= 0
+            && o.OutK = expK && o.OutA = expA && o.OutRingSz = expRingSz && o.OutPbufB = expPbufB
+            && checkedBufId < o.OutRingSz
+            && o.OutK + o.OutA = o.OutRingSz)
+        if isClosed r || r.Drain.Phase <> DrainPhase.DrainOpen || expK <= 0 then
+            let keptR = { r with KernelOwnedCount = expK; AppOwnedCount = expA; PbufRingSize = expRingSz; PbufBytes = expPbufB }
+            { Reactor = keptR; OutK = expK; OutA = expA; OutRingSz = expRingSz; OutPbufB = expPbufB; Failed = false; Err = SocketError.ProtocolViolation }
+        else
+            let lim =
+                if r.TrackedFdCount < 0 then 0
+                elif r.TrackedFdCount <= r.TrackedFds.Length
+                     && r.TrackedFdCount <= r.TrackedEof.Length
+                     && r.TrackedFdCount <= r.MultishotArmed.Length
+                     && r.TrackedFdCount <= r.MultishotOp.Length
+                     && r.TrackedFdCount <= r.MultishotUserData.Length
+                     && r.TrackedFdCount <= r.PendingRearmOp.Length then
+                    r.TrackedFdCount
+                else 0
+            let mutable curR = r
+            let mutable i = 0
+            let mutable failed = false
+            let mutable errCode = SocketError.ProtocolViolation
+            while i < lim && not failed do
+                invariant (0 <= i && i <= lim)
+                decreases (lim - i)
+                let stepOut = rearmOnePendingFd ops curR i expK expA expRingSz expPbufB
+                curR <- stepOut.Reactor
+                if stepOut.Failed then
+                    failed <- true
+                    errCode <- stepOut.Err
+                i <- i + 1
+            let finalR = { curR with KernelOwnedCount = expK; AppOwnedCount = expA; PbufRingSize = expRingSz; PbufBytes = expPbufB }
+            { Reactor = finalR; OutK = expK; OutA = expA; OutRingSz = expRingSz; OutPbufB = expPbufB; Failed = failed; Err = errCode }
+
+    /// Pure PBUF_RING recycle transition (B9: proved statically without opaque I/O havoc).
+    let commitRecycleProvidedBufferDirect (r: IoUringReactor) (bufId: int) : IoUringReactor =
+        require (
+            0 <= bufId && bufId < r.PbufRingSize
+            && bufId < r.BufOwner.Length && bufId < r.BufPayloadOffset.Length && bufId < r.BufPayloadLen.Length
+            && r.PbufRingSize >= PBUF_RING_MIN
+            && 0 <= r.KernelOwnedCount && 0 < r.AppOwnedCount
+            && r.KernelOwnedCount + r.AppOwnedCount = r.PbufRingSize
+        )
+        ensure (fun r1 ->
+            r1.PbufRingSize = r.PbufRingSize
+            && 0 <= bufId && bufId < r1.BufOwner.Length
+            && r1.BufOwner.[bufId] = BUF_KERNEL_OWNED
+            && r1.KernelOwnedCount = r.KernelOwnedCount + 1
+            && r1.AppOwnedCount = r.AppOwnedCount - 1
+            && r1.KernelOwnedCount > 0 && r1.AppOwnedCount >= 0
+            && r1.KernelOwnedCount + r1.AppOwnedCount = r1.PbufRingSize)
+        r.BufPayloadOffset.[bufId] <- 0
+        r.BufPayloadLen.[bufId] <- 0
+        let nextCounts = pbufTransitionRecycle r.KernelOwnedCount r.AppOwnedCount r.PbufRingSize
+        let nextR = { r with PbufRingSize = r.PbufRingSize; BufOwner = r.BufOwner; KernelOwnedCount = nextCounts.KernelOwned; AppOwnedCount = nextCounts.AppOwned }
+        nextR.BufOwner.[bufId] <- BUF_KERNEL_OWNED
+        nextR
+
+    let stampPbufCounts
+        (r: IoUringReactor)
+        (k: int)
+        (a: int)
+        (ringSz: int)
+        (pbufB: int)
+        (checkedBufId: int)
+        (checkedOff: int)
+        (checkedLen: int) : IoUringReactor =
+        require (0 <= k && 0 <= a && k + a = ringSz && 0 <= checkedBufId && checkedBufId < ringSz && 0 <= checkedOff && 0 <= checkedLen && checkedOff + checkedLen <= pbufB)
+        ensure (fun r1 ->
+            r1.KernelOwnedCount = k
+            && r1.AppOwnedCount = a
+            && r1.PbufRingSize = ringSz
+            && r1.PbufBytes = pbufB
+            && checkedBufId < r1.PbufRingSize
+            && checkedLen <= r1.PbufBytes
+            && checkedOff + checkedLen <= r1.PbufBytes
+            && r1.KernelOwnedCount + r1.AppOwnedCount = r1.PbufRingSize)
+        { r with KernelOwnedCount = k; AppOwnedCount = a; PbufRingSize = ringSz; PbufBytes = pbufB }
+
+    /// Returns an app-owned PBUF_RING slot to the kernel and automatically re-arms any depleted
+    /// multishot receive operations (B4). B9: Proves count conservation directly on recycleProvidedBuffer.
+    let recycleProvidedBuffer (ops: IoUringOps) (r: IoUringReactor) (bufId: int) : Result<IoUringReactor, SocketError * IoUringReactor> =
+        ensure (fun res ->
+            match res with
+            | Ok r1 ->
+                0 <= bufId && bufId < r1.PbufRingSize
+                && r1.KernelOwnedCount > 0
+                && r1.AppOwnedCount >= 0
+                && r1.KernelOwnedCount + r1.AppOwnedCount = r1.PbufRingSize
+            | Error (_, _r1) -> true)
+        if isClosed r then
+            Error (SocketError.ReactorClosed, r)
+        elif bufId < 0
+             || bufId >= r.PbufRingSize
+             || bufId >= r.BufOwner.Length
+             || bufId >= r.BufPayloadOffset.Length
+             || bufId >= r.BufPayloadLen.Length then
+            Error (SocketError.InvalidBufferId, r)
+        elif r.BufOwner.[bufId] <> BUF_APP_OWNED then
+            // Strict double-return guard: zero mutation to ownership arrays or counters.
+            Error (SocketError.DoubleReturnBufferId, r)
+        elif r.PbufRingSize < PBUF_RING_MIN || r.KernelOwnedCount < 0 || r.AppOwnedCount <= 0 || r.KernelOwnedCount + r.AppOwnedCount <> r.PbufRingSize then
+            Error (SocketError.InvalidState, r)
+        else
+            match ops.ReturnPbufId r.RingFd r.PbufBgid bufId with
+            | Error e -> Error (SocketTypes.mapPosixErrno e, r)
+            | Ok () ->
+                let k0 = r.KernelOwnedCount
+                let a0 = r.AppOwnedCount
+                let rs0 = r.PbufRingSize
+                let pb0 = r.PbufBytes
+                if bufId >= 0
+                   && bufId < rs0
+                   && bufId < r.BufOwner.Length
+                   && bufId < r.BufPayloadOffset.Length
+                   && bufId < r.BufPayloadLen.Length
+                   && rs0 >= PBUF_RING_MIN && rs0 <= PBUF_RING_MAX
+                   && pb0 >= 0
+                   && k0 >= 0
+                   && a0 > 0
+                   && k0 + a0 = rs0 then
+                    let r1 = commitRecycleProvidedBufferDirect r bufId
+                    let k1 = k0 + 1
+                    let a1 = a0 - 1
+                    let rearmOut = rearmPendingDepletedFds ops r1 k1 a1 rs0 pb0 bufId
+                    let r2 = stampPbufCounts rearmOut.Reactor rearmOut.OutK rearmOut.OutA rearmOut.OutRingSz rearmOut.OutPbufB bufId 0 0
+                    if rearmOut.Failed then Error (rearmOut.Err, r2)
+                    else Ok r2
+                else
+                    Error (SocketError.InvalidState, r)
+
+    /// Acquires a free TX slab from the bound TX arena, stamping unique ReactorId + Generation + LeaseToken (B1, B2, B9).
+    /// ProofKernel proves TX_SLAB_IN_FLIGHT slots can never be reacquired and all slot arrays match the returned lease.
+    let findFreeTxSlot (r: IoUringReactor) : int =
+        require (r.TxSlabCount >= 1)
+        ensure (fun idx -> -1 <= idx && idx < r.TxSlabCount)
+        let capByLen = r.TxSlotMeta.Length / 8
+        let cap =
+            if r.TxSlabCount < 1 then 0
+            elif r.TxSlabCount <= capByLen then r.TxSlabCount
+            else 0
+        if cap <= 0 then -1
+        else
+            let start = if r.NextTxCursor >= 0 && r.NextTxCursor < cap then r.NextTxCursor else 0
+            let mutable found = -1
+            let mutable k = 0
+            while k < cap && found = -1 do
+                invariant (0 <= k && k <= cap && -1 <= found && found < cap)
+                decreases (cap - k)
+                let cand = (start + k) % cap
+                let b = cand * 8
+                if cand >= 0 && cand < cap && b >= 0 && b + 7 < r.TxSlotMeta.Length && r.TxSlotMeta.[b + TX_OFF_STATE] = TX_SLAB_FREE && r.TxSlotMeta.[b + TX_OFF_REFCOUNT] = 0 then
+                    found <- cand
+                k <- k + 1
+            found
+
+    let acquireTxSlab (r: IoUringReactor) (reqBytes: int) : Result<TxSlabLease * IoUringReactor, SocketError> =
+        ensure (fun res ->
+            match res with
+            | Ok (lease, r1) ->
+                lease.ReactorId = r.ReactorId
+                && 0 <= lease.SlotId && lease.SlotId < r1.TxSlabCount
+                && 0 <= lease.SlotBase && lease.SlotBase < r1.TxSlotMeta.Length
+                && 0 <= lease.SlotRefIdx && lease.SlotRefIdx < r1.TxSlotMeta.Length
+                && r1.TxSlotMeta.[lease.SlotBase] = TX_SLAB_LEASED
+                && r1.TxSlotMeta.[lease.SlotRefIdx] = 1
+                && r1.TxActiveCount = r.TxActiveCount + 1
+                && r1.TxActiveCount <= r1.TxSlabCount
+            | Error _ -> true)
+        if isClosed r then
+            Error SocketError.ReactorClosed
+        elif r.ReactorId < 1 then
+            Error SocketError.InvalidState
+        elif reqBytes < 0 || reqBytes > r.TxSlabBytes then
+            Error SocketError.InvalidArgument
+        elif r.TxSlabCount < 1 || r.TxActiveCount < 0 || r.TxActiveCount >= r.TxSlabCount then
+            Error SocketError.TxSlabExhausted
+        elif r.TxSlotMeta.Length < r.TxSlabCount * 8 then
+            Error SocketError.InvalidState
+        else
+            let found = findFreeTxSlot r
+            if found < 0 || found >= r.TxSlabCount then
+                Error SocketError.TxSlabExhausted
+            else
+                let b = found * 8
+                if b < 0 || b + 7 >= r.TxSlotMeta.Length then
+                    Error SocketError.InvalidState
+                else
+                    let gen = if r.TxSlotMeta.[b + 1] < 1 then 1 else r.TxSlotMeta.[b + 1]
+                    let tok = if r.NextLeaseToken < 1 then 1 else r.NextLeaseToken
+                    let byteOff = found * r.TxSlabBytes
+                    if byteOff < 0 || byteOff > r.TxArena.Length || r.TxSlabBytes > r.TxArena.Length - byteOff then
+                        Error SocketError.InvalidState
+                    else
+                        let nextActive = txTransitionAcquire r.TxActiveCount r.TxSlabCount
+                        let nextCursor = (found + 1) % r.TxSlabCount
+                        let lease : TxSlabLease = {
+                            ReactorId = r.ReactorId
+                            SlotId = found
+                            SlotBase = b
+                            SlotGenIdx = b + 1
+                            SlotTokIdx = b + 2
+                            SlotRefIdx = b + 3
+                            SlotOpIdx = b + 4
+                            SlotKindIdx = b + 5
+                            SlotFdIdx = b + 6
+                            Generation = gen
+                            LeaseToken = tok
+                            ByteOffset = byteOff
+                            CapacityBytes = r.TxSlabBytes
+                            UsedBytes = reqBytes
+                        }
+                        let nextReactor = {
+                            r with
+                                ReactorId = r.ReactorId
+                                TxSlabCount = r.TxSlabCount
+                                TxSlotMeta = r.TxSlotMeta
+                                TxActiveCount = nextActive
+                                NextLeaseToken = tok + 1
+                                NextTxCursor = nextCursor
+                        }
+                        let incIdx = lease.SlotFdIdx + 1
+                        if 0 <= lease.SlotBase && incIdx < nextReactor.TxSlotMeta.Length then
+                            nextReactor.TxSlotMeta.[lease.SlotBase] <- TX_SLAB_LEASED
+                            nextReactor.TxSlotMeta.[lease.SlotGenIdx] <- gen
+                            nextReactor.TxSlotMeta.[lease.SlotTokIdx] <- tok
+                            nextReactor.TxSlotMeta.[lease.SlotRefIdx] <- 1
+                            nextReactor.TxSlotMeta.[lease.SlotOpIdx] <- 0
+                            nextReactor.TxSlotMeta.[lease.SlotKindIdx] <- 0
+                            nextReactor.TxSlotMeta.[lease.SlotFdIdx] <- -1
+                            nextReactor.TxSlotMeta.[incIdx] <- 0
+                            Ok (lease, nextReactor)
+                        else
+                            Error SocketError.InvalidState
+
+    /// B2: Writes payload bytes into the bound TX slab arena; refuses foreign leases and TX_SLAB_IN_FLIGHT slabs.
+    let writeTxSlabBytes
+        (r: IoUringReactor)
+        (lease: TxSlabLease)
+        (dstOff: int)
+        (src: ReadOnlyView<int>)
+        (srcOff: int)
+        (len: int) : Result<int, SocketError> =
+        let srcLen = View.length src
+        let slot = lease.SlotId
+        let b = slot * 8
+        if isClosed r then
+            Error SocketError.ReactorClosed
+        elif lease.ReactorId <> r.ReactorId then
+            Error SocketError.StaleTxLease
+        elif slot < 0 || slot >= r.TxSlabCount || b < 0 || b + 7 >= r.TxSlotMeta.Length then
+            Error SocketError.StaleTxLease
+        elif r.TxSlotMeta.[b + TX_OFF_GEN] <> lease.Generation || r.TxSlotMeta.[b + TX_OFF_TOKEN] <> lease.LeaseToken then
+            Error SocketError.StaleTxLease
+        elif r.TxSlotMeta.[b + TX_OFF_STATE] = TX_SLAB_IN_FLIGHT || r.TxSlotMeta.[b + TX_OFF_REFCOUNT] > 1 then
+            // Never permit mutating a TX slab while an async send is in-flight!
+            Error SocketError.SlabInFlight
+        elif r.TxSlotMeta.[b + TX_OFF_STATE] <> TX_SLAB_LEASED then
+            Error SocketError.StaleTxLease
+        elif dstOff < 0 || len < 0 || dstOff > lease.UsedBytes || len > lease.UsedBytes - dstOff then
+            Error SocketError.InvalidArgument
+        elif srcOff < 0 || srcOff > srcLen || len > srcLen - srcOff then
+            Error SocketError.InvalidArgument
+        elif lease.ByteOffset > r.TxArena.Length || lease.UsedBytes > r.TxArena.Length - lease.ByteOffset then
+            Error SocketError.InvalidState
+        else
+            let baseDst = lease.ByteOffset + dstOff
+            let mutable i = 0
+            while i < len do
+                invariant (0 <= i && i <= len)
+                decreases (len - i)
+                r.TxArena.[baseDst + i] <- src.[srcOff + i]
+                i <- i + 1
+            Ok len
+
+    /// B2 + B5: Copies received payload directly from an app-owned provided buffer into a leased (non-in-flight) TX slab.
+    let copyProvidedBufferToTxSlab
+        (ops: IoUringOps)
+        (r: IoUringReactor)
+        (bufId: int)
+        (rxOff: int)
+        (lease: TxSlabLease)
+        (txOff: int)
+        (len: int) : Result<int, SocketError> =
+        let slot = lease.SlotId
+        let b = slot * 8
+        if isClosed r then
+            Error SocketError.ReactorClosed
+        elif lease.ReactorId <> r.ReactorId then
+            Error SocketError.StaleTxLease
+        elif slot < 0 || slot >= r.TxSlabCount || b < 0 || b + 7 >= r.TxSlotMeta.Length then
+            Error SocketError.StaleTxLease
+        elif r.TxSlotMeta.[b + TX_OFF_GEN] <> lease.Generation || r.TxSlotMeta.[b + TX_OFF_TOKEN] <> lease.LeaseToken then
+            Error SocketError.StaleTxLease
+        elif r.TxSlotMeta.[b + TX_OFF_STATE] = TX_SLAB_IN_FLIGHT || r.TxSlotMeta.[b + TX_OFF_REFCOUNT] > 1 then
+            Error SocketError.SlabInFlight
+        elif r.TxSlotMeta.[b + TX_OFF_STATE] <> TX_SLAB_LEASED then
+            Error SocketError.StaleTxLease
+        elif txOff < 0 || len < 0 || txOff > lease.UsedBytes || len > lease.UsedBytes - txOff then
+            Error SocketError.InvalidArgument
+        elif lease.ByteOffset > r.TxArena.Length || lease.UsedBytes > r.TxArena.Length - lease.ByteOffset then
+            Error SocketError.InvalidState
+        else
+            copyProvidedBufferPayload ops r bufId rxOff (View.ofArray r.TxArena) (lease.ByteOffset + txOff) len
+
+    let writeTxReleaseMeta
+        (meta: int array)
+        (iSt: int)
+        (iGen: int)
+        (iTok: int)
+        (iRef: int)
+        (iOp: int)
+        (iKind: int)
+        (iFd: int)
+        (iInc: int)
+        (nextGen: int) : int array =
+        require (
+            0 <= iSt
+            && iGen = iSt + 1 && iTok = iSt + 2 && iRef = iSt + 3
+            && iOp = iSt + 4 && iKind = iSt + 5 && iFd = iSt + 6 && iInc = iSt + 7
+            && iInc < meta.Length
+            && nextGen >= 1
+        )
+        ensure (fun arr ->
+            arr.Length = meta.Length
+            && 0 <= iSt && iSt < arr.Length
+            && 0 <= iGen && iGen < arr.Length
+            && 0 <= iTok && iTok < arr.Length
+            && 0 <= iRef && iRef < arr.Length
+            && arr.[iSt] = TX_SLAB_FREE
+            && arr.[iGen] = nextGen
+            && arr.[iTok] = 0
+            && arr.[iRef] = 0)
+        meta.[iInc] <- 0
+        meta.[iFd] <- -1
+        meta.[iKind] <- 0
+        meta.[iOp] <- 0
+        meta.[iSt] <- TX_SLAB_FREE
+        meta.[iTok] <- 0
+        meta.[iRef] <- 0
+        meta.[iGen] <- nextGen
+        meta
+
+    let writeTxInFlightStep1
+        (meta: int array)
+        (iSt: int)
+        (iRef: int)
+        (iKind: int)
+        (iInc: int)
+        (opKind: int)
+        (fdInc: int) : int array =
+        require (
+            0 <= iSt
+            && iRef = iSt + 3 && iKind = iSt + 5 && iInc = iSt + 7
+            && iInc < meta.Length
+            && opKind >= 0 && fdInc >= 0
+        )
+        ensure (fun arr ->
+            arr.Length = meta.Length
+            && 0 <= iSt && iSt < arr.Length
+            && 0 <= iRef && iRef < arr.Length
+            && 0 <= iKind && iKind < arr.Length
+            && arr.[iSt] = TX_SLAB_IN_FLIGHT
+            && arr.[iRef] = 2
+            && arr.[iKind] = opKind)
+        meta.[iInc] <- -1
+        meta.[iInc] <- fdInc
+        meta.[iSt] <- TX_SLAB_IN_FLIGHT
+        meta.[iRef] <- 2
+        meta.[iKind] <- opKind
+        meta
+
+    let writeTxInFlightStep2
+        (meta: int array)
+        (iSt: int)
+        (iRef: int)
+        (iKind: int)
+        (iFd: int)
+        (opKind: int)
+        (fd: int) : int array =
+        require (
+            0 <= iSt
+            && iRef = iSt + 3 && iKind = iSt + 5 && iFd = iSt + 6
+            && iFd < meta.Length
+            && opKind >= 0 && fd >= 0
+            && meta.[iSt] = TX_SLAB_IN_FLIGHT
+            && meta.[iRef] = 2
+            && meta.[iKind] = opKind
+        )
+        ensure (fun arr ->
+            arr.Length = meta.Length
+            && 0 <= iSt && iSt < arr.Length
+            && 0 <= iRef && iRef < arr.Length
+            && 0 <= iKind && iKind < arr.Length
+            && 0 <= iFd && iFd < arr.Length
+            && arr.[iSt] = TX_SLAB_IN_FLIGHT
+            && arr.[iRef] = 2
+            && arr.[iKind] = opKind
+            && arr.[iFd] = fd)
+        meta.[iFd] <- fd
+        meta
+
+    let writeTxInFlightStep3
+        (meta: int array)
+        (iSt: int)
+        (iRef: int)
+        (iOp: int)
+        (iKind: int)
+        (iFd: int)
+        (ud: int)
+        (opKind: int)
+        (fd: int) : int array =
+        require (
+            0 <= iSt
+            && iRef = iSt + 3 && iOp = iSt + 4 && iKind = iSt + 5 && iFd = iSt + 6
+            && iFd < meta.Length
+            && ud >= OP_USERDATA_SHIFT_MUL + 1
+            && opKind >= 0 && fd >= 0
+            && meta.[iSt] = TX_SLAB_IN_FLIGHT
+            && meta.[iRef] = 2
+            && meta.[iKind] = opKind
+            && meta.[iFd] = fd
+        )
+        ensure (fun arr ->
+            arr.Length = meta.Length
+            && 0 <= iSt && iSt < arr.Length
+            && 0 <= iRef && iRef < arr.Length
+            && 0 <= iOp && iOp < arr.Length
+            && 0 <= iKind && iKind < arr.Length
+            && 0 <= iFd && iFd < arr.Length
+            && arr.[iSt] = TX_SLAB_IN_FLIGHT
+            && arr.[iRef] = 2
+            && arr.[iOp] = ud
+            && arr.[iKind] = opKind
+            && arr.[iFd] = fd)
+        meta.[iOp] <- ud
+        meta
+
+    let writeTxInFlightMeta
+        (meta: int array)
+        (iSt: int)
+        (iRef: int)
+        (iOp: int)
+        (iKind: int)
+        (iFd: int)
+        (iInc: int)
+        (ud: int)
+        (opKind: int)
+        (fd: int)
+        (fdInc: int) : int array =
+        require (
+            0 <= iSt
+            && iRef = iSt + 3 && iOp = iSt + 4 && iKind = iSt + 5 && iFd = iSt + 6 && iInc = iSt + 7
+            && iSt < iRef && iRef < iOp && iOp < iKind && iKind < iFd && iFd < iInc
+            && iInc < meta.Length
+            && ud >= OP_USERDATA_SHIFT_MUL + 1
+            && opKind >= 0
+            && fd >= 0
+            && fdInc >= 0
+        )
+        ensure (fun arr ->
+            arr.Length = meta.Length
+            && 0 <= iSt && iSt < arr.Length
+            && 0 <= iRef && iRef < arr.Length
+            && 0 <= iOp && iOp < arr.Length
+            && 0 <= iKind && iKind < arr.Length
+            && 0 <= iFd && iFd < arr.Length
+            && arr.[iSt] = TX_SLAB_IN_FLIGHT
+            && arr.[iRef] = 2
+            && arr.[iOp] = ud
+            && arr.[iKind] = opKind
+            && arr.[iFd] = fd)
+        let m1 = writeTxInFlightStep1 meta iSt iRef iKind iInc opKind fdInc
+        let m2 = writeTxInFlightStep2 m1 iSt iRef iKind iFd opKind fd
+        let m3 = writeTxInFlightStep3 m2 iSt iRef iOp iKind iFd ud opKind fd
+        m3
+
+    let commitReleaseTxSlabDirect (r: IoUringReactor) (lease: TxSlabLease) (nextGen: int) : IoUringReactor =
+        require (
+            lease.ReactorId = r.ReactorId
+            && 0 <= lease.SlotId && lease.SlotId < r.TxSlabCount
+            && 0 <= lease.SlotBase
+            && lease.SlotGenIdx = lease.SlotBase + 1
+            && lease.SlotTokIdx = lease.SlotBase + 2
+            && lease.SlotRefIdx = lease.SlotBase + 3
+            && lease.SlotOpIdx = lease.SlotBase + 4
+            && lease.SlotKindIdx = lease.SlotBase + 5
+            && lease.SlotFdIdx = lease.SlotBase + 6
+            && lease.SlotBase + 7 < r.TxSlotMeta.Length
+            && nextGen = lease.Generation + 1
+            && nextGen >= 1
+            && r.TxSlabCount >= 1
+            && 0 < r.TxActiveCount && r.TxActiveCount <= r.TxSlabCount
+        )
+        ensure (fun r1 ->
+            r1.ReactorId = r.ReactorId
+            && r1.TxSlabCount = r.TxSlabCount
+            && 0 <= lease.SlotId && lease.SlotId < r1.TxSlabCount
+            && 0 <= lease.SlotBase && lease.SlotBase < r1.TxSlotMeta.Length
+            && 0 <= lease.SlotGenIdx && lease.SlotGenIdx < r1.TxSlotMeta.Length
+            && 0 <= lease.SlotTokIdx && lease.SlotTokIdx < r1.TxSlotMeta.Length
+            && 0 <= lease.SlotRefIdx && lease.SlotRefIdx < r1.TxSlotMeta.Length
+            && r1.TxSlotMeta.[lease.SlotBase] = TX_SLAB_FREE
+            && r1.TxSlotMeta.[lease.SlotGenIdx] = lease.Generation + 1
+            && r1.TxSlotMeta.[lease.SlotTokIdx] = 0
+            && r1.TxSlotMeta.[lease.SlotRefIdx] = 0
+            && r1.TxActiveCount = r.TxActiveCount - 1)
+        let incIdx = lease.SlotBase + 7
+        let updatedMeta = writeTxReleaseMeta r.TxSlotMeta lease.SlotBase lease.SlotGenIdx lease.SlotTokIdx lease.SlotRefIdx lease.SlotOpIdx lease.SlotKindIdx lease.SlotFdIdx incIdx nextGen
+        let nextActive = txTransitionRelease r.TxActiveCount r.TxSlabCount
+        let nextR = {
+            r with
+                ReactorId = r.ReactorId
+                TxSlabCount = r.TxSlabCount
+                TxSlotMeta = updatedMeta
+                TxActiveCount = nextActive
+        }
+        nextR
+
+    /// Releases a leased TX slab back to the reactor pool.
+    /// B1: Rejects cross-worker/foreign ReactorId leases with StaleTxLease.
+    /// B2: Refuses TX_SLAB_IN_FLIGHT slabs with SlabInFlight until SEND CQE completes.
+    /// B9: Proves slot transitions to TX_SLAB_FREE, RefCount = 0, Gen = prev + 1, Token = 0, and TxActiveCount decrements.
+    let releaseTxSlab (r: IoUringReactor) (lease: TxSlabLease) : Result<IoUringReactor, SocketError> =
+        ensure (fun res ->
+            match res with
+            | Ok r1 ->
+                lease.ReactorId = r.ReactorId
+                && 0 <= lease.SlotId && lease.SlotId < r1.TxSlabCount
+                && 0 <= lease.SlotBase && lease.SlotBase < r1.TxSlotMeta.Length
+                && 0 <= lease.SlotGenIdx && lease.SlotGenIdx < r1.TxSlotMeta.Length
+                && 0 <= lease.SlotTokIdx && lease.SlotTokIdx < r1.TxSlotMeta.Length
+                && 0 <= lease.SlotRefIdx && lease.SlotRefIdx < r1.TxSlotMeta.Length
+                && r1.TxSlotMeta.[lease.SlotBase] = TX_SLAB_FREE
+                && r1.TxSlotMeta.[lease.SlotGenIdx] = lease.Generation + 1
+                && r1.TxSlotMeta.[lease.SlotTokIdx] = 0
+                && r1.TxSlotMeta.[lease.SlotRefIdx] = 0
+                && r1.TxActiveCount = r.TxActiveCount - 1
+            | Error _ -> true)
+        let slot = lease.SlotId
+        let b = lease.SlotBase
+        if lease.ReactorId <> r.ReactorId then
+            // B1: Cross-reactor or recreated-reactor lease substitution rejected without mutating state.
+            Error SocketError.StaleTxLease
+        elif slot < 0 || slot >= r.TxSlabCount || b <> slot * 8 || b < 0 || b + 7 >= r.TxSlotMeta.Length then
+            Error SocketError.StaleTxLease
+        elif r.TxSlotMeta.[b + 1] <> lease.Generation || r.TxSlotMeta.[b + 2] <> lease.LeaseToken then
+            // Stale lease after slot reuse or double release: zero mutation!
+            Error SocketError.StaleTxLease
+        elif r.TxSlotMeta.[b] = TX_SLAB_IN_FLIGHT || r.TxSlotMeta.[b + 3] > 1 then
+            // B2: Slab still owned by in-flight kernel SEND operation!
+            Error SocketError.SlabInFlight
+        elif r.TxSlotMeta.[b] <> TX_SLAB_LEASED then
+            Error SocketError.StaleTxLease
+        elif r.TxSlabCount < 1 || r.TxActiveCount <= 0 || r.TxActiveCount > r.TxSlabCount || r.TxInFlightCount > r.TxActiveCount - 1 then
+            Error SocketError.InvalidState
+        elif lease.Generation < 1 || lease.Generation >= MAX_TX_SLOT_GEN then
+            Error SocketError.CapacityExceeded
+        else
+            let nextGen = lease.Generation + 1
+            if lease.ReactorId = r.ReactorId
+               && 0 <= lease.SlotId && lease.SlotId < r.TxSlabCount
+               && 0 <= lease.SlotBase
+               && lease.SlotGenIdx = lease.SlotBase + 1
+               && lease.SlotTokIdx = lease.SlotBase + 2
+               && lease.SlotRefIdx = lease.SlotBase + 3
+               && lease.SlotOpIdx = lease.SlotBase + 4
+               && lease.SlotKindIdx = lease.SlotBase + 5
+               && lease.SlotFdIdx = lease.SlotBase + 6
+               && lease.SlotBase + 7 < r.TxSlotMeta.Length
+               && nextGen = lease.Generation + 1
+               && nextGen >= 1
+               && r.TxSlabCount >= 1
+               && 0 < r.TxActiveCount && r.TxActiveCount <= r.TxSlabCount then
+                let nextR = commitReleaseTxSlabDirect r lease nextGen
+                Ok nextR
+            else
+                Error SocketError.InvalidState
+
+    /// B2: Read-only inspection of live registered TX slab bytes for an active in-flight SEND/SENDMSG
+    /// operation, modeling deferred kernel DMA consumption at CQE completion time.
+    let copyInFlightTxBytes
+        (r: IoUringReactor)
+        (opUserData: int)
+        (off: int)
+        (dst: View<int>)
+        (dstOff: int)
+        (len: int) : Result<int, SocketError> =
+        let dstLen = View.length dst
+        if isClosed r then
+            Error SocketError.ReactorClosed
+        elif opUserData < 4294967297 || decodeOpReactorId opUserData <> r.ReactorId then
+            Error SocketError.StaleTxLease
+        elif off < 0 || len < 0 || dstOff < 0 || dstOff > dstLen || len > dstLen - dstOff then
+            Error SocketError.InvalidArgument
+        else
+            let meta = r.TxSlotMeta
+            let slabCnt = r.TxSlabCount
+            if slabCnt < 1 then
+                Error SocketError.InvalidState
+            else
+                let mutable slot = -1
+                let mutable s = 0
+                while s < slabCnt && slot = -1 do
+                    invariant (0 <= s && s <= slabCnt && -1 <= slot && slot < slabCnt)
+                    decreases (slabCnt - s)
+                    let b = s * TX_META_STRIDE
+                    if b >= 0 && b + TX_OFF_OPID < meta.Length then
+                        if meta.[b + TX_OFF_STATE] = TX_SLAB_IN_FLIGHT && meta.[b + TX_OFF_OPID] = opUserData then
+                            slot <- s
+                    s <- s + 1
+                if slot < 0 || slot >= r.TxSlabCount then
+                    Error SocketError.StaleTxLease
+                else
+                    let slotOff = slot * r.TxSlabBytes
+                    let arena = r.TxArena
+                    if off <> slotOff || len > r.TxSlabBytes || off + len > arena.Length then
+                        Error SocketError.InvalidArgument
+                    else
+                        let mutable i = 0
+                        while i < len do
+                            invariant (0 <= i && i <= len && off + len <= arena.Length && dstOff + len <= dstLen)
+                            decreases (len - i)
+                            dst.[dstOff + i] <- arena.[off + i]
+                            i <- i + 1
+                        Ok len
+
+    let openTcpListener
+        (ops: IoUringOps)
+        (r: IoUringReactor)
+        (addr: SocketAddr)
+        (opts: SocketOptions)
+        (backlog: int) : Result<OwnedFd * IoUringReactor, SocketError> =
+        if isClosed r then
+            Error SocketError.ReactorClosed
+        elif r.Drain.Phase <> DrainPhase.DrainOpen then
+            Error SocketError.InvalidState
+        elif backlog < 1 then
+            Error SocketError.InvalidConfig
+        elif r.WorkerCount > 1 && not opts.ReusePort then
+            Error SocketError.InvalidConfig
+        else
+            match SocketTypes.validateSocketAddr addr with
+            | Error e -> Error e
+            | Ok validAddr ->
+                match SocketTypes.validateSocketOptions validAddr.Family SocketType.SockStream opts with
+                | Error e -> Error e
+                | Ok validOpts ->
+                    let flags = SOCK_NONBLOCK ||| SOCK_CLOEXEC
+                    match ops.CreateSocket validAddr.Family SocketType.SockStream flags validOpts with
+                    | Error e -> Error (SocketTypes.mapPosixErrno e)
+                    | Ok fd ->
+                        if fd < 0 then
+                            Error SocketError.BadFileDescriptor
+                        else
+                            match ops.BindAndListen fd validAddr backlog with
+                            | Error e ->
+                                ops.CloseFd fd
+                                Error (SocketTypes.mapPosixErrno e)
+                            | Ok () ->
+                                match addTrackedFd r fd FdKind.FdKindTcpListener with
+                                | Error e ->
+                                    ops.CloseFd fd
+                                    Error e
+                                | Ok (handle, r1) -> Ok (handle, r1)
+
+    let openUdpSocket
+        (ops: IoUringOps)
+        (r: IoUringReactor)
+        (addr: SocketAddr)
+        (opts: SocketOptions) : Result<OwnedFd * IoUringReactor, SocketError> =
+        if isClosed r then
+            Error SocketError.ReactorClosed
+        elif r.Drain.Phase <> DrainPhase.DrainOpen then
+            Error SocketError.InvalidState
+        elif r.WorkerCount > 1 && not opts.ReusePort then
+            Error SocketError.InvalidConfig
+        else
+            match SocketTypes.validateSocketAddr addr with
+            | Error e -> Error e
+            | Ok validAddr ->
+                match SocketTypes.validateSocketOptions validAddr.Family SocketType.SockDgram opts with
+                | Error e -> Error e
+                | Ok validOpts ->
+                    let flags = SOCK_NONBLOCK ||| SOCK_CLOEXEC
+                    match ops.CreateSocket validAddr.Family SocketType.SockDgram flags validOpts with
+                    | Error e -> Error (SocketTypes.mapPosixErrno e)
+                    | Ok fd ->
+                        if fd < 0 then
+                            Error SocketError.BadFileDescriptor
+                        else
+                            match ops.BindDatagram fd validAddr with
+                            | Error e ->
+                                ops.CloseFd fd
+                                Error (SocketTypes.mapPosixErrno e)
+                            | Ok () ->
+                                match addTrackedFd r fd FdKind.FdKindUdpSocket with
+                                | Error e ->
+                                    ops.CloseFd fd
+                                    Error e
+                                | Ok (handle, r1) -> Ok (handle, r1)
+
+    let registerAcceptedFd (r: IoUringReactor) (fd: int) : Result<OwnedFd * IoUringReactor, SocketError> =
+        if r.Drain.Phase <> DrainPhase.DrainOpen then
+            Error SocketError.InvalidState
+        else
+            addTrackedFd r fd FdKind.FdKindTcpStream
+
+    let closeTrackedFd (ops: IoUringOps) (r: IoUringReactor) (fdHandle: OwnedFd) : Result<IoUringReactor, SocketError> =
+        if isClosed r then
+            Error SocketError.ReactorClosed
+        elif r.TrackedFdCount <= 0 then
+            Error SocketError.BadFileDescriptor
+        else
+            let idx = findOwnedFd r fdHandle
+            if idx < 0
+               || idx >= r.TrackedFds.Length
+               || idx >= r.TrackedKind.Length
+               || idx >= r.TrackedIncarnation.Length
+               || idx >= r.TrackedEof.Length
+               || idx >= r.MultishotArmed.Length
+               || idx >= r.MultishotOp.Length
+               || idx >= r.MultishotUserData.Length
+               || idx >= r.PendingRearmOp.Length
+               || idx >= r.RecvMsgNameCap.Length
+               || idx >= r.RecvMsgCtrlCap.Length then
+                Error SocketError.BadFileDescriptor
+            else
+                ops.CloseFd fdHandle.Fd
+                let last = r.TrackedFdCount - 1
+                if last >= 0
+                   && last < r.TrackedFds.Length
+                   && last < r.TrackedKind.Length
+                   && last < r.TrackedIncarnation.Length
+                   && last < r.TrackedEof.Length
+                   && last < r.MultishotArmed.Length
+                   && last < r.MultishotOp.Length
+                   && last < r.MultishotUserData.Length
+                   && last < r.PendingRearmOp.Length
+                   && last < r.RecvMsgNameCap.Length
+                   && last < r.RecvMsgCtrlCap.Length then
+                    if idx <> last then
+                        r.TrackedFds.[idx] <- r.TrackedFds.[last]
+                        r.TrackedKind.[idx] <- r.TrackedKind.[last]
+                        r.TrackedIncarnation.[idx] <- r.TrackedIncarnation.[last]
+                        r.TrackedEof.[idx] <- r.TrackedEof.[last]
+                        r.MultishotArmed.[idx] <- r.MultishotArmed.[last]
+                        r.MultishotOp.[idx] <- r.MultishotOp.[last]
+                        r.MultishotUserData.[idx] <- r.MultishotUserData.[last]
+                        r.PendingRearmOp.[idx] <- r.PendingRearmOp.[last]
+                        r.RecvMsgNameCap.[idx] <- r.RecvMsgNameCap.[last]
+                        r.RecvMsgCtrlCap.[idx] <- r.RecvMsgCtrlCap.[last]
+                    r.TrackedFds.[last] <- -1
+                    r.TrackedKind.[last] <- 0
+                    r.TrackedIncarnation.[last] <- 0
+                    r.TrackedEof.[last] <- 0
+                    r.MultishotArmed.[last] <- 0
+                    r.MultishotOp.[last] <- 0
+                    r.MultishotUserData.[last] <- 0
+                    r.PendingRearmOp.[last] <- 0
+                    r.RecvMsgNameCap.[last] <- 0
+                    r.RecvMsgCtrlCap.[last] <- 0
+                Ok { r with TrackedFdCount = last }
+
+    let submitMultishotAccept (ops: IoUringOps) (r: IoUringReactor) (listenFd: OwnedFd) : Result<int * IoUringReactor, SocketError> =
+        if isClosed r then
+            Error SocketError.ReactorClosed
+        elif r.Drain.Phase <> DrainPhase.DrainOpen then
+            Error SocketError.InvalidState
+        else
+            let idx = findOwnedFd r listenFd
+            if idx < 0
+               || idx >= r.TrackedKind.Length
+               || idx >= r.MultishotArmed.Length
+               || idx >= r.MultishotOp.Length
+               || idx >= r.MultishotUserData.Length
+               || idx >= r.PendingRearmOp.Length then
+                Error SocketError.BadFileDescriptor
+            elif r.TrackedKind.[idx] <> 1 then
+                Error SocketError.InvalidArgument
+            elif r.MultishotArmed.[idx] <> 0 then
+                Error SocketError.AlreadyArmed
+            elif r.ReactorId < 1 || r.ReactorId > MAX_REACTOR_INCARNATION || r.NextOpId < 1 || r.NextOpId > MAX_OP_SEQ then
+                Error SocketError.CapacityExceeded
+            else
+                let opSeq = r.NextOpId
+                let ud = encodeOpUserData r.ReactorId opSeq
+                match ops.SubmitMultishotAccept r.RingFd listenFd.Fd ud with
+                | Error e -> Error (SocketTypes.mapPosixErrno e)
+                | Ok () ->
+                    r.MultishotArmed.[idx] <- 1
+                    r.MultishotOp.[idx] <- IORING_OP_ACCEPT
+                    r.MultishotUserData.[idx] <- ud
+                    r.PendingRearmOp.[idx] <- 0
+                    Ok (ud, { r with NextOpId = opSeq + 1 })
+
+    let submitMultishotRecv (ops: IoUringOps) (r: IoUringReactor) (fdHandle: OwnedFd) : Result<int * IoUringReactor, SocketError> =
+        if isClosed r then
+            Error SocketError.ReactorClosed
+        elif r.Drain.Phase <> DrainPhase.DrainOpen then
+            Error SocketError.InvalidState
+        elif r.KernelOwnedCount <= 0 then
+            Error SocketError.BufferRingExhausted
+        else
+            let idx = findOwnedFd r fdHandle
+            if idx < 0
+               || idx >= r.TrackedKind.Length
+               || idx >= r.TrackedEof.Length
+               || idx >= r.MultishotArmed.Length
+               || idx >= r.MultishotOp.Length
+               || idx >= r.MultishotUserData.Length
+               || idx >= r.PendingRearmOp.Length then
+                Error SocketError.BadFileDescriptor
+            elif r.TrackedKind.[idx] <> 2 && r.TrackedKind.[idx] <> 3 then
+                // B3: Strictly reject TcpListener (kind = 1) or untyped fds for multishot recv!
+                Error SocketError.InvalidArgument
+            elif r.TrackedEof.[idx] <> 0 then
+                Error SocketError.InvalidState
+            elif r.MultishotArmed.[idx] <> 0 then
+                // B3: Strictly reject duplicate armed multishot submission!
+                Error SocketError.AlreadyArmed
+            elif r.ReactorId < 1 || r.ReactorId > MAX_REACTOR_INCARNATION || r.NextOpId < 1 || r.NextOpId > MAX_OP_SEQ then
+                Error SocketError.CapacityExceeded
+            else
+                let opSeq = r.NextOpId
+                let ud = encodeOpUserData r.ReactorId opSeq
+                match ops.SubmitMultishotRecv r.RingFd fdHandle.Fd r.PbufBgid ud with
+                | Error e -> Error (SocketTypes.mapPosixErrno e)
+                | Ok () ->
+                    r.MultishotArmed.[idx] <- 1
+                    r.MultishotOp.[idx] <- IORING_OP_RECV
+                    r.MultishotUserData.[idx] <- ud
+                    r.PendingRearmOp.[idx] <- 0
+                    Ok (ud, { r with NextOpId = opSeq + 1 })
+
+    let submitRecvDatagram
+        (ops: IoUringOps)
+        (r: IoUringReactor)
+        (fdHandle: OwnedFd)
+        (nameCap: int)
+        (ctrlCap: int) : Result<int * IoUringReactor, SocketError> =
+        if isClosed r then
+            Error SocketError.ReactorClosed
+        elif r.Drain.Phase <> DrainPhase.DrainOpen then
+            Error SocketError.InvalidState
+        elif r.KernelOwnedCount <= 0 then
+            Error SocketError.BufferRingExhausted
+        elif nameCap < 0 || ctrlCap < 0 || nameCap > r.PbufBytes || ctrlCap > r.PbufBytes || IORING_RECVMSG_OUT_HDR_BYTES + nameCap + ctrlCap > r.PbufBytes then
+            Error SocketError.InvalidArgument
+        else
+            let idx = findOwnedFd r fdHandle
+            if idx < 0
+               || idx >= r.TrackedKind.Length
+               || idx >= r.MultishotArmed.Length
+               || idx >= r.MultishotOp.Length
+               || idx >= r.MultishotUserData.Length
+               || idx >= r.PendingRearmOp.Length
+               || idx >= r.RecvMsgNameCap.Length
+               || idx >= r.RecvMsgCtrlCap.Length then
+                Error SocketError.BadFileDescriptor
+            elif r.TrackedKind.[idx] <> 3 then
+                Error SocketError.InvalidArgument
+            elif r.MultishotArmed.[idx] <> 0 then
+                Error SocketError.AlreadyArmed
+            elif r.ReactorId < 1 || r.ReactorId > MAX_REACTOR_INCARNATION || r.NextOpId < 1 || r.NextOpId > MAX_OP_SEQ then
+                Error SocketError.CapacityExceeded
+            else
+                let opSeq = r.NextOpId
+                let ud = encodeOpUserData r.ReactorId opSeq
+                match ops.SubmitRecvMsgDatagram r.RingFd fdHandle.Fd r.PbufBgid nameCap ctrlCap ud with
+                | Error e -> Error (SocketTypes.mapPosixErrno e)
+                | Ok () ->
+                    r.MultishotArmed.[idx] <- 1
+                    r.MultishotOp.[idx] <- IORING_OP_RECVMSG
+                    r.MultishotUserData.[idx] <- ud
+                    r.PendingRearmOp.[idx] <- 0
+                    r.RecvMsgNameCap.[idx] <- nameCap
+                    r.RecvMsgCtrlCap.[idx] <- ctrlCap
+                    Ok (ud, { r with NextOpId = opSeq + 1 })
+
+    /// Pure TX in-flight transition (B2, B9: proved statically without opaque I/O havoc).
+    let commitTxSlabInFlightDirect
+        (r: IoUringReactor)
+        (lease: TxSlabLease)
+        (ud: int)
+        (nextOpSeq: int)
+        (opKind: int)
+        (fd: int)
+        (fdInc: int) : IoUringReactor =
+        require (
+            ud >= OP_USERDATA_SHIFT_MUL + 1
+            && opKind >= 0
+            && fd >= 0
+            && fdInc >= 0
+            && 0 <= lease.SlotBase
+            && lease.SlotGenIdx = lease.SlotBase + 1
+            && lease.SlotTokIdx = lease.SlotBase + 2
+            && lease.SlotRefIdx = lease.SlotBase + 3
+            && lease.SlotOpIdx = lease.SlotBase + 4
+            && lease.SlotKindIdx = lease.SlotBase + 5
+            && lease.SlotFdIdx = lease.SlotBase + 6
+            && lease.SlotBase + 7 < r.TxSlotMeta.Length
+            && 0 <= r.TxInFlightCount
+            && r.TxInFlightCount < r.TxActiveCount
+        )
+        ensure (fun r1 ->
+            0 < r1.TxInFlightCount
+            && r1.TxInFlightCount = r.TxInFlightCount + 1
+            && r1.TxInFlightCount <= r1.TxActiveCount
+            && 0 <= lease.SlotBase && lease.SlotBase < r1.TxSlotMeta.Length
+            && 0 <= lease.SlotRefIdx && lease.SlotRefIdx < r1.TxSlotMeta.Length
+            && 0 <= lease.SlotOpIdx && lease.SlotOpIdx < r1.TxSlotMeta.Length
+            && 0 <= lease.SlotKindIdx && lease.SlotKindIdx < r1.TxSlotMeta.Length
+            && 0 <= lease.SlotFdIdx && lease.SlotFdIdx < r1.TxSlotMeta.Length
+            && r1.TxSlotMeta.[lease.SlotBase] = TX_SLAB_IN_FLIGHT
+            && r1.TxSlotMeta.[lease.SlotRefIdx] = 2
+            && r1.TxSlotMeta.[lease.SlotOpIdx] = ud
+            && r1.TxSlotMeta.[lease.SlotKindIdx] = opKind
+            && r1.TxSlotMeta.[lease.SlotFdIdx] = fd)
+        let nextInFlight = txInFlightIncrement r.TxInFlightCount r.TxActiveCount
+        let incIdx = lease.SlotBase + 7
+        let updatedMeta = writeTxInFlightMeta r.TxSlotMeta lease.SlotBase lease.SlotRefIdx lease.SlotOpIdx lease.SlotKindIdx lease.SlotFdIdx incIdx ud opKind fd fdInc
+        let nextR = {
+            r with
+                TxActiveCount = r.TxActiveCount
+                TxSlotMeta = updatedMeta
+                TxInFlightCount = nextInFlight
+                NextOpId = nextOpSeq
+        }
+        nextR
+
+    /// B1 + B2 + B3 + B9: Submits an async TCP send directly from the bound TX slab arena.
+    /// Transitions slab TX_SLAB_LEASED -> TX_SLAB_IN_FLIGHT (RefCount = 2) with reactor-scoped OpUserData.
+    let submitSendFromSlab
+        (ops: IoUringOps)
+        (r: IoUringReactor)
+        (fdHandle: OwnedFd)
+        (lease: TxSlabLease) : Result<int * IoUringReactor, SocketError> =
+        ensure (fun res ->
+            match res with
+            | Ok (ud, r1) ->
+                ud >= 4294967297
+                && 0 <= lease.SlotBase && lease.SlotBase < r1.TxSlotMeta.Length
+                && 0 <= lease.SlotRefIdx && lease.SlotRefIdx < r1.TxSlotMeta.Length
+                && 0 <= lease.SlotOpIdx && lease.SlotOpIdx < r1.TxSlotMeta.Length
+                && 0 <= lease.SlotKindIdx && lease.SlotKindIdx < r1.TxSlotMeta.Length
+                && 0 <= lease.SlotFdIdx && lease.SlotFdIdx < r1.TxSlotMeta.Length
+                && r1.TxSlotMeta.[lease.SlotBase] = TX_SLAB_IN_FLIGHT
+                && r1.TxSlotMeta.[lease.SlotRefIdx] = 2
+                && r1.TxSlotMeta.[lease.SlotOpIdx] = ud
+                && r1.TxSlotMeta.[lease.SlotKindIdx] = IORING_OP_SEND
+                && r1.TxSlotMeta.[lease.SlotFdIdx] = fdHandle.Fd
+                && 0 < r1.TxInFlightCount && r1.TxInFlightCount <= r1.TxActiveCount
+            | Error _ -> true)
+        let slot = lease.SlotId
+        let b = lease.SlotBase
+        let curInFlight = r.TxInFlightCount
+        let curActive = r.TxActiveCount
+        if isClosed r then
+            Error SocketError.ReactorClosed
+        elif lease.ReactorId <> r.ReactorId then
+            Error SocketError.StaleTxLease
+        elif slot < 0 || slot >= r.TxSlabCount || b <> slot * 8 || b < 0 || b + 7 >= r.TxSlotMeta.Length then
+            Error SocketError.StaleTxLease
+        elif r.TxSlotMeta.[b + TX_OFF_GEN] <> lease.Generation || r.TxSlotMeta.[b + TX_OFF_TOKEN] <> lease.LeaseToken then
+            Error SocketError.StaleTxLease
+        elif r.TxSlotMeta.[b + TX_OFF_STATE] = TX_SLAB_IN_FLIGHT || r.TxSlotMeta.[b + TX_OFF_REFCOUNT] > 1 then
+            Error SocketError.SlabInFlight
+        elif r.TxSlotMeta.[b + TX_OFF_STATE] <> TX_SLAB_LEASED then
+            Error SocketError.StaleTxLease
+        elif curInFlight < 0 || curInFlight >= curActive then
+            Error SocketError.InvalidState
+        elif lease.ByteOffset > r.TxArena.Length || lease.UsedBytes > r.TxArena.Length - lease.ByteOffset then
+            Error SocketError.InvalidArgument
+        elif r.ReactorId < 1 || r.ReactorId > MAX_REACTOR_INCARNATION || r.NextOpId < 1 || r.NextOpId > MAX_OP_SEQ then
+            Error SocketError.CapacityExceeded
+        else
+            let idx = findOwnedFd r fdHandle
+            if idx < 0 || idx >= r.TrackedKind.Length then
+                Error SocketError.BadFileDescriptor
+            elif r.TrackedKind.[idx] <> 2 then
+                Error SocketError.InvalidArgument
+            else
+                let opSeq = r.NextOpId
+                let ud = encodeOpUserData r.ReactorId opSeq
+                let arenaRo = View.asReadOnly (View.ofArray r.TxArena)
+                match ops.SubmitSend r.RingFd fdHandle.Fd arenaRo lease.ByteOffset lease.UsedBytes ud with
+                | Error e -> Error (SocketTypes.mapPosixErrno e)
+                | Ok () ->
+                    if lease.SlotBase >= 0
+                       && lease.SlotGenIdx = lease.SlotBase + 1
+                       && lease.SlotTokIdx = lease.SlotBase + 2
+                       && lease.SlotRefIdx = lease.SlotBase + 3
+                       && lease.SlotOpIdx = lease.SlotBase + 4
+                       && lease.SlotKindIdx = lease.SlotBase + 5
+                       && lease.SlotFdIdx = lease.SlotBase + 6
+                       && lease.SlotBase + 7 < r.TxSlotMeta.Length
+                       && r.TxInFlightCount >= 0
+                       && r.TxInFlightCount < r.TxActiveCount
+                       && fdHandle.Fd >= 0
+                       && fdHandle.Incarnation >= 0 then
+                        let r1 = commitTxSlabInFlightDirect r lease ud (opSeq + 1) IORING_OP_SEND fdHandle.Fd fdHandle.Incarnation
+                        Ok (ud, r1)
+                    else
+                        Error SocketError.InvalidState
+
+    /// B1 + B2 + B3 + B9: Submits an async UDP datagram send (with GSO) from the bound TX slab arena.
+    let submitSendDatagramFromSlab
+        (ops: IoUringOps)
+        (r: IoUringReactor)
+        (fdHandle: OwnedFd)
+        (dst: SocketAddr)
+        (lease: TxSlabLease)
+        (gsoSegSize: int) : Result<int * IoUringReactor, SocketError> =
+        ensure (fun res ->
+            match res with
+            | Ok (ud, r1) ->
+                ud >= 4294967297
+                && 0 <= lease.SlotBase && lease.SlotBase < r1.TxSlotMeta.Length
+                && 0 <= lease.SlotRefIdx && lease.SlotRefIdx < r1.TxSlotMeta.Length
+                && 0 <= lease.SlotOpIdx && lease.SlotOpIdx < r1.TxSlotMeta.Length
+                && 0 <= lease.SlotKindIdx && lease.SlotKindIdx < r1.TxSlotMeta.Length
+                && 0 <= lease.SlotFdIdx && lease.SlotFdIdx < r1.TxSlotMeta.Length
+                && r1.TxSlotMeta.[lease.SlotBase] = TX_SLAB_IN_FLIGHT
+                && r1.TxSlotMeta.[lease.SlotRefIdx] = 2
+                && r1.TxSlotMeta.[lease.SlotOpIdx] = ud
+                && r1.TxSlotMeta.[lease.SlotKindIdx] = IORING_OP_SENDMSG
+                && r1.TxSlotMeta.[lease.SlotFdIdx] = fdHandle.Fd
+                && 0 < r1.TxInFlightCount && r1.TxInFlightCount <= r1.TxActiveCount
+            | Error _ -> true)
+        let slot = lease.SlotId
+        let b = lease.SlotBase
+        let curInFlight = r.TxInFlightCount
+        let curActive = r.TxActiveCount
+        if isClosed r then
+            Error SocketError.ReactorClosed
+        elif gsoSegSize < 0 || gsoSegSize > MAX_UDP_PAYLOAD_BYTES then
+            Error SocketError.InvalidConfig
+        elif lease.ReactorId <> r.ReactorId then
+            Error SocketError.StaleTxLease
+        elif slot < 0 || slot >= r.TxSlabCount || b <> slot * 8 || b < 0 || b + 7 >= r.TxSlotMeta.Length then
+            Error SocketError.StaleTxLease
+        elif r.TxSlotMeta.[b + TX_OFF_GEN] <> lease.Generation || r.TxSlotMeta.[b + TX_OFF_TOKEN] <> lease.LeaseToken then
+            Error SocketError.StaleTxLease
+        elif r.TxSlotMeta.[b + TX_OFF_STATE] = TX_SLAB_IN_FLIGHT || r.TxSlotMeta.[b + TX_OFF_REFCOUNT] > 1 then
+            Error SocketError.SlabInFlight
+        elif r.TxSlotMeta.[b + TX_OFF_STATE] <> TX_SLAB_LEASED then
+            Error SocketError.StaleTxLease
+        elif curInFlight < 0 || curInFlight >= curActive then
+            Error SocketError.InvalidState
+        elif lease.ByteOffset > r.TxArena.Length || lease.UsedBytes > r.TxArena.Length - lease.ByteOffset then
+            Error SocketError.InvalidArgument
+        elif r.ReactorId < 1 || r.ReactorId > MAX_REACTOR_INCARNATION || r.NextOpId < 1 || r.NextOpId > MAX_OP_SEQ then
+            Error SocketError.CapacityExceeded
+        else
+            let idx = findOwnedFd r fdHandle
+            if idx < 0 || idx >= r.TrackedKind.Length then
+                Error SocketError.BadFileDescriptor
+            elif r.TrackedKind.[idx] <> 3 then
+                Error SocketError.InvalidArgument
+            else
+                match SocketTypes.validateSocketAddr dst with
+                | Error e -> Error e
+                | Ok validDst ->
+                    let opSeq = r.NextOpId
+                    let ud = encodeOpUserData r.ReactorId opSeq
+                    let arenaRo = View.asReadOnly (View.ofArray r.TxArena)
+                    match ops.SubmitSendMsgDatagram r.RingFd fdHandle.Fd validDst arenaRo lease.ByteOffset lease.UsedBytes gsoSegSize ud with
+                    | Error e -> Error (SocketTypes.mapPosixErrno e)
+                    | Ok () ->
+                        if lease.SlotBase >= 0
+                           && lease.SlotGenIdx = lease.SlotBase + 1
+                           && lease.SlotTokIdx = lease.SlotBase + 2
+                           && lease.SlotRefIdx = lease.SlotBase + 3
+                           && lease.SlotOpIdx = lease.SlotBase + 4
+                           && lease.SlotKindIdx = lease.SlotBase + 5
+                           && lease.SlotFdIdx = lease.SlotBase + 6
+                           && lease.SlotBase + 7 < r.TxSlotMeta.Length
+                           && r.TxInFlightCount >= 0
+                           && r.TxInFlightCount < r.TxActiveCount
+                           && fdHandle.Fd >= 0
+                           && fdHandle.Incarnation >= 0 then
+                            let r1 = commitTxSlabInFlightDirect r lease ud (opSeq + 1) IORING_OP_SENDMSG fdHandle.Fd fdHandle.Incarnation
+                            Ok (ud, r1)
+                        else
+                            Error SocketError.InvalidState
+
+    let clearArmedSlot (r: IoUringReactor) (idx: int) : unit =
+        if idx >= 0
+           && idx < r.MultishotArmed.Length
+           && idx < r.MultishotOp.Length
+           && idx < r.MultishotUserData.Length then
+            r.MultishotArmed.[idx] <- 0
+            r.MultishotOp.[idx] <- 0
+            r.MultishotUserData.[idx] <- 0
+
+    let maybeRearmTrackedSlot
+        (ops: IoUringOps)
+        (r: IoUringReactor)
+        (idx: int)
+        (op: int)
+        (fd: int)
+        (hasMore: bool)
+        (expK: int)
+        (expA: int)
+        (expRingSz: int)
+        (expPbufB: int)
+        (checkedBufId: int)
+        (checkedOff: int)
+        (checkedLen: int) : RearmStepOutcome =
+        require (expK >= 0 && expA >= 0 && expK + expA = expRingSz && 0 <= checkedBufId && checkedBufId < expRingSz && 0 <= checkedOff && 0 <= checkedLen && checkedOff + checkedLen <= expPbufB)
+        ensure (fun o ->
+            o.OutK >= 0 && o.OutA >= 0
+            && o.OutK = expK && o.OutA = expA && o.OutRingSz = expRingSz && o.OutPbufB = expPbufB
+            && checkedBufId < o.OutRingSz
+            && checkedOff + checkedLen <= o.OutPbufB
+            && o.OutK + o.OutA = o.OutRingSz)
+        if hasMore then
+            let keptR = { r with KernelOwnedCount = expK; AppOwnedCount = expA; PbufRingSize = expRingSz; PbufBytes = expPbufB }
+            { Reactor = keptR; OutK = expK; OutA = expA; OutRingSz = expRingSz; OutPbufB = expPbufB; Failed = false; Err = SocketError.ProtocolViolation }
+        elif idx < 0
+             || idx >= r.MultishotArmed.Length
+             || idx >= r.MultishotOp.Length
+             || idx >= r.MultishotUserData.Length
+             || idx >= r.PendingRearmOp.Length
+             || idx >= r.RecvMsgNameCap.Length
+             || idx >= r.RecvMsgCtrlCap.Length then
+            let keptR = { r with KernelOwnedCount = expK; AppOwnedCount = expA; PbufRingSize = expRingSz; PbufBytes = expPbufB }
+            { Reactor = keptR; OutK = expK; OutA = expA; OutRingSz = expRingSz; OutPbufB = expPbufB; Failed = false; Err = SocketError.ProtocolViolation }
+        else
+            clearArmedSlot r idx
+            if r.Drain.Phase <> DrainPhase.DrainOpen then
+                // B6: Never re-arm multishot ops while draining or closed.
+                r.PendingRearmOp.[idx] <- 0
+                let keptR = { r with KernelOwnedCount = expK; AppOwnedCount = expA; PbufRingSize = expRingSz; PbufBytes = expPbufB }
+                { Reactor = keptR; OutK = expK; OutA = expA; OutRingSz = expRingSz; OutPbufB = expPbufB; Failed = false; Err = SocketError.ProtocolViolation }
+            elif r.ReactorId < 1 || r.ReactorId > MAX_REACTOR_INCARNATION || r.NextOpId < 1 || r.NextOpId > MAX_OP_SEQ then
+                let keptR = { r with KernelOwnedCount = expK; AppOwnedCount = expA; PbufRingSize = expRingSz; PbufBytes = expPbufB }
+                { Reactor = keptR; OutK = expK; OutA = expA; OutRingSz = expRingSz; OutPbufB = expPbufB; Failed = true; Err = SocketError.CapacityExceeded }
+            else
+                let opSeq = r.NextOpId
+                let ud = encodeOpUserData r.ReactorId opSeq
+                if op = IORING_OP_ACCEPT then
+                    match ops.SubmitMultishotAccept r.RingFd fd ud with
+                    | Ok () ->
+                        r.MultishotArmed.[idx] <- 1
+                        r.MultishotOp.[idx] <- IORING_OP_ACCEPT
+                        r.MultishotUserData.[idx] <- ud
+                        r.PendingRearmOp.[idx] <- 0
+                        let nextR = {
+                            r with
+                                KernelOwnedCount = expK
+                                AppOwnedCount = expA
+                                PbufRingSize = expRingSz
+                                PbufBytes = expPbufB
+                                NextOpId = opSeq + 1
+                                AcceptRearmCount = r.AcceptRearmCount + 1
+                                MultishotRearmCount = r.MultishotRearmCount + 1
+                        }
+                        { Reactor = nextR; OutK = expK; OutA = expA; OutRingSz = expRingSz; OutPbufB = expPbufB; Failed = false; Err = SocketError.ProtocolViolation }
+                    | Error e ->
+                        // B4: Propagate re-arm submission failure cleanly!
+                        let keptR = { r with KernelOwnedCount = expK; AppOwnedCount = expA; PbufRingSize = expRingSz; PbufBytes = expPbufB }
+                        { Reactor = keptR; OutK = expK; OutA = expA; OutRingSz = expRingSz; OutPbufB = expPbufB; Failed = true; Err = SocketTypes.mapPosixErrno e }
+                elif op = IORING_OP_RECV then
+                    if expK > 0 then
+                        match ops.SubmitMultishotRecv r.RingFd fd r.PbufBgid ud with
+                        | Ok () ->
+                            r.MultishotArmed.[idx] <- 1
+                            r.MultishotOp.[idx] <- IORING_OP_RECV
+                            r.MultishotUserData.[idx] <- ud
+                            r.PendingRearmOp.[idx] <- 0
+                            let nextR = {
+                                r with
+                                    KernelOwnedCount = expK
+                                    AppOwnedCount = expA
+                                    PbufRingSize = expRingSz
+                                    PbufBytes = expPbufB
+                                    NextOpId = opSeq + 1
+                                    RecvRearmCount = r.RecvRearmCount + 1
+                                    MultishotRearmCount = r.MultishotRearmCount + 1
+                            }
+                            { Reactor = nextR; OutK = expK; OutA = expA; OutRingSz = expRingSz; OutPbufB = expPbufB; Failed = false; Err = SocketError.ProtocolViolation }
+                        | Error e ->
+                            r.PendingRearmOp.[idx] <- IORING_OP_RECV
+                            let keptR = { r with KernelOwnedCount = expK; AppOwnedCount = expA; PbufRingSize = expRingSz; PbufBytes = expPbufB }
+                            { Reactor = keptR; OutK = expK; OutA = expA; OutRingSz = expRingSz; OutPbufB = expPbufB; Failed = true; Err = SocketTypes.mapPosixErrno e }
+                    else
+                        // B4: Buffer ring temporarily depleted -> record pending re-arm intent!
+                        r.PendingRearmOp.[idx] <- IORING_OP_RECV
+                        let keptR = { r with KernelOwnedCount = expK; AppOwnedCount = expA; PbufRingSize = expRingSz; PbufBytes = expPbufB }
+                        { Reactor = keptR; OutK = expK; OutA = expA; OutRingSz = expRingSz; OutPbufB = expPbufB; Failed = false; Err = SocketError.ProtocolViolation }
+                elif op = IORING_OP_RECVMSG then
+                    if expK > 0 then
+                        let nCap = r.RecvMsgNameCap.[idx]
+                        let cCap = r.RecvMsgCtrlCap.[idx]
+                        match ops.SubmitRecvMsgDatagram r.RingFd fd r.PbufBgid nCap cCap ud with
+                        | Ok () ->
+                            r.MultishotArmed.[idx] <- 1
+                            r.MultishotOp.[idx] <- IORING_OP_RECVMSG
+                            r.MultishotUserData.[idx] <- ud
+                            r.PendingRearmOp.[idx] <- 0
+                            let nextR = {
+                                r with
+                                    KernelOwnedCount = expK
+                                    AppOwnedCount = expA
+                                    PbufRingSize = expRingSz
+                                    PbufBytes = expPbufB
+                                    NextOpId = opSeq + 1
+                                    RecvMsgRearmCount = r.RecvMsgRearmCount + 1
+                                    MultishotRearmCount = r.MultishotRearmCount + 1
+                            }
+                            { Reactor = nextR; OutK = expK; OutA = expA; OutRingSz = expRingSz; OutPbufB = expPbufB; Failed = false; Err = SocketError.ProtocolViolation }
+                        | Error e ->
+                            r.PendingRearmOp.[idx] <- IORING_OP_RECVMSG
+                            let keptR = { r with KernelOwnedCount = expK; AppOwnedCount = expA; PbufRingSize = expRingSz; PbufBytes = expPbufB }
+                            { Reactor = keptR; OutK = expK; OutA = expA; OutRingSz = expRingSz; OutPbufB = expPbufB; Failed = true; Err = SocketTypes.mapPosixErrno e }
+                    else
+                        r.PendingRearmOp.[idx] <- IORING_OP_RECVMSG
+                        let keptR = { r with KernelOwnedCount = expK; AppOwnedCount = expA; PbufRingSize = expRingSz; PbufBytes = expPbufB }
+                        { Reactor = keptR; OutK = expK; OutA = expA; OutRingSz = expRingSz; OutPbufB = expPbufB; Failed = false; Err = SocketError.ProtocolViolation }
+                else
+                    let keptR = { r with KernelOwnedCount = expK; AppOwnedCount = expA; PbufRingSize = expRingSz; PbufBytes = expPbufB }
+                    { Reactor = keptR; OutK = expK; OutA = expA; OutRingSz = expRingSz; OutPbufB = expPbufB; Failed = false; Err = SocketError.ProtocolViolation }
+
+    /// Pure PBUF_RING acquire transition (B9: directly binds BufOwner.[bufId] = BUF_APP_OWNED).
+    let commitAcquireProvidedBufferDirect (r: IoUringReactor) (bufId: int) (payloadOff: int) (payloadLen: int) : IoUringReactor =
+        require (
+            0 <= bufId && bufId < r.PbufRingSize
+            && bufId < r.BufOwner.Length && bufId < r.BufPayloadOffset.Length && bufId < r.BufPayloadLen.Length
+            && r.PbufRingSize >= PBUF_RING_MIN
+            && 0 < r.KernelOwnedCount && 0 <= r.AppOwnedCount
+            && r.KernelOwnedCount + r.AppOwnedCount = r.PbufRingSize
+            && 0 <= payloadOff && 0 <= payloadLen && payloadOff + payloadLen <= r.PbufBytes
+        )
+        ensure (fun r1 ->
+            r1.PbufRingSize = r.PbufRingSize
+            && r1.PbufBytes = r.PbufBytes
+            && 0 <= bufId && bufId < r1.BufOwner.Length
+            && r1.BufOwner.[bufId] = BUF_APP_OWNED
+            && r1.KernelOwnedCount >= 0 && r1.AppOwnedCount > 0
+            && r1.KernelOwnedCount = r.KernelOwnedCount - 1
+            && r1.AppOwnedCount = r.AppOwnedCount + 1
+            && r1.KernelOwnedCount + r1.AppOwnedCount = r1.PbufRingSize)
+        r.BufPayloadOffset.[bufId] <- payloadOff
+        r.BufPayloadLen.[bufId] <- payloadLen
+        let nextCounts = pbufTransitionAcquire r.KernelOwnedCount r.AppOwnedCount r.PbufRingSize
+        let nextR = { r with PbufRingSize = r.PbufRingSize; PbufBytes = r.PbufBytes; BufOwner = r.BufOwner; KernelOwnedCount = nextCounts.KernelOwned; AppOwnedCount = nextCounts.AppOwned }
+        nextR.BufOwner.[bufId] <- BUF_APP_OWNED
+        nextR
+
+    /// B5: Returns an unclaimed CQE provided buffer to the kernel; if ReturnPbufId fails,
+    /// accounts the buffer truthfully as BUF_APP_OWNED so counters remain exact and caller can retry recycling.
+    let reclaimUnclaimedCqeBuffer (ops: IoUringOps) (r: IoUringReactor) (cqe: IoUringCqe) : Result<IoUringReactor, SocketError * IoUringReactor> =
+        if not (SocketTypes.cqeHasBuffer cqe) then
+            Ok r
+        else
+            let bid = SocketTypes.cqeBufferId cqe
+            if bid < 0
+               || bid >= r.PbufRingSize
+               || bid >= r.BufOwner.Length
+               || bid >= r.BufPayloadOffset.Length
+               || bid >= r.BufPayloadLen.Length then
+                Ok r
+            elif r.BufOwner.[bid] <> BUF_KERNEL_OWNED then
+                Ok r
+            else
+                match ops.ReturnPbufId r.RingFd r.PbufBgid bid with
+                | Ok () -> Ok r
+                | Error e ->
+                    let mappedErr = SocketTypes.mapPosixErrno e
+                    if 0 <= bid
+                       && bid < r.PbufRingSize
+                       && bid < r.BufOwner.Length
+                       && bid < r.BufPayloadOffset.Length
+                       && bid < r.BufPayloadLen.Length
+                       && r.PbufRingSize >= PBUF_RING_MIN
+                       && r.KernelOwnedCount > 0
+                       && r.AppOwnedCount >= 0
+                       && r.KernelOwnedCount + r.AppOwnedCount = r.PbufRingSize
+                       && r.PbufBytes >= 0 then
+                        let rAcc = commitAcquireProvidedBufferDirect r bid 0 0
+                        Error (mappedErr, rAcc)
+                    else
+                        Error (mappedErr, r)
+
+    type SendCqeOutcome = {
+        Reactor: IoUringReactor
+        NextInFlight: int
+        Completed: bool
+        Failed: bool
+        Err: SocketError
+    }
+
+    let handleSendCqeDirect (r: IoUringReactor) (cqe: IoUringCqe) : SendCqeOutcome =
+        ensure (fun o ->
+            o.Completed = false || o.NextInFlight = r.TxInFlightCount - 1)
+        // B2: Require reactor-scoped UserData provenance + exact in-flight slot, opcode, AND fd identity!
+        if cqe.UserData < OP_USERDATA_SHIFT_MUL + 1 || decodeOpReactorId cqe.UserData <> r.ReactorId then
+            { Reactor = r; NextInFlight = r.TxInFlightCount; Completed = false; Failed = false; Err = SocketError.ProtocolViolation }
+        else
+            let slot = findInFlightTxSlot r cqe.UserData
+            let b = slot * 8
+            if slot < 0 || b < 0 || b + 7 >= r.TxSlotMeta.Length then
+                // Unrecognized or already-retired send CQE: never disturb any armed multishot recv!
+                { Reactor = r; NextInFlight = r.TxInFlightCount; Completed = false; Failed = false; Err = SocketError.ProtocolViolation }
+            elif r.TxSlotMeta.[b + TX_OFF_OPKIND] <> cqe.Op || r.TxSlotMeta.[b + TX_OFF_FD] <> cqe.Fd then
+                { Reactor = r; NextInFlight = r.TxInFlightCount; Completed = false; Failed = false; Err = SocketError.ProtocolViolation }
+            elif r.TxInFlightCount <= 0 || r.TxInFlightCount > r.TxActiveCount then
+                { Reactor = r; NextInFlight = r.TxInFlightCount; Completed = false; Failed = true; Err = SocketError.InvalidState }
+            else
+                // B2: Correlate completion with TX slab and drop kernel in-flight ref (2 -> 1).
+                let nextInFlight = txInFlightDecrement r.TxInFlightCount r.TxActiveCount
+                let r1 = {
+                    r with
+                        KernelOwnedCount = r.KernelOwnedCount
+                        AppOwnedCount = r.AppOwnedCount
+                        PbufRingSize = r.PbufRingSize
+                        TxSlotMeta = r.TxSlotMeta
+                        TxInFlightCount = nextInFlight
+                }
+                r1.TxSlotMeta.[b + TX_OFF_STATE] <- TX_SLAB_LEASED
+                r1.TxSlotMeta.[b + TX_OFF_REFCOUNT] <- 1
+                r1.TxSlotMeta.[b + TX_OFF_OPID] <- 0
+                r1.TxSlotMeta.[b + TX_OFF_OPKIND] <- 0
+                r1.TxSlotMeta.[b + TX_OFF_FD] <- -1
+                r1.TxSlotMeta.[b + TX_OFF_FDINC] <- 0
+                if cqe.Res < 0 then
+                    { Reactor = r1; NextInFlight = nextInFlight; Completed = false; Failed = true; Err = SocketTypes.mapPosixErrno (0 - cqe.Res) }
+                else
+                    { Reactor = r1; NextInFlight = nextInFlight; Completed = true; Failed = false; Err = SocketError.ProtocolViolation }
+
+    /// Processes a single io_uring CQE with strict operation-identity, incarnation, payload-boundary,
+    /// and ownership-conservation enforcement (B2, B3, B4, B5, B6, B9).
+    let processCqe (ops: IoUringOps) (r: IoUringReactor) (cqe: IoUringCqe) : Result<IoUringEvent * IoUringReactor, SocketError * IoUringReactor> =
+        ensure (fun res ->
+            match res with
+            | Ok (ev, r1) ->
+                match ev with
+                | RecvCompleted (_, bid, nBytes, _) ->
+                    0 <= bid && bid < r1.PbufRingSize
+                    && 0 <= nBytes && nBytes <= r1.PbufBytes
+                    && r1.KernelOwnedCount >= 0 && r1.AppOwnedCount > 0
+                    && r1.KernelOwnedCount + r1.AppOwnedCount = r1.PbufRingSize
+                | RecvCompletedRearmFailed (_, bid, nBytes, _) ->
+                    0 <= bid && bid < r1.PbufRingSize
+                    && 0 <= nBytes && nBytes <= r1.PbufBytes
+                    && r1.KernelOwnedCount >= 0 && r1.AppOwnedCount > 0
+                    && r1.KernelOwnedCount + r1.AppOwnedCount = r1.PbufRingSize
+                | RecvDatagramCompleted (_, bid, pOff, pLen, _, _, _) ->
+                    (bid = -1 && pLen = 0)
+                    || (0 <= bid && bid < r1.PbufRingSize
+                        && 0 <= pOff && 0 <= pLen && pOff + pLen <= r1.PbufBytes
+                        && r1.KernelOwnedCount >= 0 && r1.AppOwnedCount > 0
+                        && r1.KernelOwnedCount + r1.AppOwnedCount = r1.PbufRingSize)
+                | RecvDatagramRearmFailed (_, bid, pOff, pLen, _, _, _) ->
+                    (bid = -1 && pLen = 0)
+                    || (0 <= bid && bid < r1.PbufRingSize
+                        && 0 <= pOff && 0 <= pLen && pOff + pLen <= r1.PbufBytes
+                        && r1.KernelOwnedCount >= 0 && r1.AppOwnedCount > 0
+                        && r1.KernelOwnedCount + r1.AppOwnedCount = r1.PbufRingSize)
+                | SendCompleted (_, _, _) ->
+                    r1.TxInFlightCount = r.TxInFlightCount - 1
+                | _ -> true
+            | Error (_, _r1) -> true)
+        if isClosed r then
+            Error (SocketError.ReactorClosed, r)
+        elif cqe.Op = IORING_OP_SEND || cqe.Op = IORING_OP_SENDMSG then
+            // B2 + B3: SEND/SENDMSG CQEs route strictly to in-flight TX slots, never disarming an armed RECV!
+            let sOut = handleSendCqeDirect r cqe
+            let sBase = sOut.Reactor
+            let r1 = { sBase with TxInFlightCount = sOut.NextInFlight }
+            if sOut.Failed then Error (sOut.Err, r1)
+            elif sOut.Completed = true then Ok (SendCompleted (cqe.Fd, cqe.UserData, cqe.Res), r1)
+            else Ok (OpIgnored, r1)
+        elif cqe.Op = IORING_OP_ACCEPT || cqe.Op = IORING_OP_RECV || cqe.Op = IORING_OP_RECVMSG then
+            let hasMore = SocketTypes.cqeHasMore cqe
+            let idx = findTrackedFd r cqe.Fd
+            // B3: Strictly match tracked fd, armed status, op kind, and reactor-scoped monotonic OpUserData!
+            if cqe.Fd < 0
+               || idx < 0
+               || idx >= r.TrackedKind.Length
+               || idx >= r.TrackedIncarnation.Length
+               || idx >= r.TrackedEof.Length
+               || idx >= r.MultishotArmed.Length
+               || idx >= r.MultishotOp.Length
+               || idx >= r.MultishotUserData.Length
+               || idx >= r.PendingRearmOp.Length
+               || idx >= r.RecvMsgNameCap.Length
+               || idx >= r.RecvMsgCtrlCap.Length
+               || r.MultishotArmed.[idx] <> 1
+               || r.MultishotOp.[idx] <> cqe.Op
+               || r.MultishotUserData.[idx] <> cqe.UserData then
+                // Stale CQE from closed incarnation or disarmed/draining listener:
+                // reclaim any leaked accepted fd or kernel buffer (propagating ReturnPbufId failure!)
+                if cqe.Op = IORING_OP_ACCEPT && cqe.Res >= 0 then
+                    ops.CloseFd cqe.Res
+                    Ok (OpIgnored, r)
+                elif cqe.Op = IORING_OP_RECV || cqe.Op = IORING_OP_RECVMSG then
+                    match reclaimUnclaimedCqeBuffer ops r cqe with
+                    | Ok rReclaimed -> Ok (OpIgnored, rReclaimed)
+                    | Error (retErr, rAcc) -> Error (retErr, rAcc)
+                else
+                    Ok (OpIgnored, r)
+            elif cqe.Res < 0 then
+                let errnoVal = 0 - cqe.Res
+                if not hasMore then
+                    clearArmedSlot r idx
+                    if errnoVal = ERRNO_ENOBUFS
+                       && (cqe.Op = IORING_OP_RECV || cqe.Op = IORING_OP_RECVMSG)
+                       && r.Drain.Phase = DrainPhase.DrainOpen then
+                        // B4: Record pending re-arm intent; if buffers were ALREADY replenished
+                        // before this -ENOBUFS CQE was consumed, re-arm immediately!
+                        r.PendingRearmOp.[idx] <- cqe.Op
+                        if r.KernelOwnedCount > 0
+                           && r.AppOwnedCount >= 0
+                           && r.KernelOwnedCount + r.AppOwnedCount = r.PbufRingSize then
+                            let rearmOut = rearmOnePendingFd ops r idx r.KernelOwnedCount r.AppOwnedCount r.PbufRingSize r.PbufBytes
+                            if rearmOut.Failed then Error (rearmOut.Err, rearmOut.Reactor)
+                            else Error (SocketError.BufferRingExhausted, rearmOut.Reactor)
+                        else
+                            Error (SocketError.BufferRingExhausted, r)
+                    else
+                        r.PendingRearmOp.[idx] <- 0
+                        Error (SocketTypes.mapPosixErrno errnoVal, r)
+                else
+                    Error (SocketTypes.mapPosixErrno errnoVal, r)
+            elif cqe.Op = IORING_OP_ACCEPT then
+                let acceptedFd = cqe.Res
+                // B3: Retire terminal registration state BEFORE any fallible acceptance processing!
+                if not hasMore then
+                    clearArmedSlot r idx
+                if r.Drain.Phase <> DrainPhase.DrainOpen then
+                    // B6: Reject and immediately close any late accepted fd arriving during drain!
+                    if acceptedFd >= 0 then
+                        ops.CloseFd acceptedFd
+                    clearArmedSlot r idx
+                    Ok (OpIgnored, r)
+                else
+                    match addTrackedFd r acceptedFd FdKind.FdKindTcpStream with
+                    | Error e ->
+                        if acceptedFd >= 0 then
+                            ops.CloseFd acceptedFd
+                        Error (e, r)
+                    | Ok (connHandle, r1) ->
+                        if r1.PbufRingSize > 0 && r1.PbufBytes >= 0 && r1.KernelOwnedCount >= 0 && r1.AppOwnedCount >= 0 && r1.KernelOwnedCount + r1.AppOwnedCount = r1.PbufRingSize then
+                            let rearmOut = maybeRearmTrackedSlot ops r1 idx cqe.Op cqe.Fd hasMore r1.KernelOwnedCount r1.AppOwnedCount r1.PbufRingSize r1.PbufBytes 0 0 0
+                            if rearmOut.Failed then Ok (AcceptedConnRearmFailed (connHandle, cqe.PeerAddr, rearmOut.Err), rearmOut.Reactor)
+                            else Ok (AcceptedConn (connHandle, cqe.PeerAddr, hasMore), rearmOut.Reactor)
+                        else
+                            Error (SocketError.InvalidState, r1)
+            else
+                // IORING_OP_RECV or IORING_OP_RECVMSG with cqe.Res >= 0
+                let inc = if r.TrackedIncarnation.[idx] < 1 then 1 else r.TrackedIncarnation.[idx]
+                let kind = intToFdKind r.TrackedKind.[idx]
+                let rid = if r.ReactorId < 1 then 1 else r.ReactorId
+                let fdHandle : OwnedFd = { Fd = cqe.Fd; Incarnation = inc; Kind = kind; ReactorId = rid }
+                let hasBuf = SocketTypes.cqeHasBuffer cqe
+                if cqe.Res > r.PbufBytes then
+                    // B5: Reject receive completion exceeding configured PBUF_RING slot size!
+                    if not hasMore then clearArmedSlot r idx
+                    match reclaimUnclaimedCqeBuffer ops r cqe with
+                    | Ok rRec -> Error (SocketError.ProtocolViolation, rRec)
+                    | Error (retErr, rAcc) -> Error (retErr, rAcc)
+                elif cqe.Res > 0 && not hasBuf then
+                    // B5: Positive-length provided-buffer receive MUST carry IORING_CQE_F_BUFFER!
+                    if not hasMore then clearArmedSlot r idx
+                    Error (SocketError.ProtocolViolation, r)
+                elif cqe.Op = IORING_OP_RECV && cqe.Res = 0 then
+                    // B4: 0-byte TCP RECV is peer EOF -> mark EOF, disarm, and NEVER re-arm!
+                    r.TrackedEof.[idx] <- 1
+                    r.PendingRearmOp.[idx] <- 0
+                    clearArmedSlot r idx
+                    match reclaimUnclaimedCqeBuffer ops r cqe with
+                    | Ok rRec -> Ok (RecvEof fdHandle, rRec)
+                    | Error (retErr, rAcc) -> Error (retErr, rAcc)
+                elif cqe.Op = IORING_OP_RECVMSG && not hasBuf then
+                    // B4: Valid bufferless 0-byte UDP datagram -> deliver 0-byte datagram and preserve/re-arm!
+                    if r.PbufRingSize > 0 && r.PbufBytes >= 0 && r.KernelOwnedCount >= 0 && r.AppOwnedCount >= 0 && r.KernelOwnedCount + r.AppOwnedCount = r.PbufRingSize then
+                        let rearmOut = maybeRearmTrackedSlot ops r idx cqe.Op cqe.Fd hasMore r.KernelOwnedCount r.AppOwnedCount r.PbufRingSize r.PbufBytes 0 0 0
+                        if rearmOut.Failed then Ok (RecvDatagramRearmFailed (fdHandle, -1, 0, 0, cqe.PeerAddr, 0, rearmOut.Err), rearmOut.Reactor)
+                        else Ok (RecvDatagramCompleted (fdHandle, -1, 0, 0, cqe.PeerAddr, 0, hasMore), rearmOut.Reactor)
+                    else
+                        Error (SocketError.InvalidState, r)
+                else
+                    // Buffer-carrying RECV (Res > 0) or RECVMSG (Res >= 0 with IORING_CQE_F_BUFFER)
+                    let bufId = SocketTypes.cqeBufferId cqe
+                    if bufId < 0
+                       || bufId >= r.PbufRingSize
+                       || bufId >= r.BufOwner.Length
+                       || bufId >= r.BufPayloadOffset.Length
+                       || bufId >= r.BufPayloadLen.Length then
+                        if not hasMore then clearArmedSlot r idx
+                        Error (SocketError.InvalidBufferId, r)
+                    elif r.BufOwner.[bufId] <> BUF_KERNEL_OWNED then
+                        if not hasMore then clearArmedSlot r idx
+                        Error (SocketError.ProtocolViolation, r)
+                    elif r.PbufRingSize < PBUF_RING_MIN
+                         || r.KernelOwnedCount <= 0
+                         || r.AppOwnedCount < 0
+                         || r.KernelOwnedCount + r.AppOwnedCount <> r.PbufRingSize then
+                        if not hasMore then clearArmedSlot r idx
+                        match reclaimUnclaimedCqeBuffer ops r cqe with
+                        | Ok rRec -> Error (SocketError.BufferRingExhausted, rRec)
+                        | Error (retErr, rAcc) -> Error (retErr, rAcc)
+                    elif cqe.Op = IORING_OP_RECVMSG then
+                        // B5: Normalize Linux struct io_uring_recvmsg_out header using submitted name/control capacities!
+                        if cqe.Res < IORING_RECVMSG_OUT_HDR_BYTES || r.RecvMsgHdrScratch.Length < IORING_RECVMSG_OUT_HDR_BYTES then
+                            if not hasMore then clearArmedSlot r idx
+                            match reclaimUnclaimedCqeBuffer ops r cqe with
+                            | Ok rRec -> Error (SocketError.ProtocolViolation, rRec)
+                            | Error (retErr, rAcc) -> Error (retErr, rAcc)
+                        else
+                            let hdrView = View.ofArray r.RecvMsgHdrScratch
+                            match ops.ReadPbufBytes r.RingFd r.PbufBgid bufId 0 hdrView 0 IORING_RECVMSG_OUT_HDR_BYTES with
+                            | Error e ->
+                                if not hasMore then clearArmedSlot r idx
+                                match reclaimUnclaimedCqeBuffer ops r cqe with
+                                | Ok rRec -> Error (SocketTypes.mapPosixErrno e, rRec)
+                                | Error (retErr, rAcc) -> Error (retErr, rAcc)
+                            | Ok gotHdr ->
+                                if gotHdr <> IORING_RECVMSG_OUT_HDR_BYTES then
+                                    if not hasMore then clearArmedSlot r idx
+                                    match reclaimUnclaimedCqeBuffer ops r cqe with
+                                    | Ok rRec -> Error (SocketError.ProtocolViolation, rRec)
+                                    | Error (retErr, rAcc) -> Error (retErr, rAcc)
+                                else
+                                    let subNameCap = r.RecvMsgNameCap.[idx]
+                                    let subCtrlCap = r.RecvMsgCtrlCap.[idx]
+                                    match SocketTypes.decodeRecvMsgOutHeader (View.asReadOnly hdrView) 0 cqe.Res subNameCap subCtrlCap with
+                                    | Error parseErr ->
+                                        if not hasMore then clearArmedSlot r idx
+                                        match reclaimUnclaimedCqeBuffer ops r cqe with
+                                        | Ok rRec -> Error (parseErr, rRec)
+                                        | Error (retErr, rAcc) -> Error (retErr, rAcc)
+                                    | Ok hdr ->
+                                        let k0 = r.KernelOwnedCount
+                                        let a0 = r.AppOwnedCount
+                                        let rs0 = r.PbufRingSize
+                                        let pb0 = r.PbufBytes
+                                        if bufId >= 0
+                                           && bufId < rs0
+                                           && bufId < r.BufOwner.Length
+                                           && bufId < r.BufPayloadOffset.Length
+                                           && bufId < r.BufPayloadLen.Length
+                                           && rs0 >= PBUF_RING_MIN && rs0 <= PBUF_RING_MAX
+                                           && k0 > 0
+                                           && a0 >= 0
+                                           && k0 + a0 = rs0
+                                           && hdr.PayloadOffset >= 0
+                                           && hdr.PayloadLen >= 0
+                                           && hdr.PayloadOffset + hdr.PayloadLen <= pb0 then
+                                            let pOff = hdr.PayloadOffset
+                                            let pLen = hdr.PayloadLen
+                                            let r1 = commitAcquireProvidedBufferDirect r bufId pOff pLen
+                                            let k1 = k0 - 1
+                                            let a1 = a0 + 1
+                                            let rearmOut = maybeRearmTrackedSlot ops r1 idx cqe.Op cqe.Fd hasMore k1 a1 rs0 pb0 bufId pOff pLen
+                                            let r2 = stampPbufCounts rearmOut.Reactor rearmOut.OutK rearmOut.OutA rearmOut.OutRingSz rearmOut.OutPbufB bufId pOff pLen
+                                            // B4: Preserve completed datagram ownership (exact bufId & payload bounds) even if re-arm failed!
+                                            if rearmOut.Failed then Ok (RecvDatagramRearmFailed (fdHandle, bufId, pOff, pLen, cqe.PeerAddr, hdr.MsgFlags, rearmOut.Err), r2)
+                                            else Ok (RecvDatagramCompleted (fdHandle, bufId, pOff, pLen, cqe.PeerAddr, hdr.MsgFlags, hasMore), r2)
+                                        else
+                                            if not hasMore then clearArmedSlot r idx
+                                            match reclaimUnclaimedCqeBuffer ops r cqe with
+                                            | Ok rRec -> Error (SocketError.ProtocolViolation, rRec)
+                                            | Error (retErr, rAcc) -> Error (retErr, rAcc)
+                    else
+                        // IORING_OP_RECV with 0 < cqe.Res <= r.PbufBytes
+                        let k0 = r.KernelOwnedCount
+                        let a0 = r.AppOwnedCount
+                        let rs0 = r.PbufRingSize
+                        let pb0 = r.PbufBytes
+                        let resBytes = cqe.Res
+                        if rs0 >= PBUF_RING_MIN && rs0 <= PBUF_RING_MAX && k0 > 0 && a0 >= 0 && k0 + a0 = rs0 && bufId < rs0 && resBytes >= 0 && resBytes <= pb0 then
+                            let r1 = commitAcquireProvidedBufferDirect r bufId 0 resBytes
+                            let k1 = k0 - 1
+                            let a1 = a0 + 1
+                            let rearmOut = maybeRearmTrackedSlot ops r1 idx cqe.Op cqe.Fd hasMore k1 a1 rs0 pb0 bufId 0 resBytes
+                            let r2 = stampPbufCounts rearmOut.Reactor rearmOut.OutK rearmOut.OutA rearmOut.OutRingSz rearmOut.OutPbufB bufId 0 resBytes
+                            // B4: Preserve completed receive ownership (exact bufId & byte length) even if re-arm failed!
+                            if rearmOut.Failed then Ok (RecvCompletedRearmFailed (fdHandle, bufId, resBytes, rearmOut.Err), r2)
+                            else Ok (RecvCompleted (fdHandle, bufId, resBytes, hasMore), r2)
+                        else
+                            if not hasMore then clearArmedSlot r idx
+                            match reclaimUnclaimedCqeBuffer ops r cqe with
+                            | Ok rRec -> Error (SocketError.ProtocolViolation, rRec)
+                            | Error (retErr, rAcc) -> Error (retErr, rAcc)
+        else
+            Ok (OpIgnored, r)
+
+    let pollOneCqe
+        (ops: IoUringOps)
+        (r: IoUringReactor)
+        (minComplete: int)
+        (nowNs: int)
+        (deadline: DeadlineNs)
+        (maxTimeoutMs: int) : Result<Option<IoUringEvent> * IoUringReactor, SocketError * IoUringReactor> =
+        if isClosed r then
+            Error (SocketError.ReactorClosed, r)
+        elif minComplete < 0 || nowNs < 0 || maxTimeoutMs < 0 then
+            Error (SocketError.InvalidArgument, r)
+        else
+            let timeoutMs = SocketTypes.boundedTimeoutMs nowNs deadline maxTimeoutMs
+            match ops.SubmitAndWait r.RingFd minComplete timeoutMs with
+            | Error e ->
+                if e = ERRNO_EINTR then Ok (None, r)
+                else Error (SocketTypes.mapPosixErrno e, r)
+            | Ok ready ->
+                if ready <= 0 then
+                    Ok (None, r)
+                else
+                    match ops.PopCqe r.RingFd with
+                    | Error e -> Error (SocketTypes.mapPosixErrno e, r)
+                    | Ok None -> Ok (None, r)
+                    | Ok (Some cqe) ->
+                        match processCqe ops r cqe with
+                        | Error (se, rErr) -> Error (se, rErr)
+                        | Ok (ev, r1) -> Ok (Some ev, r1)
+
+    /// B6: Begins graceful drain, immediately suppressing multishot accept admission and clearing pending re-arms.
+    let beginDrain (r: IoUringReactor) (deadline: DeadlineNs) : Result<IoUringReactor, SocketError> =
+        if isClosed r then
+            Error SocketError.ReactorClosed
+        else
+            match Lifecycle.beginDrain r.Drain deadline with
+            | Error _ -> Error SocketError.InvalidState
+            | Ok d1 ->
+                let lim =
+                    if r.TrackedFdCount < 0 then 0
+                    elif r.TrackedFdCount <= r.TrackedKind.Length
+                         && r.TrackedFdCount <= r.MultishotArmed.Length
+                         && r.TrackedFdCount <= r.MultishotOp.Length
+                         && r.TrackedFdCount <= r.MultishotUserData.Length
+                         && r.TrackedFdCount <= r.PendingRearmOp.Length then
+                        r.TrackedFdCount
+                    else 0
+                let mutable i = 0
+                while i < lim do
+                    invariant (0 <= i && i <= lim)
+                    decreases (lim - i)
+                    r.PendingRearmOp.[i] <- 0
+                    if r.TrackedKind.[i] = 1 then
+                        // Immediately stop new connection admission on all TCP listeners!
+                        clearArmedSlot r i
+                    i <- i + 1
+                Ok { r with Drain = d1 }
+
+    let closeSingleTrackedSlot (ops: IoUringOps) (r: IoUringReactor) (idx: int) : unit =
+        if idx >= 0
+           && idx < r.TrackedFds.Length
+           && idx < r.TrackedKind.Length
+           && idx < r.TrackedIncarnation.Length
+           && idx < r.TrackedEof.Length
+           && idx < r.MultishotArmed.Length
+           && idx < r.MultishotOp.Length
+           && idx < r.MultishotUserData.Length
+           && idx < r.PendingRearmOp.Length
+           && idx < r.RecvMsgNameCap.Length
+           && idx < r.RecvMsgCtrlCap.Length then
+            let fd = r.TrackedFds.[idx]
+            if fd >= 0 then
+                ops.CloseFd fd
+                r.TrackedFds.[idx] <- -1
+            r.TrackedKind.[idx] <- 0
+            r.TrackedIncarnation.[idx] <- 0
+            r.TrackedEof.[idx] <- 0
+            r.MultishotArmed.[idx] <- 0
+            r.MultishotOp.[idx] <- 0
+            r.MultishotUserData.[idx] <- 0
+            r.PendingRearmOp.[idx] <- 0
+            r.RecvMsgNameCap.[idx] <- 0
+            r.RecvMsgCtrlCap.[idx] <- 0
+
+    type CloseDrainStep =
+        | DrainQueueEmpty
+        | DrainQueueProgressed of IoUringReactor
+        | DrainQueueError of SocketError * IoUringReactor
+
+    let findPendingCloseReclaimBuf (r: IoUringReactor) : int =
+        let lim =
+            if r.PbufRingSize <= 0 || r.CloseReclaimPending.Length <= 0 then 0
+            elif r.PbufRingSize < r.CloseReclaimPending.Length then r.PbufRingSize
+            else r.CloseReclaimPending.Length
+        let mutable found = -1
+        let mutable i = 0
+        while i < lim && found = -1 do
+            invariant (0 <= i && i <= lim && -1 <= found && found < lim)
+            decreases (lim - i)
+            if r.CloseReclaimPending.[i] = 1 then
+                found <- i
+            i <- i + 1
+        found
+
+    let drainOneQueuedCqeOnClose (ops: IoUringOps) (r: IoUringReactor) : CloseDrainStep =
+        // B6: Retry any buffer whose previous close-drain ReturnPbufId failed BEFORE popping further CQEs
+        // or confirming DrainQueueEmpty, so direct closeReactor retry always completes cleanly!
+        let pendingBid = findPendingCloseReclaimBuf r
+        if pendingBid >= 0 then
+            if pendingBid < r.PbufRingSize
+               && pendingBid < r.BufOwner.Length
+               && pendingBid < r.BufPayloadOffset.Length
+               && pendingBid < r.BufPayloadLen.Length
+               && r.BufOwner.[pendingBid] = BUF_APP_OWNED
+               && r.PbufRingSize >= PBUF_RING_MIN
+               && r.PbufRingSize <= PBUF_RING_MAX
+               && r.PbufBytes >= 0
+               && r.AppOwnedCount > 0
+               && r.KernelOwnedCount >= 0
+               && r.KernelOwnedCount + r.AppOwnedCount = r.PbufRingSize then
+                match ops.ReturnPbufId r.RingFd r.PbufBgid pendingBid with
+                | Ok () ->
+                    if pendingBid >= 0
+                       && pendingBid < r.PbufRingSize
+                       && pendingBid < r.BufOwner.Length
+                       && pendingBid < r.BufPayloadOffset.Length
+                       && pendingBid < r.BufPayloadLen.Length
+                       && r.PbufRingSize >= PBUF_RING_MIN
+                       && r.KernelOwnedCount >= 0
+                       && r.AppOwnedCount > 0
+                       && r.KernelOwnedCount + r.AppOwnedCount = r.PbufRingSize then
+                        let rRec = commitRecycleProvidedBufferDirect r pendingBid
+                        if pendingBid < rRec.CloseReclaimPending.Length then
+                            rRec.CloseReclaimPending.[pendingBid] <- 0
+                        DrainQueueProgressed rRec
+                    else
+                        DrainQueueError (SocketError.InvalidState, r)
+                | Error e ->
+                    DrainQueueError (SocketTypes.mapPosixErrno e, r)
+            else
+                // Already recycled externally by caller before retry; clear stale pending mark
+                if pendingBid < r.CloseReclaimPending.Length then
+                    r.CloseReclaimPending.[pendingBid] <- 0
+                DrainQueueProgressed r
+        else
+            match ops.PopCqe r.RingFd with
+            | Error e -> DrainQueueError (SocketTypes.mapPosixErrno e, r)
+            | Ok None -> DrainQueueEmpty
+            | Ok (Some cqe) ->
+                if cqe.Op = IORING_OP_ACCEPT && cqe.Res >= 0 then
+                    // B6: Close unconsumed accepted descriptors sitting in the CQ so zero fds leak!
+                    ops.CloseFd cqe.Res
+                    DrainQueueProgressed r
+                elif cqe.Op = IORING_OP_RECV || cqe.Op = IORING_OP_RECVMSG then
+                    match reclaimUnclaimedCqeBuffer ops r cqe with
+                    | Ok rRec -> DrainQueueProgressed rRec
+                    | Error (retErr, rAcc) ->
+                        if SocketTypes.cqeHasBuffer cqe then
+                            let bid = SocketTypes.cqeBufferId cqe
+                            if 0 <= bid && bid < rAcc.CloseReclaimPending.Length then
+                                rAcc.CloseReclaimPending.[bid] <- 1
+                        DrainQueueError (retErr, rAcc)
+                elif cqe.Op = IORING_OP_SEND || cqe.Op = IORING_OP_SENDMSG then
+                    if cqe.UserData >= OP_USERDATA_SHIFT_MUL + 1 && decodeOpReactorId cqe.UserData = r.ReactorId then
+                        let slot = findInFlightTxSlot r cqe.UserData
+                        let b = slot * 8
+                        if slot >= 0
+                           && b >= 0
+                           && b + 7 < r.TxSlotMeta.Length
+                           && r.TxSlotMeta.[b + TX_OFF_FD] = cqe.Fd
+                           && r.TxSlotMeta.[b + TX_OFF_OPKIND] = cqe.Op then
+                            r.TxSlotMeta.[b + TX_OFF_STATE] <- TX_SLAB_LEASED
+                            r.TxSlotMeta.[b + TX_OFF_REFCOUNT] <- 1
+                            r.TxSlotMeta.[b + TX_OFF_OPID] <- 0
+                            r.TxSlotMeta.[b + TX_OFF_OPKIND] <- 0
+                            r.TxSlotMeta.[b + TX_OFF_FD] <- -1
+                            r.TxSlotMeta.[b + TX_OFF_FDINC] <- 0
+                            let nextInFlight = if r.TxInFlightCount > 0 then r.TxInFlightCount - 1 else 0
+                            DrainQueueProgressed { r with TxInFlightCount = nextInFlight }
+                        else
+                            DrainQueueProgressed r
+                    else
+                        DrainQueueProgressed r
+                else
+                    DrainQueueProgressed r
+
+    let drainQueuedCqesOnClose (ops: IoUringOps) (r: IoUringReactor) (maxDrainSteps: int) : Result<IoUringReactor, SocketError * IoUringReactor> =
+        if maxDrainSteps < 1 || maxDrainSteps > MAX_CLOSE_DRAIN_CQES then
+            Error (SocketError.InvalidArgument, r)
+        elif r.RingFd < 0 then
+            Ok r
+        else
+            let mutable curR = r
+            let mutable step = 0
+            let mutable confirmedEmpty = false
+            let mutable failed = false
+            let mutable errCode = SocketError.WouldBlock
+            while step < maxDrainSteps && not confirmedEmpty && not failed do
+                invariant (0 <= step && step <= maxDrainSteps)
+                decreases (maxDrainSteps - step)
+                match drainOneQueuedCqeOnClose ops curR with
+                | DrainQueueEmpty -> confirmedEmpty <- true
+                | DrainQueueProgressed nextR -> curR <- nextR
+                | DrainQueueError (err, nextR) ->
+                    curR <- nextR
+                    failed <- true
+                    errCode <- err
+                step <- step + 1
+            if failed then
+                Error (errCode, curR)
+            elif not confirmedEmpty then
+                // B6: Bounded drain limit hit before confirming empty CQ — keep ring open and retryable!
+                Error (SocketError.WouldBlock, curR)
+            else
+                Ok curR
+
+    /// B6: Drains unconsumed queued CQEs up to `maxDrainSteps`, refusing to close the ring unless
+    /// confirmed queue exhaustion (`DrainQueueEmpty`) is observed. If PopCqe/ReturnPbufId fails or
+    /// the drain limit is hit, returns Error (err, retryableReactor) with the ring still open!
+    let closeReactorWithDrainLimit
+        (ops: IoUringOps)
+        (r: IoUringReactor)
+        (maxDrainSteps: int) : Result<IoUringReactor, SocketError * IoUringReactor> =
+        ensure (fun res ->
+            match res with
+            | Ok closedR -> closedR.Closed = true && closedR.RingFd = -1 && closedR.TrackedFdCount = 0
+            | Error (_, nextR) ->
+                (nextR.Closed = true && nextR.RingFd = -1 && nextR.TrackedFdCount = 0)
+                || (nextR.Closed = false && nextR.RingFd >= 0))
+        if isClosed r then
+            let alreadyClosed = {
+                r with
+                    RingFd = -1
+                    TrackedFdCount = 0
+                    Drain = Lifecycle.finishClose r.Drain
+                    Closed = true
+            }
+            Ok alreadyClosed
+        elif maxDrainSteps < 1 || maxDrainSteps > MAX_CLOSE_DRAIN_CQES then
+            if r.RingFd >= 0 && r.Closed = false then Error (SocketError.InvalidArgument, r)
+            else
+                let closedR = { r with RingFd = -1; TrackedFdCount = 0; Drain = Lifecycle.finishClose r.Drain; Closed = true }
+                Error (SocketError.InvalidArgument, closedR)
+        else
+            // 1. Drain any unconsumed queued CQEs; abort BEFORE closing ring if queue exhaustion is NOT confirmed!
+            match drainQueuedCqesOnClose ops r maxDrainSteps with
+            | Error (drainErr, retryR) ->
+                if retryR.Closed = false && retryR.RingFd >= 0 then
+                    Error (drainErr, retryR)
+                else
+                    let closedR = { retryR with RingFd = -1; TrackedFdCount = 0; Drain = Lifecycle.finishClose retryR.Drain; Closed = true }
+                    Error (drainErr, closedR)
+            | Ok drainedR ->
+                // 2. Close all tracked descriptors.
+                let lim =
+                    if drainedR.TrackedFdCount < 0 then 0
+                    elif drainedR.TrackedFdCount < drainedR.TrackedFds.Length then drainedR.TrackedFdCount
+                    else drainedR.TrackedFds.Length
+                let mutable i = 0
+                while i < lim do
+                    invariant (0 <= i && i <= lim)
+                    decreases (lim - i)
+                    closeSingleTrackedSlot ops drainedR i
+                    i <- i + 1
+                // 3. Mark ring closed in mutable flag BEFORE calling CloseRing so repeated calls can never double-close!
+                if drainedR.RingClosedFlag.Length > 0 then
+                    drainedR.RingClosedFlag.[0] <- 1
+                if drainedR.RingFd >= 0 then
+                    ops.CloseRing drainedR.RingFd
+                let closedR = {
+                    drainedR with
+                        RingFd = -1
+                        TrackedFdCount = 0
+                        Drain = Lifecycle.finishClose drainedR.Drain
+                        Closed = true
+                }
+                if drainedR.AppOwnedCount > 0 || drainedR.TxActiveCount > 0 then
+                    Error (SocketError.InvalidState, closedR)
+                else
+                    Ok closedR
+
+    let closeReactor (ops: IoUringOps) (r: IoUringReactor) : Result<IoUringReactor, SocketError * IoUringReactor> =
+        ensure (fun res ->
+            match res with
+            | Ok closedR -> closedR.Closed = true && closedR.RingFd = -1 && closedR.TrackedFdCount = 0
+            | Error (_, nextR) ->
+                (nextR.Closed = true && nextR.RingFd = -1 && nextR.TrackedFdCount = 0)
+                || (nextR.Closed = false && nextR.RingFd >= 0))
+        match closeReactorWithDrainLimit ops r MAX_CLOSE_DRAIN_CQES with
+        | Ok closedR -> Ok closedR
+        | Error (e, nextR) ->
+            if nextR.Closed = true && nextR.RingFd = -1 && nextR.TrackedFdCount = 0 then
+                Error (e, nextR)
+            elif nextR.Closed = false && nextR.RingFd >= 0 then
+                Error (e, nextR)
+            else
+                Error (e, { nextR with RingFd = -1; TrackedFdCount = 0; Closed = true })

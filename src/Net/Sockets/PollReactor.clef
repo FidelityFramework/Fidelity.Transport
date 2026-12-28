@@ -1,0 +1,645 @@
+///{ Stratum 3: Portable Option A2 poll(2) non-blocking TCP/UDP socket reactor
+     (Fidelity.Transport #12, TR-002, TR-003, TR-004, TR-005, TR-011, TR-023, TR-025).
+
+     - Bounded fd registration table with zero heap allocations inside pollStep.
+     - Integrates Contracts/Lifecycle monotonic deadlines and Ariel/DCont WakeHandle tokens.
+     - Non-blocking TCP connect SO_ERROR completion seam (B7).
+     - Preserves readable readiness on POLLIN | POLLHUP (M2).
+     - Signature-sealed opaque PollReactor (CCS8461).
+}///
+module Fidelity.Transport.Net.Sockets.PollReactor
+
+open Fidelity.Transport.Contracts.Lifecycle
+open Fidelity.Transport.Net.Sockets.SocketTypes
+
+let literal POLL_MAX_FDS_LIMIT = 4096
+let literal POLL_MAX_TIMEOUT_MS_LIMIT = 3600000
+
+signature
+    /// Sealed opaque portable poll(2) reactor handle (CCS8461).
+    type PollReactor
+
+    val create (maxFds: int) (maxTimeoutMs: int) : Result<PollReactor, SocketError>
+    val maxFds (r: PollReactor) : int
+    val registeredCount (r: PollReactor) : int
+    val readyCount (r: PollReactor) : int
+    val readyFdAt (r: PollReactor) (idx: int) : int
+    val maxTimeoutMs (r: PollReactor) : int
+    val isClosed (r: PollReactor) : bool
+
+    val registerFd (r: PollReactor) (fd: int) (interest: PollInterest) (wake: WakeHandle) : Result<PollReactor, SocketError>
+    val updateInterest (r: PollReactor) (fd: int) (interest: PollInterest) : Result<PollReactor, SocketError>
+    val unregisterFd (r: PollReactor) (fd: int) : Result<PollReactor, SocketError>
+    val pollStep (ops: PollOps) (r: PollReactor) (nowNs: int) (deadline: DeadlineNs) : Result<int * PollReactor, SocketError>
+    val readinessForFd (r: PollReactor) (fd: int) : Result<SocketReadinessToken, SocketError>
+    val closeAll (ops: PollOps) (r: PollReactor) : PollReactor
+
+    // Non-blocking TCP/UDP socket operations over PollOps
+    val openTcpListener (ops: PollOps) (addr: SocketAddr) (opts: SocketOptions) (backlog: int) : Result<int, SocketError>
+    val openUdpSocket (ops: PollOps) (addr: SocketAddr) (opts: SocketOptions) : Result<int, SocketError>
+    val connectTcp (ops: PollOps) (addr: SocketAddr) (opts: SocketOptions) : Result<int * bool, SocketError>
+    val completeNonBlockingConnect (ops: PollOps) (fd: int) : Result<unit, SocketError>
+    val acceptTcp (ops: PollOps) (listenFd: int) : Result<int * SocketAddr, SocketError>
+    val sendStream (ops: PollOps) (fd: int) (src: ReadOnlyView<int>) (off: int) (len: int) : Result<int, SocketError>
+    val recvStream (ops: PollOps) (fd: int) (dst: View<int>) (off: int) (len: int) : Result<int, SocketError>
+    val sendDatagram (ops: PollOps) (fd: int) (dst: SocketAddr) (src: ReadOnlyView<int>) (off: int) (len: int) (gsoSegSize: int) : Result<int, SocketError>
+    val recvDatagram (ops: PollOps) (fd: int) (dst: View<int>) (off: int) (len: int) : Result<int * SocketAddr, SocketError>
+end
+module PollReactor : gradeZero =
+    type PollReactor = {
+        MaxFds: int
+        MaxTimeoutMs: int
+        RegisteredCount: int
+        ReadyCount: int
+        Fds: int array
+        Events: int array
+        Revents: int array
+        ReadyFds: int array
+        WakeSlots: int array
+        WakeGens: int array
+        Closed: bool
+    }
+
+    let countIncrement (cur: int) (cap: int) : int =
+        require (cap >= 1 && 0 <= cur && cur < cap)
+        ensure (fun r -> 0 < r && r <= cap && r = cur + 1)
+        cur + 1
+
+    let countDecrement (cur: int) (cap: int) : int =
+        require (cap >= 1 && 0 < cur && cur <= cap)
+        ensure (fun r -> 0 <= r && r < cap && r = cur - 1)
+        cur - 1
+
+    let findFdIndex (fds: int array) (count: int) (fd: int) : int =
+        ensure (fun r -> -1 <= r && r < fds.Length)
+        let n = fds.Length
+        let lim =
+            if count < 0 then 0
+            elif count < n then count
+            else n
+        let mutable i = 0
+        let mutable found = -1
+        while i < lim && found = -1 do
+            invariant (0 <= i && i <= lim && -1 <= found && found < lim)
+            decreases (lim - i)
+            if fds.[i] = fd then
+                found <- i
+            i <- i + 1
+        found
+
+    let create (maxFds: int) (maxTimeoutMs: int) : Result<PollReactor, SocketError> =
+        ensure (fun res ->
+            match res with
+            | Ok r ->
+                r.MaxFds = maxFds
+                && r.MaxTimeoutMs = maxTimeoutMs
+                && r.RegisteredCount = 0
+                && r.ReadyCount = 0
+                && r.Closed = false
+                && r.Fds.Length = maxFds
+                && r.Revents.Length = maxFds
+                && r.ReadyFds.Length = maxFds
+            | Error _ -> true)
+        if maxFds < 1 || maxFds > POLL_MAX_FDS_LIMIT then
+            Error SocketError.InvalidConfig
+        elif maxTimeoutMs < 0 || maxTimeoutMs > POLL_MAX_TIMEOUT_MS_LIMIT then
+            Error SocketError.InvalidConfig
+        else
+            let fds : int array = Array.zeroCreate maxFds
+            let events : int array = Array.zeroCreate maxFds
+            let revents : int array = Array.zeroCreate maxFds
+            let readyFds : int array = Array.zeroCreate maxFds
+            let wakeSlots : int array = Array.zeroCreate maxFds
+            let wakeGens : int array = Array.zeroCreate maxFds
+            let mutable i = 0
+            while i < maxFds do
+                invariant (0 <= i && i <= maxFds && fds.Length = maxFds && revents.Length = maxFds && readyFds.Length = maxFds)
+                decreases (maxFds - i)
+                fds.[i] <- -1
+                readyFds.[i] <- -1
+                i <- i + 1
+            let created : PollReactor = {
+                MaxFds = maxFds
+                MaxTimeoutMs = maxTimeoutMs
+                RegisteredCount = 0
+                ReadyCount = 0
+                Fds = fds
+                Events = events
+                Revents = revents
+                ReadyFds = readyFds
+                WakeSlots = wakeSlots
+                WakeGens = wakeGens
+                Closed = false
+            }
+            if created.Fds.Length = maxFds && created.Revents.Length = maxFds && created.ReadyFds.Length = maxFds then
+                Ok created
+            else
+                Error SocketError.InvalidState
+
+    let maxFds (r: PollReactor) : int = r.MaxFds
+    let registeredCount (r: PollReactor) : int = r.RegisteredCount
+    let readyCount (r: PollReactor) : int = r.ReadyCount
+    let readyFdAt (r: PollReactor) (idx: int) : int =
+        if idx < 0 || idx >= r.ReadyCount || idx >= r.ReadyFds.Length then -1
+        else r.ReadyFds.[idx]
+    let maxTimeoutMs (r: PollReactor) : int = r.MaxTimeoutMs
+    let isClosed (r: PollReactor) : bool = r.Closed
+
+    let writePollFdSlot (fds: int array) (idx: int) (fd: int) : int array =
+        require (0 <= idx && idx < fds.Length && fd >= 0)
+        ensure (fun arr -> arr.Length = fds.Length && arr.[idx] = fd)
+        fds.[idx] <- fd
+        fds
+
+    let registerFd (r: PollReactor) (fd: int) (interest: PollInterest) (wake: WakeHandle) : Result<PollReactor, SocketError> =
+        ensure (fun res ->
+            match res with
+            | Ok r1 ->
+                r1.RegisteredCount = r.RegisteredCount + 1
+                && r1.RegisteredCount <= r1.MaxFds
+                && r.RegisteredCount >= 0
+                && r.RegisteredCount < r1.Fds.Length
+            | Error _ -> true)
+        if r.Closed then
+            Error SocketError.ReactorClosed
+        elif fd < 0 then
+            Error SocketError.BadFileDescriptor
+        elif r.RegisteredCount < 0 || r.MaxFds < 1 || r.RegisteredCount > r.MaxFds then
+            Error SocketError.InvalidState
+        elif findFdIndex r.Fds r.RegisteredCount fd <> -1 then
+            // M3: Exact duplicate-fd error distinct from capacity overflow.
+            Error SocketError.DuplicateFd
+        elif r.RegisteredCount >= r.MaxFds
+             || r.RegisteredCount >= r.Fds.Length
+             || r.RegisteredCount >= r.Events.Length
+             || r.RegisteredCount >= r.Revents.Length
+             || r.RegisteredCount >= r.WakeSlots.Length
+             || r.RegisteredCount >= r.WakeGens.Length then
+            Error SocketError.CapacityExceeded
+        else
+            let idx = r.RegisteredCount
+            let nextCnt = countIncrement idx r.MaxFds
+            let evMask = SocketTypes.pollEventsFromInterest interest
+            r.Events.[idx] <- evMask
+            r.Revents.[idx] <- 0
+            r.WakeSlots.[idx] <- wake.ActorSlot
+            r.WakeGens.[idx] <- wake.Generation
+            let fdsArr = writePollFdSlot r.Fds idx fd
+            let nextR : PollReactor = {
+                MaxFds = r.MaxFds
+                MaxTimeoutMs = r.MaxTimeoutMs
+                RegisteredCount = nextCnt
+                ReadyCount = r.ReadyCount
+                Fds = fdsArr
+                Events = r.Events
+                Revents = r.Revents
+                ReadyFds = r.ReadyFds
+                WakeSlots = r.WakeSlots
+                WakeGens = r.WakeGens
+                Closed = r.Closed
+            }
+            Ok nextR
+
+    let updateInterest (r: PollReactor) (fd: int) (interest: PollInterest) : Result<PollReactor, SocketError> =
+        if r.Closed then
+            Error SocketError.ReactorClosed
+        elif fd < 0 then
+            Error SocketError.BadFileDescriptor
+        else
+            let idx = findFdIndex r.Fds r.RegisteredCount fd
+            if idx < 0 || idx >= r.Events.Length then
+                Error SocketError.BadFileDescriptor
+            else
+                r.Events.[idx] <- SocketTypes.pollEventsFromInterest interest
+                Ok r
+
+    let unregisterFd (r: PollReactor) (fd: int) : Result<PollReactor, SocketError> =
+        ensure (fun res ->
+            match res with
+            | Ok r1 ->
+                r1.RegisteredCount = r.RegisteredCount - 1
+                && 0 <= r1.RegisteredCount
+                && r1.RegisteredCount < r1.MaxFds
+            | Error _ -> true)
+        if r.Closed then
+            Error SocketError.ReactorClosed
+        elif fd < 0 then
+            Error SocketError.BadFileDescriptor
+        elif r.RegisteredCount <= 0 || r.MaxFds < 1 || r.RegisteredCount > r.MaxFds then
+            Error SocketError.BadFileDescriptor
+        else
+            let idx = findFdIndex r.Fds r.RegisteredCount fd
+            if idx < 0 || idx >= r.Fds.Length then
+                Error SocketError.BadFileDescriptor
+            else
+                let last = r.RegisteredCount - 1
+                if last >= 0 && last < r.Fds.Length && last < r.Events.Length && last < r.Revents.Length && last < r.WakeSlots.Length && last < r.WakeGens.Length then
+                    if idx <> last && idx < r.Events.Length && idx < r.Revents.Length && idx < r.WakeSlots.Length && idx < r.WakeGens.Length then
+                        r.Fds.[idx] <- r.Fds.[last]
+                        r.Events.[idx] <- r.Events.[last]
+                        r.Revents.[idx] <- r.Revents.[last]
+                        r.WakeSlots.[idx] <- r.WakeSlots.[last]
+                        r.WakeGens.[idx] <- r.WakeGens.[last]
+                    r.Fds.[last] <- -1
+                    r.Events.[last] <- 0
+                    r.Revents.[last] <- 0
+                    r.WakeSlots.[last] <- 0
+                    r.WakeGens.[last] <- 0
+                let nextCnt = countDecrement r.RegisteredCount r.MaxFds
+                Ok {
+                    MaxFds = r.MaxFds
+                    MaxTimeoutMs = r.MaxTimeoutMs
+                    RegisteredCount = nextCnt
+                    ReadyCount = 0
+                    Fds = r.Fds
+                    Events = r.Events
+                    Revents = r.Revents
+                    ReadyFds = r.ReadyFds
+                    WakeSlots = r.WakeSlots
+                    WakeGens = r.WakeGens
+                    Closed = r.Closed
+                }
+
+    let commitPollReadyEntry (readyFds: int array) (slot: int) (fd: int) : unit =
+        require (0 <= slot && slot < readyFds.Length && fd >= 0 && (slot = 0 || (0 < readyFds.Length && readyFds.[0] >= 0)))
+        ensure (0 <= slot && slot < readyFds.Length && readyFds.[slot] = fd && 0 < readyFds.Length && readyFds.[0] >= 0)
+        if slot = 0 then
+            readyFds.[0] <- fd
+        else
+            readyFds.[slot] <- fd
+
+    type PollCollectOutcome = {
+        Populated: int
+        FirstReadyFd: int
+        InvalidEntry: bool
+    }
+
+    /// Scans populated revents entries and compacts ready descriptors into readyFds with zero heap allocations.
+    /// B9: Proves populated count matches actual non-zero revents entries and readyFds.[0] >= 0 whenever Populated > 0.
+    let collectPollReadyEntries
+        (fds: int array)
+        (revents: int array)
+        (readyFds: int array)
+        (count: int) : PollCollectOutcome =
+        require (0 <= count && count <= fds.Length && count <= revents.Length && count <= readyFds.Length)
+        ensure (fun o ->
+            0 <= o.Populated && o.Populated <= count
+            && (o.Populated = 0 || (0 < readyFds.Length && readyFds.[0] >= 0 && o.FirstReadyFd >= 0)))
+        let mutable populated = 0
+        let mutable firstFd = 0
+        let mutable invalidEntry = false
+        let mutable i = 0
+        while i < count && not invalidEntry do
+            invariant (
+                0 <= i && i <= count
+                && 0 <= populated && populated <= i
+                && firstFd >= 0
+            )
+            decreases (count - i)
+            if revents.[i] <> 0 then
+                let fd = fds.[i]
+                if fd < 0 then
+                    invalidEntry <- true
+                else
+                    if populated = 0 then
+                        firstFd <- fd
+                    else
+                        readyFds.[populated] <- fd
+                    populated <- populated + 1
+            i <- i + 1
+        if populated > 0 then
+            readyFds.[0] <- firstFd
+            let outPos : PollCollectOutcome = { Populated = populated; FirstReadyFd = firstFd; InvalidEntry = invalidEntry }
+            outPos
+        else
+            let outZero : PollCollectOutcome = { Populated = 0; FirstReadyFd = -1; InvalidEntry = invalidEntry }
+            outZero
+
+    let clearPollArrays (revArr: int array) (rdyArr: int array) (count: int) : unit =
+        require (0 <= count && count <= revArr.Length && count <= rdyArr.Length)
+        let mutable i = 0
+        while i < count do
+            invariant (0 <= i && i <= count)
+            decreases (count - i)
+            revArr.[i] <- 0
+            rdyArr.[i] <- -1
+            i <- i + 1
+
+    /// Zero-allocation poll(2) step integrating Contracts/Lifecycle monotonic deadline bounds.
+    /// B9: Postcondition directly binds returned n to ReadyCount, populated readiness entries,
+    /// and ReadyFds.[0] >= 0 whenever n > 0.
+    let pollStep (ops: PollOps) (r: PollReactor) (nowNs: int) (deadline: DeadlineNs) : Result<int * PollReactor, SocketError> =
+        ensure (fun res ->
+            match res with
+            | Ok (readyCount, r1) ->
+                0 <= readyCount
+                && readyCount <= r1.RegisteredCount
+                && readyCount <= r1.Revents.Length
+                && readyCount <= r1.ReadyFds.Length
+                && r1.ReadyCount = readyCount
+                && (readyCount = 0 || (0 < r1.ReadyFds.Length && r1.ReadyFds.[0] >= 0))
+            | Error _ -> true)
+        if r.Closed then
+            Error SocketError.ReactorClosed
+        elif nowNs < 0 || r.MaxTimeoutMs < 0 || r.RegisteredCount < 0 then
+            Error SocketError.InvalidArgument
+        else
+            let count =
+                let c0 = if r.RegisteredCount < r.Revents.Length then r.RegisteredCount else r.Revents.Length
+                let c1 = if c0 < r.Fds.Length then c0 else r.Fds.Length
+                if c1 < r.ReadyFds.Length then c1 else r.ReadyFds.Length
+            if count < 0 || count > r.RegisteredCount || count > r.Fds.Length || count > r.Revents.Length || count > r.ReadyFds.Length then
+                Error SocketError.InvalidState
+            else
+                clearPollArrays r.Revents r.ReadyFds count
+                let timeoutMs = SocketTypes.boundedTimeoutMs nowNs deadline r.MaxTimeoutMs
+                if count = 0 then
+                    let rZero = { r with ReadyCount = 0 }
+                    if 0 <= rZero.RegisteredCount && 0 <= rZero.Revents.Length && 0 <= rZero.ReadyFds.Length then
+                        Ok (0, rZero)
+                    else Error SocketError.InvalidState
+                else
+                    let fdsRo = View.asReadOnly (View.ofArray r.Fds)
+                    let evRo = View.asReadOnly (View.ofArray r.Events)
+                    let revView = View.ofArray r.Revents
+                    match ops.PollFds fdsRo evRo revView count timeoutMs with
+                    | Error e ->
+                        if e = ERRNO_EINTR then
+                            let rIntr = { r with ReadyCount = 0 }
+                            if 0 <= rIntr.RegisteredCount && 0 <= rIntr.Revents.Length && 0 <= rIntr.ReadyFds.Length then
+                                Ok (0, rIntr)
+                            else Error SocketError.InvalidState
+                        else Error (SocketTypes.mapPosixErrno e)
+                    | Ok readyCount ->
+                        if readyCount < 0
+                           || readyCount > count
+                           || readyCount > r.RegisteredCount
+                           || readyCount > r.Revents.Length
+                           || readyCount > r.ReadyFds.Length then
+                            Error SocketError.ProtocolViolation
+                        elif count <= r.Fds.Length && count <= r.Revents.Length && count <= r.ReadyFds.Length then
+                            let collected = collectPollReadyEntries r.Fds r.Revents r.ReadyFds count
+                            if collected.InvalidEntry || collected.Populated <> readyCount then
+                                Error SocketError.ProtocolViolation
+                            else
+                                let n = collected.Populated
+                                let rNext = {
+                                    r with
+                                        RegisteredCount = r.RegisteredCount
+                                        Revents = r.Revents
+                                        ReadyFds = r.ReadyFds
+                                        ReadyCount = n
+                                }
+                                if n <= rNext.RegisteredCount
+                                   && n <= rNext.Revents.Length
+                                   && n <= rNext.ReadyFds.Length
+                                   && (n = 0 || (0 < rNext.ReadyFds.Length && rNext.ReadyFds.[0] >= 0)) then
+                                    Ok (n, rNext)
+                                else
+                                    Error SocketError.InvalidState
+                        else
+                            Error SocketError.InvalidState
+
+    let readinessForFd (r: PollReactor) (fd: int) : Result<SocketReadinessToken, SocketError> =
+        ensure (fun res ->
+            match res with
+            | Ok tok -> tok.Fd = fd && tok.Revents >= 0
+            | Error _ -> true)
+        if r.Closed then
+            Error SocketError.ReactorClosed
+        elif fd < 0 then
+            Error SocketError.BadFileDescriptor
+        else
+            let idx = findFdIndex r.Fds r.RegisteredCount fd
+            if idx < 0 || idx >= r.Revents.Length || idx >= r.Events.Length || idx >= r.WakeSlots.Length || idx >= r.WakeGens.Length then
+                Error SocketError.BadFileDescriptor
+            else
+                let rev = r.Revents.[idx]
+                let safeRev = if rev < 0 then 0 else rev
+                let ev = r.Events.[idx]
+                let interest =
+                    let rd = (ev &&& POLLIN) <> 0
+                    let wr = (ev &&& POLLOUT) <> 0
+                    if rd && wr then PollInterest.PollReadWrite
+                    elif rd then PollInterest.PollRead
+                    elif wr then PollInterest.PollWrite
+                    else PollInterest.PollNone
+                let slot = if r.WakeSlots.[idx] < 0 then 0 else r.WakeSlots.[idx]
+                let gen = if r.WakeGens.[idx] < 0 then 0 else r.WakeGens.[idx]
+                let wake = { ActorSlot = slot; Generation = gen; Interest = interest }
+                Ok {
+                    Fd = fd
+                    Revents = safeRev
+                    Readiness = SocketTypes.socketReadinessFromRevents safeRev
+                    Poll = SocketTypes.pollStateFromRevents safeRev
+                    Interest = interest
+                    Wake = wake
+                }
+
+    let closeSinglePollSlot (ops: PollOps) (r: PollReactor) (idx: int) : unit =
+        if idx >= 0 && idx < r.Fds.Length && idx < r.Events.Length && idx < r.Revents.Length then
+            let fd = r.Fds.[idx]
+            if fd >= 0 then
+                ops.CloseFd fd
+                r.Fds.[idx] <- -1
+            r.Events.[idx] <- 0
+            r.Revents.[idx] <- 0
+
+    let closeAll (ops: PollOps) (r: PollReactor) : PollReactor =
+        ensure (fun r1 -> r1.Closed = true && r1.RegisteredCount = 0 && r1.ReadyCount = 0)
+        if r.Closed then
+            {
+                MaxFds = r.MaxFds
+                MaxTimeoutMs = r.MaxTimeoutMs
+                RegisteredCount = 0
+                ReadyCount = 0
+                Fds = r.Fds
+                Events = r.Events
+                Revents = r.Revents
+                ReadyFds = r.ReadyFds
+                WakeSlots = r.WakeSlots
+                WakeGens = r.WakeGens
+                Closed = true
+            }
+        else
+            let lim =
+                if r.RegisteredCount < 0 then 0
+                elif r.RegisteredCount < r.Fds.Length then r.RegisteredCount
+                else r.Fds.Length
+            let mutable i = 0
+            while i < lim do
+                invariant (0 <= i && i <= lim)
+                decreases (lim - i)
+                closeSinglePollSlot ops r i
+                i <- i + 1
+            {
+                MaxFds = r.MaxFds
+                MaxTimeoutMs = r.MaxTimeoutMs
+                RegisteredCount = 0
+                ReadyCount = 0
+                Fds = r.Fds
+                Events = r.Events
+                Revents = r.Revents
+                ReadyFds = r.ReadyFds
+                WakeSlots = r.WakeSlots
+                WakeGens = r.WakeGens
+                Closed = true
+            }
+
+    let openTcpListener (ops: PollOps) (addr: SocketAddr) (opts: SocketOptions) (backlog: int) : Result<int, SocketError> =
+        if backlog < 1 then
+            Error SocketError.InvalidConfig
+        else
+            match SocketTypes.validateSocketAddr addr with
+            | Error e -> Error e
+            | Ok validAddr ->
+                match SocketTypes.validateSocketOptions validAddr.Family SocketType.SockStream opts with
+                | Error e -> Error e
+                | Ok validOpts ->
+                    let flags = SOCK_NONBLOCK ||| SOCK_CLOEXEC
+                    match ops.CreateSocket validAddr.Family SocketType.SockStream flags validOpts with
+                    | Error e -> Error (SocketTypes.mapPosixErrno e)
+                    | Ok fd ->
+                        if fd < 0 then
+                            Error SocketError.BadFileDescriptor
+                        else
+                            match ops.BindAndListen fd validAddr backlog with
+                            | Error e ->
+                                ops.CloseFd fd
+                                Error (SocketTypes.mapPosixErrno e)
+                            | Ok () -> Ok fd
+
+    let openUdpSocket (ops: PollOps) (addr: SocketAddr) (opts: SocketOptions) : Result<int, SocketError> =
+        match SocketTypes.validateSocketAddr addr with
+        | Error e -> Error e
+        | Ok validAddr ->
+            match SocketTypes.validateSocketOptions validAddr.Family SocketType.SockDgram opts with
+            | Error e -> Error e
+            | Ok validOpts ->
+                let flags = SOCK_NONBLOCK ||| SOCK_CLOEXEC
+                match ops.CreateSocket validAddr.Family SocketType.SockDgram flags validOpts with
+                | Error e -> Error (SocketTypes.mapPosixErrno e)
+                | Ok fd ->
+                    if fd < 0 then
+                        Error SocketError.BadFileDescriptor
+                    else
+                        match ops.BindDatagram fd validAddr with
+                        | Error e ->
+                            ops.CloseFd fd
+                            Error (SocketTypes.mapPosixErrno e)
+                        | Ok () -> Ok fd
+
+    let connectTcp (ops: PollOps) (addr: SocketAddr) (opts: SocketOptions) : Result<int * bool, SocketError> =
+        match SocketTypes.validateSocketAddr addr with
+        | Error e -> Error e
+        | Ok validAddr ->
+            match SocketTypes.validateSocketOptions validAddr.Family SocketType.SockStream opts with
+            | Error e -> Error e
+            | Ok validOpts ->
+                let flags = SOCK_NONBLOCK ||| SOCK_CLOEXEC
+                match ops.CreateSocket validAddr.Family SocketType.SockStream flags validOpts with
+                | Error e -> Error (SocketTypes.mapPosixErrno e)
+                | Ok fd ->
+                    if fd < 0 then
+                        Error SocketError.BadFileDescriptor
+                    else
+                        match ops.ConnectNonBlocking fd validAddr with
+                        | Ok connected -> Ok (fd, connected)
+                        | Error e ->
+                            if e = ERRNO_EINPROGRESS then
+                                Ok (fd, false)
+                            else
+                                ops.CloseFd fd
+                                Error (SocketTypes.mapPosixErrno e)
+
+    /// B7: Resolves an asynchronous EINPROGRESS non-blocking TCP connect upon POLLOUT/POLLERR readiness
+    /// by querying getsockopt(fd, SOL_SOCKET, SO_ERROR) via PollOps.GetSocketError.
+    let completeNonBlockingConnect (ops: PollOps) (fd: int) : Result<unit, SocketError> =
+        if fd < 0 then
+            Error SocketError.BadFileDescriptor
+        else
+            match ops.GetSocketError fd with
+            | Error e -> Error (SocketTypes.mapPosixErrno e)
+            | Ok soErr ->
+                if soErr = 0 then Ok ()
+                elif soErr = ERRNO_EINPROGRESS then Error SocketError.WouldBlock
+                else Error (SocketTypes.mapPosixErrno soErr)
+
+    let acceptTcp (ops: PollOps) (listenFd: int) : Result<int * SocketAddr, SocketError> =
+        if listenFd < 0 then
+            Error SocketError.BadFileDescriptor
+        else
+            match ops.AcceptNonBlocking listenFd with
+            | Error e -> Error (SocketTypes.mapPosixErrno e)
+            | Ok (fd, peerAddr) ->
+                if fd < 0 then Error SocketError.BadFileDescriptor
+                else Ok (fd, peerAddr)
+
+    let sendStream (ops: PollOps) (fd: int) (src: ReadOnlyView<int>) (off: int) (len: int) : Result<int, SocketError> =
+        let n = View.length src
+        if fd < 0 then
+            Error SocketError.BadFileDescriptor
+        elif off < 0 || len < 0 || off > n || len > n - off then
+            Error SocketError.InvalidArgument
+        else
+            match ops.SendNonBlocking fd src off len with
+            | Error e -> Error (SocketTypes.mapPosixErrno e)
+            | Ok wrote ->
+                if wrote < 0 || wrote > len then Error SocketError.ProtocolViolation
+                else Ok wrote
+
+    let recvStream (ops: PollOps) (fd: int) (dst: View<int>) (off: int) (len: int) : Result<int, SocketError> =
+        let n = View.length dst
+        if fd < 0 then
+            Error SocketError.BadFileDescriptor
+        elif off < 0 || len < 0 || off > n || len > n - off then
+            Error SocketError.InvalidArgument
+        else
+            match ops.RecvNonBlocking fd dst off len with
+            | Error e -> Error (SocketTypes.mapPosixErrno e)
+            | Ok got ->
+                if got < 0 || got > len then Error SocketError.ProtocolViolation
+                else Ok got
+
+    let sendDatagram
+        (ops: PollOps)
+        (fd: int)
+        (dst: SocketAddr)
+        (src: ReadOnlyView<int>)
+        (off: int)
+        (len: int)
+        (gsoSegSize: int) : Result<int, SocketError> =
+        let n = View.length src
+        if fd < 0 then
+            Error SocketError.BadFileDescriptor
+        elif gsoSegSize < 0 || gsoSegSize > MAX_UDP_PAYLOAD_BYTES then
+            Error SocketError.InvalidConfig
+        elif off < 0 || len < 0 || off > n || len > n - off then
+            Error SocketError.InvalidArgument
+        else
+            match SocketTypes.validateSocketAddr dst with
+            | Error e -> Error e
+            | Ok validDst ->
+                match ops.SendToDatagram fd validDst src off len gsoSegSize with
+                | Error e -> Error (SocketTypes.mapPosixErrno e)
+                | Ok sent ->
+                    if sent < 0 || sent > len then Error SocketError.ProtocolViolation
+                    else Ok sent
+
+    let recvDatagram
+        (ops: PollOps)
+        (fd: int)
+        (dst: View<int>)
+        (off: int)
+        (len: int) : Result<int * SocketAddr, SocketError> =
+        let n = View.length dst
+        if fd < 0 then
+            Error SocketError.BadFileDescriptor
+        elif off < 0 || len < 0 || off > n || len > n - off then
+            Error SocketError.InvalidArgument
+        else
+            match ops.RecvFromDatagram fd dst off len with
+            | Error e -> Error (SocketTypes.mapPosixErrno e)
+            | Ok (got, peer) ->
+                if got < 0 || got > len then Error SocketError.ProtocolViolation
+                else Ok (got, peer)
