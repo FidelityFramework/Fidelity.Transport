@@ -1,0 +1,1827 @@
+///{ Stratum 5: Pure sans-IO MoQ Transport data-plane mapper, subgroup stream registry,
+     RFC 9221 OBJECT_DATAGRAM mapper, congestion reset isolation, and priority/expiry
+     tail-drop scheduler (Fidelity.Transport #36, TR-002, TR-003, TR-004, TR-005, TR-014, TR-017, TR-025).
+     - Maps unidirectional QUIC streams (SUBGROUP_HEADER + sequential objects) and RFC 9221
+       datagrams onto zero-copy ReadOnlyView<int> payload/extension slices.
+     - Enforces single forwarding preference per TrackAlias (StreamPerSubgroup OR Datagram),
+       draft-10 §9.1.1.1 EndOfTrack ObjectId = 0 rule, and track-wide EndOfTrack terminal status.
+     - Resets a single subgroup stream cleanly with ProofKernel-verified fresh-array slot isolation,
+       exact occupancy correspondence, and full control-state/subscription-identity preservation.
+     - Schedules objects with unconditional transitive strict weak ordering (enforcing consistent
+       per-alias GroupOrder at enqueue) and automatic expired-slot reclamation on enqueue.
+}///
+module Fidelity.Transport.Protocols.Moq.MoqDataMapper
+
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Contracts.Lifecycle
+open Fidelity.Transport.Quic.Contracts.QuicVarInt
+open Fidelity.Transport.Quic.Contracts.QuicTypes
+open Fidelity.Transport.Protocols.Moq.MoqTypes
+open Fidelity.Transport.Protocols.Moq.MoqWireCodec
+open Fidelity.Transport.Protocols.Moq.MoqControlStateMachine
+
+/// Zero-copy received media object delivered via either StreamPerSubgroup or RFC 9221 Datagram.
+type MoqReceivedObject : struct = {
+    TrackAlias: int
+    GroupId: int
+    SubgroupId: int
+    ObjectId: int
+    PublisherPriority: int
+    ExtensionHeaders: MoqByteSpan
+    Status: ObjectStatus
+    Mode: DeliveryMode
+    Payload: MoqByteSpan
+}
+    invariant (
+        0 <= TrackAlias && TrackAlias <= 4611686018427387903
+        && 0 <= GroupId && GroupId <= 4611686018427387903
+        && 0 <= SubgroupId && SubgroupId <= 4611686018427387903
+        && 0 <= ObjectId && ObjectId <= 4611686018427387903
+        && 0 <= PublisherPriority && PublisherPriority <= 255)
+
+/// Bounded fixed-capacity registry of active unidirectional subgroup QUIC streams (capacity 64).
+type MoqDataMapperState = {
+    ActiveSubgroupCount: int
+    SubgroupResetCount: int
+    SgActive: int array
+    SgStreamId: int array
+    SgTrackAlias: int array
+    SgGroupId: int array
+    SgSubgroupId: int array
+    SgPubPriority: int array
+    SgHasLastObj: int array
+    SgLastObjId: int array
+    SgEnded: int array
+}
+    invariant (
+        0 <= ActiveSubgroupCount && ActiveSubgroupCount <= 64
+        && 0 <= SubgroupResetCount)
+
+/// Pending outbound/relay media object scheduled with priority, group order, and monotonic expiry.
+type MoqPendingObject : struct = {
+    TrackAlias: int
+    GroupId: int
+    SubgroupId: int
+    ObjectId: int
+    PublisherPriority: int
+    SubscriberPriority: int
+    GroupOrder: GroupOrder
+    Mode: DeliveryMode
+    Payload: MoqByteSpan
+    Expiry: DeadlineNs
+}
+    invariant (
+        0 <= TrackAlias && TrackAlias <= 4611686018427387903
+        && 0 <= GroupId && GroupId <= 4611686018427387903
+        && 0 <= SubgroupId && SubgroupId <= 4611686018427387903
+        && 0 <= ObjectId && ObjectId <= 4611686018427387903
+        && 0 <= PublisherPriority && PublisherPriority <= 255
+        && 0 <= SubscriberPriority && SubscriberPriority <= 255)
+
+/// Bounded fixed-capacity priority and expiry tail-drop delivery queue (capacity 64).
+type MoqDeliveryQueue = {
+    PendingCount: int
+    TailDroppedCount: int
+    QActive: int array
+    QTrackAlias: int array
+    QGroupId: int array
+    QSubgroupId: int array
+    QObjectId: int array
+    QPubPriority: int array
+    QSubPriority: int array
+    QGroupOrder: int array
+    QMode: int array
+    QPayloadOff: int array
+    QPayloadLen: int array
+    QExpiryTargetNs: int array
+    QExpiryArmed: int array
+}
+    invariant (
+        0 <= PendingCount && PendingCount <= 64
+        && 0 <= TailDroppedCount)
+
+/// ProofKernel-verified outcome of resetting a single active-flag slot with exact occupancy correspondence.
+type SubgroupActiveResetResult = {
+    PrevActiveObserved: int
+    NextActiveCount: int
+    NextActive: int array
+}
+    invariant (
+        1 <= PrevActiveObserved && PrevActiveObserved <= 64
+        && 0 <= NextActiveCount && NextActiveCount <= 64)
+
+/// ProofKernel-verified outcome of clearing a single metadata slot across a subgroup SoA column.
+type SubgroupColumnResetResult = {
+    ClearedSlot: int
+    NextCol: int array
+}
+    invariant (0 <= ClearedSlot && ClearedSlot < 64)
+
+/// ProofKernel-verified outcome of resetting a single subgroup stream under congestion.
+type MoqResetResult = {
+    WasActive: bool
+    ClearedSlot: int
+    PrevActiveObserved: int
+    RemainingSubgroups: int
+    NextSubgroupResetCount: int
+    PreservedSubscriptions: int
+    NextSgActive: int array
+    NextSgStreamId: int array
+    NextSgTrackAlias: int array
+    NextSgGroupId: int array
+    NextSgSubgroupId: int array
+    PreservedSubState: int array
+    PreservedSubId: int array
+    PreservedSubAlias: int array
+    PreservedSubTrackIdentityHash: int array
+    PreservedControl: MoqControlState
+    Mapper: MoqDataMapperState
+}
+    invariant (
+        -1 <= ClearedSlot && ClearedSlot < 64
+        && 0 <= PrevActiveObserved && PrevActiveObserved <= 64
+        && 0 <= RemainingSubgroups && RemainingSubgroups <= 64
+        && 0 <= NextSubgroupResetCount
+        && 0 <= PreservedSubscriptions && PreservedSubscriptions <= 64)
+
+/// ProofKernel-verified outcome of deterministic tail-drop of expired pending objects.
+type MoqTailDropResult = {
+    Dropped: int
+    RemainingPending: int
+    TotalTailDropped: int
+    Queue: MoqDeliveryQueue
+}
+    invariant (
+        0 <= Dropped
+        && 0 <= RemainingPending && RemainingPending <= 64
+        && 0 <= TotalTailDropped)
+
+signature
+    val createDataMapper () : MoqDataMapperState
+    val activeSubgroupCount (dm: MoqDataMapperState) : int
+    val countActiveSubgroupSlots (dm: MoqDataMapperState) : int
+    val isSubgroupStreamActive (dm: MoqDataMapperState) (sid: QuicStreamId) : bool
+    val openIncomingSubgroupStream (ctrl: MoqControlState) (dm: MoqDataMapperState) (sid: QuicStreamId) (src: ReadOnlyView<int>) (cur: Cursor) : Result<MoqSubgroupHeader, MoqError> * MoqDataMapperState * Cursor
+    val decodeNextSubgroupObject (ctrl: MoqControlState) (dm: MoqDataMapperState) (sid: QuicStreamId) (src: ReadOnlyView<int>) (cur: Cursor) : Result<MoqReceivedObject, MoqError> * MoqDataMapperState * Cursor
+    val resetSubgroupMapperSlot (dm: MoqDataMapperState) (slot: int) (probeSlot: int) : MoqDataMapperState
+    val preserveControlOnReset (ctrl: MoqControlState) (probeSubSlot: int) : MoqControlState
+    val onSubgroupStreamResetChecked (ctrl: MoqControlState) (dm: MoqDataMapperState) (sid: QuicStreamId) (probeSlot: int) (probeSubSlot: int) : MoqResetResult
+    val onSubgroupStreamReset (ctrl: MoqControlState) (dm: MoqDataMapperState) (sid: QuicStreamId) : MoqResetResult
+    val closeSubgroupStream (dm: MoqDataMapperState) (sid: QuicStreamId) : MoqDataMapperState
+    val encodeValidatedObjectDatagramHeader (ctrl: MoqControlState) (guard: QuicDatagramGuard) (withLength: bool) (dst: View<int>) (cur: Cursor) (extSrc: ReadOnlyView<int>) (dgram: MoqObjectDatagram) : Result<MoqZeroCopyFrame, MoqError> * Cursor
+    val receiveObjectDatagram (ctrl: MoqControlState) (guard: QuicDatagramGuard) (withLength: bool) (src: ReadOnlyView<int>) (cur: Cursor) : Result<MoqReceivedObject, MoqError> * Cursor
+
+    val createDeliveryQueue () : MoqDeliveryQueue
+    val enqueuePendingObject (q: MoqDeliveryQueue) (nowNs: int) (item: MoqPendingObject) : Result<MoqDeliveryQueue, MoqError>
+    val tailDropExpired (q: MoqDeliveryQueue) (nowNs: int) : MoqTailDropResult
+    val dequeueNextObject (q: MoqDeliveryQueue) (nowNs: int) : Result<MoqPendingObject, MoqError> * int * MoqDeliveryQueue
+end
+
+module MoqDataMapper : gradeZero =
+    let countActiveSlotsRaw (sgActive: int array) : int =
+        require (sgActive.Length >= MOQ_MAX_SUBGROUP_STREAMS)
+        ensure (fun cnt -> 0 <= cnt && cnt <= MOQ_MAX_SUBGROUP_STREAMS)
+        let mutable cnt = 0
+        let mutable i = 0
+        while i < MOQ_MAX_SUBGROUP_STREAMS do
+            invariant (0 <= i && i <= MOQ_MAX_SUBGROUP_STREAMS && 0 <= cnt && cnt <= i)
+            if sgActive.[i] = 1 then
+                cnt <- cnt + 1
+            i <- i + 1
+        cnt
+
+    let buildMapperArraysChecked
+        (activeCnt: int)
+        (resetCnt: int)
+        (probeSlot: int)
+        (sgActive: int array)
+        (sgStreamId: int array)
+        (sgTrackAlias: int array)
+        (sgGroupId: int array)
+        (sgSubgroupId: int array)
+        (sgPubPriority: int array)
+        (sgHasLastObj: int array)
+        (sgLastObjId: int array)
+        (sgEnded: int array) : MoqDataMapperState =
+        require (
+            0 <= activeCnt && activeCnt <= MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= resetCnt
+            && 0 <= probeSlot && probeSlot < MOQ_MAX_SUBGROUP_STREAMS
+            && sgActive.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && sgStreamId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && sgTrackAlias.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && sgGroupId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && sgSubgroupId.Length >= MOQ_MAX_SUBGROUP_STREAMS)
+        ensure (fun r ->
+            r.ActiveSubgroupCount = activeCnt
+            && r.SubgroupResetCount = resetCnt
+            && r.SgActive = sgActive
+            && r.SgStreamId = sgStreamId
+            && r.SgTrackAlias = sgTrackAlias
+            && r.SgGroupId = sgGroupId
+            && r.SgSubgroupId = sgSubgroupId
+            && r.SgActive.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && r.SgStreamId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && r.SgTrackAlias.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && r.SgGroupId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && r.SgSubgroupId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= probeSlot && probeSlot < r.SgActive.Length
+            && 0 <= probeSlot && probeSlot < r.SgStreamId.Length
+            && 0 <= probeSlot && probeSlot < r.SgTrackAlias.Length
+            && 0 <= probeSlot && probeSlot < r.SgGroupId.Length
+            && 0 <= probeSlot && probeSlot < r.SgSubgroupId.Length
+            && r.SgActive.[probeSlot] = sgActive.[probeSlot]
+            && r.SgStreamId.[probeSlot] = sgStreamId.[probeSlot]
+            && r.SgTrackAlias.[probeSlot] = sgTrackAlias.[probeSlot]
+            && r.SgGroupId.[probeSlot] = sgGroupId.[probeSlot]
+            && r.SgSubgroupId.[probeSlot] = sgSubgroupId.[probeSlot])
+        let nextMapper : MoqDataMapperState = {
+            ActiveSubgroupCount = activeCnt
+            SubgroupResetCount = resetCnt
+            SgActive = sgActive
+            SgStreamId = sgStreamId
+            SgTrackAlias = sgTrackAlias
+            SgGroupId = sgGroupId
+            SgSubgroupId = sgSubgroupId
+            SgPubPriority = sgPubPriority
+            SgHasLastObj = sgHasLastObj
+            SgLastObjId = sgLastObjId
+            SgEnded = sgEnded
+        }
+        nextMapper
+
+    let rebuildMapper (dm: MoqDataMapperState) (activeCnt: int) (resetCnt: int) : MoqDataMapperState =
+        require (0 <= activeCnt && activeCnt <= MOQ_MAX_SUBGROUP_STREAMS && 0 <= resetCnt)
+        ensure (fun r ->
+            r.ActiveSubgroupCount = activeCnt
+            && r.SubgroupResetCount = resetCnt)
+        {
+            ActiveSubgroupCount = activeCnt
+            SubgroupResetCount = resetCnt
+            SgActive = dm.SgActive
+            SgStreamId = dm.SgStreamId
+            SgTrackAlias = dm.SgTrackAlias
+            SgGroupId = dm.SgGroupId
+            SgSubgroupId = dm.SgSubgroupId
+            SgPubPriority = dm.SgPubPriority
+            SgHasLastObj = dm.SgHasLastObj
+            SgLastObjId = dm.SgLastObjId
+            SgEnded = dm.SgEnded
+        }
+
+    let createDataMapper () : MoqDataMapperState =
+        ensure (fun r -> r.ActiveSubgroupCount = 0 && r.SubgroupResetCount = 0)
+        {
+            ActiveSubgroupCount = 0
+            SubgroupResetCount = 0
+            SgActive = Array.zeroCreate MOQ_MAX_SUBGROUP_STREAMS
+            SgStreamId = Array.zeroCreate MOQ_MAX_SUBGROUP_STREAMS
+            SgTrackAlias = Array.zeroCreate MOQ_MAX_SUBGROUP_STREAMS
+            SgGroupId = Array.zeroCreate MOQ_MAX_SUBGROUP_STREAMS
+            SgSubgroupId = Array.zeroCreate MOQ_MAX_SUBGROUP_STREAMS
+            SgPubPriority = Array.zeroCreate MOQ_MAX_SUBGROUP_STREAMS
+            SgHasLastObj = Array.zeroCreate MOQ_MAX_SUBGROUP_STREAMS
+            SgLastObjId = Array.zeroCreate MOQ_MAX_SUBGROUP_STREAMS
+            SgEnded = Array.zeroCreate MOQ_MAX_SUBGROUP_STREAMS
+        }
+
+    let activeSubgroupCount (dm: MoqDataMapperState) : int =
+        ensure (fun r -> 0 <= r && r <= MOQ_MAX_SUBGROUP_STREAMS)
+        dm.ActiveSubgroupCount
+
+    let countActiveSubgroupSlots (dm: MoqDataMapperState) : int =
+        ensure (fun r -> 0 <= r && r <= MOQ_MAX_SUBGROUP_STREAMS)
+        if dm.SgActive.Length < MOQ_MAX_SUBGROUP_STREAMS then 0
+        else countActiveSlotsRaw dm.SgActive
+
+    let findSubgroupSlot (dm: MoqDataMapperState) (streamIdValue: int) : int =
+        ensure (fun idx -> -1 <= idx && idx < MOQ_MAX_SUBGROUP_STREAMS)
+        let mutable found = -1
+        let mutable i = 0
+        while i < MOQ_MAX_SUBGROUP_STREAMS && found = -1 do
+            if dm.SgActive.[i] = 1 && dm.SgStreamId.[i] = streamIdValue then
+                found <- i
+            i <- i + 1
+        if found < -1 || found >= MOQ_MAX_SUBGROUP_STREAMS then -1 else found
+
+    let findFreeSubgroupSlot (dm: MoqDataMapperState) : int =
+        ensure (fun idx -> -1 <= idx && idx < MOQ_MAX_SUBGROUP_STREAMS)
+        let mutable found = -1
+        let mutable i = 0
+        while i < MOQ_MAX_SUBGROUP_STREAMS && found = -1 do
+            if dm.SgActive.[i] = 0 then
+                found <- i
+            i <- i + 1
+        if found < -1 || found >= MOQ_MAX_SUBGROUP_STREAMS then -1 else found
+
+    let isSubgroupStreamActive (dm: MoqDataMapperState) (sid: QuicStreamId) : bool =
+        findSubgroupSlot dm sid.Value <> -1
+
+    /// Opens an incoming unidirectional subgroup QUIC stream, decoding SUBGROUP_HEADER,
+    /// enforcing active TrackAlias, single forwarding preference (StreamPerSubgroup),
+    /// and rejecting tracks that have already reached EndOfTrack.
+    let openIncomingSubgroupStream
+        (ctrl: MoqControlState)
+        (dm: MoqDataMapperState)
+        (sid: QuicStreamId)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor) : Result<MoqSubgroupHeader, MoqError> * MoqDataMapperState * Cursor =
+        if Faults.isFaulted cur then
+            (Error (MoqCursorFaulted cur.Fault), dm, cur)
+        elif not (QuicTypes.isUnidirectional sid) then
+            (Error MoqProtocolViolation, dm, Faults.fail cur FaultKind.FaultProtocolViolation)
+        elif findSubgroupSlot dm sid.Value <> -1 then
+            (Error MoqProtocolViolation, dm, Faults.fail cur FaultKind.FaultProtocolViolation)
+        else
+            match MoqWireCodec.decodeSubgroupHeader src cur with
+            | (Error e, cErr) -> (Error e, dm, cErr)
+            | (Ok hdr, cNext) ->
+                match MoqControlStateMachine.bindTrackDeliveryMode ctrl hdr.TrackAlias DeliveryMode.DeliveryStreamPerSubgroup with
+                | Error e ->
+                    (Error e, dm, Faults.fail cur FaultKind.FaultProtocolViolation)
+                | Ok _ ->
+                    if dm.ActiveSubgroupCount >= MOQ_MAX_SUBGROUP_STREAMS || dm.SgActive.Length < MOQ_MAX_SUBGROUP_STREAMS then
+                        (Error MoqSubgroupTableFull, dm, cNext)
+                    else
+                        let slot = findFreeSubgroupSlot dm
+                        if slot < 0 then
+                            (Error MoqSubgroupTableFull, dm, cNext)
+                        else
+                            dm.SgActive.[slot] <- 1
+                            dm.SgStreamId.[slot] <- sid.Value
+                            dm.SgTrackAlias.[slot] <- hdr.TrackAlias
+                            dm.SgGroupId.[slot] <- hdr.GroupId
+                            dm.SgSubgroupId.[slot] <- hdr.SubgroupId
+                            dm.SgPubPriority.[slot] <- hdr.PublisherPriority
+                            dm.SgHasLastObj.[slot] <- 0
+                            dm.SgLastObjId.[slot] <- 0
+                            dm.SgEnded.[slot] <- 0
+                            let exactCnt = countActiveSlotsRaw dm.SgActive
+                            let nextDm = rebuildMapper dm exactCnt dm.SubgroupResetCount
+                            (Ok hdr, nextDm, cNext)
+
+    /// Decodes the next sequential object on a registered subgroup stream into a zero-copy MoqReceivedObject.
+    /// Enforces strict ObjectId monotonicity, draft-10 §9.1.1.1 EndOfTrack ObjectId = 0,
+    /// per-subgroup EndOfGroup, and track-wide EndOfTrack across streams BEFORE modifying state.
+    let decodeNextSubgroupObject
+        (ctrl: MoqControlState)
+        (dm: MoqDataMapperState)
+        (sid: QuicStreamId)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor) : Result<MoqReceivedObject, MoqError> * MoqDataMapperState * Cursor =
+        if Faults.isFaulted cur then
+            (Error (MoqCursorFaulted cur.Fault), dm, cur)
+        else
+            let slot = findSubgroupSlot dm sid.Value
+            if slot < 0 then
+                (Error MoqTrackDoesNotExist, dm, Faults.fail cur FaultKind.FaultProtocolViolation)
+            elif dm.SgEnded.[slot] <> 0 then
+                (Error MoqProtocolViolation, dm, Faults.fail cur FaultKind.FaultProtocolViolation)
+            else
+                let alias = dm.SgTrackAlias.[slot]
+                if MoqControlStateMachine.isTrackEnded ctrl alias then
+                    (Error MoqProtocolViolation, dm, Faults.fail cur FaultKind.FaultProtocolViolation)
+                else
+                    match MoqWireCodec.decodeStreamObject src cur with
+                    | (Error e, cErr) -> (Error e, dm, cErr)
+                    | (Ok obj, cNext) ->
+                        if not (MoqTypes.isValidObjectStatusForId obj.Status obj.ObjectId) then
+                            (Error MoqProtocolViolation, dm, Faults.fail cur FaultKind.FaultProtocolViolation)
+                        elif dm.SgHasLastObj.[slot] = 1 && obj.ObjectId <= dm.SgLastObjId.[slot] then
+                            (Error MoqProtocolViolation, dm, Faults.fail cur FaultKind.FaultProtocolViolation)
+                        else
+                            let grp = dm.SgGroupId.[slot]
+                            let sub = dm.SgSubgroupId.[slot]
+                            let prio = dm.SgPubPriority.[slot]
+                            if alias < 0 || alias > QUIC_VARINT_MAX_8
+                                || grp < 0 || grp > QUIC_VARINT_MAX_8
+                                || sub < 0 || sub > QUIC_VARINT_MAX_8
+                                || obj.ObjectId < 0 || obj.ObjectId > QUIC_VARINT_MAX_8
+                                || prio < 0 || prio > 255 then
+                                (Error MoqInternalError, dm, Faults.fail cur FaultKind.FaultProtocolViolation)
+                            else
+                                dm.SgHasLastObj.[slot] <- 1
+                                dm.SgLastObjId.[slot] <- obj.ObjectId
+                                if MoqTypes.isTerminalObjectStatus obj.Status then
+                                    dm.SgEnded.[slot] <- 1
+                                if MoqTypes.isTrackTerminalObjectStatus obj.Status then
+                                    let _ = MoqControlStateMachine.markTrackEnded ctrl alias
+                                    ()
+                                let recvObj : MoqReceivedObject = {
+                                    TrackAlias = alias
+                                    GroupId = grp
+                                    SubgroupId = sub
+                                    ObjectId = obj.ObjectId
+                                    PublisherPriority = prio
+                                    ExtensionHeaders = obj.ExtensionHeaders
+                                    Status = obj.Status
+                                    Mode = DeliveryMode.DeliveryStreamPerSubgroup
+                                    Payload = obj.Payload
+                                }
+                                (Ok recvObj, dm, cNext)
+
+    /// Copies `prevActive.[startIdx .. endIdx - 1]` verbatim into `nextActive` and accumulates
+    /// the exact number of active (`= 1`) slots onto `accCnt`, preserving `cnt + slack <= endIdx`.
+    let copyActiveRange
+        (prevActive: int array)
+        (nextActive: int array)
+        (startIdx: int)
+        (endIdx: int)
+        (accCnt: int)
+        (slack: int) : int =
+        require (
+            0 <= startIdx && startIdx <= endIdx && endIdx <= MOQ_MAX_SUBGROUP_STREAMS
+            && endIdx <= prevActive.Length && endIdx <= nextActive.Length
+            && 0 <= slack && slack <= 2
+            && 0 <= accCnt && accCnt + slack <= startIdx)
+        ensure (fun cnt -> accCnt <= cnt && cnt + slack <= endIdx)
+        let mutable cnt = accCnt
+        let mutable i = startIdx
+        while i < endIdx do
+            invariant (startIdx <= i && i <= endIdx && accCnt <= cnt && cnt + slack <= i)
+            let v = prevActive.[i]
+            nextActive.[i] <- v
+            if v = 1 then
+                cnt <- cnt + 1
+            i <- i + 1
+        cnt
+
+    /// Copies `prevCol.[startIdx .. endIdx - 1]` verbatim into `nextCol` and returns the copied element count.
+    let copyColumnRange (prevCol: int array) (nextCol: int array) (startIdx: int) (endIdx: int) : int =
+        require (
+            0 <= startIdx && startIdx <= endIdx && endIdx <= MOQ_MAX_SUBGROUP_STREAMS
+            && endIdx <= prevCol.Length && endIdx <= nextCol.Length)
+        ensure (fun n -> n = endIdx - startIdx)
+        let mutable i = startIdx
+        while i < endIdx do
+            invariant (startIdx <= i && i <= endIdx)
+            nextCol.[i] <- prevCol.[i]
+            i <- i + 1
+        endIdx - startIdx
+
+    /// ProofKernel-verified single-slot active-flag reset with exact occupancy correspondence:
+    /// Clears ONLY `targetSlot` to `0`, proves every `probeSlot <> targetSlot` retains `prevActive.[probeSlot]`,
+    /// and proves `NextActiveCount = PrevActiveObserved - 1`.
+    let resetSubgroupActiveArray
+        (prevActive: int array)
+        (targetSlot: int)
+        (probeSlot: int) : SubgroupActiveResetResult =
+        require (
+            prevActive.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= targetSlot && targetSlot < MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= probeSlot && probeSlot < MOQ_MAX_SUBGROUP_STREAMS
+            && prevActive.[targetSlot] = 1)
+        ensure (fun r -> r.NextActive.Length >= MOQ_MAX_SUBGROUP_STREAMS && 0 <= targetSlot && targetSlot < r.NextActive.Length && 0 <= probeSlot && probeSlot < r.NextActive.Length)
+        ensure (fun r -> r.PrevActiveObserved >= 1 && r.NextActiveCount = r.PrevActiveObserved - 1)
+        ensure (fun r -> r.NextActive.Length >= MOQ_MAX_SUBGROUP_STREAMS && 0 <= targetSlot && targetSlot < r.NextActive.Length && r.NextActive.[targetSlot] = 0)
+        ensure (fun r -> r.NextActive.Length >= MOQ_MAX_SUBGROUP_STREAMS && 0 <= probeSlot && probeSlot < r.NextActive.Length && ((probeSlot = targetSlot && r.NextActive.[probeSlot] = 0) || (probeSlot <> targetSlot && r.NextActive.[probeSlot] = prevActive.[probeSlot])))
+        let nextActive = Array.zeroCreate MOQ_MAX_SUBGROUP_STREAMS
+        if probeSlot = targetSlot then
+            let c1 = copyActiveRange prevActive nextActive 0 targetSlot 0 0
+            let otherCnt = copyActiveRange prevActive nextActive (targetSlot + 1) MOQ_MAX_SUBGROUP_STREAMS c1 1
+            nextActive.[targetSlot] <- 0
+            let resSame : SubgroupActiveResetResult = {
+                PrevActiveObserved = otherCnt + 1
+                NextActiveCount = otherCnt
+                NextActive = nextActive
+            }
+            resSame
+        else
+            let loSlot = if probeSlot < targetSlot then probeSlot else targetSlot
+            let hiSlot = if probeSlot < targetSlot then targetSlot else probeSlot
+            let c1 = copyActiveRange prevActive nextActive 0 loSlot 0 0
+            let c2 = copyActiveRange prevActive nextActive (loSlot + 1) hiSlot c1 1
+            let otherCnt = copyActiveRange prevActive nextActive (hiSlot + 1) MOQ_MAX_SUBGROUP_STREAMS c2 2
+            nextActive.[targetSlot] <- 0
+            let probeAct = prevActive.[probeSlot]
+            nextActive.[probeSlot] <- probeAct
+            let probeOcc = if probeAct = 1 then 1 else 0
+            let resDiff : SubgroupActiveResetResult = {
+                PrevActiveObserved = otherCnt + probeOcc + 1
+                NextActiveCount = otherCnt + probeOcc
+                NextActive = nextActive
+            }
+            resDiff
+
+    /// ProofKernel-verified single-slot column clear: clears ONLY `targetSlot` to `0` in a fresh
+    /// column array and proves every `probeSlot <> targetSlot` retains `prevCol.[probeSlot]`.
+    let clearSingleSubgroupColumn
+        (prevCol: int array)
+        (targetSlot: int)
+        (probeSlot: int) : SubgroupColumnResetResult =
+        require (
+            prevCol.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= targetSlot && targetSlot < MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= probeSlot && probeSlot < MOQ_MAX_SUBGROUP_STREAMS)
+        ensure (fun r -> r.NextCol.Length >= MOQ_MAX_SUBGROUP_STREAMS && 0 <= targetSlot && targetSlot < r.NextCol.Length && 0 <= probeSlot && probeSlot < r.NextCol.Length)
+        ensure (fun r -> r.NextCol.Length >= MOQ_MAX_SUBGROUP_STREAMS && 0 <= targetSlot && targetSlot < r.NextCol.Length && r.NextCol.[targetSlot] = 0)
+        ensure (fun r -> r.NextCol.Length >= MOQ_MAX_SUBGROUP_STREAMS && 0 <= probeSlot && probeSlot < r.NextCol.Length && ((probeSlot = targetSlot && r.NextCol.[probeSlot] = 0) || (probeSlot <> targetSlot && r.NextCol.[probeSlot] = prevCol.[probeSlot])))
+        let nextCol = Array.zeroCreate MOQ_MAX_SUBGROUP_STREAMS
+        if probeSlot = targetSlot then
+            let n1 = copyColumnRange prevCol nextCol 0 targetSlot
+            let n2 = copyColumnRange prevCol nextCol (targetSlot + 1) MOQ_MAX_SUBGROUP_STREAMS
+            nextCol.[targetSlot] <- 0
+            prove (nextCol.[targetSlot] = 0 && n1 >= 0 && n2 >= 0)
+            let resSame : SubgroupColumnResetResult = { ClearedSlot = targetSlot; NextCol = nextCol }
+            resSame
+        else
+            let loSlot = if probeSlot < targetSlot then probeSlot else targetSlot
+            let hiSlot = if probeSlot < targetSlot then targetSlot else probeSlot
+            let n1 = copyColumnRange prevCol nextCol 0 loSlot
+            let n2 = copyColumnRange prevCol nextCol (loSlot + 1) hiSlot
+            let n3 = copyColumnRange prevCol nextCol (hiSlot + 1) MOQ_MAX_SUBGROUP_STREAMS
+            nextCol.[targetSlot] <- 0
+            let probeVal = prevCol.[probeSlot]
+            nextCol.[probeSlot] <- probeVal
+            prove (nextCol.[targetSlot] = 0 && nextCol.[probeSlot] = prevCol.[probeSlot] && n1 >= 0 && n2 >= 0 && n3 >= 0)
+            let resDiff : SubgroupColumnResetResult = { ClearedSlot = targetSlot; NextCol = nextCol }
+            resDiff
+
+    let incResetCount (prev: int) : int =
+        require (0 <= prev && prev < 2147483647)
+        ensure (fun r -> r = prev + 1 && 0 <= r && r <= 2147483647)
+        prev + 1
+
+    /// ProofKernel-verified direct mapper-state slot reset:
+    /// Returns the updated `MoqDataMapperState` directly and proves directly on the returned arrays
+    /// `m.SgActive.[probeSlot]`, `m.SgStreamId.[probeSlot]`, `m.SgTrackAlias.[probeSlot]`,
+    /// `m.SgGroupId.[probeSlot]`, and `m.SgSubgroupId.[probeSlot]` that:
+    /// 1. `m.SubgroupResetCount = dm.SubgroupResetCount + 1` (exact +1, no saturation).
+    /// 2. At `probeSlot = slot`, all five columns are cleared to `0`.
+    /// 3. At every `probeSlot <> slot`, all five columns retain `dm.Sg*.[probeSlot]` verbatim.
+    let resetSubgroupMapperSlot
+        (dm: MoqDataMapperState)
+        (slot: int)
+        (probeSlot: int) : MoqDataMapperState =
+        require (
+            dm.SubgroupResetCount < 2147483647
+            && 0 <= slot && slot < MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= probeSlot && probeSlot < MOQ_MAX_SUBGROUP_STREAMS
+            && dm.SgActive.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && dm.SgStreamId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && dm.SgTrackAlias.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && dm.SgGroupId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && dm.SgSubgroupId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && dm.SgPubPriority.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && dm.SgHasLastObj.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && dm.SgLastObjId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && dm.SgEnded.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && dm.SgActive.[slot] = 1)
+        ensure (fun m ->
+            m.SubgroupResetCount = dm.SubgroupResetCount + 1
+            && 0 <= m.ActiveSubgroupCount && m.ActiveSubgroupCount <= MOQ_MAX_SUBGROUP_STREAMS
+            && m.SgActive.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && m.SgStreamId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && m.SgTrackAlias.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && m.SgGroupId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && m.SgSubgroupId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= probeSlot && probeSlot < m.SgActive.Length
+            && 0 <= probeSlot && probeSlot < m.SgStreamId.Length
+            && 0 <= probeSlot && probeSlot < m.SgTrackAlias.Length
+            && 0 <= probeSlot && probeSlot < m.SgGroupId.Length
+            && 0 <= probeSlot && probeSlot < m.SgSubgroupId.Length
+            && ((probeSlot = slot
+                    && m.SgActive.[probeSlot] = 0
+                    && m.SgStreamId.[probeSlot] = 0
+                    && m.SgTrackAlias.[probeSlot] = 0
+                    && m.SgGroupId.[probeSlot] = 0
+                    && m.SgSubgroupId.[probeSlot] = 0)
+                || (probeSlot <> slot
+                    && m.SgActive.[probeSlot] = dm.SgActive.[probeSlot]
+                    && m.SgStreamId.[probeSlot] = dm.SgStreamId.[probeSlot]
+                    && m.SgTrackAlias.[probeSlot] = dm.SgTrackAlias.[probeSlot]
+                    && m.SgGroupId.[probeSlot] = dm.SgGroupId.[probeSlot]
+                    && m.SgSubgroupId.[probeSlot] = dm.SgSubgroupId.[probeSlot])))
+        let actRes = resetSubgroupActiveArray dm.SgActive slot probeSlot
+        let sidRes = clearSingleSubgroupColumn dm.SgStreamId slot probeSlot
+        let aliasRes = clearSingleSubgroupColumn dm.SgTrackAlias slot probeSlot
+        let grpRes = clearSingleSubgroupColumn dm.SgGroupId slot probeSlot
+        let sgRes = clearSingleSubgroupColumn dm.SgSubgroupId slot probeSlot
+        let prioRes = clearSingleSubgroupColumn dm.SgPubPriority slot probeSlot
+        let hasLastRes = clearSingleSubgroupColumn dm.SgHasLastObj slot probeSlot
+        let lastObjRes = clearSingleSubgroupColumn dm.SgLastObjId slot probeSlot
+        let endedRes = clearSingleSubgroupColumn dm.SgEnded slot probeSlot
+        let nextResets = incResetCount dm.SubgroupResetCount
+        let nextDm = buildMapperArraysChecked actRes.NextActiveCount nextResets probeSlot actRes.NextActive sidRes.NextCol aliasRes.NextCol grpRes.NextCol sgRes.NextCol prioRes.NextCol hasLastRes.NextCol lastObjRes.NextCol endedRes.NextCol
+        nextDm
+
+    /// ProofKernel-verified direct control-state preservation witness:
+    /// Returns the preserved `MoqControlState` directly and proves directly on the returned
+    /// `c.SubState.[probeSubSlot]`, `c.SubId.[probeSubSlot]`, `c.SubAlias.[probeSubSlot]`,
+    /// and `c.SubTrackIdentityHash.[probeSubSlot]` arrays plus scalar session invariants
+    /// that resetting a data-plane subgroup stream leaves every subscription slot verbatim.
+    let preserveControlOnReset
+        (ctrl: MoqControlState)
+        (probeSubSlot: int) : MoqControlState =
+        require (
+            0 <= probeSubSlot && probeSubSlot < MOQ_MAX_SUBSCRIPTIONS
+            && ctrl.SubState.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && ctrl.SubId.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && ctrl.SubAlias.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && ctrl.SubTrackIdentityHash.Length >= MOQ_MAX_SUBSCRIPTIONS)
+        ensure (fun c ->
+            c.Phase = ctrl.Phase
+            && c.ActiveSubscribeCount = ctrl.ActiveSubscribeCount
+            && c.HighestPeerRequestId = ctrl.HighestPeerRequestId
+            && c.HighestLocalRequestId = ctrl.HighestLocalRequestId
+            && c.SubState.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && c.SubId.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && c.SubAlias.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && c.SubTrackIdentityHash.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && 0 <= probeSubSlot && probeSubSlot < c.SubState.Length
+            && 0 <= probeSubSlot && probeSubSlot < c.SubId.Length
+            && 0 <= probeSubSlot && probeSubSlot < c.SubAlias.Length
+            && 0 <= probeSubSlot && probeSubSlot < c.SubTrackIdentityHash.Length
+            && c.SubState.[probeSubSlot] = ctrl.SubState.[probeSubSlot]
+            && c.SubId.[probeSubSlot] = ctrl.SubId.[probeSubSlot]
+            && c.SubAlias.[probeSubSlot] = ctrl.SubAlias.[probeSubSlot]
+            && c.SubTrackIdentityHash.[probeSubSlot] = ctrl.SubTrackIdentityHash.[probeSubSlot])
+        ctrl
+
+    let buildResetResultInactive
+        (prevObs: int)
+        (probeSlot: int)
+        (probeSubSlot: int)
+        (ctrl: MoqControlState)
+        (dm: MoqDataMapperState) : MoqResetResult =
+        require (
+            0 <= prevObs && prevObs <= MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= probeSlot && probeSlot < MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= probeSubSlot && probeSubSlot < MOQ_MAX_SUBSCRIPTIONS
+            && dm.SgActive.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && dm.SgStreamId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && dm.SgTrackAlias.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && dm.SgGroupId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && dm.SgSubgroupId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && ctrl.SubState.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && ctrl.SubId.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && ctrl.SubAlias.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && ctrl.SubTrackIdentityHash.Length >= MOQ_MAX_SUBSCRIPTIONS)
+        ensure (fun r ->
+            r.WasActive = false
+            && r.ClearedSlot = -1
+            && r.PrevActiveObserved = prevObs
+            && r.RemainingSubgroups = dm.ActiveSubgroupCount
+            && r.NextSubgroupResetCount = dm.SubgroupResetCount
+            && r.PreservedSubscriptions = ctrl.ActiveSubscribeCount)
+        ensure (fun r ->
+            r.Mapper = dm
+            && r.Mapper.ActiveSubgroupCount = dm.ActiveSubgroupCount
+            && r.Mapper.SubgroupResetCount = dm.SubgroupResetCount
+            && r.Mapper.SgActive = dm.SgActive
+            && r.Mapper.SgStreamId = dm.SgStreamId
+            && r.Mapper.SgTrackAlias = dm.SgTrackAlias
+            && r.Mapper.SgGroupId = dm.SgGroupId
+            && r.Mapper.SgSubgroupId = dm.SgSubgroupId)
+        ensure (fun r ->
+            r.NextSgActive = dm.SgActive
+            && r.NextSgStreamId = dm.SgStreamId
+            && r.NextSgTrackAlias = dm.SgTrackAlias
+            && r.NextSgGroupId = dm.SgGroupId
+            && r.NextSgSubgroupId = dm.SgSubgroupId)
+        ensure (fun r ->
+            r.PreservedControl = ctrl
+            && r.PreservedControl.Phase = ctrl.Phase
+            && r.PreservedControl.ActiveSubscribeCount = ctrl.ActiveSubscribeCount
+            && r.PreservedControl.HighestPeerRequestId = ctrl.HighestPeerRequestId
+            && r.PreservedControl.HighestLocalRequestId = ctrl.HighestLocalRequestId
+            && r.PreservedControl.SubState = ctrl.SubState
+            && r.PreservedControl.SubId = ctrl.SubId
+            && r.PreservedControl.SubAlias = ctrl.SubAlias
+            && r.PreservedControl.SubTrackIdentityHash = ctrl.SubTrackIdentityHash)
+        ensure (fun r ->
+            r.PreservedSubState = ctrl.SubState
+            && r.PreservedSubId = ctrl.SubId
+            && r.PreservedSubAlias = ctrl.SubAlias
+            && r.PreservedSubTrackIdentityHash = ctrl.SubTrackIdentityHash)
+        ensure (fun r ->
+            r.NextSgActive.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= probeSlot && probeSlot < r.NextSgActive.Length
+            && r.NextSgActive.[probeSlot] = dm.SgActive.[probeSlot]
+            && r.Mapper.SgActive.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= probeSlot && probeSlot < r.Mapper.SgActive.Length
+            && r.Mapper.SgActive.[probeSlot] = dm.SgActive.[probeSlot])
+        ensure (fun r ->
+            r.NextSgStreamId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= probeSlot && probeSlot < r.NextSgStreamId.Length
+            && r.NextSgStreamId.[probeSlot] = dm.SgStreamId.[probeSlot]
+            && r.Mapper.SgStreamId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= probeSlot && probeSlot < r.Mapper.SgStreamId.Length
+            && r.Mapper.SgStreamId.[probeSlot] = dm.SgStreamId.[probeSlot])
+        ensure (fun r ->
+            r.NextSgTrackAlias.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= probeSlot && probeSlot < r.NextSgTrackAlias.Length
+            && r.NextSgTrackAlias.[probeSlot] = dm.SgTrackAlias.[probeSlot]
+            && r.Mapper.SgTrackAlias.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= probeSlot && probeSlot < r.Mapper.SgTrackAlias.Length
+            && r.Mapper.SgTrackAlias.[probeSlot] = dm.SgTrackAlias.[probeSlot])
+        ensure (fun r ->
+            r.NextSgGroupId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= probeSlot && probeSlot < r.NextSgGroupId.Length
+            && r.NextSgGroupId.[probeSlot] = dm.SgGroupId.[probeSlot]
+            && r.Mapper.SgGroupId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= probeSlot && probeSlot < r.Mapper.SgGroupId.Length
+            && r.Mapper.SgGroupId.[probeSlot] = dm.SgGroupId.[probeSlot])
+        ensure (fun r ->
+            r.NextSgSubgroupId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= probeSlot && probeSlot < r.NextSgSubgroupId.Length
+            && r.NextSgSubgroupId.[probeSlot] = dm.SgSubgroupId.[probeSlot]
+            && r.Mapper.SgSubgroupId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= probeSlot && probeSlot < r.Mapper.SgSubgroupId.Length
+            && r.Mapper.SgSubgroupId.[probeSlot] = dm.SgSubgroupId.[probeSlot])
+        ensure (fun r ->
+            r.PreservedSubState.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && 0 <= probeSubSlot && probeSubSlot < r.PreservedSubState.Length
+            && r.PreservedSubState.[probeSubSlot] = ctrl.SubState.[probeSubSlot]
+            && r.PreservedControl.SubState.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && 0 <= probeSubSlot && probeSubSlot < r.PreservedControl.SubState.Length
+            && r.PreservedControl.SubState.[probeSubSlot] = ctrl.SubState.[probeSubSlot])
+        ensure (fun r ->
+            r.PreservedSubId.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && 0 <= probeSubSlot && probeSubSlot < r.PreservedSubId.Length
+            && r.PreservedSubId.[probeSubSlot] = ctrl.SubId.[probeSubSlot]
+            && r.PreservedControl.SubId.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && 0 <= probeSubSlot && probeSubSlot < r.PreservedControl.SubId.Length
+            && r.PreservedControl.SubId.[probeSubSlot] = ctrl.SubId.[probeSubSlot])
+        ensure (fun r ->
+            r.PreservedSubAlias.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && 0 <= probeSubSlot && probeSubSlot < r.PreservedSubAlias.Length
+            && r.PreservedSubAlias.[probeSubSlot] = ctrl.SubAlias.[probeSubSlot]
+            && r.PreservedControl.SubAlias.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && 0 <= probeSubSlot && probeSubSlot < r.PreservedControl.SubAlias.Length
+            && r.PreservedControl.SubAlias.[probeSubSlot] = ctrl.SubAlias.[probeSubSlot])
+        ensure (fun r ->
+            r.PreservedSubTrackIdentityHash.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && 0 <= probeSubSlot && probeSubSlot < r.PreservedSubTrackIdentityHash.Length
+            && r.PreservedSubTrackIdentityHash.[probeSubSlot] = ctrl.SubTrackIdentityHash.[probeSubSlot]
+            && r.PreservedControl.SubTrackIdentityHash.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && 0 <= probeSubSlot && probeSubSlot < r.PreservedControl.SubTrackIdentityHash.Length
+            && r.PreservedControl.SubTrackIdentityHash.[probeSubSlot] = ctrl.SubTrackIdentityHash.[probeSubSlot])
+        let b0 : MoqResetResult = {
+            WasActive = false
+            ClearedSlot = -1
+            PrevActiveObserved = prevObs
+            RemainingSubgroups = dm.ActiveSubgroupCount
+            NextSubgroupResetCount = dm.SubgroupResetCount
+            PreservedSubscriptions = ctrl.ActiveSubscribeCount
+            NextSgActive = dm.SgActive
+            NextSgStreamId = dm.SgStreamId
+            NextSgTrackAlias = dm.SgTrackAlias
+            NextSgGroupId = dm.SgGroupId
+            NextSgSubgroupId = dm.SgSubgroupId
+            PreservedSubState = ctrl.SubState
+            PreservedSubId = ctrl.SubId
+            PreservedSubAlias = ctrl.SubAlias
+            PreservedSubTrackIdentityHash = ctrl.SubTrackIdentityHash
+            PreservedControl = ctrl
+            Mapper = dm
+        }
+        prove (
+            b0.PreservedSubState = ctrl.SubState
+            && b0.PreservedSubId = ctrl.SubId
+            && b0.PreservedSubAlias = ctrl.SubAlias
+            && b0.PreservedSubTrackIdentityHash = ctrl.SubTrackIdentityHash
+            && b0.PreservedControl = ctrl
+            && b0.Mapper = dm)
+        let built : MoqResetResult = {
+            b0 with
+                NextSgActive = dm.SgActive
+                NextSgStreamId = dm.SgStreamId
+                NextSgTrackAlias = dm.SgTrackAlias
+                NextSgGroupId = dm.SgGroupId
+                NextSgSubgroupId = dm.SgSubgroupId
+        }
+        prove (
+            built.PreservedSubState.Length = ctrl.SubState.Length
+            && built.PreservedSubId.Length = ctrl.SubId.Length
+            && built.PreservedSubAlias.Length = ctrl.SubAlias.Length
+            && built.PreservedSubTrackIdentityHash.Length = ctrl.SubTrackIdentityHash.Length
+            && built.PreservedControl.SubState.Length = ctrl.SubState.Length
+            && built.PreservedControl.SubId.Length = ctrl.SubId.Length
+            && built.PreservedControl.SubAlias.Length = ctrl.SubAlias.Length
+            && built.PreservedControl.SubTrackIdentityHash.Length = ctrl.SubTrackIdentityHash.Length)
+        prove (
+            built.Mapper.SgActive.Length = dm.SgActive.Length
+            && built.Mapper.SgStreamId.Length = dm.SgStreamId.Length
+            && built.Mapper.SgTrackAlias.Length = dm.SgTrackAlias.Length
+            && built.Mapper.SgGroupId.Length = dm.SgGroupId.Length
+            && built.Mapper.SgSubgroupId.Length = dm.SgSubgroupId.Length)
+        built
+
+    let buildResetResultActiveTarget
+        (clearedSlot: int)
+        (prevObs: int)
+        (remSubgroups: int)
+        (nextResetCnt: int)
+        (probeSlot: int)
+        (probeSubSlot: int)
+        (ctrl: MoqControlState)
+        (dm: MoqDataMapperState)
+        (nextDm: MoqDataMapperState)
+        (sgActive: int array)
+        (sgStreamId: int array)
+        (sgTrackAlias: int array)
+        (sgGroupId: int array)
+        (sgSubgroupId: int array) : MoqResetResult =
+        require (
+            0 <= clearedSlot && clearedSlot < MOQ_MAX_SUBGROUP_STREAMS
+            && 1 <= prevObs && prevObs <= MOQ_MAX_SUBGROUP_STREAMS
+            && remSubgroups = prevObs - 1
+            && nextResetCnt = dm.SubgroupResetCount + 1
+            && probeSlot = clearedSlot
+            && 0 <= probeSubSlot && probeSubSlot < MOQ_MAX_SUBSCRIPTIONS
+            && nextDm.ActiveSubgroupCount = remSubgroups
+            && nextDm.SubgroupResetCount = nextResetCnt
+            && nextDm.SgActive = sgActive
+            && nextDm.SgStreamId = sgStreamId
+            && nextDm.SgTrackAlias = sgTrackAlias
+            && nextDm.SgGroupId = sgGroupId
+            && nextDm.SgSubgroupId = sgSubgroupId
+            && sgActive.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && sgStreamId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && sgTrackAlias.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && sgGroupId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && sgSubgroupId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && sgActive.[probeSlot] = 0
+            && sgStreamId.[probeSlot] = 0
+            && sgTrackAlias.[probeSlot] = 0
+            && sgGroupId.[probeSlot] = 0
+            && sgSubgroupId.[probeSlot] = 0
+            && ctrl.SubState.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && ctrl.SubId.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && ctrl.SubAlias.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && ctrl.SubTrackIdentityHash.Length >= MOQ_MAX_SUBSCRIPTIONS)
+        ensure (fun r ->
+            r.WasActive = true
+            && r.ClearedSlot = clearedSlot
+            && 0 <= r.ClearedSlot && r.ClearedSlot < MOQ_MAX_SUBGROUP_STREAMS
+            && probeSlot = r.ClearedSlot
+            && r.PrevActiveObserved = prevObs
+            && r.PrevActiveObserved >= 1
+            && r.RemainingSubgroups = remSubgroups
+            && r.RemainingSubgroups = r.PrevActiveObserved - 1
+            && r.NextSubgroupResetCount = dm.SubgroupResetCount + 1
+            && r.PreservedSubscriptions = ctrl.ActiveSubscribeCount)
+        ensure (fun r ->
+            r.Mapper = nextDm
+            && r.Mapper.ActiveSubgroupCount = remSubgroups
+            && r.Mapper.SubgroupResetCount = dm.SubgroupResetCount + 1
+            && r.Mapper.SgActive = sgActive
+            && r.Mapper.SgStreamId = sgStreamId
+            && r.Mapper.SgTrackAlias = sgTrackAlias
+            && r.Mapper.SgGroupId = sgGroupId
+            && r.Mapper.SgSubgroupId = sgSubgroupId)
+        ensure (fun r ->
+            r.NextSgActive = sgActive
+            && r.NextSgStreamId = sgStreamId
+            && r.NextSgTrackAlias = sgTrackAlias
+            && r.NextSgGroupId = sgGroupId
+            && r.NextSgSubgroupId = sgSubgroupId)
+        ensure (fun r ->
+            r.PreservedControl = ctrl
+            && r.PreservedControl.Phase = ctrl.Phase
+            && r.PreservedControl.ActiveSubscribeCount = ctrl.ActiveSubscribeCount
+            && r.PreservedControl.HighestPeerRequestId = ctrl.HighestPeerRequestId
+            && r.PreservedControl.HighestLocalRequestId = ctrl.HighestLocalRequestId
+            && r.PreservedControl.SubState = ctrl.SubState
+            && r.PreservedControl.SubId = ctrl.SubId
+            && r.PreservedControl.SubAlias = ctrl.SubAlias
+            && r.PreservedControl.SubTrackIdentityHash = ctrl.SubTrackIdentityHash)
+        ensure (fun r ->
+            r.PreservedSubState = ctrl.SubState
+            && r.PreservedSubId = ctrl.SubId
+            && r.PreservedSubAlias = ctrl.SubAlias
+            && r.PreservedSubTrackIdentityHash = ctrl.SubTrackIdentityHash)
+        ensure (fun r ->
+            r.NextSgActive.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= probeSlot && probeSlot < r.NextSgActive.Length
+            && r.NextSgActive.[probeSlot] = 0
+            && r.Mapper.SgActive.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= probeSlot && probeSlot < r.Mapper.SgActive.Length
+            && r.Mapper.SgActive.[probeSlot] = 0)
+        ensure (fun r ->
+            r.NextSgStreamId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= probeSlot && probeSlot < r.NextSgStreamId.Length
+            && r.NextSgStreamId.[probeSlot] = 0
+            && r.Mapper.SgStreamId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= probeSlot && probeSlot < r.Mapper.SgStreamId.Length
+            && r.Mapper.SgStreamId.[probeSlot] = 0)
+        ensure (fun r ->
+            r.NextSgTrackAlias.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= probeSlot && probeSlot < r.NextSgTrackAlias.Length
+            && r.NextSgTrackAlias.[probeSlot] = 0
+            && r.Mapper.SgTrackAlias.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= probeSlot && probeSlot < r.Mapper.SgTrackAlias.Length
+            && r.Mapper.SgTrackAlias.[probeSlot] = 0)
+        ensure (fun r ->
+            r.NextSgGroupId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= probeSlot && probeSlot < r.NextSgGroupId.Length
+            && r.NextSgGroupId.[probeSlot] = 0
+            && r.Mapper.SgGroupId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= probeSlot && probeSlot < r.Mapper.SgGroupId.Length
+            && r.Mapper.SgGroupId.[probeSlot] = 0)
+        ensure (fun r ->
+            r.NextSgSubgroupId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= probeSlot && probeSlot < r.NextSgSubgroupId.Length
+            && r.NextSgSubgroupId.[probeSlot] = 0
+            && r.Mapper.SgSubgroupId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= probeSlot && probeSlot < r.Mapper.SgSubgroupId.Length
+            && r.Mapper.SgSubgroupId.[probeSlot] = 0)
+        ensure (fun r ->
+            r.PreservedSubState.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && 0 <= probeSubSlot && probeSubSlot < r.PreservedSubState.Length
+            && r.PreservedSubState.[probeSubSlot] = ctrl.SubState.[probeSubSlot]
+            && r.PreservedControl.SubState.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && 0 <= probeSubSlot && probeSubSlot < r.PreservedControl.SubState.Length
+            && r.PreservedControl.SubState.[probeSubSlot] = ctrl.SubState.[probeSubSlot])
+        ensure (fun r ->
+            r.PreservedSubId.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && 0 <= probeSubSlot && probeSubSlot < r.PreservedSubId.Length
+            && r.PreservedSubId.[probeSubSlot] = ctrl.SubId.[probeSubSlot]
+            && r.PreservedControl.SubId.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && 0 <= probeSubSlot && probeSubSlot < r.PreservedControl.SubId.Length
+            && r.PreservedControl.SubId.[probeSubSlot] = ctrl.SubId.[probeSubSlot])
+        ensure (fun r ->
+            r.PreservedSubAlias.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && 0 <= probeSubSlot && probeSubSlot < r.PreservedSubAlias.Length
+            && r.PreservedSubAlias.[probeSubSlot] = ctrl.SubAlias.[probeSubSlot]
+            && r.PreservedControl.SubAlias.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && 0 <= probeSubSlot && probeSubSlot < r.PreservedControl.SubAlias.Length
+            && r.PreservedControl.SubAlias.[probeSubSlot] = ctrl.SubAlias.[probeSubSlot])
+        ensure (fun r ->
+            r.PreservedSubTrackIdentityHash.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && 0 <= probeSubSlot && probeSubSlot < r.PreservedSubTrackIdentityHash.Length
+            && r.PreservedSubTrackIdentityHash.[probeSubSlot] = ctrl.SubTrackIdentityHash.[probeSubSlot]
+            && r.PreservedControl.SubTrackIdentityHash.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && 0 <= probeSubSlot && probeSubSlot < r.PreservedControl.SubTrackIdentityHash.Length
+            && r.PreservedControl.SubTrackIdentityHash.[probeSubSlot] = ctrl.SubTrackIdentityHash.[probeSubSlot])
+        let b0 : MoqResetResult = {
+            WasActive = true
+            ClearedSlot = clearedSlot
+            PrevActiveObserved = prevObs
+            RemainingSubgroups = remSubgroups
+            NextSubgroupResetCount = nextResetCnt
+            PreservedSubscriptions = ctrl.ActiveSubscribeCount
+            NextSgActive = sgActive
+            NextSgStreamId = sgStreamId
+            NextSgTrackAlias = sgTrackAlias
+            NextSgGroupId = sgGroupId
+            NextSgSubgroupId = sgSubgroupId
+            PreservedSubState = ctrl.SubState
+            PreservedSubId = ctrl.SubId
+            PreservedSubAlias = ctrl.SubAlias
+            PreservedSubTrackIdentityHash = ctrl.SubTrackIdentityHash
+            PreservedControl = ctrl
+            Mapper = nextDm
+        }
+        prove (
+            b0.PreservedSubState = ctrl.SubState
+            && b0.PreservedSubId = ctrl.SubId
+            && b0.PreservedSubAlias = ctrl.SubAlias
+            && b0.PreservedSubTrackIdentityHash = ctrl.SubTrackIdentityHash
+            && b0.PreservedControl = ctrl
+            && b0.Mapper = nextDm)
+        let built : MoqResetResult = {
+            b0 with
+                NextSgActive = sgActive
+                NextSgStreamId = sgStreamId
+                NextSgTrackAlias = sgTrackAlias
+                NextSgGroupId = sgGroupId
+                NextSgSubgroupId = sgSubgroupId
+        }
+        prove (
+            built.PreservedSubState.Length = ctrl.SubState.Length
+            && built.PreservedSubId.Length = ctrl.SubId.Length
+            && built.PreservedSubAlias.Length = ctrl.SubAlias.Length
+            && built.PreservedSubTrackIdentityHash.Length = ctrl.SubTrackIdentityHash.Length
+            && built.PreservedControl.SubState.Length = ctrl.SubState.Length
+            && built.PreservedControl.SubId.Length = ctrl.SubId.Length
+            && built.PreservedControl.SubAlias.Length = ctrl.SubAlias.Length
+            && built.PreservedControl.SubTrackIdentityHash.Length = ctrl.SubTrackIdentityHash.Length)
+        prove (
+            built.Mapper.SgActive.Length = sgActive.Length
+            && built.Mapper.SgStreamId.Length = sgStreamId.Length
+            && built.Mapper.SgTrackAlias.Length = sgTrackAlias.Length
+            && built.Mapper.SgGroupId.Length = sgGroupId.Length
+            && built.Mapper.SgSubgroupId.Length = sgSubgroupId.Length)
+        prove (built.Mapper = nextDm)
+        prove (built.Mapper.ActiveSubgroupCount = nextDm.ActiveSubgroupCount)
+        prove (built.Mapper.ActiveSubgroupCount = remSubgroups)
+        prove (built.Mapper.SubgroupResetCount = nextDm.SubgroupResetCount)
+        prove (built.Mapper.SubgroupResetCount = nextResetCnt)
+        prove (built.Mapper.SubgroupResetCount = dm.SubgroupResetCount + 1)
+        prove (built.WasActive = true)
+        prove (built.ClearedSlot = clearedSlot)
+        prove (built.RemainingSubgroups = built.PrevActiveObserved - 1)
+        built
+
+    let buildResetResultActiveOther
+        (clearedSlot: int)
+        (prevObs: int)
+        (remSubgroups: int)
+        (nextResetCnt: int)
+        (probeSlot: int)
+        (probeSubSlot: int)
+        (ctrl: MoqControlState)
+        (dm: MoqDataMapperState)
+        (nextDm: MoqDataMapperState)
+        (sgActive: int array)
+        (sgStreamId: int array)
+        (sgTrackAlias: int array)
+        (sgGroupId: int array)
+        (sgSubgroupId: int array) : MoqResetResult =
+        require (
+            0 <= clearedSlot && clearedSlot < MOQ_MAX_SUBGROUP_STREAMS
+            && 1 <= prevObs && prevObs <= MOQ_MAX_SUBGROUP_STREAMS
+            && remSubgroups = prevObs - 1
+            && nextResetCnt = dm.SubgroupResetCount + 1
+            && 0 <= probeSlot && probeSlot < MOQ_MAX_SUBGROUP_STREAMS
+            && probeSlot <> clearedSlot
+            && 0 <= probeSubSlot && probeSubSlot < MOQ_MAX_SUBSCRIPTIONS)
+        require (
+            nextDm.ActiveSubgroupCount = remSubgroups
+            && nextDm.SubgroupResetCount = nextResetCnt
+            && nextDm.SgActive = sgActive
+            && nextDm.SgStreamId = sgStreamId
+            && nextDm.SgTrackAlias = sgTrackAlias
+            && nextDm.SgGroupId = sgGroupId
+            && nextDm.SgSubgroupId = sgSubgroupId)
+        require (
+            dm.SgActive.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && dm.SgStreamId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && dm.SgTrackAlias.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && dm.SgGroupId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && dm.SgSubgroupId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && sgActive.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && sgStreamId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && sgTrackAlias.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && sgGroupId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && sgSubgroupId.Length >= MOQ_MAX_SUBGROUP_STREAMS)
+        require (
+            sgActive.[probeSlot] = dm.SgActive.[probeSlot]
+            && sgStreamId.[probeSlot] = dm.SgStreamId.[probeSlot]
+            && sgTrackAlias.[probeSlot] = dm.SgTrackAlias.[probeSlot]
+            && sgGroupId.[probeSlot] = dm.SgGroupId.[probeSlot]
+            && sgSubgroupId.[probeSlot] = dm.SgSubgroupId.[probeSlot]
+            && ctrl.SubState.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && ctrl.SubId.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && ctrl.SubAlias.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && ctrl.SubTrackIdentityHash.Length >= MOQ_MAX_SUBSCRIPTIONS)
+        ensure (fun r ->
+            r.WasActive = true
+            && r.ClearedSlot = clearedSlot
+            && 0 <= r.ClearedSlot && r.ClearedSlot < MOQ_MAX_SUBGROUP_STREAMS
+            && probeSlot <> r.ClearedSlot
+            && r.PrevActiveObserved = prevObs
+            && r.PrevActiveObserved >= 1
+            && r.RemainingSubgroups = remSubgroups
+            && r.RemainingSubgroups = r.PrevActiveObserved - 1
+            && r.NextSubgroupResetCount = dm.SubgroupResetCount + 1
+            && r.PreservedSubscriptions = ctrl.ActiveSubscribeCount)
+        ensure (fun r ->
+            r.Mapper = nextDm
+            && r.Mapper.ActiveSubgroupCount = remSubgroups
+            && r.Mapper.SubgroupResetCount = dm.SubgroupResetCount + 1
+            && r.Mapper.SgActive = sgActive
+            && r.Mapper.SgStreamId = sgStreamId
+            && r.Mapper.SgTrackAlias = sgTrackAlias
+            && r.Mapper.SgGroupId = sgGroupId
+            && r.Mapper.SgSubgroupId = sgSubgroupId)
+        ensure (fun r ->
+            r.NextSgActive = sgActive
+            && r.NextSgStreamId = sgStreamId
+            && r.NextSgTrackAlias = sgTrackAlias
+            && r.NextSgGroupId = sgGroupId
+            && r.NextSgSubgroupId = sgSubgroupId)
+        ensure (fun r ->
+            r.PreservedControl = ctrl
+            && r.PreservedControl.Phase = ctrl.Phase
+            && r.PreservedControl.ActiveSubscribeCount = ctrl.ActiveSubscribeCount
+            && r.PreservedControl.HighestPeerRequestId = ctrl.HighestPeerRequestId
+            && r.PreservedControl.HighestLocalRequestId = ctrl.HighestLocalRequestId
+            && r.PreservedControl.SubState = ctrl.SubState
+            && r.PreservedControl.SubId = ctrl.SubId
+            && r.PreservedControl.SubAlias = ctrl.SubAlias
+            && r.PreservedControl.SubTrackIdentityHash = ctrl.SubTrackIdentityHash)
+        ensure (fun r ->
+            r.PreservedSubState = ctrl.SubState
+            && r.PreservedSubId = ctrl.SubId
+            && r.PreservedSubAlias = ctrl.SubAlias
+            && r.PreservedSubTrackIdentityHash = ctrl.SubTrackIdentityHash)
+        ensure (fun r ->
+            r.NextSgActive.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= probeSlot && probeSlot < r.NextSgActive.Length
+            && r.NextSgActive.[probeSlot] = dm.SgActive.[probeSlot]
+            && r.Mapper.SgActive.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= probeSlot && probeSlot < r.Mapper.SgActive.Length
+            && r.Mapper.SgActive.[probeSlot] = dm.SgActive.[probeSlot])
+        ensure (fun r ->
+            r.NextSgStreamId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= probeSlot && probeSlot < r.NextSgStreamId.Length
+            && r.NextSgStreamId.[probeSlot] = dm.SgStreamId.[probeSlot]
+            && r.Mapper.SgStreamId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= probeSlot && probeSlot < r.Mapper.SgStreamId.Length
+            && r.Mapper.SgStreamId.[probeSlot] = dm.SgStreamId.[probeSlot])
+        ensure (fun r ->
+            r.NextSgTrackAlias.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= probeSlot && probeSlot < r.NextSgTrackAlias.Length
+            && r.NextSgTrackAlias.[probeSlot] = dm.SgTrackAlias.[probeSlot]
+            && r.Mapper.SgTrackAlias.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= probeSlot && probeSlot < r.Mapper.SgTrackAlias.Length
+            && r.Mapper.SgTrackAlias.[probeSlot] = dm.SgTrackAlias.[probeSlot])
+        ensure (fun r ->
+            r.NextSgGroupId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= probeSlot && probeSlot < r.NextSgGroupId.Length
+            && r.NextSgGroupId.[probeSlot] = dm.SgGroupId.[probeSlot]
+            && r.Mapper.SgGroupId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= probeSlot && probeSlot < r.Mapper.SgGroupId.Length
+            && r.Mapper.SgGroupId.[probeSlot] = dm.SgGroupId.[probeSlot])
+        ensure (fun r ->
+            r.NextSgSubgroupId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= probeSlot && probeSlot < r.NextSgSubgroupId.Length
+            && r.NextSgSubgroupId.[probeSlot] = dm.SgSubgroupId.[probeSlot]
+            && r.Mapper.SgSubgroupId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= probeSlot && probeSlot < r.Mapper.SgSubgroupId.Length
+            && r.Mapper.SgSubgroupId.[probeSlot] = dm.SgSubgroupId.[probeSlot])
+        ensure (fun r ->
+            r.PreservedSubState.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && 0 <= probeSubSlot && probeSubSlot < r.PreservedSubState.Length
+            && r.PreservedSubState.[probeSubSlot] = ctrl.SubState.[probeSubSlot]
+            && r.PreservedControl.SubState.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && 0 <= probeSubSlot && probeSubSlot < r.PreservedControl.SubState.Length
+            && r.PreservedControl.SubState.[probeSubSlot] = ctrl.SubState.[probeSubSlot])
+        ensure (fun r ->
+            r.PreservedSubId.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && 0 <= probeSubSlot && probeSubSlot < r.PreservedSubId.Length
+            && r.PreservedSubId.[probeSubSlot] = ctrl.SubId.[probeSubSlot]
+            && r.PreservedControl.SubId.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && 0 <= probeSubSlot && probeSubSlot < r.PreservedControl.SubId.Length
+            && r.PreservedControl.SubId.[probeSubSlot] = ctrl.SubId.[probeSubSlot])
+        ensure (fun r ->
+            r.PreservedSubAlias.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && 0 <= probeSubSlot && probeSubSlot < r.PreservedSubAlias.Length
+            && r.PreservedSubAlias.[probeSubSlot] = ctrl.SubAlias.[probeSubSlot]
+            && r.PreservedControl.SubAlias.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && 0 <= probeSubSlot && probeSubSlot < r.PreservedControl.SubAlias.Length
+            && r.PreservedControl.SubAlias.[probeSubSlot] = ctrl.SubAlias.[probeSubSlot])
+        ensure (fun r ->
+            r.PreservedSubTrackIdentityHash.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && 0 <= probeSubSlot && probeSubSlot < r.PreservedSubTrackIdentityHash.Length
+            && r.PreservedSubTrackIdentityHash.[probeSubSlot] = ctrl.SubTrackIdentityHash.[probeSubSlot]
+            && r.PreservedControl.SubTrackIdentityHash.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && 0 <= probeSubSlot && probeSubSlot < r.PreservedControl.SubTrackIdentityHash.Length
+            && r.PreservedControl.SubTrackIdentityHash.[probeSubSlot] = ctrl.SubTrackIdentityHash.[probeSubSlot])
+        let b0 : MoqResetResult = {
+            WasActive = true
+            ClearedSlot = clearedSlot
+            PrevActiveObserved = prevObs
+            RemainingSubgroups = remSubgroups
+            NextSubgroupResetCount = nextResetCnt
+            PreservedSubscriptions = ctrl.ActiveSubscribeCount
+            NextSgActive = sgActive
+            NextSgStreamId = sgStreamId
+            NextSgTrackAlias = sgTrackAlias
+            NextSgGroupId = sgGroupId
+            NextSgSubgroupId = sgSubgroupId
+            PreservedSubState = ctrl.SubState
+            PreservedSubId = ctrl.SubId
+            PreservedSubAlias = ctrl.SubAlias
+            PreservedSubTrackIdentityHash = ctrl.SubTrackIdentityHash
+            PreservedControl = ctrl
+            Mapper = nextDm
+        }
+        prove (
+            b0.PreservedSubState = ctrl.SubState
+            && b0.PreservedSubId = ctrl.SubId
+            && b0.PreservedSubAlias = ctrl.SubAlias
+            && b0.PreservedSubTrackIdentityHash = ctrl.SubTrackIdentityHash
+            && b0.PreservedControl = ctrl
+            && b0.Mapper = nextDm)
+        let built : MoqResetResult = {
+            b0 with
+                NextSgActive = sgActive
+                NextSgStreamId = sgStreamId
+                NextSgTrackAlias = sgTrackAlias
+                NextSgGroupId = sgGroupId
+                NextSgSubgroupId = sgSubgroupId
+        }
+        prove (
+            built.PreservedSubState.Length = ctrl.SubState.Length
+            && built.PreservedSubId.Length = ctrl.SubId.Length
+            && built.PreservedSubAlias.Length = ctrl.SubAlias.Length
+            && built.PreservedSubTrackIdentityHash.Length = ctrl.SubTrackIdentityHash.Length
+            && built.PreservedControl.SubState.Length = ctrl.SubState.Length
+            && built.PreservedControl.SubId.Length = ctrl.SubId.Length
+            && built.PreservedControl.SubAlias.Length = ctrl.SubAlias.Length
+            && built.PreservedControl.SubTrackIdentityHash.Length = ctrl.SubTrackIdentityHash.Length)
+        prove (
+            built.Mapper.SgActive.Length = sgActive.Length
+            && built.Mapper.SgStreamId.Length = sgStreamId.Length
+            && built.Mapper.SgTrackAlias.Length = sgTrackAlias.Length
+            && built.Mapper.SgGroupId.Length = sgGroupId.Length
+            && built.Mapper.SgSubgroupId.Length = sgSubgroupId.Length)
+        prove (built.Mapper = nextDm)
+        prove (built.Mapper.ActiveSubgroupCount = nextDm.ActiveSubgroupCount)
+        prove (built.Mapper.ActiveSubgroupCount = remSubgroups)
+        prove (built.Mapper.SubgroupResetCount = nextDm.SubgroupResetCount)
+        prove (built.Mapper.SubgroupResetCount = nextResetCnt)
+        prove (built.Mapper.SubgroupResetCount = dm.SubgroupResetCount + 1)
+        prove (built.WasActive = true)
+        prove (built.ClearedSlot = clearedSlot)
+        prove (probeSlot <> built.ClearedSlot)
+        prove (built.RemainingSubgroups = built.PrevActiveObserved - 1)
+        built
+
+    /// ProofKernel-verified congestion reset isolation with universal probe indices:
+    /// Calls `resetSubgroupActiveArray`, `clearSingleSubgroupColumn`, `buildMapperArraysChecked`,
+    /// and `preserveControlOnReset` directly on `slot`, `probeSlot`, and `probeSubSlot`,
+    /// binding the returned `r.Mapper` and `r.PreservedControl` to:
+    /// 1. Exact occupancy correspondence (`r.Mapper.ActiveSubgroupCount = r.RemainingSubgroups = r.PrevActiveObserved - 1`)
+    ///    and exact reset-counter increment (`r.Mapper.SubgroupResetCount = dm.SubgroupResetCount + 1`).
+    /// 2. Direct array-element verification on `nextDm.Sg*[probeSlot]` (0 for all five columns including
+    ///    `SgGroupId` and `SgSubgroupId` at `ClearedSlot`, and `dm.Sg*[probeSlot]` verbatim at every `probeSlot <> ClearedSlot`),
+    ///    and direct array-element verification on `preservedCtrl.Sub*[probeSubSlot]`.
+    let onSubgroupStreamResetChecked
+        (ctrl: MoqControlState)
+        (dm: MoqDataMapperState)
+        (sid: QuicStreamId)
+        (probeSlot: int)
+        (probeSubSlot: int) : MoqResetResult =
+        require (
+            dm.SubgroupResetCount < 2147483647
+            && 0 <= probeSlot && probeSlot < MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= probeSubSlot && probeSubSlot < MOQ_MAX_SUBSCRIPTIONS
+            && dm.SgActive.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && dm.SgStreamId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && dm.SgTrackAlias.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && dm.SgGroupId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && dm.SgSubgroupId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && dm.SgPubPriority.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && dm.SgHasLastObj.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && dm.SgLastObjId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && dm.SgEnded.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && ctrl.SubState.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && ctrl.SubId.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && ctrl.SubAlias.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && ctrl.SubTrackIdentityHash.Length >= MOQ_MAX_SUBSCRIPTIONS)
+        ensure (fun r ->
+            r.Mapper.ActiveSubgroupCount = r.RemainingSubgroups
+            && r.Mapper.SubgroupResetCount = r.NextSubgroupResetCount
+            && r.PreservedControl.Phase = ctrl.Phase
+            && r.PreservedControl.ActiveSubscribeCount = ctrl.ActiveSubscribeCount
+            && r.PreservedControl.HighestPeerRequestId = ctrl.HighestPeerRequestId
+            && r.PreservedControl.HighestLocalRequestId = ctrl.HighestLocalRequestId
+            && r.PreservedSubscriptions = ctrl.ActiveSubscribeCount)
+        ensure (fun r ->
+            r.PreservedControl = ctrl
+            && r.PreservedControl.SubState = ctrl.SubState
+            && r.PreservedControl.SubId = ctrl.SubId
+            && r.PreservedControl.SubAlias = ctrl.SubAlias
+            && r.PreservedControl.SubTrackIdentityHash = ctrl.SubTrackIdentityHash
+            && r.PreservedSubState = ctrl.SubState
+            && r.PreservedSubId = ctrl.SubId
+            && r.PreservedSubAlias = ctrl.SubAlias
+            && r.PreservedSubTrackIdentityHash = ctrl.SubTrackIdentityHash)
+        ensure (fun r ->
+            r.PreservedSubState.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && 0 <= probeSubSlot && probeSubSlot < r.PreservedSubState.Length
+            && r.PreservedSubState.[probeSubSlot] = ctrl.SubState.[probeSubSlot]
+            && r.PreservedControl.SubState.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && 0 <= probeSubSlot && probeSubSlot < r.PreservedControl.SubState.Length
+            && r.PreservedControl.SubState.[probeSubSlot] = ctrl.SubState.[probeSubSlot])
+        ensure (fun r ->
+            r.PreservedSubId.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && 0 <= probeSubSlot && probeSubSlot < r.PreservedSubId.Length
+            && r.PreservedSubId.[probeSubSlot] = ctrl.SubId.[probeSubSlot]
+            && r.PreservedControl.SubId.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && 0 <= probeSubSlot && probeSubSlot < r.PreservedControl.SubId.Length
+            && r.PreservedControl.SubId.[probeSubSlot] = ctrl.SubId.[probeSubSlot])
+        ensure (fun r ->
+            r.PreservedSubAlias.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && 0 <= probeSubSlot && probeSubSlot < r.PreservedSubAlias.Length
+            && r.PreservedSubAlias.[probeSubSlot] = ctrl.SubAlias.[probeSubSlot]
+            && r.PreservedControl.SubAlias.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && 0 <= probeSubSlot && probeSubSlot < r.PreservedControl.SubAlias.Length
+            && r.PreservedControl.SubAlias.[probeSubSlot] = ctrl.SubAlias.[probeSubSlot])
+        ensure (fun r ->
+            r.PreservedSubTrackIdentityHash.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && 0 <= probeSubSlot && probeSubSlot < r.PreservedSubTrackIdentityHash.Length
+            && r.PreservedSubTrackIdentityHash.[probeSubSlot] = ctrl.SubTrackIdentityHash.[probeSubSlot]
+            && r.PreservedControl.SubTrackIdentityHash.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && 0 <= probeSubSlot && probeSubSlot < r.PreservedControl.SubTrackIdentityHash.Length
+            && r.PreservedControl.SubTrackIdentityHash.[probeSubSlot] = ctrl.SubTrackIdentityHash.[probeSubSlot])
+        ensure (fun r ->
+            r.Mapper.SgActive = r.NextSgActive
+            && r.Mapper.SgStreamId = r.NextSgStreamId
+            && r.Mapper.SgTrackAlias = r.NextSgTrackAlias
+            && r.Mapper.SgGroupId = r.NextSgGroupId
+            && r.Mapper.SgSubgroupId = r.NextSgSubgroupId)
+        ensure (fun r ->
+            (r.WasActive = false
+                && r.ClearedSlot = -1
+                && r.RemainingSubgroups = dm.ActiveSubgroupCount
+                && r.NextSubgroupResetCount = dm.SubgroupResetCount
+                && r.Mapper.SubgroupResetCount = dm.SubgroupResetCount)
+            || (r.WasActive = true
+                && 0 <= r.ClearedSlot && r.ClearedSlot < MOQ_MAX_SUBGROUP_STREAMS
+                && r.PrevActiveObserved >= 1
+                && r.NextSubgroupResetCount = dm.SubgroupResetCount + 1
+                && r.Mapper.SubgroupResetCount = dm.SubgroupResetCount + 1))
+        ensure (fun r -> r.WasActive = false || (r.RemainingSubgroups = r.PrevActiveObserved - 1))
+        ensure (fun r ->
+            r.NextSgActive.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= probeSlot && probeSlot < r.NextSgActive.Length
+            && r.Mapper.SgActive.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= probeSlot && probeSlot < r.Mapper.SgActive.Length
+            && ((r.WasActive = false && r.NextSgActive.[probeSlot] = dm.SgActive.[probeSlot] && r.Mapper.SgActive.[probeSlot] = dm.SgActive.[probeSlot])
+                || (r.WasActive = true && probeSlot = r.ClearedSlot && r.NextSgActive.[probeSlot] = 0 && r.Mapper.SgActive.[probeSlot] = 0)
+                || (r.WasActive = true && probeSlot <> r.ClearedSlot && r.NextSgActive.[probeSlot] = dm.SgActive.[probeSlot] && r.Mapper.SgActive.[probeSlot] = dm.SgActive.[probeSlot])))
+        ensure (fun r ->
+            r.NextSgStreamId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= probeSlot && probeSlot < r.NextSgStreamId.Length
+            && r.Mapper.SgStreamId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= probeSlot && probeSlot < r.Mapper.SgStreamId.Length
+            && ((r.WasActive = false && r.NextSgStreamId.[probeSlot] = dm.SgStreamId.[probeSlot] && r.Mapper.SgStreamId.[probeSlot] = dm.SgStreamId.[probeSlot])
+                || (r.WasActive = true && probeSlot = r.ClearedSlot && r.NextSgStreamId.[probeSlot] = 0 && r.Mapper.SgStreamId.[probeSlot] = 0)
+                || (r.WasActive = true && probeSlot <> r.ClearedSlot && r.NextSgStreamId.[probeSlot] = dm.SgStreamId.[probeSlot] && r.Mapper.SgStreamId.[probeSlot] = dm.SgStreamId.[probeSlot])))
+        ensure (fun r ->
+            r.NextSgTrackAlias.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= probeSlot && probeSlot < r.NextSgTrackAlias.Length
+            && r.Mapper.SgTrackAlias.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= probeSlot && probeSlot < r.Mapper.SgTrackAlias.Length
+            && ((r.WasActive = false && r.NextSgTrackAlias.[probeSlot] = dm.SgTrackAlias.[probeSlot] && r.Mapper.SgTrackAlias.[probeSlot] = dm.SgTrackAlias.[probeSlot])
+                || (r.WasActive = true && probeSlot = r.ClearedSlot && r.NextSgTrackAlias.[probeSlot] = 0 && r.Mapper.SgTrackAlias.[probeSlot] = 0)
+                || (r.WasActive = true && probeSlot <> r.ClearedSlot && r.NextSgTrackAlias.[probeSlot] = dm.SgTrackAlias.[probeSlot] && r.Mapper.SgTrackAlias.[probeSlot] = dm.SgTrackAlias.[probeSlot])))
+        ensure (fun r ->
+            r.NextSgGroupId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= probeSlot && probeSlot < r.NextSgGroupId.Length
+            && r.Mapper.SgGroupId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= probeSlot && probeSlot < r.Mapper.SgGroupId.Length
+            && ((r.WasActive = false && r.NextSgGroupId.[probeSlot] = dm.SgGroupId.[probeSlot] && r.Mapper.SgGroupId.[probeSlot] = dm.SgGroupId.[probeSlot])
+                || (r.WasActive = true && probeSlot = r.ClearedSlot && r.NextSgGroupId.[probeSlot] = 0 && r.Mapper.SgGroupId.[probeSlot] = 0)
+                || (r.WasActive = true && probeSlot <> r.ClearedSlot && r.NextSgGroupId.[probeSlot] = dm.SgGroupId.[probeSlot] && r.Mapper.SgGroupId.[probeSlot] = dm.SgGroupId.[probeSlot])))
+        ensure (fun r ->
+            r.NextSgSubgroupId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= probeSlot && probeSlot < r.NextSgSubgroupId.Length
+            && r.Mapper.SgSubgroupId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && 0 <= probeSlot && probeSlot < r.Mapper.SgSubgroupId.Length
+            && ((r.WasActive = false && r.NextSgSubgroupId.[probeSlot] = dm.SgSubgroupId.[probeSlot] && r.Mapper.SgSubgroupId.[probeSlot] = dm.SgSubgroupId.[probeSlot])
+                || (r.WasActive = true && probeSlot = r.ClearedSlot && r.NextSgSubgroupId.[probeSlot] = 0 && r.Mapper.SgSubgroupId.[probeSlot] = 0)
+                || (r.WasActive = true && probeSlot <> r.ClearedSlot && r.NextSgSubgroupId.[probeSlot] = dm.SgSubgroupId.[probeSlot] && r.Mapper.SgSubgroupId.[probeSlot] = dm.SgSubgroupId.[probeSlot])))
+        let preservedCtrl = preserveControlOnReset ctrl probeSubSlot
+        prove (preservedCtrl.SubState.[probeSubSlot] = ctrl.SubState.[probeSubSlot]
+            && preservedCtrl.SubId.[probeSubSlot] = ctrl.SubId.[probeSubSlot]
+            && preservedCtrl.SubAlias.[probeSubSlot] = ctrl.SubAlias.[probeSubSlot]
+            && preservedCtrl.SubTrackIdentityHash.[probeSubSlot] = ctrl.SubTrackIdentityHash.[probeSubSlot])
+        let slot = findSubgroupSlot dm sid.Value
+        if slot < 0 || dm.SgActive.[slot] <> 1 then
+            let obs = countActiveSlotsRaw dm.SgActive
+            let r0 = buildResetResultInactive obs probeSlot probeSubSlot ctrl dm
+            prove (r0.WasActive = false)
+            r0
+        else
+            let actRes = resetSubgroupActiveArray dm.SgActive slot probeSlot
+            let prevObs = actRes.PrevActiveObserved
+            let nextActCnt = actRes.NextActiveCount
+            prove (prevObs >= 1 && nextActCnt = prevObs - 1)
+            let sidRes = clearSingleSubgroupColumn dm.SgStreamId slot probeSlot
+            let aliasRes = clearSingleSubgroupColumn dm.SgTrackAlias slot probeSlot
+            let grpRes = clearSingleSubgroupColumn dm.SgGroupId slot probeSlot
+            let sgRes = clearSingleSubgroupColumn dm.SgSubgroupId slot probeSlot
+            let prioRes = clearSingleSubgroupColumn dm.SgPubPriority slot probeSlot
+            let hasLastRes = clearSingleSubgroupColumn dm.SgHasLastObj slot probeSlot
+            let lastObjRes = clearSingleSubgroupColumn dm.SgLastObjId slot probeSlot
+            let endedRes = clearSingleSubgroupColumn dm.SgEnded slot probeSlot
+            let nextResets = incResetCount dm.SubgroupResetCount
+            let nextDm = buildMapperArraysChecked nextActCnt nextResets probeSlot actRes.NextActive sidRes.NextCol aliasRes.NextCol grpRes.NextCol sgRes.NextCol prioRes.NextCol hasLastRes.NextCol lastObjRes.NextCol endedRes.NextCol
+            prove (0 <= slot && slot < MOQ_MAX_SUBGROUP_STREAMS)
+            prove (prevObs >= 1 && nextActCnt = prevObs - 1)
+            prove (nextResets = dm.SubgroupResetCount + 1)
+            prove (nextDm.ActiveSubgroupCount = nextActCnt && nextDm.SubgroupResetCount = nextResets && nextDm.SubgroupResetCount = dm.SubgroupResetCount + 1)
+            if probeSlot = slot then
+                prove (actRes.NextActive.[probeSlot] = 0 && sidRes.NextCol.[probeSlot] = 0 && aliasRes.NextCol.[probeSlot] = 0 && grpRes.NextCol.[probeSlot] = 0 && sgRes.NextCol.[probeSlot] = 0)
+                let r1 = buildResetResultActiveTarget slot prevObs nextActCnt nextResets probeSlot probeSubSlot ctrl dm nextDm actRes.NextActive sidRes.NextCol aliasRes.NextCol grpRes.NextCol sgRes.NextCol
+                prove (r1.WasActive = true && r1.RemainingSubgroups = r1.PrevActiveObserved - 1 && r1.ClearedSlot = probeSlot)
+                r1
+            else
+                prove (actRes.NextActive.[probeSlot] = dm.SgActive.[probeSlot] && sidRes.NextCol.[probeSlot] = dm.SgStreamId.[probeSlot] && aliasRes.NextCol.[probeSlot] = dm.SgTrackAlias.[probeSlot] && grpRes.NextCol.[probeSlot] = dm.SgGroupId.[probeSlot] && sgRes.NextCol.[probeSlot] = dm.SgSubgroupId.[probeSlot])
+                let r2 = buildResetResultActiveOther slot prevObs nextActCnt nextResets probeSlot probeSubSlot ctrl dm nextDm actRes.NextActive sidRes.NextCol aliasRes.NextCol grpRes.NextCol sgRes.NextCol
+                prove (r2.WasActive = true && r2.RemainingSubgroups = r2.PrevActiveObserved - 1 && probeSlot <> r2.ClearedSlot)
+                r2
+
+    /// Convenience wrapper over `onSubgroupStreamResetChecked` preserving the 3-argument reset API.
+    let onSubgroupStreamReset
+        (ctrl: MoqControlState)
+        (dm: MoqDataMapperState)
+        (sid: QuicStreamId) : MoqResetResult =
+        require (dm.SubgroupResetCount < 2147483647)
+        ensure (fun r ->
+            r.Mapper.ActiveSubgroupCount = r.RemainingSubgroups
+            && r.Mapper.SubgroupResetCount = r.NextSubgroupResetCount
+            && ((r.WasActive = false && r.Mapper.SubgroupResetCount = dm.SubgroupResetCount)
+                || (r.WasActive = true && r.Mapper.SubgroupResetCount = dm.SubgroupResetCount + 1))
+            && r.PreservedControl.Phase = ctrl.Phase
+            && r.PreservedControl.ActiveSubscribeCount = ctrl.ActiveSubscribeCount
+            && r.PreservedControl.HighestPeerRequestId = ctrl.HighestPeerRequestId
+            && r.PreservedControl.HighestLocalRequestId = ctrl.HighestLocalRequestId
+            && r.PreservedSubscriptions = ctrl.ActiveSubscribeCount)
+        if dm.SgActive.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && dm.SgStreamId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && dm.SgTrackAlias.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && dm.SgGroupId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && dm.SgSubgroupId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && dm.SgPubPriority.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && dm.SgHasLastObj.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && dm.SgLastObjId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && dm.SgEnded.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && ctrl.SubState.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && ctrl.SubId.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && ctrl.SubAlias.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && ctrl.SubTrackIdentityHash.Length >= MOQ_MAX_SUBSCRIPTIONS then
+            onSubgroupStreamResetChecked ctrl dm sid 0 0
+        else
+            {
+                WasActive = false
+                ClearedSlot = -1
+                PrevActiveObserved = dm.ActiveSubgroupCount
+                RemainingSubgroups = dm.ActiveSubgroupCount
+                NextSubgroupResetCount = dm.SubgroupResetCount
+                PreservedSubscriptions = ctrl.ActiveSubscribeCount
+                NextSgActive = dm.SgActive
+                NextSgStreamId = dm.SgStreamId
+                NextSgTrackAlias = dm.SgTrackAlias
+                NextSgGroupId = dm.SgGroupId
+                NextSgSubgroupId = dm.SgSubgroupId
+                PreservedSubState = ctrl.SubState
+                PreservedSubId = ctrl.SubId
+                PreservedSubAlias = ctrl.SubAlias
+                PreservedSubTrackIdentityHash = ctrl.SubTrackIdentityHash
+                PreservedControl = ctrl
+                Mapper = dm
+            }
+
+    /// Gracefully closes a finished subgroup stream (FIN received) without counting as a reset.
+    let closeSubgroupStream (dm: MoqDataMapperState) (sid: QuicStreamId) : MoqDataMapperState =
+        ensure (fun r -> 0 <= r.ActiveSubgroupCount && r.ActiveSubgroupCount <= MOQ_MAX_SUBGROUP_STREAMS)
+        let slot = findSubgroupSlot dm sid.Value
+        if slot < 0 || dm.SgActive.Length < MOQ_MAX_SUBGROUP_STREAMS then
+            dm
+        else
+            dm.SgActive.[slot] <- 0
+            dm.SgStreamId.[slot] <- 0
+            dm.SgTrackAlias.[slot] <- 0
+            dm.SgGroupId.[slot] <- 0
+            dm.SgSubgroupId.[slot] <- 0
+            dm.SgPubPriority.[slot] <- 0
+            dm.SgHasLastObj.[slot] <- 0
+            dm.SgLastObjId.[slot] <- 0
+            dm.SgEnded.[slot] <- 0
+            let exactCnt = countActiveSlotsRaw dm.SgActive
+            rebuildMapper dm exactCnt dm.SubgroupResetCount
+
+    /// True zero-copy outbound RFC 9221 OBJECT_DATAGRAM header encoder enforcing active TrackAlias,
+    /// draft-10 §9.1.1.1 EndOfTrack ObjectId = 0, single forwarding preference (DeliveryDatagram),
+    /// track-wide EndOfTrack, and QuicDatagramGuard MTU cap.
+    let encodeValidatedObjectDatagramHeader
+        (ctrl: MoqControlState)
+        (guard: QuicDatagramGuard)
+        (withLength: bool)
+        (dst: View<int>)
+        (cur: Cursor)
+        (extSrc: ReadOnlyView<int>)
+        (dgram: MoqObjectDatagram) : Result<MoqZeroCopyFrame, MoqError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error (MoqCursorFaulted cur.Fault), cur)
+        elif not (MoqTypes.isValidObjectStatusForId dgram.Status dgram.ObjectId) then
+            (Error MoqProtocolViolation, Faults.fail cur FaultKind.FaultProtocolViolation)
+        elif (not dgram.IsStatusOnly) && dgram.Status <> ObjectStatus.ObjStatusNormal then
+            (Error MoqProtocolViolation, Faults.fail cur FaultKind.FaultProtocolViolation)
+        elif dgram.IsStatusOnly && not (MoqTypes.isValidObjectStatusCode (int dgram.Status)) then
+            (Error MoqProtocolViolation, Faults.fail cur FaultKind.FaultProtocolViolation)
+        else
+            match MoqControlStateMachine.bindTrackDeliveryMode ctrl dgram.TrackAlias DeliveryMode.DeliveryDatagram with
+            | Error e -> (Error e, Faults.fail cur FaultKind.FaultProtocolViolation)
+            | Ok _ ->
+                let res = MoqWireCodec.encodeObjectDatagramHeaderGuarded guard withLength dst cur extSrc dgram
+                match res with
+                | (Ok _, _) ->
+                    if MoqTypes.isTrackTerminalObjectStatus dgram.Status then
+                        let _ = MoqControlStateMachine.markTrackEnded ctrl dgram.TrackAlias
+                        ()
+                    res
+                | _ -> res
+
+    /// Decodes an incoming RFC 9221 OBJECT_DATAGRAM zero-copy, enforcing local datagram cap (including QUIC
+    /// DATAGRAM frame overhead), draft-10 §9.1.1.1 EndOfTrack ObjectId = 0, active TrackAlias,
+    /// single forwarding preference, and track-wide EndOfTrack BEFORE modifying any track state.
+    let receiveObjectDatagram
+        (ctrl: MoqControlState)
+        (guard: QuicDatagramGuard)
+        (withLength: bool)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor) : Result<MoqReceivedObject, MoqError> * Cursor =
+        match MoqWireCodec.decodeObjectDatagramGuarded guard withLength src cur with
+        | (Error e, cErr) -> (Error e, cErr)
+        | (Ok dg, cNext) ->
+            if not (MoqTypes.isValidObjectStatusForId dg.Status dg.ObjectId) then
+                (Error MoqProtocolViolation, Faults.fail cur FaultKind.FaultProtocolViolation)
+            else
+                match MoqControlStateMachine.bindTrackDeliveryMode ctrl dg.TrackAlias DeliveryMode.DeliveryDatagram with
+                | Error e ->
+                    (Error e, Faults.fail cur FaultKind.FaultProtocolViolation)
+                | Ok _ ->
+                    if dg.TrackAlias < 0 || dg.TrackAlias > QUIC_VARINT_MAX_8
+                        || dg.GroupId < 0 || dg.GroupId > QUIC_VARINT_MAX_8
+                        || dg.ObjectId < 0 || dg.ObjectId > QUIC_VARINT_MAX_8
+                        || dg.PublisherPriority < 0 || dg.PublisherPriority > 255 then
+                        (Error MoqInternalError, Faults.fail cur FaultKind.FaultProtocolViolation)
+                    else
+                        if MoqTypes.isTrackTerminalObjectStatus dg.Status then
+                            let _ = MoqControlStateMachine.markTrackEnded ctrl dg.TrackAlias
+                            ()
+                        let recvObj : MoqReceivedObject = {
+                            TrackAlias = dg.TrackAlias
+                            GroupId = dg.GroupId
+                            SubgroupId = 0
+                            ObjectId = dg.ObjectId
+                            PublisherPriority = dg.PublisherPriority
+                            ExtensionHeaders = dg.ExtensionHeaders
+                            Status = dg.Status
+                            Mode = DeliveryMode.DeliveryDatagram
+                            Payload = dg.Payload
+                        }
+                        (Ok recvObj, cNext)
+
+    let rebuildQueue (q: MoqDeliveryQueue) (pendingCnt: int) (droppedCnt: int) : MoqDeliveryQueue =
+        require (0 <= pendingCnt && pendingCnt <= MOQ_MAX_PENDING_OBJECTS && 0 <= droppedCnt)
+        ensure (fun r -> r.PendingCount = pendingCnt && r.TailDroppedCount = droppedCnt)
+        {
+            PendingCount = pendingCnt
+            TailDroppedCount = droppedCnt
+            QActive = q.QActive
+            QTrackAlias = q.QTrackAlias
+            QGroupId = q.QGroupId
+            QSubgroupId = q.QSubgroupId
+            QObjectId = q.QObjectId
+            QPubPriority = q.QPubPriority
+            QSubPriority = q.QSubPriority
+            QGroupOrder = q.QGroupOrder
+            QMode = q.QMode
+            QPayloadOff = q.QPayloadOff
+            QPayloadLen = q.QPayloadLen
+            QExpiryTargetNs = q.QExpiryTargetNs
+            QExpiryArmed = q.QExpiryArmed
+        }
+
+    let createDeliveryQueue () : MoqDeliveryQueue =
+        ensure (fun r -> r.PendingCount = 0 && r.TailDroppedCount = 0)
+        {
+            PendingCount = 0
+            TailDroppedCount = 0
+            QActive = Array.zeroCreate MOQ_MAX_PENDING_OBJECTS
+            QTrackAlias = Array.zeroCreate MOQ_MAX_PENDING_OBJECTS
+            QGroupId = Array.zeroCreate MOQ_MAX_PENDING_OBJECTS
+            QSubgroupId = Array.zeroCreate MOQ_MAX_PENDING_OBJECTS
+            QObjectId = Array.zeroCreate MOQ_MAX_PENDING_OBJECTS
+            QPubPriority = Array.zeroCreate MOQ_MAX_PENDING_OBJECTS
+            QSubPriority = Array.zeroCreate MOQ_MAX_PENDING_OBJECTS
+            QGroupOrder = Array.zeroCreate MOQ_MAX_PENDING_OBJECTS
+            QMode = Array.zeroCreate MOQ_MAX_PENDING_OBJECTS
+            QPayloadOff = Array.zeroCreate MOQ_MAX_PENDING_OBJECTS
+            QPayloadLen = Array.zeroCreate MOQ_MAX_PENDING_OBJECTS
+            QExpiryTargetNs = Array.zeroCreate MOQ_MAX_PENDING_OBJECTS
+            QExpiryArmed = Array.zeroCreate MOQ_MAX_PENDING_OBJECTS
+        }
+
+    let findFreeQueueSlot (q: MoqDeliveryQueue) : int =
+        ensure (fun idx -> -1 <= idx && idx < MOQ_MAX_PENDING_OBJECTS)
+        let mutable found = -1
+        let mutable i = 0
+        while i < MOQ_MAX_PENDING_OBJECTS && found = -1 do
+            if q.QActive.[i] = 0 then
+                found <- i
+            i <- i + 1
+        if found < -1 || found >= MOQ_MAX_PENDING_OBJECTS then -1 else found
+
+    /// Deterministic tail-drop of expired groups/objects using monotonic Contracts/Lifecycle DeadlineNs.
+    let tailDropExpired (q: MoqDeliveryQueue) (nowNs: int) : MoqTailDropResult =
+        ensure (fun r ->
+            0 <= r.Dropped
+            && r.RemainingPending <= q.PendingCount
+            && r.TotalTailDropped >= q.TailDroppedCount)
+        let mutable dropped = 0
+        let mutable remPending = q.PendingCount
+        let mutable i = 0
+        while i < MOQ_MAX_PENDING_OBJECTS do
+            if q.QActive.[i] = 1 && q.QExpiryArmed.[i] = 1 then
+                let targetNs = q.QExpiryTargetNs.[i]
+                if targetNs >= 0 then
+                    let dl : DeadlineNs = { TargetNs = targetNs; Armed = true }
+                    if Lifecycle.isExpired nowNs dl then
+                        q.QActive.[i] <- 0
+                        dropped <- dropped + 1
+                        if remPending > 0 then
+                            remPending <- remPending - 1
+            i <- i + 1
+        let nextDroppedTotal = q.TailDroppedCount + dropped
+        if dropped < 0 || remPending < 0 || remPending > q.PendingCount || nextDroppedTotal < q.TailDroppedCount then
+            {
+                Dropped = 0
+                RemainingPending = q.PendingCount
+                TotalTailDropped = q.TailDroppedCount
+                Queue = q
+            }
+        else
+            let qNext = rebuildQueue q remPending nextDroppedTotal
+            {
+                Dropped = dropped
+                RemainingPending = remPending
+                TotalTailDropped = nextDroppedTotal
+                Queue = qNext
+            }
+
+    let isSlotExpiredAt (q: MoqDeliveryQueue) (idx: int) (nowNs: int) : bool =
+        require (0 <= idx && idx < MOQ_MAX_PENDING_OBJECTS)
+        if q.QExpiryArmed.[idx] = 1 then
+            let targetNs = q.QExpiryTargetNs.[idx]
+            if targetNs >= 0 then
+                let dl : DeadlineNs = { TargetNs = targetNs; Armed = true }
+                Lifecycle.isExpired nowNs dl
+            else
+                false
+        else
+            false
+
+    let hasConflictingAliasGroupOrder (q: MoqDeliveryQueue) (trackAlias: int) (gOrderCode: int) : bool =
+        let mutable conflict = false
+        let mutable i = 0
+        while i < MOQ_MAX_PENDING_OBJECTS && not conflict do
+            if q.QActive.[i] = 1 && q.QTrackAlias.[i] = trackAlias && q.QGroupOrder.[i] <> gOrderCode then
+                conflict <- true
+            i <- i + 1
+        conflict
+
+    /// Non-mutating check over LIVE (non-expired at `nowNs`) queued entries for a conflicting GroupOrder.
+    let hasLiveConflictingAliasGroupOrder (q: MoqDeliveryQueue) (nowNs: int) (trackAlias: int) (gOrderCode: int) : bool =
+        let mutable conflict = false
+        let mutable i = 0
+        while i < MOQ_MAX_PENDING_OBJECTS && not conflict do
+            if q.QActive.[i] = 1 && q.QTrackAlias.[i] = trackAlias && q.QGroupOrder.[i] <> gOrderCode then
+                if not (isSlotExpiredAt q i nowNs) then
+                    conflict <- true
+            i <- i + 1
+        conflict
+
+    /// Non-mutating check for whether at least one currently active slot is expired at `nowNs`.
+    let hasExpiredActiveSlot (q: MoqDeliveryQueue) (nowNs: int) : bool =
+        let mutable found = false
+        let mutable i = 0
+        while i < MOQ_MAX_PENDING_OBJECTS && not found do
+            if q.QActive.[i] = 1 && isSlotExpiredAt q i nowNs then
+                found <- true
+            i <- i + 1
+        found
+
+    /// Enqueues a pending object, automatically reclaiming expired entries at `nowNs`
+    /// before rejecting with MoqQueueFull when all 64 slots are occupied.
+    /// Enforces consistent per-alias GroupOrder across all live queued items for the same TrackAlias
+    /// BEFORE any in-place `QActive` mutation so rejected enqueues leave `q.QActive` and `q.PendingCount`
+    /// 100% untouched and consistent.
+    let enqueuePendingObject (q: MoqDeliveryQueue) (nowNs: int) (item: MoqPendingObject) : Result<MoqDeliveryQueue, MoqError> =
+        let gCode = int item.GroupOrder
+        if hasLiveConflictingAliasGroupOrder q nowNs item.TrackAlias gCode then
+            Error MoqProtocolViolation
+        elif q.PendingCount >= MOQ_MAX_PENDING_OBJECTS && not (hasExpiredActiveSlot q nowNs) then
+            Error MoqQueueFull
+        else
+            let qWork0 =
+                if q.PendingCount >= MOQ_MAX_PENDING_OBJECTS || hasConflictingAliasGroupOrder q item.TrackAlias gCode then
+                    let td = tailDropExpired q nowNs
+                    td.Queue
+                else
+                    q
+            if qWork0.PendingCount >= MOQ_MAX_PENDING_OBJECTS then
+                Error MoqQueueFull
+            elif hasConflictingAliasGroupOrder qWork0 item.TrackAlias gCode then
+                Error MoqProtocolViolation
+            else
+                let slot = findFreeQueueSlot qWork0
+                if slot < 0 then
+                    Error MoqQueueFull
+                else
+                    qWork0.QActive.[slot] <- 1
+                    qWork0.QTrackAlias.[slot] <- item.TrackAlias
+                    qWork0.QGroupId.[slot] <- item.GroupId
+                    qWork0.QSubgroupId.[slot] <- item.SubgroupId
+                    qWork0.QObjectId.[slot] <- item.ObjectId
+                    qWork0.QPubPriority.[slot] <- item.PublisherPriority
+                    qWork0.QSubPriority.[slot] <- item.SubscriberPriority
+                    qWork0.QGroupOrder.[slot] <- gCode
+                    qWork0.QMode.[slot] <- int item.Mode
+                    qWork0.QPayloadOff.[slot] <- item.Payload.Offset
+                    qWork0.QPayloadLen.[slot] <- item.Payload.Len
+                    qWork0.QExpiryTargetNs.[slot] <- item.Expiry.TargetNs
+                    qWork0.QExpiryArmed.[slot] <- if item.Expiry.Armed then 1 else 0
+                    Ok (rebuildQueue qWork0 (qWork0.PendingCount + 1) qWork0.TailDroppedCount)
+
+    /// Unconditional transitive strict weak ordering comparator across queued media objects:
+    /// 1. Lower SubscriberPriority wins.
+    /// 2. Lower PublisherPriority wins.
+    /// 3. Lower TrackAlias wins (deterministic tie-break across distinct tracks).
+    /// 4. Within the SAME TrackAlias, every live entry shares the same GroupOrder (enforced at enqueue),
+    ///    so GroupId comparison (Descending -> larger GroupId, Ascending/Original -> smaller GroupId)
+    ///    is unconditionally asymmetric and transitive.
+    /// 5. Lower SubgroupId, then lower ObjectId.
+    let isHigherPrioritySlot (q: MoqDeliveryQueue) (cand: int) (best: int) : bool =
+        let cSub = q.QSubPriority.[cand]
+        let bSub = q.QSubPriority.[best]
+        if cSub <> bSub then
+            cSub < bSub
+        else
+            let cPub = q.QPubPriority.[cand]
+            let bPub = q.QPubPriority.[best]
+            if cPub <> bPub then
+                cPub < bPub
+            else
+                let cAlias = q.QTrackAlias.[cand]
+                let bAlias = q.QTrackAlias.[best]
+                if cAlias <> bAlias then
+                    cAlias < bAlias
+                else
+                    let cGrp = q.QGroupId.[cand]
+                    let bGrp = q.QGroupId.[best]
+                    if cGrp <> bGrp then
+                        if q.QGroupOrder.[cand] = int GroupOrder.GroupOrderDescending then
+                            cGrp > bGrp
+                        else
+                            cGrp < bGrp
+                    else
+                        let cSg = q.QSubgroupId.[cand]
+                        let bSg = q.QSubgroupId.[best]
+                        if cSg <> bSg then
+                            cSg < bSg
+                        else
+                            q.QObjectId.[cand] < q.QObjectId.[best]
+
+    /// Drops expired objects at `nowNs`, then dequeues the highest-priority remaining pending object.
+    let dequeueNextObject (q: MoqDeliveryQueue) (nowNs: int) : Result<MoqPendingObject, MoqError> * int * MoqDeliveryQueue =
+        let td = tailDropExpired q nowNs
+        let dropped = td.Dropped
+        let qFresh = td.Queue
+        if qFresh.PendingCount <= 0 then
+            (Error MoqNeedMoreData, dropped, qFresh)
+        else
+            let mutable best = -1
+            let mutable i = 0
+            while i < MOQ_MAX_PENDING_OBJECTS do
+                if qFresh.QActive.[i] = 1 then
+                    if best = -1 || isHigherPrioritySlot qFresh i best then
+                        best <- i
+                i <- i + 1
+            if best < 0 then
+                (Error MoqNeedMoreData, dropped, qFresh)
+            else
+                let alias = qFresh.QTrackAlias.[best]
+                let grp = qFresh.QGroupId.[best]
+                let sg = qFresh.QSubgroupId.[best]
+                let oid = qFresh.QObjectId.[best]
+                let pubP = qFresh.QPubPriority.[best]
+                let subP = qFresh.QSubPriority.[best]
+                let gCode = qFresh.QGroupOrder.[best]
+                let mCode = qFresh.QMode.[best]
+                let pOff = qFresh.QPayloadOff.[best]
+                let pLen = qFresh.QPayloadLen.[best]
+                let expNs = qFresh.QExpiryTargetNs.[best]
+                let expArmed = qFresh.QExpiryArmed.[best] = 1
+                qFresh.QActive.[best] <- 0
+                let nextPending = if qFresh.PendingCount > 0 then qFresh.PendingCount - 1 else 0
+                let qNext = rebuildQueue qFresh nextPending qFresh.TailDroppedCount
+                if alias < 0 || alias > QUIC_VARINT_MAX_8
+                    || grp < 0 || grp > QUIC_VARINT_MAX_8
+                    || sg < 0 || sg > QUIC_VARINT_MAX_8
+                    || oid < 0 || oid > QUIC_VARINT_MAX_8
+                    || pubP < 0 || pubP > 255
+                    || subP < 0 || subP > 255
+                    || pOff < 0 || pLen < 0 || expNs < 0 then
+                    (Error MoqInternalError, dropped, qNext)
+                else
+                    let gOrder =
+                        if gCode = 1 then GroupOrder.GroupOrderAscending
+                        elif gCode = 2 then GroupOrder.GroupOrderDescending
+                        else GroupOrder.GroupOrderOriginal
+                    let mode =
+                        if mCode = 1 then DeliveryMode.DeliveryDatagram
+                        else DeliveryMode.DeliveryStreamPerSubgroup
+                    let item : MoqPendingObject = {
+                        TrackAlias = alias
+                        GroupId = grp
+                        SubgroupId = sg
+                        ObjectId = oid
+                        PublisherPriority = pubP
+                        SubscriberPriority = subP
+                        GroupOrder = gOrder
+                        Mode = mode
+                        Payload = { Offset = pOff; Len = pLen }
+                        Expiry = { TargetNs = expNs; Armed = expArmed }
+                    }
+                    (Ok item, dropped, qNext)

@@ -1,0 +1,1704 @@
+///{ Discriminating test suite for Fidelity.Transport.Protocols.Moq (Issue #36, IETF MOQT draft-10).
+     Covers:
+     - Positive controls: exact draft-10 golden wire vectors (SETUP, SUBGROUP_HEADER, stream objects
+       with ExtensionHeadersLength, OBJECT_DATAGRAM 0x01/0x02, Standalone & Joining FETCH,
+       MAX_SUBSCRIBE_ID 0x15), true zero-copy outbound scatter-gather header framing, full
+       publisher+subscriber session over simulated Quic/Contracts streams & RFC 9221 datagrams,
+       transitive priority + GroupOrder + automatic expired-slot reclamation on enqueue.
+     - Exact-reason negative controls: obsolete draft-07/09 enums (ObjectStatus 0x02, FilterType 0x01),
+       SETUP omitted MAX_SUBSCRIBE_ID default-0 credit, unknown/duplicate SETUP params, GroupOrder=0 on
+       SUBSCRIBE_OK/FETCH_OK, nonzero coords on TRACK_STATUS DoesNotExist/NotYetBegun, monotonic
+       Subscribe/Fetch ID reuse & out-of-order rejection, SUBSCRIBE_UPDATE widening rejection,
+       fatal session errors -> MoqSessionFaulted (all 7 scenarios), 33-iteration FETCH+FETCH_CANCEL
+       churn, duplicate ACK rejection, duplicate track identity, mixed forwarding preference,
+       track-wide EndOfTrack rejection, RFC 9221 §3 exact boundary datagram overhead, buildNamespaceSpan
+       malformed spans, and M2 control-frame payload boundary vectors.
+     - Fault-injection negative controls: single subgroup QUIC stream reset isolation under congestion,
+       corrupt QuicVarInt length prefix sticky Cursor.Fault propagation.
+}///
+module ProtocolsMoqTests
+
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Contracts.Lifecycle
+open Fidelity.Transport.Quic.Contracts.QuicVarInt
+open Fidelity.Transport.Quic.Contracts.QuicTypes
+open Fidelity.Transport.Protocols.Moq.MoqTypes
+open Fidelity.Transport.Protocols.Moq.MoqWireCodec
+open Fidelity.Transport.Protocols.Moq.MoqControlStateMachine
+open Fidelity.Transport.Protocols.Moq.MoqDataMapper
+
+let assertTrue (fails: int array) (cond: bool) (name: string) : unit =
+    if not cond then
+        fails.[0] <- fails.[0] + 1
+        Console.writeln ("FAIL: " + name)
+
+let makeBytes (vals: int array) : ReadOnlyView<int> =
+    View.asReadOnly (View.ofArray vals)
+
+let bytesMatchSlice (src: ReadOnlyView<int>) (off: int) (expected: int array) : bool =
+    let n = Array.length expected
+    if off < 0 || off + n > View.length src then
+        false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while i < n && ok do
+            if src.[off + i] <> expected.[i] then
+                ok <- false
+            i <- i + 1
+        ok
+
+/// Test-harness scatter-gather helper simulating QUIC transport gathering a zero-copy header slice
+/// and borrowed media payload slice onto a simulated receive buffer.
+let gatherZeroCopyFrame
+    (wireDst: View<int>)
+    (wireCur: Cursor)
+    (hdrSrc: ReadOnlyView<int>)
+    (payloadSrc: ReadOnlyView<int>)
+    (frame: MoqZeroCopyFrame) : Cursor =
+    let c1 = Faults.writeFrom wireDst wireCur hdrSrc frame.HeaderOff frame.HeaderLen
+    if frame.PayloadView.Len > 0 then
+        Faults.writeFrom wireDst c1 payloadSrc frame.PayloadView.Offset frame.PayloadView.Len
+    else
+        c1
+
+let buildTwoPartNamespace (fails: int array) (dst: View<int>) (partA: int array) (partB: int array) : MoqNamespaceSpan * int =
+    let c0 = Faults.create (View.length dst)
+    let vA = makeBytes partA
+    let vB = makeBytes partB
+    let spA : MoqByteSpan = { Offset = 0; Len = Array.length partA }
+    let spB : MoqByteSpan = { Offset = 0; Len = Array.length partB }
+    match MoqWireCodec.encodeNamespaceTuple dst c0 vA spA with
+    | (Ok c1, _) ->
+        match MoqWireCodec.encodeNamespaceTuple dst c1 vB spB with
+        | (Ok c2, _) ->
+            let ro = View.asReadOnly dst
+            match MoqWireCodec.buildNamespaceSpan ro 2 0 c2.Offset with
+            | Ok ns -> (ns, c2.Offset)
+            | Error _ ->
+                assertTrue fails false "buildTwoPartNamespace buildNamespaceSpan"
+                ({ TupleCount = 1; WireOffset = 0; WireLen = 0; KeyHash = 0 }, 0)
+        | (Error _, _) ->
+            assertTrue fails false "buildTwoPartNamespace partB"
+            ({ TupleCount = 1; WireOffset = 0; WireLen = 0; KeyHash = 0 }, 0)
+    | (Error _, _) ->
+        assertTrue fails false "buildTwoPartNamespace partA"
+        ({ TupleCount = 1; WireOffset = 0; WireLen = 0; KeyHash = 0 }, 0)
+
+let writeTrackName (dst: View<int>) (off: int) (bytes: int array) : MoqByteSpan =
+    let n = Array.length bytes
+    let safeOff = if off < 0 then 0 else off
+    let safeLen = if n < 0 then 0 else n
+    let mutable i = 0
+    while i < safeLen && safeOff + i < View.length dst do
+        dst.[safeOff + i] <- bytes.[i]
+        i <- i + 1
+    { Offset = safeOff; Len = safeLen }
+
+let makeDefaultDgramGuard (fails: int array) (peerMaxDgram: int) (localMaxDgram: int) : QuicDatagramGuard =
+    let basePeer = QuicTypes.defaultTransportParams ()
+    let peerTp : QuicTransportParams = {
+        InitialMaxData = basePeer.InitialMaxData
+        InitialMaxStreamDataBidiLocal = basePeer.InitialMaxStreamDataBidiLocal
+        InitialMaxStreamDataBidiRemote = basePeer.InitialMaxStreamDataBidiRemote
+        InitialMaxStreamDataUni = basePeer.InitialMaxStreamDataUni
+        InitialMaxStreamsBidi = basePeer.InitialMaxStreamsBidi
+        InitialMaxStreamsUni = basePeer.InitialMaxStreamsUni
+        MaxIdleTimeoutMs = basePeer.MaxIdleTimeoutMs
+        MaxUdpPayloadSize = 1200
+        AckDelayExponent = basePeer.AckDelayExponent
+        MaxAckDelayMs = basePeer.MaxAckDelayMs
+        ActiveConnectionIdLimit = basePeer.ActiveConnectionIdLimit
+        MaxDatagramFrameSize = peerMaxDgram
+        DisableActiveMigration = basePeer.DisableActiveMigration
+        HasOriginalDestinationCid = basePeer.HasOriginalDestinationCid
+        OriginalDestinationCid = basePeer.OriginalDestinationCid
+        HasStatelessResetToken = basePeer.HasStatelessResetToken
+        StatelessResetToken = basePeer.StatelessResetToken
+        HasPreferredAddress = basePeer.HasPreferredAddress
+        PreferredAddress = basePeer.PreferredAddress
+        HasInitialSourceCid = basePeer.HasInitialSourceCid
+        InitialSourceCid = basePeer.InitialSourceCid
+        HasRetrySourceCid = basePeer.HasRetrySourceCid
+        RetrySourceCid = basePeer.RetrySourceCid
+    }
+    let localTp : QuicTransportParams = {
+        InitialMaxData = basePeer.InitialMaxData
+        InitialMaxStreamDataBidiLocal = basePeer.InitialMaxStreamDataBidiLocal
+        InitialMaxStreamDataBidiRemote = basePeer.InitialMaxStreamDataBidiRemote
+        InitialMaxStreamDataUni = basePeer.InitialMaxStreamDataUni
+        InitialMaxStreamsBidi = basePeer.InitialMaxStreamsBidi
+        InitialMaxStreamsUni = basePeer.InitialMaxStreamsUni
+        MaxIdleTimeoutMs = basePeer.MaxIdleTimeoutMs
+        MaxUdpPayloadSize = 1200
+        AckDelayExponent = basePeer.AckDelayExponent
+        MaxAckDelayMs = basePeer.MaxAckDelayMs
+        ActiveConnectionIdLimit = basePeer.ActiveConnectionIdLimit
+        MaxDatagramFrameSize = localMaxDgram
+        DisableActiveMigration = basePeer.DisableActiveMigration
+        HasOriginalDestinationCid = basePeer.HasOriginalDestinationCid
+        OriginalDestinationCid = basePeer.OriginalDestinationCid
+        HasStatelessResetToken = basePeer.HasStatelessResetToken
+        StatelessResetToken = basePeer.StatelessResetToken
+        HasPreferredAddress = basePeer.HasPreferredAddress
+        PreferredAddress = basePeer.PreferredAddress
+        HasInitialSourceCid = basePeer.HasInitialSourceCid
+        InitialSourceCid = basePeer.InitialSourceCid
+        HasRetrySourceCid = basePeer.HasRetrySourceCid
+        RetrySourceCid = basePeer.RetrySourceCid
+    }
+    match QuicTypes.makeDatagramGuard peerTp localTp 1200 40 with
+    | Ok g -> g
+    | Error _ ->
+        assertTrue fails false "makeDefaultDgramGuard"
+        {
+            PeerMaxDatagramFrameSize = 0
+            PeerMaxUdpPayloadSize = 1200
+            PathMtu = 1200
+            FramingOverhead = 0
+            LocalMaxDatagramFrameSize = 0
+        }
+
+let createSessionOrEmpty (fails: int array) (ep: MoqEndpointRole) (role: MoqRole) (maxSub: int) : MoqControlState =
+    match MoqControlStateMachine.createSession ep role maxSub with
+    | Ok s -> s
+    | Error _ ->
+        assertTrue fails false "createSessionOrEmpty"
+        {
+            EndpointRole = ep
+            LocalRole = role
+            Phase = MoqSessionPhase.MoqSessionClosed
+            NegotiatedVersion = 0
+            LocalMaxSubscribeId = 0
+            PeerMaxSubscribeId = 0
+            HighestLocalRequestId = -1
+            HighestPeerRequestId = -1
+            LastCursorFault = FaultKind.FaultProtocolViolation
+            ActiveAnnounceCount = 0
+            ActiveSubscribeCount = 0
+            ActiveFetchCount = 0
+            AnnState = Array.zeroCreate MOQ_MAX_ANNOUNCEMENTS
+            AnnDir = Array.zeroCreate MOQ_MAX_ANNOUNCEMENTS
+            AnnTupleCount = Array.zeroCreate MOQ_MAX_ANNOUNCEMENTS
+            AnnKeyHash = Array.zeroCreate MOQ_MAX_ANNOUNCEMENTS
+            SubState = Array.zeroCreate MOQ_MAX_SUBSCRIPTIONS
+            SubDir = Array.zeroCreate MOQ_MAX_SUBSCRIPTIONS
+            SubId = Array.zeroCreate MOQ_MAX_SUBSCRIPTIONS
+            SubAlias = Array.zeroCreate MOQ_MAX_SUBSCRIPTIONS
+            SubNsTupleCount = Array.zeroCreate MOQ_MAX_SUBSCRIPTIONS
+            SubNsKeyHash = Array.zeroCreate MOQ_MAX_SUBSCRIPTIONS
+            SubTrackNameLen = Array.zeroCreate MOQ_MAX_SUBSCRIPTIONS
+            SubTrackNameHash = Array.zeroCreate MOQ_MAX_SUBSCRIPTIONS
+            SubTrackIdentityHash = Array.zeroCreate MOQ_MAX_SUBSCRIPTIONS
+            SubPriority = Array.zeroCreate MOQ_MAX_SUBSCRIPTIONS
+            SubGroupOrder = Array.zeroCreate MOQ_MAX_SUBSCRIPTIONS
+            SubFilterType = Array.zeroCreate MOQ_MAX_SUBSCRIPTIONS
+            SubStartGroup = Array.zeroCreate MOQ_MAX_SUBSCRIPTIONS
+            SubStartObject = Array.zeroCreate MOQ_MAX_SUBSCRIPTIONS
+            SubHasEndGroup = Array.zeroCreate MOQ_MAX_SUBSCRIPTIONS
+            SubEndGroup = Array.zeroCreate MOQ_MAX_SUBSCRIPTIONS
+            SubExpiresMs = Array.zeroCreate MOQ_MAX_SUBSCRIPTIONS
+            SubDeliveryMode = Array.zeroCreate MOQ_MAX_SUBSCRIPTIONS
+            SubTrackEnded = Array.zeroCreate MOQ_MAX_SUBSCRIPTIONS
+            FetchState = Array.zeroCreate MOQ_MAX_FETCHES
+            FetchDir = Array.zeroCreate MOQ_MAX_FETCHES
+            FetchSubId = Array.zeroCreate MOQ_MAX_FETCHES
+            FetchTypeCode = Array.zeroCreate MOQ_MAX_FETCHES
+            FetchStartGroup = Array.zeroCreate MOQ_MAX_FETCHES
+            FetchStartObject = Array.zeroCreate MOQ_MAX_FETCHES
+            FetchEndGroup = Array.zeroCreate MOQ_MAX_FETCHES
+            FetchEndObject = Array.zeroCreate MOQ_MAX_FETCHES
+        }
+
+let makeStreamIdOrZero (fails: int array) (role: QuicRole) (isUni: bool) (seqNum: int) : QuicStreamId =
+    match QuicTypes.makeStreamId role isUni seqNum with
+    | Ok sid -> sid
+    | Error _ ->
+        assertTrue fails false "makeStreamIdOrZero"
+        { Value = 0 }
+
+/// Helper: establishes a pair of client and server sessions over encoded draft-10 SETUP frames.
+let establishSessionPair (fails: int array) : MoqControlState * MoqControlState =
+    let client0 = createSessionOrEmpty fails MoqEndpointRole.MoqEndpointClient MoqRole.MoqRolePubSub 256
+    let server0 = createSessionOrEmpty fails MoqEndpointRole.MoqEndpointServer MoqRole.MoqRolePubSub 256
+    let wireBuf = Array.zeroCreate 256
+    let wireDst = View.ofArray wireBuf
+    let pathBytes = [ 0x2F; 0x6D; 0x6F; 0x71 ] // "/moq"
+    let pathView = makeBytes pathBytes
+    let cSetup : MoqClientSetupMsg = {
+        VersionCount = 1
+        Version0 = MOQT_DRAFT_10
+        Version1 = 0
+        Version2 = 0
+        Version3 = 0
+        HasPath = true
+        Path = { Offset = 0; Len = 4 }
+        HasMaxSubscribeId = true
+        MaxSubscribeId = 256
+    }
+    let client1 =
+        match MoqControlStateMachine.beginClientSetup client0 cSetup with
+        | Ok s -> s
+        | Error _ ->
+            assertTrue fails false "beginClientSetup"
+            client0
+    let (encCs, _) = MoqWireCodec.encodeControlMessage wireDst (Faults.create 256) pathView (MsgClientSetup cSetup)
+    let csLen = match encCs with | Ok c -> c.Offset | Error _ -> 0
+    let (resSrv, server1, cSrv) = MoqControlStateMachine.stepControlStreamFrame server0 (View.asReadOnly wireDst) (Faults.create csLen) false
+    assertTrue fails (match resSrv with | Ok (MsgClientSetup _) -> true | _ -> false) "establish: server recv CLIENT_SETUP"
+    assertTrue fails (cSrv.Offset = csLen && server1.Phase = MoqSessionPhase.MoqSessionEstablished && server1.NegotiatedVersion = MOQT_DRAFT_10) "establish: server established"
+
+    let sSetup : MoqServerSetupMsg = {
+        SelectedVersion = MOQT_DRAFT_10
+        HasMaxSubscribeId = true
+        MaxSubscribeId = 256
+    }
+    let (encSs, _) = MoqWireCodec.encodeControlMessage wireDst (Faults.create 256) pathView (MsgServerSetup sSetup)
+    let ssLen = match encSs with | Ok c -> c.Offset | Error _ -> 0
+    let (resCli, client2, cCli) = MoqControlStateMachine.stepControlStreamFrame client1 (View.asReadOnly wireDst) (Faults.create ssLen) false
+    assertTrue fails (match resCli with | Ok (MsgServerSetup _) -> true | _ -> false) "establish: client recv SERVER_SETUP"
+    assertTrue fails (cCli.Offset = ssLen && client2.Phase = MoqSessionPhase.MoqSessionEstablished && client2.NegotiatedVersion = MOQT_DRAFT_10) "establish: client established"
+    (client2, server1)
+
+/// Test 1 (B1, B2, B3, B6, B11): Exact draft-10 golden vectors, parameterless SETUP, FETCH, MAX_SUBSCRIBE_ID,
+/// mandatory ExtensionHeadersLength, non-zero extension headers, and true zero-copy outbound header framing.
+let testGoldenDraft10Vectors (fails: int array) : unit =
+    assertTrue fails (MOQ_ALPN = "moq-00") "golden: MOQ_ALPN constant"
+    let emptyAux = makeBytes (Array.zeroCreate 4)
+
+    // B2: Exact parameterless SERVER_SETUP golden vector: 40 41 09 C0 00 00 00 FF 00 00 0A 00
+    let paramlessSrvBytes = [ 0x40; 0x41; 0x09; 0xC0; 0x00; 0x00; 0x00; 0xFF; 0x00; 0x00; 0x0A; 0x00 ]
+    let paramlessSrvRo = makeBytes paramlessSrvBytes
+    match MoqWireCodec.decodeControlFrame paramlessSrvRo (Faults.create 12) true with
+    | (Ok (MsgServerSetup decSs), cDec) ->
+        assertTrue fails (cDec.Offset = 12 && decSs.SelectedVersion = MOQT_DRAFT_10 && not decSs.HasMaxSubscribeId && decSs.MaxSubscribeId = 0) "B2: parameterless SERVER_SETUP decode"
+        let reBuf = View.ofArray (Array.zeroCreate 32)
+        match MoqWireCodec.encodeControlMessage reBuf (Faults.create 32) emptyAux (MsgServerSetup decSs) with
+        | (Ok cRe, _) ->
+            assertTrue fails (cRe.Offset = 12 && bytesMatchSlice (View.asReadOnly reBuf) 0 paramlessSrvBytes) "B2: parameterless SERVER_SETUP exact re-encode"
+        | _ -> assertTrue fails false "B2: parameterless SERVER_SETUP re-encode"
+    | _ -> assertTrue fails false "B2: parameterless SERVER_SETUP decode"
+
+    // B2: Parameterless CLIENT_SETUP + omitted MAX_SUBSCRIBE_ID defaults peer credit to 0
+    let paramlessCliMsg : MoqClientSetupMsg = {
+        VersionCount = 1; Version0 = MOQT_DRAFT_10; Version1 = 0; Version2 = 0; Version3 = 0
+        HasPath = false; Path = MoqTypes.emptySpan (); HasMaxSubscribeId = false; MaxSubscribeId = 0
+    }
+    let csBuf = View.ofArray (Array.zeroCreate 64)
+    let expectedParamlessCs = [ 0x40; 0x40; 0x0A; 0x01; 0xC0; 0x00; 0x00; 0x00; 0xFF; 0x00; 0x00; 0x0A; 0x00 ]
+    match MoqWireCodec.encodeControlMessage csBuf (Faults.create 64) emptyAux (MsgClientSetup paramlessCliMsg) with
+    | (Ok cEnd, _) ->
+        assertTrue fails (cEnd.Offset = 13 && bytesMatchSlice (View.asReadOnly csBuf) 0 expectedParamlessCs) "B2: parameterless CLIENT_SETUP exact bytes"
+        let cli0 = createSessionOrEmpty fails MoqEndpointRole.MoqEndpointClient MoqRole.MoqRolePubSub 10
+        let cli1 = match MoqControlStateMachine.beginClientSetup cli0 paramlessCliMsg with | Ok s -> s | Error _ -> cli0
+        let (rSs, cliEst, _) = MoqControlStateMachine.stepControlStreamFrame cli1 paramlessSrvRo (Faults.create 12) false
+        assertTrue fails (match rSs with | Ok (MsgServerSetup _) -> true | _ -> false) "B2: client accepts parameterless SERVER_SETUP"
+        assertTrue fails (cliEst.Phase = MoqSessionPhase.MoqSessionEstablished && cliEst.PeerMaxSubscribeId = 0) "B2: omitted MAX_SUBSCRIBE_ID defaults PeerMaxSubscribeId to 0"
+
+        // Attempting SUBSCRIBE before MAX_SUBSCRIBE_ID credit MUST fail with MoqTooManySubscribes!
+        let nsTmp = View.ofArray (Array.zeroCreate 32)
+        let (nsA, _) = buildTwoPartNamespace fails nsTmp [ 0x61 ] [ 0x62 ]
+        let sub0 : MoqSubscribeMsg = {
+            SubscribeId = 0; TrackAlias = 1; Namespace = nsA; TrackName = MoqTypes.emptySpan (); TrackNameHash = 0
+            SubscriberPriority = 1; GroupOrder = GroupOrder.GroupOrderAscending
+            FilterType = FilterType.FilterLatestObject; StartGroup = 0; StartObject = 0; EndGroup = 0
+        }
+        assertTrue fails (match MoqControlStateMachine.registerOutgoingSubscribe cliEst sub0 with | Error MoqTooManySubscribes -> true | _ -> false) "B2: subscribe blocked when PeerMaxSubscribeId=0"
+
+        // B6: Receive exact MAX_SUBSCRIBE_ID vector `15 01 20` (grants credit up to 32) -> subscribe now succeeds!
+        let maxSubVec = [ 0x15; 0x01; 0x20 ]
+        let (rMax, cliCred, cMax) = MoqControlStateMachine.stepControlStreamFrame cliEst (makeBytes maxSubVec) (Faults.create 3) false
+        assertTrue fails (cMax.Offset = 3 && (match rMax with | Ok (MsgMaxSubscribeId m) -> m.SubscribeId = 32 | _ -> false)) "B6: MAX_SUBSCRIBE_ID 15 01 20 decoded"
+        assertTrue fails (cliCred.PeerMaxSubscribeId = 32) "B6: PeerMaxSubscribeId updated to 32"
+        match MoqControlStateMachine.registerOutgoingSubscribe cliCred sub0 with
+        | Ok cliSubOk -> assertTrue fails (MoqControlStateMachine.activeSubscriptionCount cliSubOk = 1) "B6: subscribe succeeds after MAX_SUBSCRIBE_ID credit"
+        | Error _ -> assertTrue fails false "B6: subscribe should succeed after MAX_SUBSCRIBE_ID credit"
+
+        // Re-encode MAX_SUBSCRIBE_ID 32 -> exact `15 01 20`
+        let maxReBuf = View.ofArray (Array.zeroCreate 16)
+        match MoqWireCodec.encodeControlMessage maxReBuf (Faults.create 16) emptyAux (MsgMaxSubscribeId { SubscribeId = 32 }) with
+        | (Ok cM, _) -> assertTrue fails (cM.Offset = 3 && bytesMatchSlice (View.asReadOnly maxReBuf) 0 maxSubVec) "B6: MAX_SUBSCRIBE_ID exact encode 15 01 20"
+        | _ -> assertTrue fails false "B6: MAX_SUBSCRIBE_ID encode"
+
+        // Non-increasing MAX_SUBSCRIBE_ID (32 again or 16) -> MoqProtocolViolation + MoqSessionFaulted!
+        let (rMaxDup, cliFaulted1, _) = MoqControlStateMachine.stepControlStreamFrame cliCred (makeBytes maxSubVec) (Faults.create 3) false
+        assertTrue fails (match rMaxDup with | Error MoqProtocolViolation -> true | _ -> false) "B6: equal MAX_SUBSCRIBE_ID rejected"
+        assertTrue fails (cliFaulted1.Phase = MoqSessionPhase.MoqSessionFaulted) "B6: non-increasing MAX_SUBSCRIBE_ID faults session"
+        let (rMaxDec, cliFaulted2, _) = MoqControlStateMachine.stepControlStreamFrame cliCred (makeBytes [ 0x15; 0x01; 0x10 ]) (Faults.create 3) false
+        assertTrue fails (match rMaxDec with | Error MoqProtocolViolation -> true | _ -> false) "B6: decreasing MAX_SUBSCRIBE_ID rejected"
+        assertTrue fails (cliFaulted2.Phase = MoqSessionPhase.MoqSessionFaulted) "B6: decreasing MAX_SUBSCRIBE_ID faults session"
+    | _ -> assertTrue fails false "B2: parameterless CLIENT_SETUP encode"
+
+    // B2 (Draft-10 §8.1/§8.2): Unknown SETUP parameter IDs MUST be cleanly ignored (TLV Parameter {Type, Length, Value}),
+    // while duplicate parameters (known or unknown), PATH in SERVER_SETUP, and malformed/truncated parameter payloads are rejected!
+    let unkEvenSrv = makeBytes [ 0x40; 0x41; 0x0C; 0xC0; 0x00; 0x00; 0x00; 0xFF; 0x00; 0x00; 0x0A; 0x01; 0x20; 0x01; 0x01 ]
+    assertTrue fails (match MoqWireCodec.decodeControlFrame unkEvenSrv (Faults.create 15) true with | (Ok (MsgServerSetup ss), cEnd) -> cEnd.Offset = 15 && ss.SelectedVersion = MOQT_DRAFT_10 && not ss.HasMaxSubscribeId | _ -> false) "B2: unknown even SETUP param (0x20 len=1 val=01) ignored per draft-10 §8.2"
+    let unkOddSrv = makeBytes [ 0x40; 0x41; 0x0D; 0xC0; 0x00; 0x00; 0x00; 0xFF; 0x00; 0x00; 0x0A; 0x01; 0x21; 0x02; 0xAA; 0xBB ]
+    assertTrue fails (match MoqWireCodec.decodeControlFrame unkOddSrv (Faults.create 16) true with | (Ok (MsgServerSetup ss), cEnd) -> cEnd.Offset = 16 && ss.SelectedVersion = MOQT_DRAFT_10 && not ss.HasMaxSubscribeId | _ -> false) "B2: unknown odd SETUP param (0x21 len=2 val=AA BB) ignored per draft-10 §8.2"
+    let unkMixedCli = makeBytes [ 0x40; 0x40; 0x13; 0x01; 0xC0; 0x00; 0x00; 0x00; 0xFF; 0x00; 0x00; 0x0A; 0x03; 0x20; 0x01; 0x01; 0x02; 0x01; 0x08; 0x21; 0x01; 0xAB ]
+    assertTrue fails (match MoqWireCodec.decodeControlFrame unkMixedCli (Faults.create 22) true with | (Ok (MsgClientSetup cs), cEnd) -> cEnd.Offset = 22 && cs.HasMaxSubscribeId && cs.MaxSubscribeId = 8 | _ -> false) "B2: CLIENT_SETUP ignores unknown params while preserving MAX_SUBSCRIBE_ID=8"
+    let badDupParam = makeBytes [ 0x40; 0x41; 0x0F; 0xC0; 0x00; 0x00; 0x00; 0xFF; 0x00; 0x00; 0x0A; 0x02; 0x02; 0x01; 0x05; 0x02; 0x01; 0x06 ]
+    assertTrue fails (match MoqWireCodec.decodeControlFrame badDupParam (Faults.create 18) true with | (Error MoqProtocolViolation, _) -> true | _ -> false) "B2: duplicate MAX_SUBSCRIBE_ID rejected"
+    let badDupUnk = makeBytes [ 0x40; 0x41; 0x0F; 0xC0; 0x00; 0x00; 0x00; 0xFF; 0x00; 0x00; 0x0A; 0x02; 0x20; 0x01; 0x01; 0x20; 0x01; 0x02 ]
+    assertTrue fails (match MoqWireCodec.decodeControlFrame badDupUnk (Faults.create 18) true with | (Error MoqProtocolViolation, _) -> true | _ -> false) "B2: duplicate unknown SETUP param rejected"
+    let badPathSrv = makeBytes [ 0x40; 0x41; 0x0C; 0xC0; 0x00; 0x00; 0x00; 0xFF; 0x00; 0x00; 0x0A; 0x01; 0x01; 0x01; 0x2F ]
+    assertTrue fails (match MoqWireCodec.decodeControlFrame badPathSrv (Faults.create 15) true with | (Error MoqProtocolViolation, _) -> true | _ -> false) "B2: PATH in SERVER_SETUP rejected"
+    let badTruncParam = makeBytes [ 0x40; 0x41; 0x0C; 0xC0; 0x00; 0x00; 0x00; 0xFF; 0x00; 0x00; 0x0A; 0x01; 0x21; 0x05; 0xAA ]
+    assertTrue fails (match MoqWireCodec.decodeControlFrame badTruncParam (Faults.create 15) true with | (Error MoqProtocolViolation, _) -> true | _ -> false) "B2: truncated unknown SETUP param payload rejected"
+
+    // B2 Codex exact counterexample: valid 63-byte SERVER_SETUP with 17 distinct unknown TLVs (0x20..0x30, each len 1) MUST decode cleanly!
+    let unk17Arr = Array.zeroCreate 63
+    unk17Arr.[0] <- 0x40; unk17Arr.[1] <- 0x41; unk17Arr.[2] <- 0x3C
+    unk17Arr.[3] <- 0xC0; unk17Arr.[4] <- 0x00; unk17Arr.[5] <- 0x00; unk17Arr.[6] <- 0x00
+    unk17Arr.[7] <- 0xFF; unk17Arr.[8] <- 0x00; unk17Arr.[9] <- 0x00; unk17Arr.[10] <- 0x0A
+    unk17Arr.[11] <- 17
+    let mutable p17 = 0
+    while p17 < 17 do
+        unk17Arr.[12 + p17 * 3] <- 0x20 + p17
+        unk17Arr.[12 + p17 * 3 + 1] <- 0x01
+        unk17Arr.[12 + p17 * 3 + 2] <- 0xA0 + p17
+        p17 <- p17 + 1
+    assertTrue fails (match MoqWireCodec.decodeControlFrame (makeBytes unk17Arr) (Faults.create 63) true with | (Ok (MsgServerSetup ss), cEnd) -> cEnd.Offset = 63 && ss.SelectedVersion = MOQT_DRAFT_10 && not ss.HasMaxSubscribeId | _ -> false) "B2: Codex 63-byte SERVER_SETUP with 17 distinct unknown TLVs (0x20..0x30) decoded cleanly"
+
+    // Duplicate unknown TLV at 17th position matching 1st position (0x20) MUST still be rejected!
+    let dup17Arr = Array.zeroCreate 63
+    let mutable d17 = 0
+    while d17 < 63 do
+        dup17Arr.[d17] <- unk17Arr.[d17]
+        d17 <- d17 + 1
+    dup17Arr.[12 + 16 * 3] <- 0x20
+    assertTrue fails (match MoqWireCodec.decodeControlFrame (makeBytes dup17Arr) (Faults.create 63) true with | (Error MoqProtocolViolation, _) -> true | _ -> false) "B2: 17th TLV duplicating 1st unknown param (0x20) still rejected"
+
+    // B2 Codex exact trailing-parameter duplicate counterexample: ANNOUNCE frame with duplicate param ID 0x20 MUST be rejected!
+    let badDupAnnounce = makeBytes [ 0x06; 0x0A; 0x01; 0x01; 0x61; 0x02; 0x20; 0x01; 0x01; 0x20; 0x01; 0x02 ]
+    assertTrue fails (match MoqWireCodec.decodeControlFrame badDupAnnounce (Faults.create 12) true with | (Error MoqProtocolViolation, _) -> true | _ -> false) "B2: ANNOUNCE with duplicate trailing parameter ID 0x20 rejected"
+    // Positive control: ANNOUNCE with two distinct trailing parameters (0x20 and 0x21) decodes cleanly!
+    let okDistAnnounce = makeBytes [ 0x06; 0x0A; 0x01; 0x01; 0x61; 0x02; 0x20; 0x01; 0x01; 0x21; 0x01; 0x02 ]
+    assertTrue fails (match MoqWireCodec.decodeControlFrame okDistAnnounce (Faults.create 12) true with | (Ok (MsgAnnounce _), cEnd) -> cEnd.Offset = 12 | _ -> false) "B2: ANNOUNCE with distinct trailing parameter IDs 0x20 & 0x21 accepted"
+
+    // B3: Exact Codex Standalone FETCH vector: 16 0E 02 10 01 01 01 01 61 01 62 00 00 05 00 00
+    let fetchVec = [ 0x16; 0x0E; 0x02; 0x10; 0x01; 0x01; 0x01; 0x01; 0x61; 0x01; 0x62; 0x00; 0x00; 0x05; 0x00; 0x00 ]
+    let fetchRo = makeBytes fetchVec
+    match MoqWireCodec.decodeControlFrame fetchRo (Faults.create 16) true with
+    | (Ok (MsgFetch f), cDec) ->
+        assertTrue fails (cDec.Offset = 16 && f.SubscribeId = 2 && f.SubscriberPriority = 16 && f.GroupOrder = GroupOrder.GroupOrderAscending) "B3: standalone FETCH header fields"
+        assertTrue fails (f.FetchType = FetchType.FetchTypeStandalone && f.Namespace.TupleCount = 1 && f.TrackName.Len = 1) "B3: standalone FETCH type & track"
+        assertTrue fails (f.StartGroup = 0 && f.StartObject = 0 && f.EndGroup = 5 && f.EndObject = 0) "B3: standalone FETCH range coords"
+        let fReBuf = View.ofArray (Array.zeroCreate 32)
+        match MoqWireCodec.encodeControlMessage fReBuf (Faults.create 32) fetchRo (MsgFetch f) with
+        | (Ok cRe, _) -> assertTrue fails (cRe.Offset = 16 && bytesMatchSlice (View.asReadOnly fReBuf) 0 fetchVec) "B3: standalone FETCH exact re-encode"
+        | _ -> assertTrue fails false "B3: standalone FETCH re-encode"
+    | _ -> assertTrue fails false "B3: standalone FETCH golden vector decode"
+
+    // B3: Joining FETCH (FetchType = 0x02) round-trip
+    let joinFetch : MoqFetchMsg = {
+        SubscribeId = 9; SubscriberPriority = 20; GroupOrder = GroupOrder.GroupOrderDescending
+        FetchType = FetchType.FetchTypeJoining
+        Namespace = { TupleCount = 1; WireOffset = 0; WireLen = 0; KeyHash = 0 }
+        TrackName = MoqTypes.emptySpan (); StartGroup = 0; StartObject = 0; EndGroup = 0; EndObject = 0
+        JoiningSubscribeId = 1; PrecedingGroupOffset = 3
+    }
+    let jfBuf = View.ofArray (Array.zeroCreate 32)
+    let expectedJoin = [ 0x16; 0x07; 0x09; 0x14; 0x02; 0x02; 0x01; 0x03; 0x00 ]
+    match MoqWireCodec.encodeControlMessage jfBuf (Faults.create 32) emptyAux (MsgFetch joinFetch) with
+    | (Ok cJf, _) ->
+        assertTrue fails (cJf.Offset = 9 && bytesMatchSlice (View.asReadOnly jfBuf) 0 expectedJoin) "B3: joining FETCH exact wire bytes"
+        match MoqWireCodec.decodeControlFrame (View.asReadOnly jfBuf) (Faults.create 9) true with
+        | (Ok (MsgFetch df), cDec) ->
+            assertTrue fails (cDec.Offset = 9 && df.FetchType = FetchType.FetchTypeJoining && df.JoiningSubscribeId = 1 && df.PrecedingGroupOffset = 3) "B3: joining FETCH decode"
+        | _ -> assertTrue fails false "B3: joining FETCH decode"
+    | _ -> assertTrue fails false "B3: joining FETCH encode"
+
+    // B3: Unknown FetchType = 0x03 rejected
+    let badFetchType = makeBytes [ 0x16; 0x07; 0x09; 0x14; 0x02; 0x03; 0x01; 0x03; 0x00 ]
+    assertTrue fails (match MoqWireCodec.decodeControlFrame badFetchType (Faults.create 9) true with | (Error MoqProtocolViolation, _) -> true | _ -> false) "B3: unknown FetchType 0x03 rejected"
+
+    // B3: Same-group Standalone FETCH range semantics: (5,3)-(5,0) ACCEPTED, (5,3)-(5,4) ACCEPTED, (5,3)-(5,3) & (5,3)-(5,2) REJECTED
+    assertTrue fails (MoqTypes.isValidFetchRange 5 3 5 0) "B3: same-group EndObject=0 (remainder of group) ACCEPTED"
+    assertTrue fails (MoqTypes.isValidFetchRange 5 3 5 4) "B3: same-group EndObject=4 (plus-one exclusive) ACCEPTED"
+    assertTrue fails (not (MoqTypes.isValidFetchRange 5 3 5 3)) "B3: same-group EndObject=3 (empty range) REJECTED"
+    assertTrue fails (not (MoqTypes.isValidFetchRange 5 3 5 2)) "B3: same-group EndObject=2 REJECTED"
+
+    // SUBGROUP_HEADER golden vector: [0x04; 0x07; 0x01; 0x02; 0x80]
+    let sgDst = View.ofArray (Array.zeroCreate 32)
+    let hdr : MoqSubgroupHeader = { TrackAlias = 7; GroupId = 1; SubgroupId = 2; PublisherPriority = 128 }
+    let expectedHdr = [ 0x04; 0x07; 0x01; 0x02; 0x80 ]
+    match MoqWireCodec.encodeSubgroupHeader sgDst (Faults.create 32) hdr with
+    | (Ok cEnd, _) ->
+        assertTrue fails (cEnd.Offset = 5 && bytesMatchSlice (View.asReadOnly sgDst) 0 expectedHdr) "golden SUBGROUP_HEADER exact bytes"
+        match MoqWireCodec.decodeSubgroupHeader (View.asReadOnly sgDst) (Faults.create 5) with
+        | (Ok decHdr, cDec) ->
+            assertTrue fails (cDec.Offset = 5 && decHdr.TrackAlias = 7 && decHdr.GroupId = 1 && decHdr.SubgroupId = 2 && decHdr.PublisherPriority = 128) "golden SUBGROUP_HEADER decode"
+        | _ -> assertTrue fails false "golden SUBGROUP_HEADER decode"
+    | _ -> assertTrue fails false "golden SUBGROUP_HEADER encode"
+
+    // B1 + B11: Stream objects golden vectors with mandatory ExtensionHeadersLength + true zero-copy header framing!
+    // Stream object: 00 00 04 DE AD BE EF
+    // EndOfGroup:    01 00 00 03
+    let hdrOnlyBuf = View.ofArray (Array.zeroCreate 16)
+    let wireBuf = View.ofArray (Array.zeroCreate 64)
+    let mediaBytes = [ 0xDE; 0xAD; 0xBE; 0xEF ]
+    let mediaView = makeBytes mediaBytes
+    let obj0 : MoqStreamObject = { ObjectId = 0; ExtensionHeaders = MoqTypes.emptySpan (); Status = ObjectStatus.ObjStatusNormal; Payload = { Offset = 0; Len = 4 } }
+    let obj1 : MoqStreamObject = { ObjectId = 1; ExtensionHeaders = MoqTypes.emptySpan (); Status = ObjectStatus.ObjStatusEndOfGroup; Payload = MoqTypes.emptySpan () }
+    let expectedObjs = [ 0x00; 0x00; 0x04; 0xDE; 0xAD; 0xBE; 0xEF; 0x01; 0x00; 0x00; 0x03 ]
+    match MoqWireCodec.encodeSubgroupObjectHeaderInto hdrOnlyBuf (Faults.create 16) emptyAux obj0 with
+    | (Ok f0, cH0) ->
+        assertTrue fails (f0.HeaderOff = 0 && f0.HeaderLen = 3 && f0.PayloadView.Offset = 0 && f0.PayloadView.Len = 4) "B11: stream obj0 header-only descriptor (3-byte header, 0 payload copies)"
+        let w1 = gatherZeroCopyFrame wireBuf (Faults.create 64) (View.asReadOnly hdrOnlyBuf) mediaView f0
+        match MoqWireCodec.encodeSubgroupObjectHeaderInto hdrOnlyBuf cH0 emptyAux obj1 with
+        | (Ok f1, _) ->
+            assertTrue fails (f1.HeaderLen = 4 && f1.PayloadView.Len = 0) "B11: stream obj1 status header descriptor"
+            let w2 = gatherZeroCopyFrame wireBuf w1 (View.asReadOnly hdrOnlyBuf) mediaView f1
+            assertTrue fails (w2.Offset = 11 && bytesMatchSlice (View.asReadOnly wireBuf) 0 expectedObjs) "B1: draft-10 stream objects exact bytes (00 00 04 DE AD BE EF | 01 00 00 03)"
+            let ro = View.asReadOnly wireBuf
+            let dec0 = MoqWireCodec.decodeStreamObjectChecked ro (Faults.create 11)
+            assertTrue fails (dec0.IsOk && dec0.ObjectId = 0 && dec0.ExtLen = 0 && dec0.PayloadLen = 4 && dec0.NextOffset = 7) "B1+B14: decodeStreamObjectChecked obj0"
+            assertTrue fails (bytesMatchSlice ro dec0.PayloadOff mediaBytes) "B1: stream obj0 zero-copy slice"
+            match MoqWireCodec.decodeStreamObject ro (Faults.createAt dec0.NextOffset 11) with
+            | (Ok d1, cd2) ->
+                assertTrue fails (cd2.Offset = 11 && d1.ObjectId = 1 && d1.ExtensionHeaders.Len = 0 && d1.Status = ObjectStatus.ObjStatusEndOfGroup && d1.Payload.Len = 0) "B1: stream obj1 EndOfGroup decode"
+            | _ -> assertTrue fails false "B1: stream obj1 decode"
+        | _ -> assertTrue fails false "B11: encodeSubgroupObjectHeaderInto obj1"
+    | _ -> assertTrue fails false "B11: encodeSubgroupObjectHeaderInto obj0"
+
+    // B11: Prove zero payload copying explicitly: 64-byte payload framed into a tiny 16-byte header buffer!
+    let bigMedia = Array.zeroCreate 64
+    let tinyHdrBuf = View.ofArray (Array.zeroCreate 16)
+    let bigObj : MoqStreamObject = { ObjectId = 9; ExtensionHeaders = MoqTypes.emptySpan (); Status = ObjectStatus.ObjStatusNormal; Payload = { Offset = 0; Len = 64 } }
+    match MoqWireCodec.encodeSubgroupObjectHeaderInto tinyHdrBuf (Faults.create 16) emptyAux bigObj with
+    | (Ok zf, _) ->
+        assertTrue fails (zf.HeaderLen = 4 && zf.PayloadView.Len = 64) "B11: 64B payload framed in 16B header buffer without copying payload"
+    | _ -> assertTrue fails false "B11: header-only framing must succeed regardless of payload size"
+    let bigDg : MoqObjectDatagram = {
+        TrackAlias = 7; GroupId = 5; ObjectId = 2; PublisherPriority = 64
+        ExtensionHeaders = MoqTypes.emptySpan (); IsStatusOnly = false
+        Status = ObjectStatus.ObjStatusNormal; Payload = { Offset = 0; Len = 64 }
+    }
+    match MoqWireCodec.encodeObjectDatagramHeaderInto tinyHdrBuf (Faults.create 16) emptyAux bigDg with
+    | (Ok zfd, _) ->
+        assertTrue fails (zfd.HeaderLen = 6 && zfd.PayloadView.Len = 64 && Array.length bigMedia = 64) "B11: 64B datagram framed in 16B header buffer without copying payload"
+    | _ -> assertTrue fails false "B11: datagram header-only framing must succeed regardless of payload size"
+
+    // B1: OBJECT_DATAGRAM (0x01) and OBJECT_DATAGRAM_STATUS (0x02) exact draft-10 golden vectors!
+    // Payload datagram: 01 07 05 02 40 00 CA FE BA BE
+    // Status datagram:  02 07 05 03 40 00 03
+    let dgHdrBuf = View.ofArray (Array.zeroCreate 32)
+    let dgWireBuf = View.ofArray (Array.zeroCreate 32)
+    let dgPayload = [ 0xCA; 0xFE; 0xBA; 0xBE ]
+    let dgView = makeBytes dgPayload
+    let dgMsg : MoqObjectDatagram = {
+        TrackAlias = 7; GroupId = 5; ObjectId = 2; PublisherPriority = 64
+        ExtensionHeaders = MoqTypes.emptySpan (); IsStatusOnly = false
+        Status = ObjectStatus.ObjStatusNormal; Payload = { Offset = 0; Len = 4 }
+    }
+    let expectedDg = [ 0x01; 0x07; 0x05; 0x02; 0x40; 0x00; 0xCA; 0xFE; 0xBA; 0xBE ]
+    match MoqWireCodec.encodeObjectDatagramHeaderInto dgHdrBuf (Faults.create 32) emptyAux dgMsg with
+    | (Ok fDg, _) ->
+        assertTrue fails (fDg.HeaderLen = 6 && fDg.PayloadView.Len = 4) "B11: datagram header-only 6 bytes"
+        let wDg = gatherZeroCopyFrame dgWireBuf (Faults.create 32) (View.asReadOnly dgHdrBuf) dgView fDg
+        assertTrue fails (wDg.Offset = 10 && bytesMatchSlice (View.asReadOnly dgWireBuf) 0 expectedDg) "B1: draft-10 OBJECT_DATAGRAM exact bytes (01 07 05 02 40 00 CA FE BA BE)"
+        let ro = View.asReadOnly dgWireBuf
+        let decDg = MoqWireCodec.decodeObjectDatagramChecked ro (Faults.create 10)
+        assertTrue fails (decDg.IsOk && decDg.NextOffset = 10 && not decDg.IsStatusOnly && decDg.TrackAlias = 7 && decDg.GroupId = 5 && decDg.ObjectId = 2 && decDg.PublisherPriority = 64 && decDg.ExtLen = 0 && decDg.PayloadLen = 4) "B1+B14: decodeObjectDatagramChecked payload"
+        assertTrue fails (bytesMatchSlice ro decDg.PayloadOff dgPayload) "B1: OBJECT_DATAGRAM zero-copy payload"
+    | _ -> assertTrue fails false "B1: OBJECT_DATAGRAM header encode"
+
+    let stDgMsg : MoqObjectDatagram = {
+        TrackAlias = 7; GroupId = 5; ObjectId = 3; PublisherPriority = 64
+        ExtensionHeaders = MoqTypes.emptySpan (); IsStatusOnly = true
+        Status = ObjectStatus.ObjStatusEndOfGroup; Payload = MoqTypes.emptySpan ()
+    }
+    let expectedStDg = [ 0x02; 0x07; 0x05; 0x03; 0x40; 0x00; 0x03 ]
+    match MoqWireCodec.encodeObjectDatagramHeaderInto dgHdrBuf (Faults.create 32) emptyAux stDgMsg with
+    | (Ok fSt, _) ->
+        assertTrue fails (fSt.HeaderLen = 7 && bytesMatchSlice (View.asReadOnly dgHdrBuf) fSt.HeaderOff expectedStDg) "B1: draft-10 OBJECT_DATAGRAM_STATUS exact bytes (02 07 05 03 40 00 03)"
+        match MoqWireCodec.decodeObjectDatagram (View.asReadOnly dgHdrBuf) (Faults.create 7) with
+        | (Ok decSt, cDec) ->
+            assertTrue fails (cDec.Offset = 7 && decSt.IsStatusOnly && decSt.ExtensionHeaders.Len = 0 && decSt.Status = ObjectStatus.ObjStatusEndOfGroup) "B1: OBJECT_DATAGRAM_STATUS decode"
+        | _ -> assertTrue fails false "B1: OBJECT_DATAGRAM_STATUS decode"
+    | _ -> assertTrue fails false "B1: OBJECT_DATAGRAM_STATUS encode"
+
+    // B1: Status datagram with trailing extra byte MUST be rejected!
+    let badTrailStDg = makeBytes [ 0x02; 0x07; 0x05; 0x03; 0x40; 0x00; 0x03; 0xFF ]
+    assertTrue fails (match MoqWireCodec.decodeObjectDatagram badTrailStDg (Faults.create 8) with | (Error MoqProtocolViolation, _) -> true | _ -> false) "B1: status datagram rejects trailing extra byte"
+
+    // B1: Valid draft-10 §9.1.1.2 non-zero extension headers round-trip (stream object + payload datagram + status datagram)!
+    // Even type 0x02 -> varint value 0x05; odd type 0x03 -> length 0x02 + bytes AA BB (6 bytes total).
+    let extBytes = [ 0x02; 0x05; 0x03; 0x02; 0xAA; 0xBB ]
+    let extView = makeBytes extBytes
+    let objExt : MoqStreamObject = { ObjectId = 4; ExtensionHeaders = { Offset = 0; Len = 6 }; Status = ObjectStatus.ObjStatusNormal; Payload = { Offset = 0; Len = 4 } }
+    match MoqWireCodec.encodeSubgroupObjectHeaderInto dgHdrBuf (Faults.create 32) extView objExt with
+    | (Ok fExt, _) ->
+        let wExt = gatherZeroCopyFrame dgWireBuf (Faults.create 32) (View.asReadOnly dgHdrBuf) mediaView fExt
+        let roExt = View.asReadOnly dgWireBuf
+        match MoqWireCodec.decodeStreamObject roExt (Faults.create wExt.Offset) with
+        | (Ok dExt, cExt) ->
+            assertTrue fails (cExt.Offset = wExt.Offset && dExt.ObjectId = 4 && dExt.ExtensionHeaders.Len = 6 && dExt.Payload.Len = 4) "B1: stream object valid §9.1.1.2 ext headers metadata"
+            assertTrue fails (bytesMatchSlice roExt dExt.ExtensionHeaders.Offset extBytes && bytesMatchSlice roExt dExt.Payload.Offset mediaBytes) "B1: stream object valid §9.1.1.2 ext headers + payload zero-copy"
+        | _ -> assertTrue fails false "B1: stream object non-zero ext headers decode"
+    | _ -> assertTrue fails false "B1: stream object non-zero ext headers encode"
+
+    let dgExt : MoqObjectDatagram = {
+        TrackAlias = 7; GroupId = 5; ObjectId = 8; PublisherPriority = 32
+        ExtensionHeaders = { Offset = 0; Len = 6 }; IsStatusOnly = false
+        Status = ObjectStatus.ObjStatusNormal; Payload = { Offset = 0; Len = 4 }
+    }
+    match MoqWireCodec.encodeObjectDatagramHeaderInto dgHdrBuf (Faults.create 32) extView dgExt with
+    | (Ok fDExt, _) ->
+        let wDExt = gatherZeroCopyFrame dgWireBuf (Faults.create 32) (View.asReadOnly dgHdrBuf) dgView fDExt
+        let roDExt = View.asReadOnly dgWireBuf
+        match MoqWireCodec.decodeObjectDatagram roDExt (Faults.create wDExt.Offset) with
+        | (Ok dDExt, cDExt) ->
+            assertTrue fails (cDExt.Offset = wDExt.Offset && dDExt.ExtensionHeaders.Len = 6 && dDExt.Payload.Len = 4) "B1: datagram non-zero ext headers metadata"
+            assertTrue fails (bytesMatchSlice roDExt dDExt.ExtensionHeaders.Offset extBytes && bytesMatchSlice roDExt dDExt.Payload.Offset dgPayload) "B1: datagram non-zero ext headers + payload zero-copy"
+        | _ -> assertTrue fails false "B1: datagram non-zero ext headers decode"
+    | _ -> assertTrue fails false "B1: datagram non-zero ext headers encode"
+
+    // B1: Status datagram (0x02) with non-zero §9.1.1.2 extension headers round-trip!
+    let stDgExt : MoqObjectDatagram = {
+        TrackAlias = 7; GroupId = 5; ObjectId = 9; PublisherPriority = 64
+        ExtensionHeaders = { Offset = 0; Len = 6 }; IsStatusOnly = true
+        Status = ObjectStatus.ObjStatusEndOfGroup; Payload = MoqTypes.emptySpan ()
+    }
+    match MoqWireCodec.encodeObjectDatagramHeaderInto dgHdrBuf (Faults.create 32) extView stDgExt with
+    | (Ok fStExt, _) ->
+        let expectedStExt = [ 0x02; 0x07; 0x05; 0x09; 0x40; 0x06; 0x02; 0x05; 0x03; 0x02; 0xAA; 0xBB; 0x03 ]
+        let roStExt = View.asReadOnly dgHdrBuf
+        assertTrue fails (fStExt.HeaderLen = 13 && bytesMatchSlice roStExt fStExt.HeaderOff expectedStExt) "B1: status datagram (0x02) non-zero ext headers exact bytes"
+        match MoqWireCodec.decodeObjectDatagram roStExt (Faults.create 13) with
+        | (Ok dStExt, cStExt) ->
+            assertTrue fails (cStExt.Offset = 13 && dStExt.IsStatusOnly && dStExt.Status = ObjectStatus.ObjStatusEndOfGroup && dStExt.ExtensionHeaders.Len = 6 && bytesMatchSlice roStExt dStExt.ExtensionHeaders.Offset extBytes) "B1: status datagram (0x02) non-zero ext headers decode"
+        | _ -> assertTrue fails false "B1: status datagram non-zero ext headers decode"
+    | _ -> assertTrue fails false "B1: status datagram non-zero ext headers encode"
+
+    // B1: Truncated extension-header length negative controls
+    let truncStreamExt = makeBytes [ 0x00; 0x05; 0xAA; 0xBB ]
+    assertTrue fails (match MoqWireCodec.decodeStreamObject truncStreamExt (Faults.create 4) with | (Error MoqTruncatedFrame, cE) -> cE.Fault = FaultKind.FaultTruncated | _ -> false) "B1: truncated stream ext header rejected"
+    let truncDgExt = makeBytes [ 0x01; 0x07; 0x05; 0x02; 0x40; 0x0A; 0x01; 0x02 ]
+    assertTrue fails (match MoqWireCodec.decodeObjectDatagram truncDgExt (Faults.create 8) with | (Error MoqTruncatedFrame, cE) -> cE.Fault = FaultKind.FaultTruncated | _ -> false) "B1: truncated datagram ext header rejected"
+
+/// Test 2 (B4, B5, M1, M2): Exact draft-10 enumerations, strict control field validation,
+/// buildNamespaceSpan validation, and exact control-frame boundary vectors.
+let testEnumerationsAndControlBoundaries (fails: int array) : unit =
+    // B4: ObjectStatus exact enum (0x00, 0x01, 0x03, 0x04, 0x05 accepted; obsolete 0x02 rejected!)
+    assertTrue fails (match MoqTypes.parseObjectStatus 0 with | Ok ObjectStatus.ObjStatusNormal -> true | _ -> false) "B4: ObjectStatus 0x00 Normal"
+    assertTrue fails (match MoqTypes.parseObjectStatus 1 with | Ok ObjectStatus.ObjStatusDoesNotExist -> true | _ -> false) "B4: ObjectStatus 0x01 DoesNotExist"
+    assertTrue fails (match MoqTypes.parseObjectStatus 2 with | Error MoqProtocolViolation -> true | _ -> false) "B4: ObjectStatus obsolete 0x02 REJECTED"
+    assertTrue fails (match MoqTypes.parseObjectStatus 3 with | Ok ObjectStatus.ObjStatusEndOfGroup -> true | _ -> false) "B4: ObjectStatus 0x03 EndOfGroup"
+    assertTrue fails (match MoqTypes.parseObjectStatus 4 with | Ok ObjectStatus.ObjStatusEndOfTrackAndGroup -> true | _ -> false) "B4: ObjectStatus 0x04 EndOfTrackAndGroup"
+    assertTrue fails (match MoqTypes.parseObjectStatus 5 with | Ok ObjectStatus.ObjStatusEndOfTrack -> true | _ -> false) "B4: ObjectStatus 0x05 EndOfTrack ACCEPTED"
+    assertTrue fails (match MoqTypes.parseObjectStatus 6 with | Error MoqProtocolViolation -> true | _ -> false) "B4: ObjectStatus 0x06 REJECTED"
+
+    // Wire-level ObjectStatus 0x05 accepted & 0x02 rejected on stream object
+    let eotStream = makeBytes [ 0x00; 0x00; 0x00; 0x05 ]
+    assertTrue fails (match MoqWireCodec.decodeStreamObject eotStream (Faults.create 4) with | (Ok o, _) -> o.Status = ObjectStatus.ObjStatusEndOfTrack | _ -> false) "B4: wire stream ObjectStatus 0x05 EndOfTrack"
+    let obsStream = makeBytes [ 0x00; 0x00; 0x00; 0x02 ]
+    assertTrue fails (match MoqWireCodec.decodeStreamObject obsStream (Faults.create 4) with | (Error MoqProtocolViolation, _) -> true | _ -> false) "B4: wire stream obsolete ObjectStatus 0x02 rejected"
+
+    // B4: FilterType exact enum (0x02, 0x03, 0x04 accepted; obsolete 0x01 rejected!)
+    assertTrue fails (match MoqTypes.parseFilterType 1 with | Error MoqProtocolViolation -> true | _ -> false) "B4: FilterType obsolete 0x01 REJECTED"
+    assertTrue fails (match MoqTypes.parseFilterType 2 with | Ok FilterType.FilterLatestObject -> true | _ -> false) "B4: FilterType 0x02 LatestObject"
+    assertTrue fails (match MoqTypes.parseFilterType 3 with | Ok FilterType.FilterAbsoluteStart -> true | _ -> false) "B4: FilterType 0x03 AbsoluteStart"
+    assertTrue fails (match MoqTypes.parseFilterType 4 with | Ok FilterType.FilterAbsoluteRange -> true | _ -> false) "B4: FilterType 0x04 AbsoluteRange"
+
+    // B4: SubscribeDoneStatus exact draft-10 section 8.11 mapping (0x00 = InternalError!)
+    assertTrue fails (match MoqTypes.parseSubscribeDoneStatus 0 with | Ok SubscribeDoneStatus.SubDoneInternalError -> true | _ -> false) "B4: SubDone 0x00 = InternalError"
+    assertTrue fails (match MoqTypes.parseSubscribeDoneStatus 1 with | Ok SubscribeDoneStatus.SubDoneUnauthorized -> true | _ -> false) "B4: SubDone 0x01 = Unauthorized"
+    assertTrue fails (match MoqTypes.parseSubscribeDoneStatus 2 with | Ok SubscribeDoneStatus.SubDoneTrackEnded -> true | _ -> false) "B4: SubDone 0x02 = TrackEnded"
+    assertTrue fails (match MoqTypes.parseSubscribeDoneStatus 3 with | Ok SubscribeDoneStatus.SubDoneSubscriptionEnded -> true | _ -> false) "B4: SubDone 0x03 = SubscriptionEnded"
+    assertTrue fails (match MoqTypes.parseSubscribeDoneStatus 4 with | Ok SubscribeDoneStatus.SubDoneGoingAway -> true | _ -> false) "B4: SubDone 0x04 = GoingAway"
+    assertTrue fails (match MoqTypes.parseSubscribeDoneStatus 5 with | Ok SubscribeDoneStatus.SubDoneExpired -> true | _ -> false) "B4: SubDone 0x05 = Expired"
+    assertTrue fails (match MoqTypes.parseSubscribeDoneStatus 6 with | Ok SubscribeDoneStatus.SubDoneTooFarBehind -> true | _ -> false) "B4: SubDone 0x06 = TooFarBehind"
+    assertTrue fails (match MoqTypes.parseSubscribeDoneStatus 7 with | Error MoqProtocolViolation -> true | _ -> false) "B4: SubDone 0x07 rejected"
+
+    // B5: SUBSCRIBE_OK GroupOrder = 0 (Codex exact vector `04 05 01 00 00 00 00`) -> MoqProtocolViolation
+    let badSubOk = makeBytes [ 0x04; 0x05; 0x01; 0x00; 0x00; 0x00; 0x00 ]
+    assertTrue fails (match MoqWireCodec.decodeControlFrame badSubOk (Faults.create 7) true with | (Error MoqProtocolViolation, cE) -> cE.Fault = FaultKind.FaultProtocolViolation | _ -> false) "B5: SUBSCRIBE_OK GroupOrder=0 (04 05 01 00 00 00 00) REJECTED"
+
+    // B5: FETCH_OK GroupOrder = 0 (`18 06 02 00 00 00 00 00`) -> MoqProtocolViolation
+    let badFetchOk = makeBytes [ 0x18; 0x06; 0x02; 0x00; 0x00; 0x00; 0x00; 0x00 ]
+    assertTrue fails (match MoqWireCodec.decodeControlFrame badFetchOk (Faults.create 8) true with | (Error MoqProtocolViolation, cE) -> cE.Fault = FaultKind.FaultProtocolViolation | _ -> false) "B5: FETCH_OK GroupOrder=0 REJECTED"
+
+    // B5: TRACK_STATUS DoesNotExist with nonzero coords (Codex exact vector `0E 08 01 01 61 01 62 01 01 00`) -> MoqProtocolViolation
+    let badTrackStatus = makeBytes [ 0x0E; 0x08; 0x01; 0x01; 0x61; 0x01; 0x62; 0x01; 0x01; 0x00 ]
+    assertTrue fails (match MoqWireCodec.decodeControlFrame badTrackStatus (Faults.create 10) true with | (Error MoqProtocolViolation, cE) -> cE.Fault = FaultKind.FaultProtocolViolation | _ -> false) "B5: TRACK_STATUS DoesNotExist nonzero LastGroupId (0E 08 01 01 61 01 62 01 01 00) REJECTED"
+
+    let badTrackStatusNotBegun = makeBytes [ 0x0E; 0x08; 0x01; 0x01; 0x61; 0x01; 0x62; 0x02; 0x00; 0x01 ]
+    assertTrue fails (match MoqWireCodec.decodeControlFrame badTrackStatusNotBegun (Faults.create 10) true with | (Error MoqProtocolViolation, _) -> true | _ -> false) "B5: TRACK_STATUS NotYetBegun nonzero LastObjectId REJECTED"
+
+    let goodTrackStatusEmpty = makeBytes [ 0x0E; 0x08; 0x01; 0x01; 0x61; 0x01; 0x62; 0x01; 0x00; 0x00 ]
+    assertTrue fails (match MoqWireCodec.decodeControlFrame goodTrackStatusEmpty (Faults.create 10) true with | (Ok (MsgTrackStatus ts), _) -> ts.StatusCode = TrackStatusCode.TrackStatusDoesNotExist && ts.LastGroupId = 0 && ts.LastObjectId = 0 | _ -> false) "B5: TRACK_STATUS DoesNotExist (0,0) ACCEPTED"
+
+    // M1: buildNamespaceSpan validation against inconsistent tuple count / wireLen / trailing garbage
+    let nsBuf = makeBytes [ 0x01; 0x61; 0x99 ]
+    assertTrue fails (match MoqWireCodec.buildNamespaceSpan nsBuf 1 0 0 with | Error _ -> true | Ok _ -> false) "M1: buildNamespaceSpan(tupleCount=1, wireLen=0) REJECTED"
+    assertTrue fails (match MoqWireCodec.buildNamespaceSpan nsBuf 2 0 2 with | Error _ -> true | Ok _ -> false) "M1: buildNamespaceSpan(tupleCount=2, 1 component) REJECTED"
+    assertTrue fails (match MoqWireCodec.buildNamespaceSpan nsBuf 1 0 3 with | Error MoqProtocolViolation -> true | _ -> false) "M1: buildNamespaceSpan trailing garbage byte REJECTED"
+    assertTrue fails (match MoqWireCodec.buildNamespaceSpan nsBuf 1 0 2 with | Ok ns -> ns.TupleCount = 1 && ns.WireLen = 2 | Error _ -> false) "M1: buildNamespaceSpan exact 1 component ACCEPTED"
+
+    // M2: All 4 exact control-frame payload boundary vectors
+    let m2Ok = makeBytes [ 0x0A; 0x01; 0x01 ]
+    match MoqWireCodec.decodeControlFrame m2Ok (Faults.create 3) true with
+    | (Ok (MsgUnsubscribe u), cU) -> assertTrue fails (u.SubscribeId = 1 && cU.Offset = 3 && Faults.isOk cU) "M2: 0A 01 01 -> UNSUBSCRIBE(1)"
+    | _ -> assertTrue fails false "M2: 0A 01 01 expected Ok UNSUBSCRIBE"
+
+    let m2Trail = makeBytes [ 0x0A; 0x02; 0x01; 0x00 ]
+    match MoqWireCodec.decodeControlFrame m2Trail (Faults.create 4) true with
+    | (Error MoqProtocolViolation, cErr) -> assertTrue fails (cErr.Fault = FaultKind.FaultProtocolViolation) "M2: 0A 02 01 00 -> MoqProtocolViolation + sticky protocol fault"
+    | _ -> assertTrue fails false "M2: 0A 02 01 00 expected MoqProtocolViolation"
+
+    let m2Short = makeBytes [ 0x0A; 0x02; 0x01 ]
+    match MoqWireCodec.decodeControlFrame m2Short (Faults.create 3) true with
+    | (Error MoqTruncatedFrame, cErr) -> assertTrue fails (cErr.Fault = FaultKind.FaultTruncated) "M2: 0A 02 01 at EOF -> MoqTruncatedFrame + sticky truncated fault"
+    | _ -> assertTrue fails false "M2: 0A 02 01 at EOF expected MoqTruncatedFrame"
+
+    match MoqWireCodec.decodeControlFrame m2Short (Faults.create 3) false with
+    | (Error MoqNeedMoreData, cSame) -> assertTrue fails (cSame.Offset = 0 && Faults.isOk cSame) "M2: 0A 02 01 before EOF -> MoqNeedMoreData + unchanged cursor"
+    | _ -> assertTrue fails false "M2: 0A 02 01 before EOF expected MoqNeedMoreData"
+
+/// Test 3 (B7, B9, B10, B11): Full end-to-end publisher + subscriber session with distinct tracks for
+/// subgroup streams vs RFC 9221 datagrams, narrowing SUBSCRIBE_UPDATE, 33-iteration FETCH churn,
+/// local outgoing cleanup, and clean GOAWAY/Close lifecycle.
+let testFullSessionEndToEnd (fails: int array) : unit =
+    let (client0, server0) = establishSessionPair fails
+    let wireBuf = View.ofArray (Array.zeroCreate 512)
+    let hdrBuf = View.ofArray (Array.zeroCreate 32)
+    let auxDst = View.ofArray (Array.zeroCreate 128)
+    let emptyAux = makeBytes (Array.zeroCreate 4)
+    let (ns, nsEnd) = buildTwoPartNamespace fails auxDst [ 0x6C; 0x69; 0x76; 0x65 ] [ 0x63; 0x61; 0x6D; 0x30; 0x31 ]
+    let off1 = if nsEnd < 0 || nsEnd > 80 then 0 else nsEnd
+    let videoSpan = writeTrackName auxDst off1 [ 0x76; 0x69; 0x64; 0x65; 0x6F ] // "video"
+    let teleSpan = writeTrackName auxDst (off1 + 5) [ 0x74; 0x65; 0x6C; 0x65; 0x6D ] // "telem"
+    let reasonSpan = writeTrackName auxDst (off1 + 10) [ 0x6F; 0x6B ] // "ok"
+    let auxRo = View.asReadOnly auxDst
+    let videoHash = MoqTypes.computeSpanHash auxRo videoSpan.Offset videoSpan.Len
+    let teleHash = MoqTypes.computeSpanHash auxRo teleSpan.Offset teleSpan.Len
+
+    // 3a. Server ANNOUNCE -> Client ANNOUNCE_OK (plus duplicate ANNOUNCE_OK rejected!)
+    let annMsg : MoqAnnounceMsg = { Namespace = ns }
+    let server1 = match MoqControlStateMachine.registerOutgoingAnnounce server0 annMsg with | Ok s -> s | Error _ -> assertTrue fails false "e2e: registerOutgoingAnnounce"; server0
+    let annLen = match MoqWireCodec.encodeControlMessage wireBuf (Faults.create 512) auxRo (MsgAnnounce annMsg) with | (Ok c, _) -> c.Offset | _ -> 0
+    let (rAnn, client1, _) = MoqControlStateMachine.stepControlStreamFrame client0 (View.asReadOnly wireBuf) (Faults.create annLen) false
+    assertTrue fails (match rAnn with | Ok (MsgAnnounce _) -> true | _ -> false) "e2e: client recv ANNOUNCE"
+
+    let client1b = match MoqControlStateMachine.onSendAnnounceOk client1 ns with | Ok s -> s | Error _ -> assertTrue fails false "B9: onSendAnnounceOk"; client1
+    let annOkLen = match MoqWireCodec.encodeControlMessage wireBuf (Faults.create 512) auxRo (MsgAnnounceOk { Namespace = ns }) with | (Ok c, _) -> c.Offset | _ -> 0
+    let (rAnnOk, server2, _) = MoqControlStateMachine.stepControlStreamFrame server1 (View.asReadOnly wireBuf) (Faults.create annOkLen) false
+    assertTrue fails (match rAnnOk with | Ok (MsgAnnounceOk _) -> true | _ -> false) "e2e: server recv ANNOUNCE_OK"
+
+    // B9: Duplicate ANNOUNCE_OK on already-active entry rejected!
+    let (rDupAnnOk, srvDupAnnFault, _) = MoqControlStateMachine.stepControlStreamFrame server2 (View.asReadOnly wireBuf) (Faults.create annOkLen) false
+    assertTrue fails (match rDupAnnOk with | Error MoqProtocolViolation -> true | _ -> false) "B9: duplicate ANNOUNCE_OK rejected"
+    assertTrue fails (srvDupAnnFault.Phase = MoqSessionPhase.MoqSessionFaulted) "B9: duplicate ANNOUNCE_OK faults session"
+
+    // 3b. Client SUBSCRIBE #1 ("video", TrackAlias=42, stream track) + SUBSCRIBE #2 ("telem", TrackAlias=43, datagram track)
+    let subVideo : MoqSubscribeMsg = {
+        SubscribeId = 1; TrackAlias = 42; Namespace = ns; TrackName = videoSpan; TrackNameHash = videoHash
+        SubscriberPriority = 16; GroupOrder = GroupOrder.GroupOrderDescending
+        FilterType = FilterType.FilterAbsoluteRange; StartGroup = 0; StartObject = 0; EndGroup = 100
+    }
+    let client2 = match MoqControlStateMachine.registerOutgoingSubscribe client1b subVideo with | Ok s -> s | Error _ -> assertTrue fails false "e2e: registerOutgoingSubscribe video"; client1b
+    let subVLen = match MoqWireCodec.encodeControlMessage wireBuf (Faults.create 512) auxRo (MsgSubscribe subVideo) with | (Ok c, _) -> c.Offset | _ -> 0
+    let (rSubV, server3, _) = MoqControlStateMachine.stepControlStreamFrame server2 (View.asReadOnly wireBuf) (Faults.create subVLen) false
+    assertTrue fails (match rSubV with | Ok (MsgSubscribe _) -> true | _ -> false) "e2e: server recv SUBSCRIBE video"
+
+    let subOkV : MoqSubscribeOkMsg = { SubscribeId = 1; ExpiresMs = 30000; GroupOrder = GroupOrder.GroupOrderDescending; ContentExists = true; LargestGroupId = 5; LargestObjectId = 2 }
+    let server3b = match MoqControlStateMachine.onSendSubscribeOk server3 subOkV with | Ok s -> s | Error _ -> assertTrue fails false "B9: onSendSubscribeOk video"; server3
+    let subOkVLen = match MoqWireCodec.encodeControlMessage wireBuf (Faults.create 512) auxRo (MsgSubscribeOk subOkV) with | (Ok c, _) -> c.Offset | _ -> 0
+    let (rSubOkV, client3, _) = MoqControlStateMachine.stepControlStreamFrame client2 (View.asReadOnly wireBuf) (Faults.create subOkVLen) false
+    assertTrue fails (match rSubOkV with | Ok (MsgSubscribeOk _) -> true | _ -> false) "e2e: client recv SUBSCRIBE_OK video"
+
+    // B9: Duplicate SUBSCRIBE_OK on already-active entry rejected!
+    let (rDupSubOk, _, _) = MoqControlStateMachine.stepControlStreamFrame client3 (View.asReadOnly wireBuf) (Faults.create subOkVLen) false
+    assertTrue fails (match rDupSubOk with | Error MoqProtocolViolation -> true | _ -> false) "B9: duplicate SUBSCRIBE_OK rejected"
+
+    // Subscribe track #2 ("telem", TrackAlias=43) for RFC 9221 datagrams (respecting single forwarding preference B10!)
+    let subTele : MoqSubscribeMsg = {
+        SubscribeId = 2; TrackAlias = 43; Namespace = ns; TrackName = teleSpan; TrackNameHash = teleHash
+        SubscriberPriority = 8; GroupOrder = GroupOrder.GroupOrderAscending
+        FilterType = FilterType.FilterLatestObject; StartGroup = 0; StartObject = 0; EndGroup = 0
+    }
+    let client3b = match MoqControlStateMachine.registerOutgoingSubscribe client3 subTele with | Ok s -> s | Error _ -> assertTrue fails false "e2e: registerOutgoingSubscribe telem"; client3
+    let subTLen = match MoqWireCodec.encodeControlMessage wireBuf (Faults.create 512) auxRo (MsgSubscribe subTele) with | (Ok c, _) -> c.Offset | _ -> 0
+    let (_, server3c, _) = MoqControlStateMachine.stepControlStreamFrame server3b (View.asReadOnly wireBuf) (Faults.create subTLen) false
+    let subOkT : MoqSubscribeOkMsg = { SubscribeId = 2; ExpiresMs = 30000; GroupOrder = GroupOrder.GroupOrderAscending; ContentExists = false; LargestGroupId = 0; LargestObjectId = 0 }
+    let server3d = match MoqControlStateMachine.onSendSubscribeOk server3c subOkT with | Ok s -> s | Error _ -> server3c
+    let subOkTLen = match MoqWireCodec.encodeControlMessage wireBuf (Faults.create 512) auxRo (MsgSubscribeOk subOkT) with | (Ok c, _) -> c.Offset | _ -> 0
+    let (_, client3c, _) = MoqControlStateMachine.stepControlStreamFrame client3b (View.asReadOnly wireBuf) (Faults.create subOkTLen) false
+
+    // 3c (B7): SUBSCRIBE_UPDATE narrowing succeeds (EndGroup 100 -> plus-one 51 = inclusive 50), widening 50 -> 200 fails!
+    let updNarrow : MoqSubscribeUpdateMsg = { SubscribeId = 1; StartGroup = 1; StartObject = 0; EndGroup = 51; SubscriberPriority = 8 }
+    let updLen = match MoqWireCodec.encodeControlMessage wireBuf (Faults.create 512) auxRo (MsgSubscribeUpdate updNarrow) with | (Ok c, _) -> c.Offset | _ -> 0
+    let (rUpd, server4, _) = MoqControlStateMachine.stepControlStreamFrame server3d (View.asReadOnly wireBuf) (Faults.create updLen) false
+    assertTrue fails (match rUpd with | Ok (MsgSubscribeUpdate _) -> true | _ -> false) "B7: narrowing SUBSCRIBE_UPDATE accepted"
+    match MoqControlStateMachine.lookupSubscriptionById server4 1 with
+    | Ok info -> assertTrue fails (info.SubscriberPriority = 8 && info.StartGroup = 1 && info.HasEndGroup && info.EndGroup = 50) "B7: server updated narrowed range (1..50)"
+    | Error _ -> assertTrue fails false "B7: lookupSubscriptionById 1"
+
+    let updWiden : MoqSubscribeUpdateMsg = { SubscribeId = 1; StartGroup = 1; StartObject = 0; EndGroup = 200; SubscriberPriority = 8 }
+    let (rWiden, srvWidenFault) = MoqControlStateMachine.onRecvControlMessage server4 (MsgSubscribeUpdate updWiden)
+    assertTrue fails (match rWiden with | Error MoqInvalidRange -> true | _ -> false) "B7: widening EndGroup 50->200 REJECTED"
+    assertTrue fails (srvWidenFault.Phase = MoqSessionPhase.MoqSessionFaulted) "B7: widening faults session"
+
+    let updBackStart : MoqSubscribeUpdateMsg = { SubscribeId = 1; StartGroup = 0; StartObject = 0; EndGroup = 51; SubscriberPriority = 8 }
+    let (rBack, _) = MoqControlStateMachine.onRecvControlMessage server4 (MsgSubscribeUpdate updBackStart)
+    assertTrue fails (match rBack with | Error MoqInvalidRange -> true | _ -> false) "B7: moving StartGroup backwards 1->0 REJECTED"
+
+    let updUnbound : MoqSubscribeUpdateMsg = { SubscribeId = 1; StartGroup = 1; StartObject = 0; EndGroup = 0; SubscriberPriority = 8 }
+    let (rUnb, _) = MoqControlStateMachine.onRecvControlMessage server4 (MsgSubscribeUpdate updUnbound)
+    assertTrue fails (match rUnb with | Error MoqInvalidRange -> true | _ -> false) "B7: widening bounded->unbounded (EndGroup=0) REJECTED"
+
+    // 3d (B10+B11): Subgroup stream on alias 42 (video) using zero-copy header encoding!
+    let uniSid =
+        match QuicTypes.createStreamTracker QuicRole.QuicRoleServer 16 16 16 16 with
+        | Ok pubTracker -> match QuicTypes.allocateLocalStream pubTracker true with | Ok (sid, _) -> sid | Error _ -> { Value = 3 }
+        | Error _ -> { Value = 3 }
+    let streamBuf = View.ofArray (Array.zeroCreate 256)
+    let p0Bytes = [ 0x10; 0x20; 0x30; 0x40; 0x50 ]
+    let p1Bytes = [ 0xAA; 0xBB; 0xCC ]
+    let p0View = makeBytes p0Bytes
+    let p1View = makeBytes p1Bytes
+    let cH = match MoqWireCodec.encodeSubgroupHeader streamBuf (Faults.create 256) { TrackAlias = 42; GroupId = 6; SubgroupId = 0; PublisherPriority = 32 } with | (Ok c, _) -> c | _ -> Faults.create 0
+    let fO0 = match MoqWireCodec.encodeSubgroupObjectHeaderInto hdrBuf (Faults.create 32) emptyAux { ObjectId = 0; ExtensionHeaders = MoqTypes.emptySpan (); Status = ObjectStatus.ObjStatusNormal; Payload = { Offset = 0; Len = 5 } } with | (Ok f, _) -> f | _ -> { HeaderOff = 0; HeaderLen = 0; PayloadView = MoqTypes.emptySpan () }
+    let wO0 = gatherZeroCopyFrame streamBuf cH (View.asReadOnly hdrBuf) p0View fO0
+    let fO1 = match MoqWireCodec.encodeSubgroupObjectHeaderInto hdrBuf (Faults.create 32) emptyAux { ObjectId = 1; ExtensionHeaders = MoqTypes.emptySpan (); Status = ObjectStatus.ObjStatusNormal; Payload = { Offset = 0; Len = 3 } } with | (Ok f, _) -> f | _ -> { HeaderOff = 0; HeaderLen = 0; PayloadView = MoqTypes.emptySpan () }
+    let wO1 = gatherZeroCopyFrame streamBuf wO0 (View.asReadOnly hdrBuf) p1View fO1
+    let fO2 = match MoqWireCodec.encodeSubgroupObjectHeaderInto hdrBuf (Faults.create 32) emptyAux { ObjectId = 2; ExtensionHeaders = MoqTypes.emptySpan (); Status = ObjectStatus.ObjStatusEndOfGroup; Payload = MoqTypes.emptySpan () } with | (Ok f, _) -> f | _ -> { HeaderOff = 0; HeaderLen = 0; PayloadView = MoqTypes.emptySpan () }
+    let wO2 = gatherZeroCopyFrame streamBuf wO1 (View.asReadOnly hdrBuf) p1View fO2
+
+    let streamRo = View.asReadOnly streamBuf
+    let dm0 = MoqDataMapper.createDataMapper ()
+    let (rHdr, dm1, dc1) = MoqDataMapper.openIncomingSubgroupStream client3c dm0 uniSid streamRo (Faults.create wO2.Offset)
+    assertTrue fails (match rHdr with | Ok h -> h.TrackAlias = 42 && h.GroupId = 6 | _ -> false) "e2e: openIncomingSubgroupStream alias 42"
+    let (rO0, dm2, dc2) = MoqDataMapper.decodeNextSubgroupObject client3c dm1 uniSid streamRo dc1
+    assertTrue fails (match rO0 with | Ok o -> o.ObjectId = 0 && bytesMatchSlice streamRo o.Payload.Offset p0Bytes | _ -> false) "e2e: stream obj0 zero-copy"
+    let (rO1, dm3, dc3) = MoqDataMapper.decodeNextSubgroupObject client3c dm2 uniSid streamRo dc2
+    assertTrue fails (match rO1 with | Ok o -> o.ObjectId = 1 && bytesMatchSlice streamRo o.Payload.Offset p1Bytes | _ -> false) "e2e: stream obj1 zero-copy"
+    let (rO2, dm4, dc4) = MoqDataMapper.decodeNextSubgroupObject client3c dm3 uniSid streamRo dc3
+    assertTrue fails (match rO2 with | Ok o -> o.ObjectId = 2 && o.Status = ObjectStatus.ObjStatusEndOfGroup && dc4.Offset = wO2.Offset | _ -> false) "e2e: stream obj2 EndOfGroup"
+    let dm5 = MoqDataMapper.closeSubgroupStream dm4 uniSid
+    assertTrue fails (MoqDataMapper.activeSubgroupCount dm5 = 0) "e2e: closeSubgroupStream -> 0"
+
+    // 3e (B10+B11+B12): RFC 9221 OBJECT_DATAGRAM on DISTINCT track alias 43 (telem)!
+    let guard = makeDefaultDgramGuard fails 1000 1000
+    let dgWire = View.ofArray (Array.zeroCreate 128)
+    let dgData = [ 0x4D; 0x6F; 0x51; 0x21 ] // "MoQ!"
+    let dgView = makeBytes dgData
+    let dg : MoqObjectDatagram = {
+        TrackAlias = 43; GroupId = 7; ObjectId = 0; PublisherPriority = 10
+        ExtensionHeaders = MoqTypes.emptySpan (); IsStatusOnly = false
+        Status = ObjectStatus.ObjStatusNormal; Payload = { Offset = 0; Len = 4 }
+    }
+    let (encDg, _) = MoqDataMapper.encodeValidatedObjectDatagramHeader server4 guard true hdrBuf (Faults.create 32) emptyAux dg
+    match encDg with
+    | Ok fDg ->
+        let wDg = gatherZeroCopyFrame dgWire (Faults.create 128) (View.asReadOnly hdrBuf) dgView fDg
+        let (rDg, _) = MoqDataMapper.receiveObjectDatagram client3c guard true (View.asReadOnly dgWire) (Faults.create wDg.Offset)
+        match rDg with
+        | Ok o ->
+            assertTrue fails (o.TrackAlias = 43 && o.GroupId = 7 && o.Mode = DeliveryMode.DeliveryDatagram && bytesMatchSlice (View.asReadOnly dgWire) o.Payload.Offset dgData) "e2e: recv datagram alias 43 zero-copy"
+        | Error _ -> assertTrue fails false "e2e: receiveObjectDatagram alias 43"
+    | Error _ -> assertTrue fails false "e2e: encodeValidatedObjectDatagramHeader alias 43"
+
+    // B10: Single forwarding preference enforcement:
+    // 1. Delivering a datagram on stream-bound alias 42 -> REJECTED with MoqProtocolViolation!
+    let mixDg : MoqObjectDatagram = {
+        TrackAlias = 42; GroupId = 7; ObjectId = 0; PublisherPriority = 10
+        ExtensionHeaders = MoqTypes.emptySpan (); IsStatusOnly = false
+        Status = ObjectStatus.ObjStatusNormal; Payload = { Offset = 0; Len = 4 }
+    }
+    match MoqWireCodec.encodeObjectDatagramHeaderInto hdrBuf (Faults.create 32) emptyAux mixDg with
+    | (Ok fMix, _) ->
+        let wMix = gatherZeroCopyFrame dgWire (Faults.create 128) (View.asReadOnly hdrBuf) dgView fMix
+        let (rMixDg, _) = MoqDataMapper.receiveObjectDatagram client3c guard true (View.asReadOnly dgWire) (Faults.create wMix.Offset)
+        assertTrue fails (match rMixDg with | Error MoqProtocolViolation -> true | _ -> false) "B10: datagram on stream-bound alias 42 REJECTED"
+    | _ -> assertTrue fails false "B10 setup mixDg"
+
+    // 2. Opening a subgroup stream on datagram-bound alias 43 -> REJECTED with MoqProtocolViolation!
+    let mixSid = makeStreamIdOrZero fails QuicRole.QuicRoleServer true 9
+    let mixSgBuf = View.ofArray (Array.zeroCreate 32)
+    let mixSgLen = match MoqWireCodec.encodeSubgroupHeader mixSgBuf (Faults.create 32) { TrackAlias = 43; GroupId = 1; SubgroupId = 0; PublisherPriority = 1 } with | (Ok c, _) -> c.Offset | _ -> 0
+    let (rMixSg, _, _) = MoqDataMapper.openIncomingSubgroupStream client3c dm5 mixSid (View.asReadOnly mixSgBuf) (Faults.create mixSgLen)
+    assertTrue fails (match rMixSg with | Error MoqProtocolViolation -> true | _ -> false) "B10: subgroup stream on datagram-bound alias 43 REJECTED"
+
+    // 3f (B9): 33-iteration FETCH -> FETCH_OK -> FETCH_CANCEL churn (exceeds capacity 32!) proving ZERO leaked entries on BOTH client and server!
+    let mutable cliLoop = client3c
+    let mutable srvLoop = server4
+    let mutable iter = 0
+    while iter < 33 do
+        let rawFid = 10 + iter
+        let fid = if rawFid < 0 || rawFid > 1000 then 10 else rawFid
+        let fMsg : MoqFetchMsg = {
+            SubscribeId = fid; SubscriberPriority = 16; GroupOrder = GroupOrder.GroupOrderAscending
+            FetchType = FetchType.FetchTypeStandalone; Namespace = ns; TrackName = videoSpan
+            StartGroup = 0; StartObject = 0; EndGroup = 5; EndObject = 0
+            JoiningSubscribeId = 0; PrecedingGroupOffset = 0
+        }
+        cliLoop <- match MoqControlStateMachine.registerOutgoingFetch cliLoop fMsg with | Ok s -> s | Error _ -> assertTrue fails false "B9 churn: registerOutgoingFetch"; cliLoop
+        let fLen = match MoqWireCodec.encodeControlMessage wireBuf (Faults.create 512) auxRo (MsgFetch fMsg) with | (Ok c, _) -> c.Offset | _ -> 0
+        let (rF, srvNext, _) = MoqControlStateMachine.stepControlStreamFrame srvLoop (View.asReadOnly wireBuf) (Faults.create fLen) false
+        assertTrue fails (match rF with | Ok (MsgFetch _) -> true | _ -> false) "B9 churn: server recv FETCH"
+        srvLoop <- srvNext
+
+        let fOk : MoqFetchOkMsg = { SubscribeId = fid; GroupOrder = GroupOrder.GroupOrderAscending; EndOfTrack = false; LargestGroupId = 5; LargestObjectId = 0 }
+        srvLoop <- match MoqControlStateMachine.onSendFetchOk srvLoop fOk with | Ok s -> s | Error _ -> assertTrue fails false "B9 churn: onSendFetchOk"; srvLoop
+        let fOkLen = match MoqWireCodec.encodeControlMessage wireBuf (Faults.create 512) auxRo (MsgFetchOk fOk) with | (Ok c, _) -> c.Offset | _ -> 0
+        let (rFOk, cliNext, _) = MoqControlStateMachine.stepControlStreamFrame cliLoop (View.asReadOnly wireBuf) (Faults.create fOkLen) false
+        assertTrue fails (match rFOk with | Ok (MsgFetchOk _) -> true | _ -> false) "B9 churn: client recv FETCH_OK"
+        cliLoop <- cliNext
+
+        // On first iteration, prove duplicate FETCH_OK is rejected!
+        if iter = 0 then
+            let (rDupFOk, _, _) = MoqControlStateMachine.stepControlStreamFrame cliLoop (View.asReadOnly wireBuf) (Faults.create fOkLen) false
+            assertTrue fails (match rDupFOk with | Error MoqProtocolViolation -> true | _ -> false) "B9: duplicate FETCH_OK rejected"
+
+        // Local outgoing FETCH_CANCEL cleans up client slot; wire FETCH_CANCEL cleans up server slot!
+        cliLoop <- match MoqControlStateMachine.onSendFetchCancel cliLoop fid with | Ok s -> s | Error _ -> assertTrue fails false "B9 churn: onSendFetchCancel"; cliLoop
+        let fCLen = match MoqWireCodec.encodeControlMessage wireBuf (Faults.create 512) auxRo (MsgFetchCancel { SubscribeId = fid }) with | (Ok c, _) -> c.Offset | _ -> 0
+        let (rFC, srvCancel, _) = MoqControlStateMachine.stepControlStreamFrame srvLoop (View.asReadOnly wireBuf) (Faults.create fCLen) false
+        assertTrue fails (match rFC with | Ok (MsgFetchCancel _) -> true | _ -> false) "B9 churn: server recv FETCH_CANCEL"
+        srvLoop <- srvCancel
+        iter <- iter + 1
+
+    assertTrue fails (MoqControlStateMachine.activeFetchCount cliLoop = 0 && MoqControlStateMachine.countOccupiedFetchSlots cliLoop = 0) "B9: 33-iteration FETCH churn -> client activeFetchCount = 0 (zero leak)"
+    assertTrue fails (MoqControlStateMachine.activeFetchCount srvLoop = 0 && MoqControlStateMachine.countOccupiedFetchSlots srvLoop = 0) "B9: 33-iteration FETCH churn -> server activeFetchCount = 0 (zero leak)"
+
+    // 3f2 (B9): Capacity-plus-one REJECTION churn on BOTH sides (FETCH_ERROR x33, ANNOUNCE_ERROR x33, SUBSCRIBE_ERROR x65)!
+    let (cliRej0, srvRej0) = establishSessionPair fails
+    let mutable cliFRej = cliRej0
+    let mutable srvFRej = srvRej0
+    let mutable fIter = 0
+    while fIter < 33 do
+        let rawId = 1 + fIter
+        let fid = if rawId < 0 || rawId > 1000 then 1 else rawId
+        let fm : MoqFetchMsg = {
+            SubscribeId = fid; SubscriberPriority = 10; GroupOrder = GroupOrder.GroupOrderAscending
+            FetchType = FetchType.FetchTypeStandalone; Namespace = ns; TrackName = videoSpan
+            StartGroup = 0; StartObject = 0; EndGroup = 3; EndObject = 0
+            JoiningSubscribeId = 0; PrecedingGroupOffset = 0
+        }
+        cliFRej <- match MoqControlStateMachine.registerOutgoingFetch cliFRej fm with | Ok s -> s | Error _ -> assertTrue fails false "B9 fetch-err churn: registerOutgoingFetch"; cliFRej
+        let (rSrvF, srvNextF) = MoqControlStateMachine.onRecvControlMessage srvFRej (MsgFetch fm)
+        assertTrue fails (match rSrvF with | Ok _ -> true | _ -> false) "B9 fetch-err churn: server recv FETCH"
+        srvFRej <- match MoqControlStateMachine.onSendFetchError srvNextF fid with | Ok s -> s | Error _ -> assertTrue fails false "B9 fetch-err churn: onSendFetchError"; srvNextF
+        let (rCliFE, cliNextF) = MoqControlStateMachine.onRecvControlMessage cliFRej (MsgFetchError { SubscribeId = fid; ErrorCode = 404; Reason = MoqTypes.emptySpan () })
+        assertTrue fails ((match rCliFE with | Ok _ -> true | _ -> false) && cliNextF.Phase = MoqSessionPhase.MoqSessionEstablished) "B9 fetch-err churn: client recv FETCH_ERROR"
+        cliFRej <- cliNextF
+        fIter <- fIter + 1
+    assertTrue fails (MoqControlStateMachine.activeFetchCount cliFRej = 0 && MoqControlStateMachine.countOccupiedFetchSlots cliFRej = 0) "B9: 33-iter FETCH_ERROR churn -> 0 leaked client fetch slots"
+    assertTrue fails (MoqControlStateMachine.activeFetchCount srvFRej = 0 && MoqControlStateMachine.countOccupiedFetchSlots srvFRej = 0) "B9: 33-iter onSendFetchError churn -> 0 leaked server fetch slots"
+
+    let mutable cliARej = cliFRej
+    let mutable srvARej = srvFRej
+    let mutable aIter = 0
+    while aIter < 33 do
+        srvARej <- match MoqControlStateMachine.registerOutgoingAnnounce srvARej { Namespace = ns } with | Ok s -> s | Error _ -> assertTrue fails false "B9 ann-err churn: registerOutgoingAnnounce"; srvARej
+        let (rCliA, cliNextA) = MoqControlStateMachine.onRecvControlMessage cliARej (MsgAnnounce { Namespace = ns })
+        assertTrue fails (match rCliA with | Ok _ -> true | _ -> false) "B9 ann-err churn: client recv ANNOUNCE"
+        cliARej <- match MoqControlStateMachine.onSendAnnounceError cliNextA ns with | Ok s -> s | Error _ -> assertTrue fails false "B9 ann-err churn: onSendAnnounceError"; cliNextA
+        let (rSrvAE, srvNextA) = MoqControlStateMachine.onRecvControlMessage srvARej (MsgAnnounceError { Namespace = ns; ErrorCode = 403; Reason = MoqTypes.emptySpan () })
+        assertTrue fails ((match rSrvAE with | Ok _ -> true | _ -> false) && srvNextA.Phase = MoqSessionPhase.MoqSessionEstablished) "B9 ann-err churn: server recv ANNOUNCE_ERROR"
+        srvARej <- srvNextA
+        aIter <- aIter + 1
+    assertTrue fails (MoqControlStateMachine.activeAnnounceCount cliARej = 0 && MoqControlStateMachine.countOccupiedAnnSlots cliARej = 0) "B9: 33-iter onSendAnnounceError churn -> 0 leaked client announce slots"
+    assertTrue fails (MoqControlStateMachine.activeAnnounceCount srvARej = 0 && MoqControlStateMachine.countOccupiedAnnSlots srvARej = 0) "B9: 33-iter ANNOUNCE_ERROR churn -> 0 leaked server announce slots"
+
+    let mutable cliSRej = cliARej
+    let mutable srvSRej = srvARej
+    let mutable sIter = 0
+    while sIter < 65 do
+        let rawSid = 100 + sIter
+        let sidVal = if rawSid < 0 || rawSid > 1000 then 100 else rawSid
+        let sm : MoqSubscribeMsg = {
+            SubscribeId = sidVal; TrackAlias = sidVal; Namespace = ns; TrackName = videoSpan; TrackNameHash = videoHash
+            SubscriberPriority = 10; GroupOrder = GroupOrder.GroupOrderAscending
+            FilterType = FilterType.FilterLatestObject; StartGroup = 0; StartObject = 0; EndGroup = 0
+        }
+        cliSRej <- match MoqControlStateMachine.registerOutgoingSubscribe cliSRej sm with | Ok s -> s | Error _ -> assertTrue fails false "B9 sub-err churn: registerOutgoingSubscribe"; cliSRej
+        let (rSrvS, srvNextS) = MoqControlStateMachine.onRecvControlMessage srvSRej (MsgSubscribe sm)
+        assertTrue fails (match rSrvS with | Ok _ -> true | _ -> false) "B9 sub-err churn: server recv SUBSCRIBE"
+        srvSRej <- match MoqControlStateMachine.onSendSubscribeError srvNextS sidVal with | Ok s -> s | Error _ -> assertTrue fails false "B9 sub-err churn: onSendSubscribeError"; srvNextS
+        let (rCliSE, cliNextS) = MoqControlStateMachine.onRecvControlMessage cliSRej (MsgSubscribeError { SubscribeId = sidVal; ErrorCode = 404; Reason = MoqTypes.emptySpan (); TrackAlias = sidVal })
+        assertTrue fails ((match rCliSE with | Ok _ -> true | _ -> false) && cliNextS.Phase = MoqSessionPhase.MoqSessionEstablished) "B9 sub-err churn: client recv SUBSCRIBE_ERROR"
+        cliSRej <- cliNextS
+        sIter <- sIter + 1
+    assertTrue fails (MoqControlStateMachine.activeSubscriptionCount cliSRej = 0 && MoqControlStateMachine.countOccupiedSubSlots cliSRej = 0) "B9: 65-iter SUBSCRIBE_ERROR churn -> 0 leaked client subscribe slots"
+    assertTrue fails (MoqControlStateMachine.activeSubscriptionCount srvSRej = 0 && MoqControlStateMachine.countOccupiedSubSlots srvSRej = 0) "B9: 65-iter onSendSubscribeError churn -> 0 leaked server subscribe slots"
+
+    // 3g (B9): Local outgoing UNSUBSCRIBE, SUBSCRIBE_DONE, UNANNOUNCE cleanup + GOAWAY/Close!
+    let cliUnsub1 = match MoqControlStateMachine.onSendUnsubscribe cliLoop 1 with | Ok s -> s | Error _ -> assertTrue fails false "B9: onSendUnsubscribe 1"; cliLoop
+    assertTrue fails (MoqControlStateMachine.activeSubscriptionCount cliUnsub1 = 1) "B9: client sub count = 1 after onSendUnsubscribe(1)"
+    let srvDone1 = match MoqControlStateMachine.onSendSubscribeDone srvLoop 1 with | Ok s -> s | Error _ -> assertTrue fails false "B9: onSendSubscribeDone 1"; srvLoop
+    assertTrue fails (MoqControlStateMachine.activeSubscriptionCount srvDone1 = 1) "B9: server sub count = 1 after onSendSubscribeDone(1)"
+    let srvUnann = match MoqControlStateMachine.onSendUnannounce srvDone1 ns with | Ok s -> s | Error _ -> assertTrue fails false "B9: onSendUnannounce"; srvDone1
+    assertTrue fails (MoqControlStateMachine.activeAnnounceCount srvUnann = 0) "B9: publisher local announce count = 0 after onSendUnannounce"
+
+    let goawayLen = match MoqWireCodec.encodeControlMessage wireBuf (Faults.create 512) auxRo (MsgGoaway { NewSessionUri = reasonSpan }) with | (Ok c, _) -> c.Offset | _ -> 0
+    let (rGoaway, cliDrain, _) = MoqControlStateMachine.stepControlStreamFrame cliUnsub1 (View.asReadOnly wireBuf) (Faults.create goawayLen) false
+    assertTrue fails (match rGoaway with | Ok (MsgGoaway _) -> true | _ -> false) "e2e: client recv server GOAWAY with NewSessionUri"
+    assertTrue fails (cliDrain.Phase = MoqSessionPhase.MoqSessionDraining) "e2e: client enters Draining"
+    let cliClosed = MoqControlStateMachine.closeSession cliDrain
+    assertTrue fails (cliClosed.Phase = MoqSessionPhase.MoqSessionClosed) "e2e: client enters Closed"
+
+/// Test 4 (B13): Transitive strict weak ordering comparator (Codex 3-item counterexample)
+/// and automatic expired-slot reclamation on enqueue when 64-slot queue is full.
+let testPriorityAndExpiryTailDrop (fails: int array) : unit =
+    let dlExpired = match Lifecycle.deadlineAfter 1000 500 with | Ok d -> d | Error _ -> Lifecycle.unarmedDeadline () // 1500
+    let dlLive = match Lifecycle.deadlineAfter 1000 5000 with | Ok d -> d | Error _ -> Lifecycle.unarmedDeadline ()   // 6000
+
+    // B13a: Codex exact 3-item counterexample (Slot 0: A, G1, Asc; Slot 1: B, G3, Desc; Slot 2: A, G2, Asc)
+    let q0 = MoqDataMapper.createDeliveryQueue ()
+    let itemA1 : MoqPendingObject = {
+        TrackAlias = 10; GroupId = 1; SubgroupId = 0; ObjectId = 0
+        PublisherPriority = 10; SubscriberPriority = 10
+        GroupOrder = GroupOrder.GroupOrderAscending; Mode = DeliveryMode.DeliveryStreamPerSubgroup
+        Payload = { Offset = 0; Len = 4 }; Expiry = dlLive
+    }
+    let itemB3 : MoqPendingObject = {
+        TrackAlias = 20; GroupId = 3; SubgroupId = 0; ObjectId = 0
+        PublisherPriority = 10; SubscriberPriority = 10
+        GroupOrder = GroupOrder.GroupOrderDescending; Mode = DeliveryMode.DeliveryStreamPerSubgroup
+        Payload = { Offset = 4; Len = 4 }; Expiry = dlLive
+    }
+    let itemA2 : MoqPendingObject = {
+        TrackAlias = 10; GroupId = 2; SubgroupId = 0; ObjectId = 0
+        PublisherPriority = 10; SubscriberPriority = 10
+        GroupOrder = GroupOrder.GroupOrderAscending; Mode = DeliveryMode.DeliveryStreamPerSubgroup
+        Payload = { Offset = 8; Len = 4 }; Expiry = dlLive
+    }
+    let q1 = match MoqDataMapper.enqueuePendingObject q0 1000 itemA1 with | Ok q -> q | Error _ -> q0
+    let q2 = match MoqDataMapper.enqueuePendingObject q1 1000 itemB3 with | Ok q -> q | Error _ -> q1
+    let q3 = match MoqDataMapper.enqueuePendingObject q2 1000 itemA2 with | Ok q -> q | Error _ -> q2
+    let (o1, _, q4) = MoqDataMapper.dequeueNextObject q3 2000
+    let (o2, _, q5) = MoqDataMapper.dequeueNextObject q4 2000
+    let (o3, _, _) = MoqDataMapper.dequeueNextObject q5 2000
+    assertTrue fails (match o1 with | Ok it -> it.TrackAlias = 10 && it.GroupId = 1 | _ -> false) "B13: Codex counterexample delivers Track A Group 1 first"
+    assertTrue fails (match o2 with | Ok it -> it.TrackAlias = 10 && it.GroupId = 2 | _ -> false) "B13: Codex counterexample delivers Track A Group 2 second (BEFORE Track B)"
+    assertTrue fails (match o3 with | Ok it -> it.TrackAlias = 20 && it.GroupId = 3 | _ -> false) "B13: Codex counterexample delivers Track B Group 3 third"
+
+    // Also verify with Track B having smaller alias (5 < 10): Track B3 first, then STILL Track A Group 1 BEFORE Group 2!
+    let qr0 = MoqDataMapper.createDeliveryQueue ()
+    let itemB3Low : MoqPendingObject = {
+        TrackAlias = 5; GroupId = 3; SubgroupId = 0; ObjectId = 0
+        PublisherPriority = 10; SubscriberPriority = 10
+        GroupOrder = GroupOrder.GroupOrderDescending; Mode = DeliveryMode.DeliveryStreamPerSubgroup
+        Payload = { Offset = 4; Len = 4 }; Expiry = dlLive
+    }
+    let qr1 = match MoqDataMapper.enqueuePendingObject qr0 1000 itemA1 with | Ok q -> q | Error _ -> qr0
+    let qr2 = match MoqDataMapper.enqueuePendingObject qr1 1000 itemB3Low with | Ok q -> q | Error _ -> qr1
+    let qr3 = match MoqDataMapper.enqueuePendingObject qr2 1000 itemA2 with | Ok q -> q | Error _ -> qr2
+    let (ro1, _, qr4) = MoqDataMapper.dequeueNextObject qr3 2000
+    let (ro2, _, qr5) = MoqDataMapper.dequeueNextObject qr4 2000
+    let (ro3, _, _) = MoqDataMapper.dequeueNextObject qr5 2000
+    assertTrue fails (match ro1 with | Ok it -> it.TrackAlias = 5 && it.GroupId = 3 | _ -> false) "B13: reversed alias delivers Track B Group 3 first"
+    assertTrue fails (match ro2 with | Ok it -> it.TrackAlias = 10 && it.GroupId = 1 | _ -> false) "B13: reversed alias still delivers Track A Group 1 BEFORE Group 2"
+    assertTrue fails (match ro3 with | Ok it -> it.TrackAlias = 10 && it.GroupId = 2 | _ -> false) "B13: reversed alias delivers Track A Group 2 third"
+
+    // B13b: Automatic expired-slot reclamation on enqueue when all 64 slots hold expired objects!
+    let mutable qFull = MoqDataMapper.createDeliveryQueue ()
+    let mutable i = 0
+    while i < 64 do
+        let expItem : MoqPendingObject = {
+            TrackAlias = 1; GroupId = i; SubgroupId = 0; ObjectId = 0
+            PublisherPriority = 10; SubscriberPriority = 10
+            GroupOrder = GroupOrder.GroupOrderDescending; Mode = DeliveryMode.DeliveryStreamPerSubgroup
+            Payload = { Offset = 0; Len = 4 }; Expiry = dlExpired
+        }
+        qFull <- match MoqDataMapper.enqueuePendingObject qFull 1000 expItem with | Ok q -> q | Error _ -> assertTrue fails false "B13: fill 64 expired slots"; qFull
+        i <- i + 1
+    assertTrue fails (qFull.PendingCount = 64) "B13: 64 expired items queued"
+
+    // 65th fresh enqueue at nowNs = 2000 MUST reclaim all 64 expired slots and succeed!
+    let fresh65 : MoqPendingObject = {
+        TrackAlias = 1; GroupId = 999; SubgroupId = 0; ObjectId = 0
+        PublisherPriority = 10; SubscriberPriority = 10
+        GroupOrder = GroupOrder.GroupOrderDescending; Mode = DeliveryMode.DeliveryStreamPerSubgroup
+        Payload = { Offset = 0; Len = 4 }; Expiry = dlLive
+    }
+    match MoqDataMapper.enqueuePendingObject qFull 2000 fresh65 with
+    | Ok qReclaimed ->
+        assertTrue fails (qReclaimed.PendingCount = 1 && qReclaimed.TailDroppedCount = 64) "B13: 65th enqueue reclaims 64 expired slots"
+        let (df, _, _) = MoqDataMapper.dequeueNextObject qReclaimed 2000
+        assertTrue fails (match df with | Ok it -> it.GroupId = 999 | _ -> false) "B13: fresh 65th item dequeued"
+    | Error _ -> assertTrue fails false "B13: 65th enqueue should reclaim expired slots"
+
+    // B13c: Unconditional comparator transitivity — conflicting GroupOrder for the same TrackAlias MUST be rejected!
+    let qConf0 = MoqDataMapper.createDeliveryQueue ()
+    let qConf1 = match MoqDataMapper.enqueuePendingObject qConf0 1000 itemA1 with | Ok q -> q | Error _ -> assertTrue fails false "B13: enqueue itemA1 on fresh queue"; qConf0
+    let itemA2Conflict : MoqPendingObject = {
+        TrackAlias = 10; GroupId = 2; SubgroupId = 0; ObjectId = 0
+        PublisherPriority = 10; SubscriberPriority = 10
+        GroupOrder = GroupOrder.GroupOrderDescending; Mode = DeliveryMode.DeliveryStreamPerSubgroup
+        Payload = { Offset = 8; Len = 4 }; Expiry = dlLive
+    }
+    assertTrue fails (match MoqDataMapper.enqueuePendingObject qConf1 1000 itemA2Conflict with | Error MoqProtocolViolation -> true | _ -> false) "B13: conflicting GroupOrder for same TrackAlias 10 rejected (unconditional transitivity)"
+
+    // Verify 64 LIVE slots still reject 65th enqueue with MoqQueueFull!
+    let mutable qLive = MoqDataMapper.createDeliveryQueue ()
+    let mutable j = 0
+    while j < 64 do
+        let liveItem : MoqPendingObject = {
+            TrackAlias = 1; GroupId = j; SubgroupId = 0; ObjectId = 0
+            PublisherPriority = 10; SubscriberPriority = 10
+            GroupOrder = GroupOrder.GroupOrderAscending; Mode = DeliveryMode.DeliveryStreamPerSubgroup
+            Payload = { Offset = 0; Len = 4 }; Expiry = dlLive
+        }
+        qLive <- match MoqDataMapper.enqueuePendingObject qLive 1000 liveItem with | Ok q -> q | Error _ -> qLive
+        j <- j + 1
+    let fresh65Asc : MoqPendingObject = {
+        TrackAlias = 1; GroupId = 999; SubgroupId = 0; ObjectId = 0
+        PublisherPriority = 10; SubscriberPriority = 10
+        GroupOrder = GroupOrder.GroupOrderAscending; Mode = DeliveryMode.DeliveryStreamPerSubgroup
+        Payload = { Offset = 0; Len = 4 }; Expiry = dlLive
+    }
+    assertTrue fails (match MoqDataMapper.enqueuePendingObject qLive 2000 fresh65Asc with | Error MoqQueueFull -> true | _ -> false) "B13: 64 live slots still reject 65th with MoqQueueFull"
+
+    // B13d Codex exact counterexample: 63 live entries + 1 expired entry (PendingCount = 64) ->
+    // rejected conflicting-order enqueue MUST NOT mutate QActive or desync PendingCount,
+    // and a subsequent valid enqueue MUST reclaim the expired slot and SUCCEED!
+    let mutable qMix = MoqDataMapper.createDeliveryQueue ()
+    let mutable mIdx = 0
+    while mIdx < 63 do
+        let liveM : MoqPendingObject = {
+            TrackAlias = 1; GroupId = mIdx; SubgroupId = 0; ObjectId = 0
+            PublisherPriority = 10; SubscriberPriority = 10
+            GroupOrder = GroupOrder.GroupOrderAscending; Mode = DeliveryMode.DeliveryStreamPerSubgroup
+            Payload = { Offset = 0; Len = 4 }; Expiry = dlLive
+        }
+        qMix <- match MoqDataMapper.enqueuePendingObject qMix 1000 liveM with | Ok q -> q | Error _ -> assertTrue fails false "B13d: enqueue 63 live entries"; qMix
+        mIdx <- mIdx + 1
+    let expOne : MoqPendingObject = {
+        TrackAlias = 2; GroupId = 0; SubgroupId = 0; ObjectId = 0
+        PublisherPriority = 10; SubscriberPriority = 10
+        GroupOrder = GroupOrder.GroupOrderAscending; Mode = DeliveryMode.DeliveryStreamPerSubgroup
+        Payload = { Offset = 0; Len = 4 }; Expiry = dlExpired
+    }
+    qMix <- match MoqDataMapper.enqueuePendingObject qMix 1000 expOne with | Ok q -> q | Error _ -> assertTrue fails false "B13d: enqueue 1 expired entry"; qMix
+    assertTrue fails (qMix.PendingCount = 64) "B13d: mixed queue has PendingCount = 64 (63 live + 1 expired)"
+    let conflictOnMix : MoqPendingObject = {
+        TrackAlias = 1; GroupId = 777; SubgroupId = 0; ObjectId = 0
+        PublisherPriority = 10; SubscriberPriority = 10
+        GroupOrder = GroupOrder.GroupOrderDescending; Mode = DeliveryMode.DeliveryStreamPerSubgroup
+        Payload = { Offset = 0; Len = 4 }; Expiry = dlLive
+    }
+    assertTrue fails (match MoqDataMapper.enqueuePendingObject qMix 2000 conflictOnMix with | Error MoqProtocolViolation -> true | _ -> false) "B13d: conflicting-order enqueue on 63-live+1-expired queue rejected with MoqProtocolViolation"
+    let mutable activeAfterReject = 0
+    let mutable cIdx = 0
+    while cIdx < MOQ_MAX_PENDING_OBJECTS do
+        if qMix.QActive.[cIdx] = 1 then
+            activeAfterReject <- activeAfterReject + 1
+        cIdx <- cIdx + 1
+    assertTrue fails (qMix.PendingCount = 64 && activeAfterReject = 64) "B13d: rejected conflicting enqueue preserves QActive and PendingCount consistency"
+    let validAfterReject : MoqPendingObject = {
+        TrackAlias = 1; GroupId = 888; SubgroupId = 0; ObjectId = 0
+        PublisherPriority = 10; SubscriberPriority = 10
+        GroupOrder = GroupOrder.GroupOrderAscending; Mode = DeliveryMode.DeliveryStreamPerSubgroup
+        Payload = { Offset = 0; Len = 4 }; Expiry = dlLive
+    }
+    match MoqDataMapper.enqueuePendingObject qMix 2000 validAfterReject with
+    | Ok qAfterMix ->
+        assertTrue fails (qAfterMix.PendingCount = 64 && qAfterMix.TailDroppedCount = 1) "B13d: subsequent valid enqueue reclaims expired slot and SUCCEEDS (no false MoqQueueFull)"
+    | Error _ -> assertTrue fails false "B13d: subsequent valid enqueue after rejected conflicting enqueue should SUCCEED"
+
+/// Test 5 (B6, B8, B10, B12): Negative controls for fatal session transitions, monotonic IDs,
+/// duplicate track identity, track-wide EndOfTrack, and RFC 9221 §3 exact boundary datagram guard.
+let testNegativeControls (fails: int array) : unit =
+    let auxDst = View.ofArray (Array.zeroCreate 128)
+    let hdrBuf = View.ofArray (Array.zeroCreate 32)
+    let emptyAux = makeBytes (Array.zeroCreate 4)
+    let (ns, nsEnd) = buildTwoPartNamespace fails auxDst [ 0x61 ] [ 0x62 ]
+    let off = if nsEnd < 0 || nsEnd > 60 then 0 else nsEnd
+    let tnA = writeTrackName auxDst off [ 0x74; 0x31 ]       // "t1"
+    let tnB = writeTrackName auxDst (off + 4) [ 0x74; 0x32 ] // "t2"
+    let tnC = writeTrackName auxDst (off + 8) [ 0x74; 0x33 ] // "t3"
+    let uriSpan = writeTrackName auxDst (off + 12) [ 0x68; 0x69 ]  // "hi"
+    let auxRoN = View.asReadOnly auxDst
+    let tnAHash = MoqTypes.computeSpanHash auxRoN tnA.Offset tnA.Len
+    let tnBHash = MoqTypes.computeSpanHash auxRoN tnB.Offset tnB.Len
+    let tnCHash = MoqTypes.computeSpanHash auxRoN tnC.Offset tnC.Len
+
+    // B8 Fatal #1: Control before SETUP -> MoqControlBeforeSetup + MoqSessionFaulted (rejects subsequent valid SETUP!)
+    let srvInit1 = createSessionOrEmpty fails MoqEndpointRole.MoqEndpointServer MoqRole.MoqRolePubSub 64
+    let (rBefore, srvFault1) = MoqControlStateMachine.onRecvControlMessage srvInit1 (MsgAnnounce { Namespace = ns })
+    assertTrue fails (match rBefore with | Error MoqControlBeforeSetup -> true | _ -> false) "B8 #1: ANNOUNCE before SETUP"
+    assertTrue fails (srvFault1.Phase = MoqSessionPhase.MoqSessionFaulted) "B8 #1: control before SETUP faults session"
+    let validCliSetup : MoqClientSetupMsg = {
+        VersionCount = 1; Version0 = MOQT_DRAFT_10; Version1 = 0; Version2 = 0; Version3 = 0
+        HasPath = false; Path = MoqTypes.emptySpan (); HasMaxSubscribeId = false; MaxSubscribeId = 0
+    }
+    let (rAfter1, srvStillFault1) = MoqControlStateMachine.onRecvControlMessage srvFault1 (MsgClientSetup validCliSetup)
+    assertTrue fails ((match rAfter1 with | Error MoqProtocolViolation -> true | _ -> false) && srvStillFault1.Phase = MoqSessionPhase.MoqSessionFaulted) "B8 #1: faulted session rejects subsequent SETUP"
+
+    // B8 Fatal #2: Unsupported version in SETUP -> MoqVersionUnsupported + MoqSessionFaulted!
+    let srvInit2 = createSessionOrEmpty fails MoqEndpointRole.MoqEndpointServer MoqRole.MoqRolePubSub 64
+    let badVerSetup : MoqClientSetupMsg = {
+        VersionCount = 1; Version0 = 0xff000001; Version1 = 0; Version2 = 0; Version3 = 0
+        HasPath = false; Path = MoqTypes.emptySpan (); HasMaxSubscribeId = false; MaxSubscribeId = 0
+    }
+    let (rBadVer, srvFault2) = MoqControlStateMachine.onRecvControlMessage srvInit2 (MsgClientSetup badVerSetup)
+    assertTrue fails (match rBadVer with | Error MoqVersionUnsupported -> true | _ -> false) "B8 #2: unsupported version"
+    assertTrue fails (srvFault2.Phase = MoqSessionPhase.MoqSessionFaulted) "B8 #2: unsupported version faults session"
+    let (rAfter2, _) = MoqControlStateMachine.onRecvControlMessage srvFault2 (MsgClientSetup validCliSetup)
+    assertTrue fails (match rAfter2 with | Error MoqProtocolViolation -> true | _ -> false) "B8 #2: faulted session unusable"
+
+    // B8 Fatal #3: Duplicate SETUP -> MoqProtocolViolation + MoqSessionFaulted!
+    let (_cliEst, srvEst) = establishSessionPair fails
+    let (rDupSetup, srvFault3) = MoqControlStateMachine.onRecvControlMessage srvEst (MsgClientSetup validCliSetup)
+    assertTrue fails (match rDupSetup with | Error MoqProtocolViolation -> true | _ -> false) "B8 #3: duplicate CLIENT_SETUP"
+    assertTrue fails (srvFault3.Phase = MoqSessionPhase.MoqSessionFaulted) "B8 #3: duplicate SETUP faults session"
+
+    // B6 + B8 Fatal #4 & #5: Monotonic Subscribe/Fetch IDs (reuse after UNSUBSCRIBE, out-of-order FETCH < SUBSCRIBE) & Duplicate TrackAlias!
+    let sub5 : MoqSubscribeMsg = {
+        SubscribeId = 5; TrackAlias = 100; Namespace = ns; TrackName = tnA; TrackNameHash = tnAHash
+        SubscriberPriority = 10; GroupOrder = GroupOrder.GroupOrderAscending
+        FilterType = FilterType.FilterAbsoluteRange; StartGroup = 1; StartObject = 0; EndGroup = 5
+    }
+    let (_, srvSub5) = MoqControlStateMachine.onRecvControlMessage srvEst (MsgSubscribe sub5)
+
+    // Duplicate TrackAlias -> MoqDuplicateTrackAlias + MoqSessionFaulted!
+    let dupAliasSub : MoqSubscribeMsg = {
+        SubscribeId = 6; TrackAlias = 100; Namespace = ns; TrackName = tnB; TrackNameHash = tnBHash
+        SubscriberPriority = 10; GroupOrder = GroupOrder.GroupOrderAscending
+        FilterType = FilterType.FilterLatestObject; StartGroup = 0; StartObject = 0; EndGroup = 0
+    }
+    let (rDupAlias, srvFault4) = MoqControlStateMachine.onRecvControlMessage srvSub5 (MsgSubscribe dupAliasSub)
+    assertTrue fails (match rDupAlias with | Error MoqDuplicateTrackAlias -> true | _ -> false) "B8 #4: duplicate TrackAlias"
+    assertTrue fails (srvFault4.Phase = MoqSessionPhase.MoqSessionFaulted) "B8 #4: duplicate TrackAlias faults session"
+
+    // B10: Duplicate canonical track identity (same namespace + trackName "t1", distinct TrackAlias 109) -> REJECTED!
+    let dupTrackSub : MoqSubscribeMsg = {
+        SubscribeId = 6; TrackAlias = 109; Namespace = ns; TrackName = tnA; TrackNameHash = tnAHash
+        SubscriberPriority = 10; GroupOrder = GroupOrder.GroupOrderAscending
+        FilterType = FilterType.FilterLatestObject; StartGroup = 0; StartObject = 0; EndGroup = 0
+    }
+    let (rDupTrack, _) = MoqControlStateMachine.onRecvControlMessage srvSub5 (MsgSubscribe dupTrackSub)
+    assertTrue fails (match rDupTrack with | Error MoqProtocolViolation -> true | _ -> false) "B10: duplicate canonical track identity rejected"
+
+    // B6 Counterexample 1: SUBSCRIBE 5 -> UNSUBSCRIBE 5 -> SUBSCRIBE 5 again MUST fail with MoqDuplicateSubscribeId + MoqSessionFaulted!
+    let (_, srvUnsub5) = MoqControlStateMachine.onRecvControlMessage srvSub5 (MsgUnsubscribe { SubscribeId = 5 })
+    assertTrue fails (MoqControlStateMachine.activeSubscriptionCount srvUnsub5 = 0 && srvUnsub5.HighestPeerRequestId = 5) "B6: UNSUBSCRIBE 5 frees slot but preserves HighestPeerRequestId=5"
+    let (rReuse5, srvFault5) = MoqControlStateMachine.onRecvControlMessage srvUnsub5 (MsgSubscribe sub5)
+    assertTrue fails (match rReuse5 with | Error MoqDuplicateSubscribeId -> true | _ -> false) "B6: SUBSCRIBE 5 -> UNSUBSCRIBE 5 -> SUBSCRIBE 5 REJECTED"
+    assertTrue fails (srvFault5.Phase = MoqSessionPhase.MoqSessionFaulted) "B8 #5: reused SubscribeId faults session"
+
+    // B6 Counterexample 2: SUBSCRIBE 10 -> FETCH 9 MUST fail with MoqDuplicateSubscribeId + MoqSessionFaulted!
+    let sub10 : MoqSubscribeMsg = {
+        SubscribeId = 10; TrackAlias = 110; Namespace = ns; TrackName = tnB; TrackNameHash = tnBHash
+        SubscriberPriority = 10; GroupOrder = GroupOrder.GroupOrderAscending
+        FilterType = FilterType.FilterLatestObject; StartGroup = 0; StartObject = 0; EndGroup = 0
+    }
+    let (_, srvSub10) = MoqControlStateMachine.onRecvControlMessage srvUnsub5 (MsgSubscribe sub10)
+    let fetch9 : MoqFetchMsg = {
+        SubscribeId = 9; SubscriberPriority = 10; GroupOrder = GroupOrder.GroupOrderAscending
+        FetchType = FetchType.FetchTypeStandalone; Namespace = ns; TrackName = tnB
+        StartGroup = 0; StartObject = 0; EndGroup = 2; EndObject = 0
+        JoiningSubscribeId = 0; PrecedingGroupOffset = 0
+    }
+    let (rFetch9, srvFaultFetch9) = MoqControlStateMachine.onRecvControlMessage srvSub10 (MsgFetch fetch9)
+    assertTrue fails (match rFetch9 with | Error MoqDuplicateSubscribeId -> true | _ -> false) "B6: SUBSCRIBE 10 -> FETCH 9 REJECTED"
+    assertTrue fails (srvFaultFetch9.Phase = MoqSessionPhase.MoqSessionFaulted) "B6: non-monotonic FETCH faults session"
+
+    // B8 Fatal #6: Client sending GOAWAY with non-empty NewSessionUri to server -> MoqProtocolViolation + MoqSessionFaulted!
+    let (rCliUriGoaway, srvFault6) = MoqControlStateMachine.onRecvControlMessage srvSub10 (MsgGoaway { NewSessionUri = uriSpan })
+    assertTrue fails (match rCliUriGoaway with | Error MoqProtocolViolation -> true | _ -> false) "B8 #6: client GOAWAY with non-empty NewSessionUri rejected by server"
+    assertTrue fails (srvFault6.Phase = MoqSessionPhase.MoqSessionFaulted) "B8 #6: client GOAWAY with URI faults server session"
+
+    // B8 Fatal #7: Second GOAWAY -> MoqProtocolViolation + MoqSessionFaulted!
+    let (rGo1, srvDrain) = MoqControlStateMachine.onRecvControlMessage srvSub10 (MsgGoaway { NewSessionUri = MoqTypes.emptySpan () })
+    assertTrue fails ((match rGo1 with | Ok _ -> true | _ -> false) && srvDrain.Phase = MoqSessionPhase.MoqSessionDraining) "B8 #7: first empty client GOAWAY enters Draining"
+    let (rGo2, srvFault7) = MoqControlStateMachine.onRecvControlMessage srvDrain (MsgGoaway { NewSessionUri = MoqTypes.emptySpan () })
+    assertTrue fails (match rGo2 with | Error MoqProtocolViolation -> true | _ -> false) "B8 #7: second GOAWAY rejected"
+    assertTrue fails (srvFault7.Phase = MoqSessionPhase.MoqSessionFaulted) "B8 #7: second GOAWAY faults session"
+
+    // B8 Recoverable request rejections + Blocker 5 duplicate error rejection controls:
+    // ANNOUNCE_ERROR / SUBSCRIBE_ERROR / FETCH_ERROR leave session Established & usable, while duplicate errors fault!
+    let (_cliRec, srvRec0) = establishSessionPair fails
+    let srvRec1 = match MoqControlStateMachine.registerOutgoingAnnounce srvRec0 { Namespace = ns } with | Ok s -> s | Error _ -> srvRec0
+    let (rAE, srvRec2) = MoqControlStateMachine.onRecvControlMessage srvRec1 (MsgAnnounceError { Namespace = ns; ErrorCode = 403; Reason = MoqTypes.emptySpan () })
+    assertTrue fails ((match rAE with | Ok _ -> true | _ -> false) && srvRec2.Phase = MoqSessionPhase.MoqSessionEstablished && MoqControlStateMachine.activeAnnounceCount srvRec2 = 0) "B8: ANNOUNCE_ERROR recoverable, session remains Established"
+    let (rAEDup, srvAEDupFault) = MoqControlStateMachine.onRecvControlMessage srvRec2 (MsgAnnounceError { Namespace = ns; ErrorCode = 403; Reason = MoqTypes.emptySpan () })
+    assertTrue fails ((match rAEDup with | Error MoqProtocolViolation -> true | _ -> false) && srvAEDupFault.Phase = MoqSessionPhase.MoqSessionFaulted) "Blocker 5: duplicate ANNOUNCE_ERROR rejected + faults session"
+
+    let subRec : MoqSubscribeMsg = {
+        SubscribeId = 1; TrackAlias = 50; Namespace = ns; TrackName = tnC; TrackNameHash = tnCHash
+        SubscriberPriority = 1; GroupOrder = GroupOrder.GroupOrderAscending
+        FilterType = FilterType.FilterLatestObject; StartGroup = 0; StartObject = 0; EndGroup = 0
+    }
+    let srvRec3 = match MoqControlStateMachine.registerOutgoingSubscribe srvRec2 subRec with | Ok s -> s | Error _ -> srvRec2
+    let (rSE, srvRec4) = MoqControlStateMachine.onRecvControlMessage srvRec3 (MsgSubscribeError { SubscribeId = 1; ErrorCode = 404; Reason = MoqTypes.emptySpan (); TrackAlias = 50 })
+    assertTrue fails ((match rSE with | Ok _ -> true | _ -> false) && srvRec4.Phase = MoqSessionPhase.MoqSessionEstablished && MoqControlStateMachine.activeSubscriptionCount srvRec4 = 0) "B8: SUBSCRIBE_ERROR recoverable, session remains Established"
+    let (rSEDup, srvSEDupFault) = MoqControlStateMachine.onRecvControlMessage srvRec4 (MsgSubscribeError { SubscribeId = 1; ErrorCode = 404; Reason = MoqTypes.emptySpan (); TrackAlias = 50 })
+    assertTrue fails ((match rSEDup with | Error MoqProtocolViolation -> true | _ -> false) && srvSEDupFault.Phase = MoqSessionPhase.MoqSessionFaulted) "Blocker 5: duplicate SUBSCRIBE_ERROR rejected + faults session"
+
+    let fetchRec : MoqFetchMsg = {
+        SubscribeId = 2; SubscriberPriority = 1; GroupOrder = GroupOrder.GroupOrderAscending
+        FetchType = FetchType.FetchTypeStandalone; Namespace = ns; TrackName = tnC
+        StartGroup = 0; StartObject = 0; EndGroup = 5; EndObject = 0
+        JoiningSubscribeId = 0; PrecedingGroupOffset = 0
+    }
+    let srvRec5 = match MoqControlStateMachine.registerOutgoingFetch srvRec4 fetchRec with | Ok s -> s | Error _ -> srvRec4
+    let (rFE, srvRec6) = MoqControlStateMachine.onRecvControlMessage srvRec5 (MsgFetchError { SubscribeId = 2; ErrorCode = 404; Reason = MoqTypes.emptySpan () })
+    assertTrue fails ((match rFE with | Ok _ -> true | _ -> false) && srvRec6.Phase = MoqSessionPhase.MoqSessionEstablished && MoqControlStateMachine.activeFetchCount srvRec6 = 0) "Blocker 5: FETCH_ERROR recoverable, session remains Established"
+    let (rFEDup, srvFEDupFault) = MoqControlStateMachine.onRecvControlMessage srvRec6 (MsgFetchError { SubscribeId = 2; ErrorCode = 404; Reason = MoqTypes.emptySpan () })
+    assertTrue fails ((match rFEDup with | Error MoqProtocolViolation -> true | _ -> false) && srvFEDupFault.Phase = MoqSessionPhase.MoqSessionFaulted) "Blocker 5: duplicate FETCH_ERROR rejected + faults session"
+    // Confirm session remains usable after FETCH_ERROR by registering a subsequent valid control message!
+    let (rAfterFE, srvRec7) = MoqControlStateMachine.onRecvControlMessage srvRec6 (MsgTrackStatusRequest { Namespace = ns; TrackName = tnC })
+    assertTrue fails ((match rAfterFE with | Ok _ -> true | _ -> false) && srvRec7.Phase = MoqSessionPhase.MoqSessionEstablished) "Blocker 5: subsequent valid control message succeeds after FETCH_ERROR"
+
+    // B3/B8: Joining FETCH validation (LatestObject required; nonexistent or wrong FilterType rejected NON-FATALLY)!
+    let (_cliJf, srvJf0) = establishSessionPair fails
+    let subAbsRange : MoqSubscribeMsg = {
+        SubscribeId = 1; TrackAlias = 81; Namespace = ns; TrackName = tnA; TrackNameHash = tnAHash
+        SubscriberPriority = 1; GroupOrder = GroupOrder.GroupOrderAscending
+        FilterType = FilterType.FilterAbsoluteRange; StartGroup = 0; StartObject = 0; EndGroup = 10
+    }
+    let subLatest : MoqSubscribeMsg = {
+        SubscribeId = 2; TrackAlias = 82; Namespace = ns; TrackName = tnB; TrackNameHash = tnBHash
+        SubscriberPriority = 1; GroupOrder = GroupOrder.GroupOrderAscending
+        FilterType = FilterType.FilterLatestObject; StartGroup = 0; StartObject = 0; EndGroup = 0
+    }
+    let (_, srvJf1) = MoqControlStateMachine.onRecvControlMessage srvJf0 (MsgSubscribe subAbsRange)
+    let (_, srvJf2) = MoqControlStateMachine.onRecvControlMessage srvJf1 (MsgSubscribe subLatest)
+
+    // Counterexample (a): Joining FETCH on AbsoluteRange subscription (#1) rejected NON-FATALLY, advancing HighestPeerRequestId to 3!
+    let jfBadFilter : MoqFetchMsg = {
+        SubscribeId = 3; SubscriberPriority = 1; GroupOrder = GroupOrder.GroupOrderAscending
+        FetchType = FetchType.FetchTypeJoining
+        Namespace = { TupleCount = 1; WireOffset = 0; WireLen = 0; KeyHash = 0 }
+        TrackName = MoqTypes.emptySpan (); StartGroup = 0; StartObject = 0; EndGroup = 0; EndObject = 0
+        JoiningSubscribeId = 1; PrecedingGroupOffset = 2
+    }
+    let (rJfBadF, srvJf3) = MoqControlStateMachine.onRecvControlMessage srvJf2 (MsgFetch jfBadFilter)
+    assertTrue fails (match rJfBadF with | Error MoqFetchInvalidJoiningSubscription -> true | _ -> false) "B3/B8: Joining FETCH on AbsoluteRange subscription rejected"
+    assertTrue fails (srvJf3.Phase = MoqSessionPhase.MoqSessionEstablished && MoqControlStateMachine.activeFetchCount srvJf3 = 0 && srvJf3.HighestPeerRequestId = 3) "B3/B8: Joining FETCH wrong filter keeps session Established and advances HighestPeerRequestId=3"
+
+    // Counterexample (b): Joining FETCH on nonexistent JoiningSubscribeId (#999) rejected NON-FATALLY, advancing HighestPeerRequestId to 4!
+    let jfMissing : MoqFetchMsg = {
+        SubscribeId = 4; SubscriberPriority = 1; GroupOrder = GroupOrder.GroupOrderAscending
+        FetchType = FetchType.FetchTypeJoining
+        Namespace = { TupleCount = 1; WireOffset = 0; WireLen = 0; KeyHash = 0 }
+        TrackName = MoqTypes.emptySpan (); StartGroup = 0; StartObject = 0; EndGroup = 0; EndObject = 0
+        JoiningSubscribeId = 999; PrecedingGroupOffset = 1
+    }
+    let (rJfMiss, srvJf4) = MoqControlStateMachine.onRecvControlMessage srvJf3 (MsgFetch jfMissing)
+    assertTrue fails (match rJfMiss with | Error MoqTrackDoesNotExist -> true | _ -> false) "B3/B8: Joining FETCH on nonexistent subscription rejected"
+    assertTrue fails (srvJf4.Phase = MoqSessionPhase.MoqSessionEstablished && MoqControlStateMachine.activeFetchCount srvJf4 = 0 && srvJf4.HighestPeerRequestId = 4) "B3/B8: Joining FETCH missing sub keeps session Established and advances HighestPeerRequestId=4"
+
+    // Positive control after BOTH non-fatal rejections: Joining FETCH on LatestObject subscription (#2) SUCCEEDS!
+    let jfGood : MoqFetchMsg = {
+        SubscribeId = 5; SubscriberPriority = 1; GroupOrder = GroupOrder.GroupOrderAscending
+        FetchType = FetchType.FetchTypeJoining
+        Namespace = { TupleCount = 1; WireOffset = 0; WireLen = 0; KeyHash = 0 }
+        TrackName = MoqTypes.emptySpan (); StartGroup = 0; StartObject = 0; EndGroup = 0; EndObject = 0
+        JoiningSubscribeId = 2; PrecedingGroupOffset = 1
+    }
+    let (rJfGood, srvJf5) = MoqControlStateMachine.onRecvControlMessage srvJf4 (MsgFetch jfGood)
+    assertTrue fails ((match rJfGood with | Ok _ -> true | _ -> false) && srvJf5.Phase = MoqSessionPhase.MoqSessionEstablished && MoqControlStateMachine.activeFetchCount srvJf5 = 1 && srvJf5.HighestPeerRequestId = 5) "B3/B8: Joining FETCH on LatestObject succeeds after non-fatal rejections"
+
+    // B9: Bidirectional request direction ownership — peer CANNOT ACK its own peer-initiated request!
+    let (_cliDir, srvDir0) = establishSessionPair fails
+    let peerFetch1 : MoqFetchMsg = {
+        SubscribeId = 1; SubscriberPriority = 1; GroupOrder = GroupOrder.GroupOrderAscending
+        FetchType = FetchType.FetchTypeStandalone; Namespace = ns; TrackName = tnA
+        StartGroup = 0; StartObject = 0; EndGroup = 2; EndObject = 0
+        JoiningSubscribeId = 0; PrecedingGroupOffset = 0
+    }
+    let (rPf1, srvDir1) = MoqControlStateMachine.onRecvControlMessage srvDir0 (MsgFetch peerFetch1)
+    assertTrue fails (match rPf1 with | Ok _ -> true | _ -> false) "B9 dir: peer sends FETCH(1)"
+    let (rSelfFOk, srvDirFaultF) = MoqControlStateMachine.onRecvControlMessage srvDir1 (MsgFetchOk { SubscribeId = 1; GroupOrder = GroupOrder.GroupOrderAscending; EndOfTrack = false; LargestGroupId = 2; LargestObjectId = 0 })
+    assertTrue fails ((match rSelfFOk with | Error MoqProtocolViolation -> true | _ -> false) && srvDirFaultF.Phase = MoqSessionPhase.MoqSessionFaulted) "B9 dir: peer FETCH(1) then peer FETCH_OK(1) REJECTED + faults session"
+
+    let (_cliDirS, srvDirS0) = establishSessionPair fails
+    let (_, srvDirS1) = MoqControlStateMachine.onRecvControlMessage srvDirS0 (MsgSubscribe subLatest)
+    let (rSelfSOk, srvDirFaultS) = MoqControlStateMachine.onRecvControlMessage srvDirS1 (MsgSubscribeOk { SubscribeId = 2; ExpiresMs = 1000; GroupOrder = GroupOrder.GroupOrderAscending; ContentExists = false; LargestGroupId = 0; LargestObjectId = 0 })
+    assertTrue fails ((match rSelfSOk with | Error MoqProtocolViolation -> true | _ -> false) && srvDirFaultS.Phase = MoqSessionPhase.MoqSessionFaulted) "B9 dir: peer SUBSCRIBE(2) then peer SUBSCRIBE_OK(2) REJECTED + faults session"
+
+    let (_cliDirA, srvDirA0) = establishSessionPair fails
+    let (_, srvDirA1) = MoqControlStateMachine.onRecvControlMessage srvDirA0 (MsgAnnounce { Namespace = ns })
+    let (rSelfAOk, srvDirFaultA) = MoqControlStateMachine.onRecvControlMessage srvDirA1 (MsgAnnounceOk { Namespace = ns })
+    assertTrue fails ((match rSelfAOk with | Error MoqProtocolViolation -> true | _ -> false) && srvDirFaultA.Phase = MoqSessionPhase.MoqSessionFaulted) "B9 dir: peer ANNOUNCE(ns) then peer ANNOUNCE_OK(ns) REJECTED + faults session"
+
+    // B10: Canonical component-content namespace hashing — minimal `01 61` vs non-minimal `40 01 61`!
+    let nsMinWire = makeBytes [ 0x01; 0x61 ]
+    let nsNonMinWire = makeBytes [ 0x40; 0x01; 0x61 ]
+    let nsMinDecWire = makeBytes [ 0x01; 0x01; 0x61 ]
+    let nsNonMinDecWire = makeBytes [ 0x01; 0x40; 0x01; 0x61 ]
+    match (MoqWireCodec.buildNamespaceSpan nsMinWire 1 0 2, MoqWireCodec.buildNamespaceSpan nsNonMinWire 1 0 3) with
+    | (Ok nsMin, Ok nsNonMin) ->
+        assertTrue fails (nsMin.KeyHash = nsNonMin.KeyHash) "B10: buildNamespaceSpan canonical hash matches for 01 61 vs 40 01 61"
+        match (MoqWireCodec.decodeNamespace nsMinDecWire (Faults.create 3), MoqWireCodec.decodeNamespace nsNonMinDecWire (Faults.create 4)) with
+        | ((Ok nsDecMin, _), (Ok nsDecNonMin, _)) ->
+            assertTrue fails (nsDecMin.KeyHash = nsDecNonMin.KeyHash && nsDecMin.KeyHash = nsMin.KeyHash) "B10: decodeNamespace canonical hash matches for 01 61 vs 40 01 61"
+            let (_cliCan, srvCan0) = establishSessionPair fails
+            let subCan1 : MoqSubscribeMsg = {
+                SubscribeId = 1; TrackAlias = 91; Namespace = nsDecMin; TrackName = tnA; TrackNameHash = tnAHash
+                SubscriberPriority = 1; GroupOrder = GroupOrder.GroupOrderAscending
+                FilterType = FilterType.FilterLatestObject; StartGroup = 0; StartObject = 0; EndGroup = 0
+            }
+            let subCan2 : MoqSubscribeMsg = {
+                SubscribeId = 2; TrackAlias = 92; Namespace = nsDecNonMin; TrackName = tnA; TrackNameHash = tnAHash
+                SubscriberPriority = 1; GroupOrder = GroupOrder.GroupOrderAscending
+                FilterType = FilterType.FilterLatestObject; StartGroup = 0; StartObject = 0; EndGroup = 0
+            }
+            let (rC1, srvCan1) = MoqControlStateMachine.onRecvControlMessage srvCan0 (MsgSubscribe subCan1)
+            assertTrue fails (match rC1 with | Ok _ -> true | _ -> false) "B10: canonical subscribe with 01 61 accepted"
+            let (rC2, srvCan2) = MoqControlStateMachine.onRecvControlMessage srvCan1 (MsgSubscribe subCan2)
+            assertTrue fails ((match rC2 with | Error MoqProtocolViolation -> true | _ -> false) && srvCan2.Phase = MoqSessionPhase.MoqSessionFaulted) "B10: duplicate subscribe with non-minimal 40 01 61 REJECTED"
+        | _ -> assertTrue fails false "B10: decodeNamespace 01 61 vs 40 01 61"
+    | _ -> assertTrue fails false "B10: buildNamespaceSpan 01 61 vs 40 01 61"
+
+    // B10: Draft-10 §9.1.1.1 EndOfTrack (0x05) MUST have ObjectId = 0!
+    // Codex exact counterexample: `02 07 05 01 40 00 05` (status datagram, alias 7, group 5, ObjectId=1, EndOfTrack=0x05)
+    let (_cliEotId, srvEotId0) = establishSessionPair fails
+    let subAlias7 : MoqSubscribeMsg = {
+        SubscribeId = 1; TrackAlias = 7; Namespace = ns; TrackName = tnA; TrackNameHash = tnAHash
+        SubscriberPriority = 1; GroupOrder = GroupOrder.GroupOrderAscending
+        FilterType = FilterType.FilterLatestObject; StartGroup = 0; StartObject = 0; EndGroup = 0
+    }
+    let (_, srvEotId1) = MoqControlStateMachine.onRecvControlMessage srvEotId0 (MsgSubscribe subAlias7)
+    let guardEotId = makeDefaultDgramGuard fails 1000 1000
+    let badEotDgram = makeBytes [ 0x02; 0x07; 0x05; 0x01; 0x40; 0x00; 0x05 ]
+    let (rBadEotDg, cBadEotDg) = MoqDataMapper.receiveObjectDatagram srvEotId1 guardEotId false badEotDgram (Faults.create 7)
+    assertTrue fails ((match rBadEotDg with | Error MoqProtocolViolation -> true | _ -> false) && cBadEotDg.Fault = FaultKind.FaultProtocolViolation) "B10: Codex 02 07 05 01 40 00 05 (EndOfTrack with ObjectId=1) REJECTED"
+    assertTrue fails (not (MoqControlStateMachine.isTrackEnded srvEotId1 7)) "B10: invalid EndOfTrack leaves alias 7 NOT ended"
+    let goodDgram7 = makeBytes [ 0x01; 0x07; 0x05; 0x02; 0x40; 0x00; 0xCA; 0xFE; 0xBA; 0xBE ]
+    let (rGoodDg7, _) = MoqDataMapper.receiveObjectDatagram srvEotId1 guardEotId false goodDgram7 (Faults.create 10)
+    assertTrue fails (match rGoodDg7 with | Ok o -> o.TrackAlias = 7 && o.ObjectId = 2 && o.Payload.Len = 4 | _ -> false) "B10: valid datagram on alias 7 still succeeds after rejected EndOfTrack(ObjectId=1)"
+
+    // B10 Codex exact outbound counterexample: IsStatusOnly=false, Status=ObjStatusEndOfTrack, ObjectId=1 on an
+    // unbound alias MUST fail with MoqProtocolViolation WITHOUT binding alias to datagram delivery, so a
+    // subsequent valid subgroup stream on that SAME alias MUST succeed!
+    let (_cliOutEot, srvOutEot0) = establishSessionPair fails
+    let subAlias72 : MoqSubscribeMsg = {
+        SubscribeId = 1; TrackAlias = 72; Namespace = ns; TrackName = tnA; TrackNameHash = tnAHash
+        SubscriberPriority = 1; GroupOrder = GroupOrder.GroupOrderAscending
+        FilterType = FilterType.FilterLatestObject; StartGroup = 0; StartObject = 0; EndGroup = 0
+    }
+    let (_, srvOutEot1) = MoqControlStateMachine.onRecvControlMessage srvOutEot0 (MsgSubscribe subAlias72)
+    let badOutEotDg : MoqObjectDatagram = {
+        TrackAlias = 72; GroupId = 1; ObjectId = 1; PublisherPriority = 1
+        ExtensionHeaders = MoqTypes.emptySpan (); IsStatusOnly = false
+        Status = ObjectStatus.ObjStatusEndOfTrack; Payload = MoqTypes.emptySpan ()
+    }
+    let outHdrBuf = View.ofArray (Array.zeroCreate 32)
+    let (rBadOutEot, cBadOutEot) = MoqDataMapper.encodeValidatedObjectDatagramHeader srvOutEot1 guardEotId false outHdrBuf (Faults.create 32) emptyAux badOutEotDg
+    assertTrue fails ((match rBadOutEot with | Error MoqProtocolViolation -> true | _ -> false) && cBadOutEot.Fault = FaultKind.FaultProtocolViolation) "B10: outbound IsStatusOnly=false EndOfTrack(ObjectId=1) rejected with MoqProtocolViolation"
+    assertTrue fails (match MoqControlStateMachine.lookupSubscriptionByAlias srvOutEot1 72 with | Ok info -> info.DeliveryModeCode = 0 && not info.IsTrackEnded | _ -> false) "B10: rejected outbound EndOfTrack does NOT bind alias 72 delivery mode"
+    let dmOut72 = MoqDataMapper.createDataMapper ()
+    let sidOut72 = makeStreamIdOrZero fails QuicRole.QuicRoleServer true 7
+    let sgHdr72Buf = View.ofArray (Array.zeroCreate 32)
+    let cSg72End = match MoqWireCodec.encodeSubgroupHeader sgHdr72Buf (Faults.create 32) { TrackAlias = 72; GroupId = 1; SubgroupId = 0; PublisherPriority = 1 } with | (Ok c, _) -> c | _ -> Faults.create 0
+    let (rSg72, dmOut72Next, _) = MoqDataMapper.openIncomingSubgroupStream srvOutEot1 dmOut72 sidOut72 (View.asReadOnly sgHdr72Buf) (Faults.create cSg72End.Offset)
+    assertTrue fails ((match rSg72 with | Ok h -> h.TrackAlias = 72 | _ -> false) && MoqDataMapper.activeSubgroupCount dmOut72Next = 1) "B10: subsequent valid subgroup stream on alias 72 SUCCEEDS after rejected outbound datagram"
+
+    // Also test stream object with ObjectId = 1 and EndOfTrack (0x05) rejected!
+    let badEotStreamObj = makeBytes [ 0x01; 0x00; 0x00; 0x05 ]
+    assertTrue fails (match MoqWireCodec.decodeStreamObject badEotStreamObj (Faults.create 4) with | (Error MoqProtocolViolation, cE) -> cE.Fault = FaultKind.FaultProtocolViolation | _ -> false) "B10: stream object EndOfTrack with ObjectId=1 REJECTED"
+
+    // Blocker 5: Restore all 4 missing mandatory negative controls!
+    // 1. Unknown Track Alias on incoming subgroup stream AND incoming datagram -> MoqTrackDoesNotExist
+    let dmNeg0 = MoqDataMapper.createDataMapper ()
+    let sidUnk = makeStreamIdOrZero fails QuicRole.QuicRoleServer true 5
+    let unkSgHdr = makeBytes [ 0x04; 0x3F; 0x01; 0x00; 0x40 ] // alias = 0x3F (63, 1-byte varint -> not subscribed!)
+    let (rUnkSg, dmNeg1, _) = MoqDataMapper.openIncomingSubgroupStream srvEotId1 dmNeg0 sidUnk unkSgHdr (Faults.create 5)
+    assertTrue fails ((match rUnkSg with | Error MoqTrackDoesNotExist -> true | _ -> false) && MoqDataMapper.activeSubgroupCount dmNeg1 = 0) "Blocker 5: unknown TrackAlias on incoming subgroup stream -> MoqTrackDoesNotExist"
+    let unkDgBytes = makeBytes [ 0x01; 0x3F; 0x01; 0x00; 0x40; 0x00; 0xAA; 0xBB ]
+    let (rUnkDg, _) = MoqDataMapper.receiveObjectDatagram srvEotId1 guardEotId false unkDgBytes (Faults.create 8)
+    assertTrue fails (match rUnkDg with | Error MoqTrackDoesNotExist -> true | _ -> false) "Blocker 5: unknown TrackAlias on incoming datagram -> MoqTrackDoesNotExist"
+
+    // 2. Malformed SUBGROUP_HEADER (bad stream type, truncated varint, missing priority)
+    let badTypeSgHdr = makeBytes [ 0x05; 0x07; 0x01; 0x02; 0x80 ]
+    assertTrue fails (match MoqWireCodec.decodeSubgroupHeader badTypeSgHdr (Faults.create 5) with | (Error MoqProtocolViolation, cE) -> cE.Fault = FaultKind.FaultProtocolViolation | _ -> false) "Blocker 5: malformed SUBGROUP_HEADER bad stream type -> MoqProtocolViolation"
+    let truncVarintSgHdr = makeBytes [ 0x04; 0x80; 0x01 ]
+    assertTrue fails (match MoqWireCodec.decodeSubgroupHeader truncVarintSgHdr (Faults.create 3) with | (Error MoqTruncatedFrame, cE) -> cE.Fault = FaultKind.FaultTruncated | _ -> false) "Blocker 5: malformed SUBGROUP_HEADER truncated varint -> MoqTruncatedFrame"
+    let shortPrioSgHdr = makeBytes [ 0x04; 0x07; 0x01; 0x02 ]
+    assertTrue fails (match MoqWireCodec.decodeSubgroupHeader shortPrioSgHdr (Faults.create 4) with | (Error MoqTruncatedFrame, cE) -> cE.Fault = FaultKind.FaultTruncated | _ -> false) "Blocker 5: malformed SUBGROUP_HEADER missing priority -> MoqTruncatedFrame"
+
+    // 3. Decreasing (and equal) ObjectId on an existing active subgroup stream -> MoqProtocolViolation
+    let subMono : MoqSubscribeMsg = {
+        SubscribeId = 2; TrackAlias = 8; Namespace = ns; TrackName = tnB; TrackNameHash = tnBHash
+        SubscriberPriority = 1; GroupOrder = GroupOrder.GroupOrderAscending
+        FilterType = FilterType.FilterLatestObject; StartGroup = 0; StartObject = 0; EndGroup = 0
+    }
+    let (_, srvMono) = MoqControlStateMachine.onRecvControlMessage srvEotId1 (MsgSubscribe subMono)
+    let sidMono = makeStreamIdOrZero fails QuicRole.QuicRoleServer true 6
+    let monoStreamBytes = makeBytes [ 0x04; 0x08; 0x01; 0x00; 0x40; 0x05; 0x00; 0x02; 0xAA; 0xBB; 0x03; 0x00; 0x02; 0xCC; 0xDD ]
+    let (rMonoHdr, dmMono1, cMono1) = MoqDataMapper.openIncomingSubgroupStream srvMono dmNeg0 sidMono monoStreamBytes (Faults.create 15)
+    assertTrue fails (match rMonoHdr with | Ok h -> h.TrackAlias = 8 | _ -> false) "Blocker 5: open active subgroup stream for ObjectId monotonicity test"
+    let (rObj5, dmMono2, cMono2) = MoqDataMapper.decodeNextSubgroupObject srvMono dmMono1 sidMono monoStreamBytes cMono1
+    assertTrue fails (match rObj5 with | Ok o -> o.ObjectId = 5 | _ -> false) "Blocker 5: first object ObjectId=5 accepted"
+    let (rObj3, _, cObj3Err) = MoqDataMapper.decodeNextSubgroupObject srvMono dmMono2 sidMono monoStreamBytes cMono2
+    assertTrue fails ((match rObj3 with | Error MoqProtocolViolation -> true | _ -> false) && cObj3Err.Fault = FaultKind.FaultProtocolViolation) "Blocker 5: decreasing ObjectId (5 -> 3) on active subgroup stream REJECTED"
+    let eqObjBytes = makeBytes [ 0x05; 0x00; 0x01; 0xEE ]
+    let (rObjEq, _, _) = MoqDataMapper.decodeNextSubgroupObject srvMono dmMono2 sidMono eqObjBytes (Faults.create 4)
+    assertTrue fails (match rObjEq with | Error MoqProtocolViolation -> true | _ -> false) "Blocker 5: equal ObjectId (5 -> 5) on active subgroup stream REJECTED"
+
+    // B10: Track-wide EndOfTrack enforcement across multiple streams AND across datagrams!
+    let (_cliEot, srvEot0) = establishSessionPair fails
+    let subStreamEot : MoqSubscribeMsg = {
+        SubscribeId = 1; TrackAlias = 70; Namespace = ns; TrackName = tnA; TrackNameHash = tnAHash
+        SubscriberPriority = 1; GroupOrder = GroupOrder.GroupOrderAscending
+        FilterType = FilterType.FilterLatestObject; StartGroup = 0; StartObject = 0; EndGroup = 0
+    }
+    let subDgEot : MoqSubscribeMsg = {
+        SubscribeId = 2; TrackAlias = 71; Namespace = ns; TrackName = tnB; TrackNameHash = tnBHash
+        SubscriberPriority = 1; GroupOrder = GroupOrder.GroupOrderAscending
+        FilterType = FilterType.FilterLatestObject; StartGroup = 0; StartObject = 0; EndGroup = 0
+    }
+    let (_, srvEot1) = MoqControlStateMachine.onRecvControlMessage srvEot0 (MsgSubscribe subStreamEot)
+    let (_, srvEot2) = MoqControlStateMachine.onRecvControlMessage srvEot1 (MsgSubscribe subDgEot)
+
+    let dmE0 = MoqDataMapper.createDataMapper ()
+    let sidE1 = makeStreamIdOrZero fails QuicRole.QuicRoleServer true 0
+    let sidE2 = makeStreamIdOrZero fails QuicRole.QuicRoleServer true 1
+    let bufE1 = View.ofArray (Array.zeroCreate 64)
+    let bufE2 = View.ofArray (Array.zeroCreate 64)
+    let paySmall = makeBytes [ 0xAA; 0xBB ]
+    let ce1H = match MoqWireCodec.encodeSubgroupHeader bufE1 (Faults.create 64) { TrackAlias = 70; GroupId = 1; SubgroupId = 0; PublisherPriority = 1 } with | (Ok c, _) -> c | _ -> Faults.create 0
+    let fEot = match MoqWireCodec.encodeSubgroupObjectHeaderInto hdrBuf (Faults.create 32) emptyAux { ObjectId = 0; ExtensionHeaders = MoqTypes.emptySpan (); Status = ObjectStatus.ObjStatusEndOfTrack; Payload = MoqTypes.emptySpan () } with | (Ok f, _) -> f | _ -> { HeaderOff = 0; HeaderLen = 0; PayloadView = MoqTypes.emptySpan () }
+    let ce1End = gatherZeroCopyFrame bufE1 ce1H (View.asReadOnly hdrBuf) paySmall fEot
+
+    let ce2H = match MoqWireCodec.encodeSubgroupHeader bufE2 (Faults.create 64) { TrackAlias = 70; GroupId = 2; SubgroupId = 0; PublisherPriority = 1 } with | (Ok c, _) -> c | _ -> Faults.create 0
+    let fNorm = match MoqWireCodec.encodeSubgroupObjectHeaderInto hdrBuf (Faults.create 32) emptyAux { ObjectId = 0; ExtensionHeaders = MoqTypes.emptySpan (); Status = ObjectStatus.ObjStatusNormal; Payload = { Offset = 0; Len = 2 } } with | (Ok f, _) -> f | _ -> { HeaderOff = 0; HeaderLen = 0; PayloadView = MoqTypes.emptySpan () }
+    let ce2End = gatherZeroCopyFrame bufE2 ce2H (View.asReadOnly hdrBuf) paySmall fNorm
+
+    let (_, dmE1, cE1) = MoqDataMapper.openIncomingSubgroupStream srvEot2 dmE0 sidE1 (View.asReadOnly bufE1) (Faults.create ce1End.Offset)
+    let (_, dmE2, cE2) = MoqDataMapper.openIncomingSubgroupStream srvEot2 dmE1 sidE2 (View.asReadOnly bufE2) (Faults.create ce2End.Offset)
+    // Stream 1 delivers EndOfTrack (0x05) -> marks subscription entry track-ended!
+    let (rEot1, dmE3, _) = MoqDataMapper.decodeNextSubgroupObject srvEot2 dmE2 sidE1 (View.asReadOnly bufE1) cE1
+    assertTrue fails (match rEot1 with | Ok o -> o.Status = ObjectStatus.ObjStatusEndOfTrack | _ -> false) "B10: stream 1 EndOfTrack accepted"
+    assertTrue fails (MoqControlStateMachine.isTrackEnded srvEot2 70) "B10: subscription entry marked track-ended"
+    // Already-open Stream 2 on SAME TrackAlias 70 MUST reject subsequent object!
+    let (rEot2, _, _) = MoqDataMapper.decodeNextSubgroupObject srvEot2 dmE3 sidE2 (View.asReadOnly bufE2) cE2
+    assertTrue fails (match rEot2 with | Error MoqProtocolViolation -> true | _ -> false) "B10: stream 2 on track-ended alias 70 REJECTED"
+    // Newly-opened Stream 3 on SAME TrackAlias 70 MUST also reject!
+    let sidE3 = makeStreamIdOrZero fails QuicRole.QuicRoleServer true 2
+    let (rEot3, _, _) = MoqDataMapper.openIncomingSubgroupStream srvEot2 dmE3 sidE3 (View.asReadOnly bufE2) (Faults.create ce2End.Offset)
+    assertTrue fails (match rEot3 with | Error MoqProtocolViolation -> true | _ -> false) "B10: new stream 3 on track-ended alias 70 REJECTED"
+
+    // Datagram track-wide EndOfTrack: status datagram 0x05 -> subsequent datagram on alias 71 REJECTED!
+    let guardBig = makeDefaultDgramGuard fails 1000 1000
+    let dgEotSt : MoqObjectDatagram = {
+        TrackAlias = 71; GroupId = 1; ObjectId = 0; PublisherPriority = 1
+        ExtensionHeaders = MoqTypes.emptySpan (); IsStatusOnly = true
+        Status = ObjectStatus.ObjStatusEndOfTrack; Payload = MoqTypes.emptySpan ()
+    }
+    let dgEotBuf = View.ofArray (Array.zeroCreate 64)
+    let fDgEot = match MoqWireCodec.encodeObjectDatagramHeaderInto hdrBuf (Faults.create 32) emptyAux dgEotSt with | (Ok f, _) -> f | _ -> { HeaderOff = 0; HeaderLen = 0; PayloadView = MoqTypes.emptySpan () }
+    let wDgEot = gatherZeroCopyFrame dgEotBuf (Faults.create 64) (View.asReadOnly hdrBuf) paySmall fDgEot
+    let (rDgEot, _) = MoqDataMapper.receiveObjectDatagram srvEot2 guardBig false (View.asReadOnly dgEotBuf) (Faults.create wDgEot.Offset)
+    assertTrue fails (match rDgEot with | Ok o -> o.Status = ObjectStatus.ObjStatusEndOfTrack | _ -> false) "B10: datagram EndOfTrack accepted"
+    let dgAfterEot : MoqObjectDatagram = {
+        TrackAlias = 71; GroupId = 2; ObjectId = 0; PublisherPriority = 1
+        ExtensionHeaders = MoqTypes.emptySpan (); IsStatusOnly = false
+        Status = ObjectStatus.ObjStatusNormal; Payload = { Offset = 0; Len = 2 }
+    }
+    let fDgAfter = match MoqWireCodec.encodeObjectDatagramHeaderInto hdrBuf (Faults.create 32) emptyAux dgAfterEot with | (Ok f, _) -> f | _ -> { HeaderOff = 0; HeaderLen = 0; PayloadView = MoqTypes.emptySpan () }
+    let wDgAfter = gatherZeroCopyFrame dgEotBuf (Faults.create 64) (View.asReadOnly hdrBuf) paySmall fDgAfter
+    let (rDgAfter, _) = MoqDataMapper.receiveObjectDatagram srvEot2 guardBig false (View.asReadOnly dgEotBuf) (Faults.create wDgAfter.Offset)
+    assertTrue fails (match rDgAfter with | Error MoqProtocolViolation -> true | _ -> false) "B10: datagram after EndOfTrack on alias 71 REJECTED"
+
+    // B12: RFC 9221 section 3 exact boundary datagram receive guard (LocalMaxDatagramFrameSize = 20)!
+    // MoQ payload header is 6 bytes (0x01, alias=5, grp=1, obj=0, prio=1, extLen=0).
+    // With 14-byte payload -> 20-byte MoQ payload -> 0x30 adds 1B = 21B > 20 -> REJECTED!
+    // With 13-byte payload -> 19-byte MoQ payload -> 0x30 adds 1B = 20B <= 20 -> ACCEPTED; 0x31 adds 2B = 21B > 20 -> REJECTED!
+    // With 12-byte payload -> 18-byte MoQ payload -> 0x31 adds 2B = 20B <= 20 -> ACCEPTED!
+    let guard20 = makeDefaultDgramGuard fails 20 20
+    let pay14 = makeBytes (Array.zeroCreate 14)
+    let dgWire20 = View.ofArray (Array.zeroCreate 64)
+    let mkDgPayloadLen (pLen: int) : int =
+        if pLen < 0 then 0
+        else
+            let m : MoqObjectDatagram = {
+                TrackAlias = 5; GroupId = 1; ObjectId = 0; PublisherPriority = 1
+                ExtensionHeaders = MoqTypes.emptySpan (); IsStatusOnly = false
+                Status = ObjectStatus.ObjStatusNormal; Payload = { Offset = 0; Len = pLen }
+            }
+            match MoqWireCodec.encodeObjectDatagramHeaderInto hdrBuf (Faults.create 32) emptyAux m with
+            | (Ok f, _) -> (gatherZeroCopyFrame dgWire20 (Faults.create 64) (View.asReadOnly hdrBuf) pay14 f).Offset
+            | _ -> 0
+
+    let len20 = mkDgPayloadLen 14
+    assertTrue fails (len20 = 20) "B12: 20-byte MoQ payload constructed"
+    assertTrue fails (match MoqWireCodec.decodeObjectDatagramGuarded guard20 false (View.asReadOnly dgWire20) (Faults.create len20) with | (Error MoqDatagramTooLarge, cE) -> cE.Fault = FaultKind.FaultBoundsExceeded | _ -> false) "B12: 20B MoQ payload with cap=20 (0x30 -> 21B) REJECTED"
+
+    let len19 = mkDgPayloadLen 13
+    assertTrue fails (len19 = 19) "B12: 19-byte MoQ payload constructed"
+    assertTrue fails (match MoqWireCodec.decodeObjectDatagramGuarded guard20 false (View.asReadOnly dgWire20) (Faults.create len19) with | (Ok _, _) -> true | _ -> false) "B12: 19B MoQ payload with cap=20 (0x30 -> 20B) ACCEPTED"
+    assertTrue fails (match MoqWireCodec.decodeObjectDatagramGuarded guard20 true (View.asReadOnly dgWire20) (Faults.create len19) with | (Error MoqDatagramTooLarge, _) -> true | _ -> false) "B12: 19B MoQ payload with cap=20 (0x31 -> 21B) REJECTED"
+
+    let len18 = mkDgPayloadLen 12
+    assertTrue fails (len18 = 18) "B12: 18-byte MoQ payload constructed"
+    assertTrue fails (match MoqWireCodec.decodeObjectDatagramGuarded guard20 true (View.asReadOnly dgWire20) (Faults.create len18) with | (Ok _, _) -> true | _ -> false) "B12: 18B MoQ payload with cap=20 (0x31 -> 20B) ACCEPTED"
+
+    // Namespace bounds: 0 -> rejected, 33 -> rejected, 32 -> accepted
+    assertTrue fails (match MoqWireCodec.decodeNamespace (makeBytes [ 0x00 ]) (Faults.create 1) with | (Error MoqNamespaceLimitExceeded, _) -> true | _ -> false) "neg: namespace tuple count 0"
+    assertTrue fails (match MoqWireCodec.decodeNamespace (makeBytes [ 33 ]) (Faults.create 1) with | (Error MoqNamespaceLimitExceeded, _) -> true | _ -> false) "neg: namespace tuple count 33"
+    let ns32Arr = Array.zeroCreate 65
+    ns32Arr.[0] <- 32
+    let mutable k = 0
+    while k < 32 do
+        ns32Arr.[1 + k * 2] <- 1
+        ns32Arr.[2 + k * 2] <- 0x41 + (k % 26)
+        k <- k + 1
+    assertTrue fails (match MoqWireCodec.decodeNamespace (makeBytes ns32Arr) (Faults.create 65) with | (Ok nsOk, cOk) -> nsOk.TupleCount = 32 && cOk.Offset = 65 | _ -> false) "pos boundary: namespace tuple count 32"
+
+/// Test 6 (B10 + B14): Fault-injection — Resetting one subgroup QUIC stream under congestion drops ONLY
+/// that subgroup while an independent concurrent track ("video" vs "audio") continues delivering objects
+/// byte-for-byte with zero subscription leak.
+let testSubgroupResetIsolation (fails: int array) : unit =
+    let (client0, _server0) = establishSessionPair fails
+    let auxDst = View.ofArray (Array.zeroCreate 64)
+    let hdrBuf = View.ofArray (Array.zeroCreate 32)
+    let emptyAux = makeBytes (Array.zeroCreate 4)
+    let (ns, nsEnd) = buildTwoPartNamespace fails auxDst [ 0x74; 0x31 ] [ 0x61 ]
+    let off = if nsEnd < 0 || nsEnd > 32 then 0 else nsEnd
+    let vidSpan = writeTrackName auxDst off [ 0x76; 0x69; 0x64; 0x65; 0x6F ]       // "video"
+    let audSpan = writeTrackName auxDst (off + 5) [ 0x61; 0x75; 0x64; 0x69; 0x6F ] // "audio"
+    let auxRoR = View.asReadOnly auxDst
+    let vidHash = MoqTypes.computeSpanHash auxRoR vidSpan.Offset vidSpan.Len
+    let audHash = MoqTypes.computeSpanHash auxRoR audSpan.Offset audSpan.Len
+
+    let sub1 : MoqSubscribeMsg = {
+        SubscribeId = 1; TrackAlias = 10; Namespace = ns; TrackName = vidSpan; TrackNameHash = vidHash
+        SubscriberPriority = 10; GroupOrder = GroupOrder.GroupOrderAscending
+        FilterType = FilterType.FilterLatestObject; StartGroup = 0; StartObject = 0; EndGroup = 0
+    }
+    let sub2 : MoqSubscribeMsg = {
+        SubscribeId = 2; TrackAlias = 20; Namespace = ns; TrackName = audSpan; TrackNameHash = audHash
+        SubscriberPriority = 20; GroupOrder = GroupOrder.GroupOrderAscending
+        FilterType = FilterType.FilterLatestObject; StartGroup = 0; StartObject = 0; EndGroup = 0
+    }
+    let c1 = match MoqControlStateMachine.registerOutgoingSubscribe client0 sub1 with | Ok s -> s | Error _ -> client0
+    let c2 = match MoqControlStateMachine.registerOutgoingSubscribe c1 sub2 with | Ok s -> s | Error _ -> c1
+    assertTrue fails (MoqControlStateMachine.activeSubscriptionCount c2 = 2) "fault-reset: 2 distinct track subscriptions active"
+
+    let sidA = makeStreamIdOrZero fails QuicRole.QuicRoleServer true 0
+    let sidB = makeStreamIdOrZero fails QuicRole.QuicRoleServer true 1
+    let bufA = View.ofArray (Array.zeroCreate 128)
+    let bufB = View.ofArray (Array.zeroCreate 128)
+    let payA0 = [ 0x11; 0x12; 0x13 ]
+    let payB0 = [ 0x21; 0x22; 0x23; 0x24 ]
+    let payB1 = [ 0x31; 0x32; 0x33; 0x34; 0x35 ]
+
+    let cA1 = match MoqWireCodec.encodeSubgroupHeader bufA (Faults.create 128) { TrackAlias = 10; GroupId = 1; SubgroupId = 0; PublisherPriority = 5 } with | (Ok c, _) -> c | _ -> Faults.create 0
+    let fA0 = match MoqWireCodec.encodeSubgroupObjectHeaderInto hdrBuf (Faults.create 32) emptyAux { ObjectId = 0; ExtensionHeaders = MoqTypes.emptySpan (); Status = ObjectStatus.ObjStatusNormal; Payload = { Offset = 0; Len = 3 } } with | (Ok f, _) -> f | _ -> { HeaderOff = 0; HeaderLen = 0; PayloadView = MoqTypes.emptySpan () }
+    let cA2 = gatherZeroCopyFrame bufA cA1 (View.asReadOnly hdrBuf) (makeBytes payA0) fA0
+
+    let cB1 = match MoqWireCodec.encodeSubgroupHeader bufB (Faults.create 128) { TrackAlias = 20; GroupId = 2; SubgroupId = 0; PublisherPriority = 5 } with | (Ok c, _) -> c | _ -> Faults.create 0
+    let fB0 = match MoqWireCodec.encodeSubgroupObjectHeaderInto hdrBuf (Faults.create 32) emptyAux { ObjectId = 0; ExtensionHeaders = MoqTypes.emptySpan (); Status = ObjectStatus.ObjStatusNormal; Payload = { Offset = 0; Len = 4 } } with | (Ok f, _) -> f | _ -> { HeaderOff = 0; HeaderLen = 0; PayloadView = MoqTypes.emptySpan () }
+    let cB2 = gatherZeroCopyFrame bufB cB1 (View.asReadOnly hdrBuf) (makeBytes payB0) fB0
+    let fB1 = match MoqWireCodec.encodeSubgroupObjectHeaderInto hdrBuf (Faults.create 32) emptyAux { ObjectId = 1; ExtensionHeaders = MoqTypes.emptySpan (); Status = ObjectStatus.ObjStatusNormal; Payload = { Offset = 0; Len = 5 } } with | (Ok f, _) -> f | _ -> { HeaderOff = 0; HeaderLen = 0; PayloadView = MoqTypes.emptySpan () }
+    let cB3 = gatherZeroCopyFrame bufB cB2 (View.asReadOnly hdrBuf) (makeBytes payB1) fB1
+
+    let roA = View.asReadOnly bufA
+    let roB = View.asReadOnly bufB
+    let dm0 = MoqDataMapper.createDataMapper ()
+    let (_, dm1, dcA1) = MoqDataMapper.openIncomingSubgroupStream c2 dm0 sidA roA (Faults.create cA2.Offset)
+    let (_, dm2, dcB1) = MoqDataMapper.openIncomingSubgroupStream c2 dm1 sidB roB (Faults.create cB3.Offset)
+    assertTrue fails (MoqDataMapper.activeSubgroupCount dm2 = 2) "fault-reset: 2 active subgroups"
+
+    let (rA0, dm3, _) = MoqDataMapper.decodeNextSubgroupObject c2 dm2 sidA roA dcA1
+    assertTrue fails (match rA0 with | Ok o -> o.ObjectId = 0 && bytesMatchSlice roA o.Payload.Offset payA0 | _ -> false) "fault-reset: stream A obj0"
+    let (rB0, dm4, dcB2) = MoqDataMapper.decodeNextSubgroupObject c2 dm3 sidB roB dcB1
+    assertTrue fails (match rB0 with | Ok o -> o.ObjectId = 0 && bytesMatchSlice roB o.Payload.Offset payB0 | _ -> false) "fault-reset: stream B obj0"
+
+    let hasValidResetArrays =
+        dm4.SgActive.Length >= MOQ_MAX_SUBGROUP_STREAMS
+        && dm4.SgStreamId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+        && dm4.SgTrackAlias.Length >= MOQ_MAX_SUBGROUP_STREAMS
+        && dm4.SgGroupId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+        && dm4.SgSubgroupId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+        && dm4.SgPubPriority.Length >= MOQ_MAX_SUBGROUP_STREAMS
+        && dm4.SgHasLastObj.Length >= MOQ_MAX_SUBGROUP_STREAMS
+        && dm4.SgLastObjId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+        && dm4.SgEnded.Length >= MOQ_MAX_SUBGROUP_STREAMS
+        && c2.SubState.Length >= MOQ_MAX_SUBSCRIPTIONS
+        && c2.SubId.Length >= MOQ_MAX_SUBSCRIPTIONS
+        && c2.SubAlias.Length >= MOQ_MAX_SUBSCRIPTIONS
+        && c2.SubTrackIdentityHash.Length >= MOQ_MAX_SUBSCRIPTIONS
+    assertTrue fails hasValidResetArrays "B14: reset arrays have exact fixed capacities"
+    let resetRes =
+        if dm4.SubgroupResetCount < 2147483647
+            && dm4.SgActive.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && dm4.SgStreamId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && dm4.SgTrackAlias.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && dm4.SgGroupId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && dm4.SgSubgroupId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && dm4.SgPubPriority.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && dm4.SgHasLastObj.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && dm4.SgLastObjId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && dm4.SgEnded.Length >= MOQ_MAX_SUBGROUP_STREAMS
+            && c2.SubState.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && c2.SubId.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && c2.SubAlias.Length >= MOQ_MAX_SUBSCRIPTIONS
+            && c2.SubTrackIdentityHash.Length >= MOQ_MAX_SUBSCRIPTIONS then
+            MoqDataMapper.onSubgroupStreamResetChecked c2 dm4 sidA 1 1
+        elif dm4.SubgroupResetCount < 2147483647 then
+            MoqDataMapper.onSubgroupStreamReset c2 dm4 sidA
+        else
+            assertTrue fails false "B14: dm4.SubgroupResetCount unexpectedly saturated"
+            {
+                WasActive = false; ClearedSlot = -1; PrevActiveObserved = 0; RemainingSubgroups = 0
+                NextSubgroupResetCount = 0; PreservedSubscriptions = 0
+                NextSgActive = dm4.SgActive; NextSgStreamId = dm4.SgStreamId
+                NextSgTrackAlias = dm4.SgTrackAlias; NextSgGroupId = dm4.SgGroupId; NextSgSubgroupId = dm4.SgSubgroupId
+                PreservedSubState = c2.SubState; PreservedSubId = c2.SubId
+                PreservedSubAlias = c2.SubAlias; PreservedSubTrackIdentityHash = c2.SubTrackIdentityHash
+                PreservedControl = c2; Mapper = dm4
+            }
+    let dm5 = resetRes.Mapper
+    assertTrue fails (resetRes.WasActive && resetRes.ClearedSlot = 0 && resetRes.PrevActiveObserved = 2 && resetRes.RemainingSubgroups = 1 && resetRes.NextSubgroupResetCount = dm4.SubgroupResetCount + 1 && dm5.SubgroupResetCount = dm4.SubgroupResetCount + 1 && resetRes.PreservedSubscriptions = 2) "fault-reset: reset drops ONLY sidA, increments reset count by exact +1, and preserves 2 subscriptions"
+    assertTrue fails (dm5.SgActive.[0] = 0 && dm5.SgStreamId.[0] = 0 && dm5.SgTrackAlias.[0] = 0 && dm5.SgGroupId.[0] = 0 && dm5.SgSubgroupId.[0] = 0) "B14: cleared target slot 0 zeroes Active, StreamId, TrackAlias, GroupId, and SubgroupId"
+    assertTrue fails (resetRes.NextSgActive.[1] = 1 && dm5.SgActive.[1] = 1 && resetRes.NextSgStreamId.[1] = sidB.Value && dm5.SgStreamId.[1] = sidB.Value && resetRes.NextSgTrackAlias.[1] = 20 && dm5.SgTrackAlias.[1] = 20 && resetRes.NextSgGroupId.[1] = 2 && dm5.SgGroupId.[1] = 2 && resetRes.NextSgSubgroupId.[1] = 0 && dm5.SgSubgroupId.[1] = 0 && resetRes.PreservedSubState.[1] = c2.SubState.[1] && resetRes.PreservedControl.SubState.[1] = c2.SubState.[1] && resetRes.PreservedSubId.[1] = 2 && resetRes.PreservedControl.SubId.[1] = 2 && resetRes.PreservedSubAlias.[1] = 20 && resetRes.PreservedControl.SubAlias.[1] = 20 && resetRes.PreservedSubTrackIdentityHash.[1] = c2.SubTrackIdentityHash.[1] && resetRes.PreservedControl.SubTrackIdentityHash.[1] = c2.SubTrackIdentityHash.[1]) "B14: checked reset proves unaffected slot 1 & subscription slot 1 preserved verbatim on returned arrays"
+    assertTrue fails (MoqDataMapper.activeSubgroupCount dm5 = 1 && MoqDataMapper.countActiveSubgroupSlots dm5 = 1) "B14: reset occupancy count matches actual occupied slots"
+    assertTrue fails (not (MoqDataMapper.isSubgroupStreamActive dm5 sidA) && MoqDataMapper.isSubgroupStreamActive dm5 sidB) "fault-reset: sidA removed, sidB intact"
+
+    let (rAafter, _, _) = MoqDataMapper.decodeNextSubgroupObject c2 dm5 sidA roA (Faults.create 0)
+    assertTrue fails (match rAafter with | Error MoqTrackDoesNotExist -> true | _ -> false) "fault-reset: sidA rejects post-reset reads"
+
+    let (rB1, dm6, dcB3) = MoqDataMapper.decodeNextSubgroupObject c2 dm5 sidB roB dcB2
+    match rB1 with
+    | Ok o ->
+        assertTrue fails (o.TrackAlias = 20 && o.GroupId = 2 && o.ObjectId = 1 && o.Payload.Len = 5 && dcB3.Offset = cB3.Offset && bytesMatchSlice roB o.Payload.Offset payB1) "fault-reset: stream B obj1 exact bytes after sidA reset"
+    | Error _ -> assertTrue fails false "fault-reset: stream B stalled after sidA reset"
+    assertTrue fails (MoqDataMapper.activeSubgroupCount dm6 = 1) "fault-reset: stream B cleanly tracked"
+
+/// Test 7: Fault-injection — Corrupting QuicVarInt length prefix on control stream sets sticky Cursor.Fault
+/// and transitions session cleanly to MoqSessionFaulted.
+let testCorruptControlVarIntStickyFault (fails: int array) : unit =
+    let (cli1, _srv1) = establishSessionPair fails
+    let corruptLenBytes = makeBytes [ 0x0A; 0x80; 0x02; 0x00; 0x00; 0x01 ]
+    let (res1, stFault1, cFault1) = MoqControlStateMachine.stepControlStreamFrame cli1 corruptLenBytes (Faults.create 6) false
+    assertTrue fails (match res1 with | Error (MoqCursorFaulted FaultKind.FaultLengthOverflow) -> true | _ -> false) "fault-varint: length overflow returns MoqCursorFaulted"
+    assertTrue fails (cFault1.Fault = FaultKind.FaultLengthOverflow && stFault1.Phase = MoqSessionPhase.MoqSessionFaulted && stFault1.LastCursorFault = FaultKind.FaultLengthOverflow) "fault-varint: cursor & session faulted"
+
+    let validUnsub = makeBytes [ 0x0A; 0x01; 0x01 ]
+    let (resSticky, stFault2, cFault2) = MoqControlStateMachine.stepControlStreamFrame stFault1 validUnsub cFault1 false
+    assertTrue fails (match resSticky with | Error (MoqCursorFaulted FaultKind.FaultLengthOverflow) -> true | _ -> false) "fault-varint: sticky fault preserved on retry"
+    assertTrue fails (cFault2.Fault = FaultKind.FaultLengthOverflow && cFault2.Offset = cFault1.Offset && stFault2.Phase = MoqSessionPhase.MoqSessionFaulted) "fault-varint: faulted cursor never advances"
+
+    let (cli2, _) = establishSessionPair fails
+    let truncLenBytes = makeBytes [ 0x0A; 0xC0; 0x00; 0x00 ]
+    let (resNeed, stWait, cWait) = MoqControlStateMachine.stepControlStreamFrame cli2 truncLenBytes (Faults.create 4) false
+    assertTrue fails ((match resNeed with | Error MoqNeedMoreData -> true | _ -> false) && Faults.isOk cWait && stWait.Phase = MoqSessionPhase.MoqSessionEstablished) "fault-varint: incomplete prefix before EOF yields NeedMoreData"
+
+    let (resEof, stEof, cEof) = MoqControlStateMachine.stepControlStreamFrame cli2 truncLenBytes (Faults.create 4) true
+    assertTrue fails ((match resEof with | Error MoqTruncatedFrame -> true | _ -> false) && cEof.Fault = FaultKind.FaultTruncated && stEof.Phase = MoqSessionPhase.MoqSessionFaulted) "fault-varint: EOF truncation faults cursor & session"
+
+let main () : int =
+    let fails : int array = Array.zeroCreate 1
+    testGoldenDraft10Vectors fails
+    testEnumerationsAndControlBoundaries fails
+    testFullSessionEndToEnd fails
+    testPriorityAndExpiryTailDrop fails
+    testNegativeControls fails
+    testSubgroupResetIsolation fails
+    testCorruptControlVarIntStickyFault fails
+    if fails.[0] = 0 then
+        Console.writeln "ProtocolsMoqTests: ALL PASSED"
+        0
+    else
+        Console.writeln "ProtocolsMoqTests: FAILED"
+        1

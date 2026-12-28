@@ -1,0 +1,1525 @@
+///{ Stratum 5: Pure sans-IO MoQ Transport bidirectional control stream state machine
+     (Fidelity.Transport #36, TR-002, TR-003, TR-004, TR-005, TR-014, TR-017, TR-025).
+     - Strict lifecycle: Init -> AwaitSetup -> Established -> Draining (GOAWAY) -> Closed / Faulted.
+     - Fatal session errors transition deterministically to MoqSessionFaulted; recoverable request
+       rejections (including Joining FETCH validation failures and *_ERROR responses) preserve
+       MoqSessionEstablished while reclaiming slots cleanly.
+     - Bidirectional request direction ownership (DIR_LOCAL vs DIR_PEER) across ANNOUNCE, SUBSCRIBE,
+       and FETCH tables with symmetric outbound *_ERROR cleanup transitions.
+     - Session-wide monotonic Subscribe/Fetch IDs with MAX_SUBSCRIBE_ID (0x15) credit replenishment
+       (default 0 when omitted in draft-10 SETUP).
+     - Canonical track identity, single forwarding preference per TrackAlias, and track-wide EndOfTrack state.
+     - Bounded fixed-capacity SoA tables for ANNOUNCE (32), SUBSCRIBE (64), and FETCH (32).
+     - Inline ProofKernel contracts binding table occupancy counts to actual occupied slots,
+       unaffected slot preservation, returned state fields, and monotonic request-ID advancement.
+}///
+module Fidelity.Transport.Protocols.Moq.MoqControlStateMachine
+
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Quic.Contracts.QuicVarInt
+open Fidelity.Transport.Protocols.Moq.MoqTypes
+open Fidelity.Transport.Protocols.Moq.MoqWireCodec
+
+let literal SLOT_EMPTY = 0
+let literal SLOT_PENDING = 1
+let literal SLOT_ACTIVE = 2
+
+let literal DIR_NONE = 0
+let literal DIR_LOCAL = 1
+let literal DIR_PEER = 2
+
+let literal DELIVERY_MODE_UNSET = 0
+let literal DELIVERY_MODE_STREAM = 1
+let literal DELIVERY_MODE_DATAGRAM = 2
+
+/// Read-only snapshot of an active/pending subscription entry for data-plane correlation.
+type MoqSubscriptionInfo : struct = {
+    SubscribeId: int
+    TrackAlias: int
+    TrackIdentityHash: int
+    SubscriberPriority: int
+    GroupOrder: GroupOrder
+    StartGroup: int
+    StartObject: int
+    HasEndGroup: bool
+    EndGroup: int
+    ExpiresMs: int
+    IsActive: bool
+    IsTrackEnded: bool
+    DeliveryModeCode: int
+}
+    invariant (
+        0 <= SubscribeId && SubscribeId <= 4611686018427387903
+        && 0 <= TrackAlias && TrackAlias <= 4611686018427387903
+        && 0 <= TrackIdentityHash
+        && 0 <= SubscriberPriority && SubscriberPriority <= 255
+        && 0 <= StartGroup && StartGroup <= 4611686018427387903
+        && 0 <= StartObject && StartObject <= 4611686018427387903
+        && 0 <= EndGroup && EndGroup <= 4611686018427387903
+        && 0 <= ExpiresMs && ExpiresMs <= 4611686018427387903
+        && 0 <= DeliveryModeCode && DeliveryModeCode <= 2)
+
+/// ProofKernel-verified table slot update outcome connecting exact occupied count to slot array contents.
+type TableSlotUpdateResult = {
+    PrevCount: int
+    NextCount: int
+    NextStates: int array
+}
+    invariant (0 <= PrevCount && 0 <= NextCount)
+
+/// Bounded fixed-capacity sans-IO MoQ control session state (zero unbounded heap growth).
+type MoqControlState = {
+    EndpointRole: MoqEndpointRole
+    LocalRole: MoqRole
+    Phase: MoqSessionPhase
+    NegotiatedVersion: int
+    LocalMaxSubscribeId: int
+    PeerMaxSubscribeId: int
+    HighestLocalRequestId: int
+    HighestPeerRequestId: int
+    LastCursorFault: FaultKind
+    ActiveAnnounceCount: int
+    ActiveSubscribeCount: int
+    ActiveFetchCount: int
+    // Fixed-capacity (32) ANNOUNCE SoA table
+    AnnState: int array
+    AnnDir: int array
+    AnnTupleCount: int array
+    AnnKeyHash: int array
+    // Fixed-capacity (64) SUBSCRIBE SoA table
+    SubState: int array
+    SubDir: int array
+    SubId: int array
+    SubAlias: int array
+    SubNsTupleCount: int array
+    SubNsKeyHash: int array
+    SubTrackNameLen: int array
+    SubTrackNameHash: int array
+    SubTrackIdentityHash: int array
+    SubPriority: int array
+    SubGroupOrder: int array
+    SubFilterType: int array
+    SubStartGroup: int array
+    SubStartObject: int array
+    SubHasEndGroup: int array
+    SubEndGroup: int array
+    SubExpiresMs: int array
+    SubDeliveryMode: int array
+    SubTrackEnded: int array
+    // Fixed-capacity (32) FETCH SoA table
+    FetchState: int array
+    FetchDir: int array
+    FetchSubId: int array
+    FetchTypeCode: int array
+    FetchStartGroup: int array
+    FetchStartObject: int array
+    FetchEndGroup: int array
+    FetchEndObject: int array
+}
+    invariant (
+        0 <= NegotiatedVersion && NegotiatedVersion <= 4611686018427387903
+        && 0 <= LocalMaxSubscribeId && LocalMaxSubscribeId <= 4611686018427387903
+        && 0 <= PeerMaxSubscribeId && PeerMaxSubscribeId <= 4611686018427387903
+        && -1 <= HighestLocalRequestId && HighestLocalRequestId <= 4611686018427387903
+        && -1 <= HighestPeerRequestId && HighestPeerRequestId <= 4611686018427387903
+        && 0 <= ActiveAnnounceCount && ActiveAnnounceCount <= 32
+        && 0 <= ActiveSubscribeCount && ActiveSubscribeCount <= 64
+        && 0 <= ActiveFetchCount && ActiveFetchCount <= 32)
+
+/// ProofKernel-verified control transition outcome carrying exact next state and flat monotonic invariants.
+type MoqControlTransitionOutcome = {
+    IsOk: bool
+    ErrorCode: MoqError
+    NextPhase: MoqSessionPhase
+    NextHighestPeerRequestId: int
+    NextHighestLocalRequestId: int
+    NextPeerMaxSubscribeId: int
+    NextActiveAnnounceCount: int
+    NextActiveSubscribeCount: int
+    NextActiveFetchCount: int
+    State: MoqControlState
+}
+
+signature
+    val createSession (endpointRole: MoqEndpointRole) (localRole: MoqRole) (localMaxSubscribeId: int) : Result<MoqControlState, MoqError>
+    val beginClientSetup (st: MoqControlState) (setup: MoqClientSetupMsg) : Result<MoqControlState, MoqError>
+    val sendMaxSubscribeId (st: MoqControlState) (newMaxSubscribeId: int) : Result<MoqControlState, MoqError>
+    val registerOutgoingAnnounce (st: MoqControlState) (msg: MoqAnnounceMsg) : Result<MoqControlState, MoqError>
+    val registerOutgoingSubscribe (st: MoqControlState) (msg: MoqSubscribeMsg) : Result<MoqControlState, MoqError>
+    val registerOutgoingFetch (st: MoqControlState) (msg: MoqFetchMsg) : Result<MoqControlState, MoqError>
+    val onSendUnannounce (st: MoqControlState) (ns: MoqNamespaceSpan) : Result<MoqControlState, MoqError>
+    val onSendUnsubscribe (st: MoqControlState) (subscribeId: int) : Result<MoqControlState, MoqError>
+    val onSendSubscribeDone (st: MoqControlState) (subscribeId: int) : Result<MoqControlState, MoqError>
+    val onSendFetchCancel (st: MoqControlState) (subscribeId: int) : Result<MoqControlState, MoqError>
+    val onSendAnnounceOk (st: MoqControlState) (ns: MoqNamespaceSpan) : Result<MoqControlState, MoqError>
+    val onSendAnnounceError (st: MoqControlState) (ns: MoqNamespaceSpan) : Result<MoqControlState, MoqError>
+    val onSendSubscribeOk (st: MoqControlState) (msg: MoqSubscribeOkMsg) : Result<MoqControlState, MoqError>
+    val onSendSubscribeError (st: MoqControlState) (subscribeId: int) : Result<MoqControlState, MoqError>
+    val onSendFetchOk (st: MoqControlState) (msg: MoqFetchOkMsg) : Result<MoqControlState, MoqError>
+    val onSendFetchError (st: MoqControlState) (subscribeId: int) : Result<MoqControlState, MoqError>
+    val beginGoaway (st: MoqControlState) : Result<MoqControlState, MoqError>
+    val closeSession (st: MoqControlState) : MoqControlState
+    val applyControlTransition (st: MoqControlState) (msg: MoqControlMessage) : MoqControlTransitionOutcome
+    val onRecvControlMessage (st: MoqControlState) (msg: MoqControlMessage) : Result<MoqControlState, MoqError> * MoqControlState
+    val stepControlStreamFrame (st: MoqControlState) (src: ReadOnlyView<int>) (cur: Cursor) (isEndOfStream: bool) : Result<MoqControlMessage, MoqError> * MoqControlState * Cursor
+    val hasTrackAlias (st: MoqControlState) (trackAlias: int) : bool
+    val bindTrackDeliveryMode (st: MoqControlState) (trackAlias: int) (mode: DeliveryMode) : Result<MoqControlState, MoqError>
+    val isTrackEnded (st: MoqControlState) (trackAlias: int) : bool
+    val markTrackEnded (st: MoqControlState) (trackAlias: int) : Result<MoqControlState, MoqError>
+    val lookupSubscriptionByAlias (st: MoqControlState) (trackAlias: int) : Result<MoqSubscriptionInfo, MoqError>
+    val lookupSubscriptionById (st: MoqControlState) (subscribeId: int) : Result<MoqSubscriptionInfo, MoqError>
+    val activeSubscriptionCount (st: MoqControlState) : int
+    val activeAnnounceCount (st: MoqControlState) : int
+    val activeFetchCount (st: MoqControlState) : int
+    val countOccupiedAnnSlots (st: MoqControlState) : int
+    val countOccupiedSubSlots (st: MoqControlState) : int
+    val countOccupiedFetchSlots (st: MoqControlState) : int
+end
+
+module MoqControlStateMachine : gradeZero =
+    /// Copies `prevStates.[startIdx .. endIdx - 1]` verbatim into `nextStates` and accumulates
+    /// the exact number of occupied (`<> SLOT_EMPTY`) slots onto `accCnt`, proving both exact
+    /// range bounds (`accCnt <= cnt <= accCnt + (endIdx - startIdx)`, `cnt + slack <= endIdx`)
+    /// and element-wise verbatim copy over `[startIdx .. endIdx - 1]`.
+    let copyCountRange
+        (prevStates: int array)
+        (nextStates: int array)
+        (startIdx: int)
+        (endIdx: int)
+        (accCnt: int)
+        (slack: int) : int =
+        require (
+            0 <= startIdx && startIdx <= endIdx && endIdx <= MOQ_MAX_SUBSCRIPTIONS
+            && endIdx <= prevStates.Length && endIdx <= nextStates.Length
+            && 0 <= slack && slack <= 2
+            && 0 <= accCnt && accCnt + slack <= startIdx)
+        ensure (fun cnt ->
+            accCnt <= cnt
+            && cnt <= accCnt + (endIdx - startIdx)
+            && cnt + slack <= endIdx
+            && (startIdx < endIdx || cnt = accCnt))
+        let mutable cnt = accCnt
+        let mutable i = startIdx
+        while i < endIdx do
+            invariant (
+                startIdx <= i && i <= endIdx
+                && accCnt <= cnt
+                && cnt <= accCnt + (i - startIdx)
+                && cnt + slack <= i)
+            let v = prevStates.[i]
+            nextStates.[i] <- v
+            if v <> SLOT_EMPTY then
+                cnt <- cnt + 1
+            i <- i + 1
+        cnt
+
+    /// ProofKernel-verified single-slot table state update with exact occupancy correspondence:
+    /// produces a fresh state array updating ONLY `targetSlot` to `newState`, proves every other
+    /// `probeSlot <> targetSlot` retains its exact prior state, and proves exact occupancy
+    /// increment/decrement relative to the actual `prevStates.[targetSlot]` and `newState`
+    /// (`prevStates.[targetSlot] = 0 && newState <> 0 => NextCount = PrevCount + 1`,
+    /// `prevStates.[targetSlot] <> 0 && newState = 0 => NextCount = PrevCount - 1`,
+    /// `prevStates.[targetSlot] <> 0 && newState <> 0 => NextCount = PrevCount`).
+    let updateTableStateSlot
+        (prevStates: int array)
+        (cap: int)
+        (targetSlot: int)
+        (newState: int)
+        (probeSlot: int) : TableSlotUpdateResult =
+        require (
+            (cap = MOQ_MAX_ANNOUNCEMENTS || cap = MOQ_MAX_SUBSCRIPTIONS || cap = MOQ_MAX_FETCHES)
+            && prevStates.Length >= cap
+            && 0 <= targetSlot && targetSlot < cap
+            && 0 <= probeSlot && probeSlot < cap
+            && ((newState = SLOT_EMPTY && prevStates.[targetSlot] <> SLOT_EMPTY)
+                || (newState = SLOT_PENDING && prevStates.[targetSlot] = SLOT_EMPTY)
+                || (newState = SLOT_ACTIVE && prevStates.[targetSlot] = SLOT_PENDING)))
+        ensure (fun r -> r.NextStates.Length >= cap && 0 <= targetSlot && targetSlot < r.NextStates.Length && 0 <= probeSlot && probeSlot < r.NextStates.Length && 0 <= r.PrevCount && r.PrevCount <= cap && 0 <= r.NextCount && r.NextCount <= cap)
+        ensure (fun r -> r.NextStates.Length >= cap && 0 <= targetSlot && targetSlot < r.NextStates.Length && r.NextStates.[targetSlot] = newState)
+        ensure (fun r -> r.NextStates.Length >= cap && 0 <= probeSlot && probeSlot < r.NextStates.Length && ((probeSlot = targetSlot && r.NextStates.[probeSlot] = newState) || (probeSlot <> targetSlot && r.NextStates.[probeSlot] = prevStates.[probeSlot])))
+        ensure (fun r ->
+            (prevStates.[targetSlot] = SLOT_EMPTY && newState <> SLOT_EMPTY && r.NextCount = r.PrevCount + 1 && r.NextCount >= 1)
+            || (prevStates.[targetSlot] <> SLOT_EMPTY && newState = SLOT_EMPTY && r.PrevCount >= 1 && r.NextCount = r.PrevCount - 1)
+            || (prevStates.[targetSlot] <> SLOT_EMPTY && newState <> SLOT_EMPTY && r.PrevCount >= 1 && r.NextCount = r.PrevCount))
+        ensure (fun r ->
+            probeSlot = targetSlot
+            || prevStates.[probeSlot] = SLOT_EMPTY
+            || (r.PrevCount >= 1 && r.NextCount >= 1))
+        let nextStates = Array.zeroCreate cap
+        if probeSlot = targetSlot then
+            let c1 = copyCountRange prevStates nextStates 0 targetSlot 0 0
+            let otherCnt = copyCountRange prevStates nextStates (targetSlot + 1) cap c1 1
+            nextStates.[targetSlot] <- newState
+            if newState = SLOT_EMPTY then
+                let resSame0 : TableSlotUpdateResult = { PrevCount = otherCnt + 1; NextCount = otherCnt; NextStates = nextStates }
+                resSame0
+            elif newState = SLOT_PENDING then
+                let resSame1 : TableSlotUpdateResult = { PrevCount = otherCnt; NextCount = otherCnt + 1; NextStates = nextStates }
+                resSame1
+            else
+                let resSame2 : TableSlotUpdateResult = { PrevCount = otherCnt + 1; NextCount = otherCnt + 1; NextStates = nextStates }
+                resSame2
+        else
+            let loSlot = if probeSlot < targetSlot then probeSlot else targetSlot
+            let hiSlot = if probeSlot < targetSlot then targetSlot else probeSlot
+            let c1 = copyCountRange prevStates nextStates 0 loSlot 0 0
+            let c2 = copyCountRange prevStates nextStates (loSlot + 1) hiSlot c1 1
+            let otherCnt = copyCountRange prevStates nextStates (hiSlot + 1) cap c2 2
+            nextStates.[targetSlot] <- newState
+            let probeVal = prevStates.[probeSlot]
+            nextStates.[probeSlot] <- probeVal
+            if probeVal <> SLOT_EMPTY then
+                let baseCnt = otherCnt + 1
+                if newState = SLOT_EMPTY then
+                    let resDiffOcc0 : TableSlotUpdateResult = { PrevCount = baseCnt + 1; NextCount = baseCnt; NextStates = nextStates }
+                    resDiffOcc0
+                elif newState = SLOT_PENDING then
+                    let resDiffOcc1 : TableSlotUpdateResult = { PrevCount = baseCnt; NextCount = baseCnt + 1; NextStates = nextStates }
+                    resDiffOcc1
+                else
+                    let resDiffOcc2 : TableSlotUpdateResult = { PrevCount = baseCnt + 1; NextCount = baseCnt + 1; NextStates = nextStates }
+                    resDiffOcc2
+            else
+                let baseCnt = otherCnt
+                if newState = SLOT_EMPTY then
+                    let resDiffEmp0 : TableSlotUpdateResult = { PrevCount = baseCnt + 1; NextCount = baseCnt; NextStates = nextStates }
+                    resDiffEmp0
+                elif newState = SLOT_PENDING then
+                    let resDiffEmp1 : TableSlotUpdateResult = { PrevCount = baseCnt; NextCount = baseCnt + 1; NextStates = nextStates }
+                    resDiffEmp1
+                else
+                    let resDiffEmp2 : TableSlotUpdateResult = { PrevCount = baseCnt + 1; NextCount = baseCnt + 1; NextStates = nextStates }
+                    resDiffEmp2
+
+    let countOccupiedInArray (arr: int array) (cap: int) : int =
+        require ((cap = MOQ_MAX_ANNOUNCEMENTS || cap = MOQ_MAX_SUBSCRIPTIONS || cap = MOQ_MAX_FETCHES) && arr.Length >= cap)
+        ensure (fun cnt -> 0 <= cnt && cnt <= cap)
+        let mutable cnt = 0
+        let mutable i = 0
+        while i < cap do
+            invariant (0 <= i && i <= cap && 0 <= cnt && cnt <= i)
+            if arr.[i] <> SLOT_EMPTY then
+                cnt <- cnt + 1
+            i <- i + 1
+        cnt
+
+    let rebuildStateTables
+        (st: MoqControlState)
+        (phase: MoqSessionPhase)
+        (ver: int)
+        (localMaxSub: int)
+        (peerMaxSub: int)
+        (highLocalReq: int)
+        (highPeerReq: int)
+        (lastFault: FaultKind)
+        (annCnt: int)
+        (subCnt: int)
+        (fetchCnt: int)
+        (annState: int array)
+        (subState: int array)
+        (fetchState: int array) : MoqControlState =
+        require (
+            0 <= ver && ver <= QUIC_VARINT_MAX_8
+            && 0 <= localMaxSub && localMaxSub <= QUIC_VARINT_MAX_8
+            && 0 <= peerMaxSub && peerMaxSub <= QUIC_VARINT_MAX_8
+            && st.LocalMaxSubscribeId <= localMaxSub
+            && st.PeerMaxSubscribeId <= peerMaxSub
+            && -1 <= highLocalReq && highLocalReq <= QUIC_VARINT_MAX_8
+            && -1 <= highPeerReq && highPeerReq <= QUIC_VARINT_MAX_8
+            && st.HighestLocalRequestId <= highLocalReq
+            && st.HighestPeerRequestId <= highPeerReq
+            && 0 <= annCnt && annCnt <= MOQ_MAX_ANNOUNCEMENTS
+            && 0 <= subCnt && subCnt <= MOQ_MAX_SUBSCRIPTIONS
+            && 0 <= fetchCnt && fetchCnt <= MOQ_MAX_FETCHES)
+        ensure (fun r ->
+            r.Phase = phase
+            && r.LocalMaxSubscribeId = localMaxSub
+            && r.PeerMaxSubscribeId = peerMaxSub
+            && r.LocalMaxSubscribeId >= st.LocalMaxSubscribeId
+            && r.PeerMaxSubscribeId >= st.PeerMaxSubscribeId
+            && r.HighestLocalRequestId = highLocalReq
+            && r.HighestPeerRequestId = highPeerReq
+            && r.HighestLocalRequestId >= st.HighestLocalRequestId
+            && r.HighestPeerRequestId >= st.HighestPeerRequestId
+            && r.ActiveAnnounceCount = annCnt
+            && r.ActiveSubscribeCount = subCnt
+            && r.ActiveFetchCount = fetchCnt)
+        {
+            EndpointRole = st.EndpointRole
+            LocalRole = st.LocalRole
+            Phase = phase
+            NegotiatedVersion = ver
+            LocalMaxSubscribeId = localMaxSub
+            PeerMaxSubscribeId = peerMaxSub
+            HighestLocalRequestId = highLocalReq
+            HighestPeerRequestId = highPeerReq
+            LastCursorFault = lastFault
+            ActiveAnnounceCount = annCnt
+            ActiveSubscribeCount = subCnt
+            ActiveFetchCount = fetchCnt
+            AnnState = annState
+            AnnDir = st.AnnDir
+            AnnTupleCount = st.AnnTupleCount
+            AnnKeyHash = st.AnnKeyHash
+            SubState = subState
+            SubDir = st.SubDir
+            SubId = st.SubId
+            SubAlias = st.SubAlias
+            SubNsTupleCount = st.SubNsTupleCount
+            SubNsKeyHash = st.SubNsKeyHash
+            SubTrackNameLen = st.SubTrackNameLen
+            SubTrackNameHash = st.SubTrackNameHash
+            SubTrackIdentityHash = st.SubTrackIdentityHash
+            SubPriority = st.SubPriority
+            SubGroupOrder = st.SubGroupOrder
+            SubFilterType = st.SubFilterType
+            SubStartGroup = st.SubStartGroup
+            SubStartObject = st.SubStartObject
+            SubHasEndGroup = st.SubHasEndGroup
+            SubEndGroup = st.SubEndGroup
+            SubExpiresMs = st.SubExpiresMs
+            SubDeliveryMode = st.SubDeliveryMode
+            SubTrackEnded = st.SubTrackEnded
+            FetchState = fetchState
+            FetchDir = st.FetchDir
+            FetchSubId = st.FetchSubId
+            FetchTypeCode = st.FetchTypeCode
+            FetchStartGroup = st.FetchStartGroup
+            FetchStartObject = st.FetchStartObject
+            FetchEndGroup = st.FetchEndGroup
+            FetchEndObject = st.FetchEndObject
+        }
+
+    let rebuildState
+        (st: MoqControlState)
+        (phase: MoqSessionPhase)
+        (ver: int)
+        (localMaxSub: int)
+        (peerMaxSub: int)
+        (highLocalReq: int)
+        (highPeerReq: int)
+        (lastFault: FaultKind)
+        (annCnt: int)
+        (subCnt: int)
+        (fetchCnt: int) : MoqControlState =
+        require (
+            0 <= ver && ver <= QUIC_VARINT_MAX_8
+            && 0 <= localMaxSub && localMaxSub <= QUIC_VARINT_MAX_8
+            && 0 <= peerMaxSub && peerMaxSub <= QUIC_VARINT_MAX_8
+            && st.LocalMaxSubscribeId <= localMaxSub
+            && st.PeerMaxSubscribeId <= peerMaxSub
+            && -1 <= highLocalReq && highLocalReq <= QUIC_VARINT_MAX_8
+            && -1 <= highPeerReq && highPeerReq <= QUIC_VARINT_MAX_8
+            && st.HighestLocalRequestId <= highLocalReq
+            && st.HighestPeerRequestId <= highPeerReq
+            && 0 <= annCnt && annCnt <= MOQ_MAX_ANNOUNCEMENTS
+            && 0 <= subCnt && subCnt <= MOQ_MAX_SUBSCRIPTIONS
+            && 0 <= fetchCnt && fetchCnt <= MOQ_MAX_FETCHES)
+        ensure (fun r ->
+            r.Phase = phase
+            && r.LocalMaxSubscribeId = localMaxSub
+            && r.PeerMaxSubscribeId = peerMaxSub
+            && r.LocalMaxSubscribeId >= st.LocalMaxSubscribeId
+            && r.PeerMaxSubscribeId >= st.PeerMaxSubscribeId
+            && r.HighestLocalRequestId = highLocalReq
+            && r.HighestPeerRequestId = highPeerReq
+            && r.HighestLocalRequestId >= st.HighestLocalRequestId
+            && r.HighestPeerRequestId >= st.HighestPeerRequestId
+            && r.ActiveAnnounceCount = annCnt
+            && r.ActiveSubscribeCount = subCnt
+            && r.ActiveFetchCount = fetchCnt)
+        rebuildStateTables st phase ver localMaxSub peerMaxSub highLocalReq highPeerReq lastFault annCnt subCnt fetchCnt st.AnnState st.SubState st.FetchState
+
+    let createSession
+        (endpointRole: MoqEndpointRole)
+        (localRole: MoqRole)
+        (localMaxSubscribeId: int) : Result<MoqControlState, MoqError> =
+        if localRole = MoqRole.MoqRoleNone then
+            Error MoqProtocolViolation
+        elif localMaxSubscribeId < 0 || localMaxSubscribeId > QUIC_VARINT_MAX_8 then
+            Error MoqProtocolViolation
+        else
+            let initPhase =
+                if endpointRole = MoqEndpointRole.MoqEndpointServer then MoqSessionPhase.MoqSessionAwaitClientSetup
+                else MoqSessionPhase.MoqSessionInit
+            Ok {
+                EndpointRole = endpointRole
+                LocalRole = localRole
+                Phase = initPhase
+                NegotiatedVersion = 0
+                LocalMaxSubscribeId = localMaxSubscribeId
+                PeerMaxSubscribeId = MOQ_DEFAULT_MAX_SUBSCRIBE_ID
+                HighestLocalRequestId = -1
+                HighestPeerRequestId = -1
+                LastCursorFault = FaultKind.FaultNone
+                ActiveAnnounceCount = 0
+                ActiveSubscribeCount = 0
+                ActiveFetchCount = 0
+                AnnState = Array.zeroCreate MOQ_MAX_ANNOUNCEMENTS
+                AnnDir = Array.zeroCreate MOQ_MAX_ANNOUNCEMENTS
+                AnnTupleCount = Array.zeroCreate MOQ_MAX_ANNOUNCEMENTS
+                AnnKeyHash = Array.zeroCreate MOQ_MAX_ANNOUNCEMENTS
+                SubState = Array.zeroCreate MOQ_MAX_SUBSCRIPTIONS
+                SubDir = Array.zeroCreate MOQ_MAX_SUBSCRIPTIONS
+                SubId = Array.zeroCreate MOQ_MAX_SUBSCRIPTIONS
+                SubAlias = Array.zeroCreate MOQ_MAX_SUBSCRIPTIONS
+                SubNsTupleCount = Array.zeroCreate MOQ_MAX_SUBSCRIPTIONS
+                SubNsKeyHash = Array.zeroCreate MOQ_MAX_SUBSCRIPTIONS
+                SubTrackNameLen = Array.zeroCreate MOQ_MAX_SUBSCRIPTIONS
+                SubTrackNameHash = Array.zeroCreate MOQ_MAX_SUBSCRIPTIONS
+                SubTrackIdentityHash = Array.zeroCreate MOQ_MAX_SUBSCRIPTIONS
+                SubPriority = Array.zeroCreate MOQ_MAX_SUBSCRIPTIONS
+                SubGroupOrder = Array.zeroCreate MOQ_MAX_SUBSCRIPTIONS
+                SubFilterType = Array.zeroCreate MOQ_MAX_SUBSCRIPTIONS
+                SubStartGroup = Array.zeroCreate MOQ_MAX_SUBSCRIPTIONS
+                SubStartObject = Array.zeroCreate MOQ_MAX_SUBSCRIPTIONS
+                SubHasEndGroup = Array.zeroCreate MOQ_MAX_SUBSCRIPTIONS
+                SubEndGroup = Array.zeroCreate MOQ_MAX_SUBSCRIPTIONS
+                SubExpiresMs = Array.zeroCreate MOQ_MAX_SUBSCRIPTIONS
+                SubDeliveryMode = Array.zeroCreate MOQ_MAX_SUBSCRIPTIONS
+                SubTrackEnded = Array.zeroCreate MOQ_MAX_SUBSCRIPTIONS
+                FetchState = Array.zeroCreate MOQ_MAX_FETCHES
+                FetchDir = Array.zeroCreate MOQ_MAX_FETCHES
+                FetchSubId = Array.zeroCreate MOQ_MAX_FETCHES
+                FetchTypeCode = Array.zeroCreate MOQ_MAX_FETCHES
+                FetchStartGroup = Array.zeroCreate MOQ_MAX_FETCHES
+                FetchStartObject = Array.zeroCreate MOQ_MAX_FETCHES
+                FetchEndGroup = Array.zeroCreate MOQ_MAX_FETCHES
+                FetchEndObject = Array.zeroCreate MOQ_MAX_FETCHES
+            }
+
+    let findAnnounceSlotByDir (st: MoqControlState) (ns: MoqNamespaceSpan) (dir: int) : int =
+        ensure (fun idx -> -1 <= idx && idx < MOQ_MAX_ANNOUNCEMENTS)
+        let mutable found = -1
+        let mutable i = 0
+        while i < MOQ_MAX_ANNOUNCEMENTS && found = -1 do
+            if st.AnnState.[i] <> SLOT_EMPTY
+                && st.AnnDir.[i] = dir
+                && st.AnnTupleCount.[i] = ns.TupleCount
+                && st.AnnKeyHash.[i] = ns.KeyHash then
+                found <- i
+            i <- i + 1
+        if found < -1 || found >= MOQ_MAX_ANNOUNCEMENTS then -1 else found
+
+    let findFreeAnnounceSlot (st: MoqControlState) : int =
+        ensure (fun idx -> -1 <= idx && idx < MOQ_MAX_ANNOUNCEMENTS)
+        let mutable found = -1
+        let mutable i = 0
+        while i < MOQ_MAX_ANNOUNCEMENTS && found = -1 do
+            if st.AnnState.[i] = SLOT_EMPTY then
+                found <- i
+            i <- i + 1
+        if found < -1 || found >= MOQ_MAX_ANNOUNCEMENTS then -1 else found
+
+    let findSubSlotByIdAndDir (st: MoqControlState) (subscribeId: int) (dir: int) : int =
+        ensure (fun idx -> -1 <= idx && idx < MOQ_MAX_SUBSCRIPTIONS)
+        let mutable found = -1
+        let mutable i = 0
+        while i < MOQ_MAX_SUBSCRIPTIONS && found = -1 do
+            if st.SubState.[i] <> SLOT_EMPTY && st.SubDir.[i] = dir && st.SubId.[i] = subscribeId then
+                found <- i
+            i <- i + 1
+        if found < -1 || found >= MOQ_MAX_SUBSCRIPTIONS then -1 else found
+
+    let findSubSlotById (st: MoqControlState) (subscribeId: int) : int =
+        ensure (fun idx -> -1 <= idx && idx < MOQ_MAX_SUBSCRIPTIONS)
+        let mutable found = -1
+        let mutable i = 0
+        while i < MOQ_MAX_SUBSCRIPTIONS && found = -1 do
+            if st.SubState.[i] <> SLOT_EMPTY && st.SubId.[i] = subscribeId then
+                found <- i
+            i <- i + 1
+        if found < -1 || found >= MOQ_MAX_SUBSCRIPTIONS then -1 else found
+
+    let findSubSlotByAlias (st: MoqControlState) (trackAlias: int) : int =
+        ensure (fun idx -> -1 <= idx && idx < MOQ_MAX_SUBSCRIPTIONS)
+        let mutable found = -1
+        let mutable i = 0
+        while i < MOQ_MAX_SUBSCRIPTIONS && found = -1 do
+            if st.SubState.[i] <> SLOT_EMPTY && st.SubAlias.[i] = trackAlias then
+                found <- i
+            i <- i + 1
+        if found < -1 || found >= MOQ_MAX_SUBSCRIPTIONS then -1 else found
+
+    let findSubSlotByTrackIdentityAndDir
+        (st: MoqControlState)
+        (dir: int)
+        (nsTupleCount: int)
+        (nsKeyHash: int)
+        (trackNameLen: int)
+        (trackNameHash: int)
+        (trackIdHash: int) : int =
+        ensure (fun idx -> -1 <= idx && idx < MOQ_MAX_SUBSCRIPTIONS)
+        let mutable found = -1
+        let mutable i = 0
+        while i < MOQ_MAX_SUBSCRIPTIONS && found = -1 do
+            if st.SubState.[i] <> SLOT_EMPTY
+                && st.SubDir.[i] = dir
+                && st.SubNsTupleCount.[i] = nsTupleCount
+                && st.SubNsKeyHash.[i] = nsKeyHash
+                && st.SubTrackNameLen.[i] = trackNameLen
+                && st.SubTrackNameHash.[i] = trackNameHash
+                && st.SubTrackIdentityHash.[i] = trackIdHash then
+                found <- i
+            i <- i + 1
+        if found < -1 || found >= MOQ_MAX_SUBSCRIPTIONS then -1 else found
+
+    let findFreeSubSlot (st: MoqControlState) : int =
+        ensure (fun idx -> -1 <= idx && idx < MOQ_MAX_SUBSCRIPTIONS)
+        let mutable found = -1
+        let mutable i = 0
+        while i < MOQ_MAX_SUBSCRIPTIONS && found = -1 do
+            if st.SubState.[i] = SLOT_EMPTY then
+                found <- i
+            i <- i + 1
+        if found < -1 || found >= MOQ_MAX_SUBSCRIPTIONS then -1 else found
+
+    let findFetchSlotByIdAndDir (st: MoqControlState) (subscribeId: int) (dir: int) : int =
+        ensure (fun idx -> -1 <= idx && idx < MOQ_MAX_FETCHES)
+        let mutable found = -1
+        let mutable i = 0
+        while i < MOQ_MAX_FETCHES && found = -1 do
+            if st.FetchState.[i] <> SLOT_EMPTY && st.FetchDir.[i] = dir && st.FetchSubId.[i] = subscribeId then
+                found <- i
+            i <- i + 1
+        if found < -1 || found >= MOQ_MAX_FETCHES then -1 else found
+
+    let findFreeFetchSlot (st: MoqControlState) : int =
+        ensure (fun idx -> -1 <= idx && idx < MOQ_MAX_FETCHES)
+        let mutable found = -1
+        let mutable i = 0
+        while i < MOQ_MAX_FETCHES && found = -1 do
+            if st.FetchState.[i] = SLOT_EMPTY then
+                found <- i
+            i <- i + 1
+        if found < -1 || found >= MOQ_MAX_FETCHES then -1 else found
+
+    let clearSubSlotPayload (st: MoqControlState) (slot: int) : unit =
+        if 0 <= slot && slot < MOQ_MAX_SUBSCRIPTIONS then
+            st.SubDir.[slot] <- DIR_NONE
+            st.SubId.[slot] <- 0
+            st.SubAlias.[slot] <- 0
+            st.SubNsTupleCount.[slot] <- 0
+            st.SubNsKeyHash.[slot] <- 0
+            st.SubTrackNameLen.[slot] <- 0
+            st.SubTrackNameHash.[slot] <- 0
+            st.SubTrackIdentityHash.[slot] <- 0
+            st.SubPriority.[slot] <- 0
+            st.SubGroupOrder.[slot] <- 0
+            st.SubFilterType.[slot] <- 0
+            st.SubStartGroup.[slot] <- 0
+            st.SubStartObject.[slot] <- 0
+            st.SubHasEndGroup.[slot] <- 0
+            st.SubEndGroup.[slot] <- 0
+            st.SubExpiresMs.[slot] <- 0
+            st.SubDeliveryMode.[slot] <- DELIVERY_MODE_UNSET
+            st.SubTrackEnded.[slot] <- 0
+
+    let clearAnnSlotPayload (st: MoqControlState) (slot: int) : unit =
+        if 0 <= slot && slot < MOQ_MAX_ANNOUNCEMENTS then
+            st.AnnDir.[slot] <- DIR_NONE
+            st.AnnTupleCount.[slot] <- 0
+            st.AnnKeyHash.[slot] <- 0
+
+    let clearFetchSlotPayload (st: MoqControlState) (slot: int) : unit =
+        if 0 <= slot && slot < MOQ_MAX_FETCHES then
+            st.FetchDir.[slot] <- DIR_NONE
+            st.FetchSubId.[slot] <- 0
+            st.FetchTypeCode.[slot] <- 0
+            st.FetchStartGroup.[slot] <- 0
+            st.FetchStartObject.[slot] <- 0
+            st.FetchEndGroup.[slot] <- 0
+            st.FetchEndObject.[slot] <- 0
+
+    let removeAnnSlot (st: MoqControlState) (slot: int) : Result<MoqControlState, MoqError> =
+        if slot < 0 || slot >= MOQ_MAX_ANNOUNCEMENTS || st.AnnState.Length < MOQ_MAX_ANNOUNCEMENTS then
+            Error MoqProtocolViolation
+        elif st.AnnState.[slot] = SLOT_EMPTY then
+            Error MoqProtocolViolation
+        else
+            let upd = updateTableStateSlot st.AnnState MOQ_MAX_ANNOUNCEMENTS slot SLOT_EMPTY 0
+            clearAnnSlotPayload st slot
+            Ok (rebuildStateTables st st.Phase st.NegotiatedVersion st.LocalMaxSubscribeId st.PeerMaxSubscribeId st.HighestLocalRequestId st.HighestPeerRequestId st.LastCursorFault upd.NextCount st.ActiveSubscribeCount st.ActiveFetchCount upd.NextStates st.SubState st.FetchState)
+
+    let activateAnnSlot (st: MoqControlState) (slot: int) : Result<MoqControlState, MoqError> =
+        if slot < 0 || slot >= MOQ_MAX_ANNOUNCEMENTS || st.AnnState.Length < MOQ_MAX_ANNOUNCEMENTS then
+            Error MoqProtocolViolation
+        elif st.AnnState.[slot] <> SLOT_PENDING then
+            Error MoqProtocolViolation
+        else
+            let upd = updateTableStateSlot st.AnnState MOQ_MAX_ANNOUNCEMENTS slot SLOT_ACTIVE 0
+            Ok (rebuildStateTables st st.Phase st.NegotiatedVersion st.LocalMaxSubscribeId st.PeerMaxSubscribeId st.HighestLocalRequestId st.HighestPeerRequestId st.LastCursorFault upd.NextCount st.ActiveSubscribeCount st.ActiveFetchCount upd.NextStates st.SubState st.FetchState)
+
+    let removeSubSlot (st: MoqControlState) (slot: int) : Result<MoqControlState, MoqError> =
+        if slot < 0 || slot >= MOQ_MAX_SUBSCRIPTIONS || st.SubState.Length < MOQ_MAX_SUBSCRIPTIONS then
+            Error MoqProtocolViolation
+        elif st.SubState.[slot] = SLOT_EMPTY then
+            Error MoqProtocolViolation
+        else
+            let upd = updateTableStateSlot st.SubState MOQ_MAX_SUBSCRIPTIONS slot SLOT_EMPTY 0
+            clearSubSlotPayload st slot
+            Ok (rebuildStateTables st st.Phase st.NegotiatedVersion st.LocalMaxSubscribeId st.PeerMaxSubscribeId st.HighestLocalRequestId st.HighestPeerRequestId st.LastCursorFault st.ActiveAnnounceCount upd.NextCount st.ActiveFetchCount st.AnnState upd.NextStates st.FetchState)
+
+    let activateSubSlot (st: MoqControlState) (slot: int) (gOrder: GroupOrder) (expiresMs: int) : Result<MoqControlState, MoqError> =
+        if slot < 0 || slot >= MOQ_MAX_SUBSCRIPTIONS || st.SubState.Length < MOQ_MAX_SUBSCRIPTIONS then
+            Error MoqProtocolViolation
+        elif st.SubState.[slot] <> SLOT_PENDING then
+            Error MoqProtocolViolation
+        else
+            let upd = updateTableStateSlot st.SubState MOQ_MAX_SUBSCRIPTIONS slot SLOT_ACTIVE 0
+            st.SubGroupOrder.[slot] <- int gOrder
+            st.SubExpiresMs.[slot] <- expiresMs
+            Ok (rebuildStateTables st st.Phase st.NegotiatedVersion st.LocalMaxSubscribeId st.PeerMaxSubscribeId st.HighestLocalRequestId st.HighestPeerRequestId st.LastCursorFault st.ActiveAnnounceCount upd.NextCount st.ActiveFetchCount st.AnnState upd.NextStates st.FetchState)
+
+    let removeFetchSlot (st: MoqControlState) (slot: int) : Result<MoqControlState, MoqError> =
+        if slot < 0 || slot >= MOQ_MAX_FETCHES || st.FetchState.Length < MOQ_MAX_FETCHES then
+            Error MoqProtocolViolation
+        elif st.FetchState.[slot] = SLOT_EMPTY then
+            Error MoqProtocolViolation
+        else
+            let upd = updateTableStateSlot st.FetchState MOQ_MAX_FETCHES slot SLOT_EMPTY 0
+            clearFetchSlotPayload st slot
+            Ok (rebuildStateTables st st.Phase st.NegotiatedVersion st.LocalMaxSubscribeId st.PeerMaxSubscribeId st.HighestLocalRequestId st.HighestPeerRequestId st.LastCursorFault st.ActiveAnnounceCount st.ActiveSubscribeCount upd.NextCount st.AnnState st.SubState upd.NextStates)
+
+    let activateFetchSlot (st: MoqControlState) (slot: int) : Result<MoqControlState, MoqError> =
+        if slot < 0 || slot >= MOQ_MAX_FETCHES || st.FetchState.Length < MOQ_MAX_FETCHES then
+            Error MoqProtocolViolation
+        elif st.FetchState.[slot] <> SLOT_PENDING then
+            Error MoqProtocolViolation
+        else
+            let upd = updateTableStateSlot st.FetchState MOQ_MAX_FETCHES slot SLOT_ACTIVE 0
+            Ok (rebuildStateTables st st.Phase st.NegotiatedVersion st.LocalMaxSubscribeId st.PeerMaxSubscribeId st.HighestLocalRequestId st.HighestPeerRequestId st.LastCursorFault st.ActiveAnnounceCount st.ActiveSubscribeCount upd.NextCount st.AnnState st.SubState upd.NextStates)
+
+    let selectSupportedClientVersion (m: MoqClientSetupMsg) : int =
+        ensure (fun v -> v = -1 || (0 <= v && v <= QUIC_VARINT_MAX_8))
+        let mutable chosen = -1
+        if m.VersionCount >= 1 && MoqTypes.isSupportedVersion m.Version0 then
+            chosen <- m.Version0
+        elif m.VersionCount >= 2 && MoqTypes.isSupportedVersion m.Version1 then
+            chosen <- m.Version1
+        elif m.VersionCount >= 3 && MoqTypes.isSupportedVersion m.Version2 then
+            chosen <- m.Version2
+        elif m.VersionCount >= 4 && MoqTypes.isSupportedVersion m.Version3 then
+            chosen <- m.Version3
+        chosen
+
+    let faultSession (st: MoqControlState) (fk: FaultKind) : MoqControlState =
+        ensure (fun r ->
+            r.Phase = MoqSessionPhase.MoqSessionFaulted
+            && r.HighestPeerRequestId = st.HighestPeerRequestId
+            && r.HighestLocalRequestId = st.HighestLocalRequestId
+            && r.PeerMaxSubscribeId = st.PeerMaxSubscribeId
+            && r.LocalMaxSubscribeId = st.LocalMaxSubscribeId
+            && r.ActiveAnnounceCount = st.ActiveAnnounceCount
+            && r.ActiveSubscribeCount = st.ActiveSubscribeCount
+            && r.ActiveFetchCount = st.ActiveFetchCount)
+        let actual =
+            if st.LastCursorFault <> FaultKind.FaultNone then st.LastCursorFault
+            elif fk = FaultKind.FaultNone then FaultKind.FaultProtocolViolation
+            else fk
+        rebuildState st MoqSessionPhase.MoqSessionFaulted st.NegotiatedVersion st.LocalMaxSubscribeId st.PeerMaxSubscribeId st.HighestLocalRequestId st.HighestPeerRequestId actual st.ActiveAnnounceCount st.ActiveSubscribeCount st.ActiveFetchCount
+
+    /// Client transition: MoqSessionInit -> MoqSessionAwaitServerSetup when emitting CLIENT_SETUP.
+    let beginClientSetup (st: MoqControlState) (setup: MoqClientSetupMsg) : Result<MoqControlState, MoqError> =
+        if st.EndpointRole <> MoqEndpointRole.MoqEndpointClient then
+            Error MoqProtocolViolation
+        elif st.Phase <> MoqSessionPhase.MoqSessionInit then
+            Error MoqProtocolViolation
+        elif selectSupportedClientVersion setup = -1 then
+            Error MoqVersionUnsupported
+        else
+            let next = rebuildState st MoqSessionPhase.MoqSessionAwaitServerSetup st.NegotiatedVersion st.LocalMaxSubscribeId st.PeerMaxSubscribeId st.HighestLocalRequestId st.HighestPeerRequestId st.LastCursorFault st.ActiveAnnounceCount st.ActiveSubscribeCount st.ActiveFetchCount
+            Ok next
+
+    /// Grants strictly larger local SubscribeId credit to the peer (corresponding to sending MAX_SUBSCRIBE_ID 0x15).
+    let sendMaxSubscribeId (st: MoqControlState) (newMaxSubscribeId: int) : Result<MoqControlState, MoqError> =
+        if st.Phase <> MoqSessionPhase.MoqSessionEstablished && st.Phase <> MoqSessionPhase.MoqSessionDraining then
+            Error MoqControlBeforeSetup
+        elif newMaxSubscribeId <= st.LocalMaxSubscribeId || newMaxSubscribeId > QUIC_VARINT_MAX_8 then
+            Error MoqProtocolViolation
+        else
+            Ok (rebuildState st st.Phase st.NegotiatedVersion newMaxSubscribeId st.PeerMaxSubscribeId st.HighestLocalRequestId st.HighestPeerRequestId st.LastCursorFault st.ActiveAnnounceCount st.ActiveSubscribeCount st.ActiveFetchCount)
+
+    let insertAnnounce (st: MoqControlState) (ns: MoqNamespaceSpan) (isOutgoing: bool) : Result<MoqControlState, MoqError> =
+        let dir = if isOutgoing then DIR_LOCAL else DIR_PEER
+        if st.Phase = MoqSessionPhase.MoqSessionDraining then
+            Error MoqSessionDrainingError
+        elif st.Phase <> MoqSessionPhase.MoqSessionEstablished then
+            Error MoqControlBeforeSetup
+        elif isOutgoing && not (MoqTypes.canLocalPublish st.LocalRole) then
+            Error MoqRoleMismatch
+        elif (not isOutgoing) && not (MoqTypes.canLocalSubscribe st.LocalRole) then
+            Error MoqRoleMismatch
+        elif findAnnounceSlotByDir st ns dir <> -1 then
+            Error MoqProtocolViolation
+        elif st.ActiveAnnounceCount >= MOQ_MAX_ANNOUNCEMENTS || st.AnnState.Length < MOQ_MAX_ANNOUNCEMENTS then
+            Error MoqAnnounceTableFull
+        else
+            let slot = findFreeAnnounceSlot st
+            if slot < 0 || st.AnnState.[slot] <> SLOT_EMPTY then
+                Error MoqAnnounceTableFull
+            else
+                let upd = updateTableStateSlot st.AnnState MOQ_MAX_ANNOUNCEMENTS slot SLOT_PENDING 0
+                st.AnnDir.[slot] <- dir
+                st.AnnTupleCount.[slot] <- ns.TupleCount
+                st.AnnKeyHash.[slot] <- ns.KeyHash
+                Ok (rebuildStateTables st st.Phase st.NegotiatedVersion st.LocalMaxSubscribeId st.PeerMaxSubscribeId st.HighestLocalRequestId st.HighestPeerRequestId st.LastCursorFault upd.NextCount st.ActiveSubscribeCount st.ActiveFetchCount upd.NextStates st.SubState st.FetchState)
+
+    let insertSubscribe (st: MoqControlState) (m: MoqSubscribeMsg) (isOutgoing: bool) : Result<MoqControlState, MoqError> =
+        let dir = if isOutgoing then DIR_LOCAL else DIR_PEER
+        let maxSubLimit = if isOutgoing then st.PeerMaxSubscribeId else st.LocalMaxSubscribeId
+        let prevHigh = if isOutgoing then st.HighestLocalRequestId else st.HighestPeerRequestId
+        let trackIdHash = MoqTypes.computeTrackIdentityHash m.Namespace.TupleCount m.Namespace.KeyHash m.TrackName.Len m.TrackNameHash
+        if st.Phase = MoqSessionPhase.MoqSessionDraining then
+            Error MoqSessionDrainingError
+        elif st.Phase <> MoqSessionPhase.MoqSessionEstablished then
+            Error MoqControlBeforeSetup
+        elif isOutgoing && not (MoqTypes.canLocalSubscribe st.LocalRole) then
+            Error MoqRoleMismatch
+        elif (not isOutgoing) && not (MoqTypes.canLocalPublish st.LocalRole) then
+            Error MoqRoleMismatch
+        elif m.SubscribeId <= prevHigh then
+            Error MoqDuplicateSubscribeId
+        elif m.SubscribeId >= maxSubLimit then
+            Error MoqTooManySubscribes
+        elif not (MoqTypes.isValidSubscribeRange m.FilterType m.StartGroup m.EndGroup) then
+            Error MoqInvalidRange
+        elif findSubSlotByIdAndDir st m.SubscribeId dir <> -1 || findFetchSlotByIdAndDir st m.SubscribeId dir <> -1 then
+            Error MoqDuplicateSubscribeId
+        elif findSubSlotByAlias st m.TrackAlias <> -1 then
+            Error MoqDuplicateTrackAlias
+        elif findSubSlotByTrackIdentityAndDir st dir m.Namespace.TupleCount m.Namespace.KeyHash m.TrackName.Len m.TrackNameHash trackIdHash <> -1 then
+            Error MoqProtocolViolation
+        elif st.ActiveSubscribeCount >= MOQ_MAX_SUBSCRIPTIONS || st.SubState.Length < MOQ_MAX_SUBSCRIPTIONS then
+            Error MoqSubscriptionTableFull
+        else
+            let slot = findFreeSubSlot st
+            if slot < 0 || st.SubState.[slot] <> SLOT_EMPTY then
+                Error MoqSubscriptionTableFull
+            else
+                let upd = updateTableStateSlot st.SubState MOQ_MAX_SUBSCRIPTIONS slot SLOT_PENDING 0
+                st.SubDir.[slot] <- dir
+                st.SubId.[slot] <- m.SubscribeId
+                st.SubAlias.[slot] <- m.TrackAlias
+                st.SubNsTupleCount.[slot] <- m.Namespace.TupleCount
+                st.SubNsKeyHash.[slot] <- m.Namespace.KeyHash
+                st.SubTrackNameLen.[slot] <- m.TrackName.Len
+                st.SubTrackNameHash.[slot] <- m.TrackNameHash
+                st.SubTrackIdentityHash.[slot] <- trackIdHash
+                st.SubPriority.[slot] <- m.SubscriberPriority
+                st.SubGroupOrder.[slot] <- int m.GroupOrder
+                st.SubFilterType.[slot] <- int m.FilterType
+                st.SubStartGroup.[slot] <- m.StartGroup
+                st.SubStartObject.[slot] <- m.StartObject
+                st.SubHasEndGroup.[slot] <- if m.FilterType = FilterType.FilterAbsoluteRange then 1 else 0
+                st.SubEndGroup.[slot] <- if m.FilterType = FilterType.FilterAbsoluteRange then m.EndGroup else 0
+                st.SubExpiresMs.[slot] <- 0
+                st.SubDeliveryMode.[slot] <- DELIVERY_MODE_UNSET
+                st.SubTrackEnded.[slot] <- 0
+                let nextHighLocal = if isOutgoing then m.SubscribeId else st.HighestLocalRequestId
+                let nextHighPeer = if isOutgoing then st.HighestPeerRequestId else m.SubscribeId
+                if nextHighLocal < st.HighestLocalRequestId || nextHighPeer < st.HighestPeerRequestId then
+                    Error MoqInternalError
+                else
+                    Ok (rebuildStateTables st st.Phase st.NegotiatedVersion st.LocalMaxSubscribeId st.PeerMaxSubscribeId nextHighLocal nextHighPeer st.LastCursorFault st.ActiveAnnounceCount upd.NextCount st.ActiveFetchCount st.AnnState upd.NextStates st.FetchState)
+
+    let insertFetch (st: MoqControlState) (m: MoqFetchMsg) (isOutgoing: bool) : Result<MoqControlState, MoqError> =
+        let dir = if isOutgoing then DIR_LOCAL else DIR_PEER
+        let maxSubLimit = if isOutgoing then st.PeerMaxSubscribeId else st.LocalMaxSubscribeId
+        let prevHigh = if isOutgoing then st.HighestLocalRequestId else st.HighestPeerRequestId
+        if st.Phase = MoqSessionPhase.MoqSessionDraining then
+            Error MoqSessionDrainingError
+        elif st.Phase <> MoqSessionPhase.MoqSessionEstablished then
+            Error MoqControlBeforeSetup
+        elif isOutgoing && not (MoqTypes.canLocalSubscribe st.LocalRole) then
+            Error MoqRoleMismatch
+        elif (not isOutgoing) && not (MoqTypes.canLocalPublish st.LocalRole) then
+            Error MoqRoleMismatch
+        elif m.SubscribeId <= prevHigh then
+            Error MoqDuplicateSubscribeId
+        elif m.SubscribeId >= maxSubLimit then
+            Error MoqTooManySubscribes
+        elif findSubSlotByIdAndDir st m.SubscribeId dir <> -1 || findFetchSlotByIdAndDir st m.SubscribeId dir <> -1 then
+            Error MoqDuplicateSubscribeId
+        elif m.FetchType = FetchType.FetchTypeStandalone && not (MoqTypes.isValidFetchRange m.StartGroup m.StartObject m.EndGroup m.EndObject) then
+            Error MoqInvalidRange
+        else
+            let joiningCheck =
+                if m.FetchType = FetchType.FetchTypeJoining then
+                    let joinSlot = findSubSlotByIdAndDir st m.JoiningSubscribeId dir
+                    if joinSlot = -1 then
+                        Error MoqTrackDoesNotExist
+                    elif st.SubFilterType.[joinSlot] <> int FilterType.FilterLatestObject then
+                        Error MoqFetchInvalidJoiningSubscription
+                    else
+                        Ok ()
+                else
+                    Ok ()
+            match joiningCheck with
+            | Error e -> Error e
+            | Ok () ->
+                if st.ActiveFetchCount >= MOQ_MAX_FETCHES || st.FetchState.Length < MOQ_MAX_FETCHES then
+                    Error MoqFetchTableFull
+                else
+                    let slot = findFreeFetchSlot st
+                    if slot < 0 || st.FetchState.[slot] <> SLOT_EMPTY then
+                        Error MoqFetchTableFull
+                    else
+                        let upd = updateTableStateSlot st.FetchState MOQ_MAX_FETCHES slot SLOT_PENDING 0
+                        st.FetchDir.[slot] <- dir
+                        st.FetchSubId.[slot] <- m.SubscribeId
+                        st.FetchTypeCode.[slot] <- int m.FetchType
+                        st.FetchStartGroup.[slot] <- m.StartGroup
+                        st.FetchStartObject.[slot] <- m.StartObject
+                        st.FetchEndGroup.[slot] <- m.EndGroup
+                        st.FetchEndObject.[slot] <- m.EndObject
+                        let nextHighLocal = if isOutgoing then m.SubscribeId else st.HighestLocalRequestId
+                        let nextHighPeer = if isOutgoing then st.HighestPeerRequestId else m.SubscribeId
+                        if nextHighLocal < st.HighestLocalRequestId || nextHighPeer < st.HighestPeerRequestId then
+                            Error MoqInternalError
+                        else
+                            Ok (rebuildStateTables st st.Phase st.NegotiatedVersion st.LocalMaxSubscribeId st.PeerMaxSubscribeId nextHighLocal nextHighPeer st.LastCursorFault st.ActiveAnnounceCount st.ActiveSubscribeCount upd.NextCount st.AnnState st.SubState upd.NextStates)
+
+    let registerOutgoingAnnounce (st: MoqControlState) (msg: MoqAnnounceMsg) : Result<MoqControlState, MoqError> =
+        insertAnnounce st msg.Namespace true
+
+    let registerOutgoingSubscribe (st: MoqControlState) (msg: MoqSubscribeMsg) : Result<MoqControlState, MoqError> =
+        insertSubscribe st msg true
+
+    let registerOutgoingFetch (st: MoqControlState) (msg: MoqFetchMsg) : Result<MoqControlState, MoqError> =
+        insertFetch st msg true
+
+    /// Local outgoing UNANNOUNCE lifecycle cleanup: removes local publisher announcement (DIR_LOCAL).
+    let onSendUnannounce (st: MoqControlState) (ns: MoqNamespaceSpan) : Result<MoqControlState, MoqError> =
+        if st.Phase <> MoqSessionPhase.MoqSessionEstablished && st.Phase <> MoqSessionPhase.MoqSessionDraining then
+            Error MoqControlBeforeSetup
+        else
+            let slot = findAnnounceSlotByDir st ns DIR_LOCAL
+            if slot < 0 then Error MoqProtocolViolation
+            else removeAnnSlot st slot
+
+    /// Local outgoing UNSUBSCRIBE lifecycle cleanup: removes local subscriber entry (DIR_LOCAL).
+    let onSendUnsubscribe (st: MoqControlState) (subscribeId: int) : Result<MoqControlState, MoqError> =
+        if st.Phase <> MoqSessionPhase.MoqSessionEstablished && st.Phase <> MoqSessionPhase.MoqSessionDraining then
+            Error MoqControlBeforeSetup
+        else
+            let slot = findSubSlotByIdAndDir st subscribeId DIR_LOCAL
+            if slot < 0 then Error MoqProtocolViolation
+            else removeSubSlot st slot
+
+    /// Local outgoing SUBSCRIBE_DONE lifecycle cleanup: removes publisher-side peer subscription (DIR_PEER).
+    let onSendSubscribeDone (st: MoqControlState) (subscribeId: int) : Result<MoqControlState, MoqError> =
+        if st.Phase <> MoqSessionPhase.MoqSessionEstablished && st.Phase <> MoqSessionPhase.MoqSessionDraining then
+            Error MoqControlBeforeSetup
+        else
+            let slot = findSubSlotByIdAndDir st subscribeId DIR_PEER
+            if slot < 0 then Error MoqProtocolViolation
+            else removeSubSlot st slot
+
+    /// Local outgoing FETCH_CANCEL lifecycle cleanup: removes local subscriber fetch entry (DIR_LOCAL).
+    let onSendFetchCancel (st: MoqControlState) (subscribeId: int) : Result<MoqControlState, MoqError> =
+        if st.Phase <> MoqSessionPhase.MoqSessionEstablished && st.Phase <> MoqSessionPhase.MoqSessionDraining then
+            Error MoqControlBeforeSetup
+        else
+            let slot = findFetchSlotByIdAndDir st subscribeId DIR_LOCAL
+            if slot < 0 then Error MoqProtocolViolation
+            else removeFetchSlot st slot
+
+    /// Local outgoing ANNOUNCE_OK transition: requires prior peer-initiated SLOT_PENDING (DIR_PEER).
+    let onSendAnnounceOk (st: MoqControlState) (ns: MoqNamespaceSpan) : Result<MoqControlState, MoqError> =
+        if st.Phase <> MoqSessionPhase.MoqSessionEstablished && st.Phase <> MoqSessionPhase.MoqSessionDraining then
+            Error MoqControlBeforeSetup
+        else
+            let slot = findAnnounceSlotByDir st ns DIR_PEER
+            if slot < 0 then Error MoqProtocolViolation
+            else activateAnnSlot st slot
+
+    /// Local outgoing ANNOUNCE_ERROR cleanup transition: rejects & frees peer-initiated SLOT_PENDING (DIR_PEER).
+    let onSendAnnounceError (st: MoqControlState) (ns: MoqNamespaceSpan) : Result<MoqControlState, MoqError> =
+        if st.Phase <> MoqSessionPhase.MoqSessionEstablished && st.Phase <> MoqSessionPhase.MoqSessionDraining then
+            Error MoqControlBeforeSetup
+        else
+            let slot = findAnnounceSlotByDir st ns DIR_PEER
+            if slot < 0 || st.AnnState.[slot] <> SLOT_PENDING then Error MoqProtocolViolation
+            else removeAnnSlot st slot
+
+    /// Local outgoing SUBSCRIBE_OK transition: requires prior peer-initiated SLOT_PENDING (DIR_PEER) and non-Original GroupOrder.
+    let onSendSubscribeOk (st: MoqControlState) (msg: MoqSubscribeOkMsg) : Result<MoqControlState, MoqError> =
+        if st.Phase <> MoqSessionPhase.MoqSessionEstablished && st.Phase <> MoqSessionPhase.MoqSessionDraining then
+            Error MoqControlBeforeSetup
+        elif msg.GroupOrder = GroupOrder.GroupOrderOriginal then
+            Error MoqProtocolViolation
+        else
+            let slot = findSubSlotByIdAndDir st msg.SubscribeId DIR_PEER
+            if slot < 0 then Error MoqProtocolViolation
+            else activateSubSlot st slot msg.GroupOrder msg.ExpiresMs
+
+    /// Local outgoing SUBSCRIBE_ERROR cleanup transition: rejects & frees peer-initiated SLOT_PENDING (DIR_PEER).
+    let onSendSubscribeError (st: MoqControlState) (subscribeId: int) : Result<MoqControlState, MoqError> =
+        if st.Phase <> MoqSessionPhase.MoqSessionEstablished && st.Phase <> MoqSessionPhase.MoqSessionDraining then
+            Error MoqControlBeforeSetup
+        else
+            let slot = findSubSlotByIdAndDir st subscribeId DIR_PEER
+            if slot < 0 || st.SubState.[slot] <> SLOT_PENDING then Error MoqProtocolViolation
+            else removeSubSlot st slot
+
+    /// Local outgoing FETCH_OK transition: requires prior peer-initiated SLOT_PENDING (DIR_PEER) and non-Original GroupOrder.
+    let onSendFetchOk (st: MoqControlState) (msg: MoqFetchOkMsg) : Result<MoqControlState, MoqError> =
+        if st.Phase <> MoqSessionPhase.MoqSessionEstablished && st.Phase <> MoqSessionPhase.MoqSessionDraining then
+            Error MoqControlBeforeSetup
+        elif msg.GroupOrder = GroupOrder.GroupOrderOriginal then
+            Error MoqProtocolViolation
+        else
+            let slot = findFetchSlotByIdAndDir st msg.SubscribeId DIR_PEER
+            if slot < 0 then Error MoqProtocolViolation
+            else activateFetchSlot st slot
+
+    /// Local outgoing FETCH_ERROR cleanup transition: rejects & frees peer-initiated SLOT_PENDING (DIR_PEER).
+    let onSendFetchError (st: MoqControlState) (subscribeId: int) : Result<MoqControlState, MoqError> =
+        if st.Phase <> MoqSessionPhase.MoqSessionEstablished && st.Phase <> MoqSessionPhase.MoqSessionDraining then
+            Error MoqControlBeforeSetup
+        else
+            let slot = findFetchSlotByIdAndDir st subscribeId DIR_PEER
+            if slot < 0 || st.FetchState.[slot] <> SLOT_PENDING then Error MoqProtocolViolation
+            else removeFetchSlot st slot
+
+    let beginGoaway (st: MoqControlState) : Result<MoqControlState, MoqError> =
+        if st.Phase = MoqSessionPhase.MoqSessionDraining then
+            Error MoqProtocolViolation
+        elif st.Phase <> MoqSessionPhase.MoqSessionEstablished then
+            Error MoqControlBeforeSetup
+        else
+            Ok (rebuildState st MoqSessionPhase.MoqSessionDraining st.NegotiatedVersion st.LocalMaxSubscribeId st.PeerMaxSubscribeId st.HighestLocalRequestId st.HighestPeerRequestId st.LastCursorFault st.ActiveAnnounceCount st.ActiveSubscribeCount st.ActiveFetchCount)
+
+    let closeSession (st: MoqControlState) : MoqControlState =
+        ensure (fun r -> r.Phase = MoqSessionPhase.MoqSessionClosed)
+        rebuildState st MoqSessionPhase.MoqSessionClosed st.NegotiatedVersion st.LocalMaxSubscribeId st.PeerMaxSubscribeId st.HighestLocalRequestId st.HighestPeerRequestId st.LastCursorFault st.ActiveAnnounceCount st.ActiveSubscribeCount st.ActiveFetchCount
+
+    let okTransition (prev: MoqControlState) (stNext: MoqControlState) : MoqControlTransitionOutcome =
+        ensure (fun r ->
+            r.State.Phase = r.NextPhase
+            && r.State.HighestPeerRequestId = r.NextHighestPeerRequestId
+            && r.State.HighestLocalRequestId = r.NextHighestLocalRequestId
+            && r.State.PeerMaxSubscribeId = r.NextPeerMaxSubscribeId
+            && r.State.ActiveAnnounceCount = r.NextActiveAnnounceCount
+            && r.State.ActiveSubscribeCount = r.NextActiveSubscribeCount
+            && r.State.ActiveFetchCount = r.NextActiveFetchCount
+            && r.NextHighestPeerRequestId >= prev.HighestPeerRequestId
+            && r.NextHighestLocalRequestId >= prev.HighestLocalRequestId
+            && r.NextPeerMaxSubscribeId >= prev.PeerMaxSubscribeId
+            && 0 <= r.NextActiveAnnounceCount && r.NextActiveAnnounceCount <= MOQ_MAX_ANNOUNCEMENTS
+            && 0 <= r.NextActiveSubscribeCount && r.NextActiveSubscribeCount <= MOQ_MAX_SUBSCRIPTIONS
+            && 0 <= r.NextActiveFetchCount && r.NextActiveFetchCount <= MOQ_MAX_FETCHES)
+        if stNext.HighestPeerRequestId >= prev.HighestPeerRequestId
+            && stNext.HighestLocalRequestId >= prev.HighestLocalRequestId
+            && stNext.PeerMaxSubscribeId >= prev.PeerMaxSubscribeId
+            && 0 <= stNext.ActiveAnnounceCount && stNext.ActiveAnnounceCount <= MOQ_MAX_ANNOUNCEMENTS
+            && 0 <= stNext.ActiveSubscribeCount && stNext.ActiveSubscribeCount <= MOQ_MAX_SUBSCRIPTIONS
+            && 0 <= stNext.ActiveFetchCount && stNext.ActiveFetchCount <= MOQ_MAX_FETCHES then
+            {
+                IsOk = true
+                ErrorCode = MoqProtocolViolation
+                NextPhase = stNext.Phase
+                NextHighestPeerRequestId = stNext.HighestPeerRequestId
+                NextHighestLocalRequestId = stNext.HighestLocalRequestId
+                NextPeerMaxSubscribeId = stNext.PeerMaxSubscribeId
+                NextActiveAnnounceCount = stNext.ActiveAnnounceCount
+                NextActiveSubscribeCount = stNext.ActiveSubscribeCount
+                NextActiveFetchCount = stNext.ActiveFetchCount
+                State = stNext
+            }
+        else
+            let stFault = faultSession prev FaultKind.FaultProtocolViolation
+            {
+                IsOk = false
+                ErrorCode = MoqInternalError
+                NextPhase = stFault.Phase
+                NextHighestPeerRequestId = stFault.HighestPeerRequestId
+                NextHighestLocalRequestId = stFault.HighestLocalRequestId
+                NextPeerMaxSubscribeId = stFault.PeerMaxSubscribeId
+                NextActiveAnnounceCount = stFault.ActiveAnnounceCount
+                NextActiveSubscribeCount = stFault.ActiveSubscribeCount
+                NextActiveFetchCount = stFault.ActiveFetchCount
+                State = stFault
+            }
+
+    let fatalTransition (st: MoqControlState) (err: MoqError) : MoqControlTransitionOutcome =
+        ensure (fun r ->
+            r.IsOk = false
+            && r.State.Phase = r.NextPhase
+            && r.State.HighestPeerRequestId = r.NextHighestPeerRequestId
+            && r.State.HighestLocalRequestId = r.NextHighestLocalRequestId
+            && r.State.PeerMaxSubscribeId = r.NextPeerMaxSubscribeId
+            && r.State.ActiveAnnounceCount = r.NextActiveAnnounceCount
+            && r.State.ActiveSubscribeCount = r.NextActiveSubscribeCount
+            && r.State.ActiveFetchCount = r.NextActiveFetchCount
+            && r.NextPhase = MoqSessionPhase.MoqSessionFaulted
+            && r.NextHighestPeerRequestId = st.HighestPeerRequestId
+            && r.NextHighestLocalRequestId = st.HighestLocalRequestId
+            && r.NextPeerMaxSubscribeId = st.PeerMaxSubscribeId
+            && r.NextActiveAnnounceCount = st.ActiveAnnounceCount
+            && r.NextActiveSubscribeCount = st.ActiveSubscribeCount
+            && r.NextActiveFetchCount = st.ActiveFetchCount)
+        let stFault = faultSession st FaultKind.FaultProtocolViolation
+        {
+            IsOk = false
+            ErrorCode = err
+            NextPhase = stFault.Phase
+            NextHighestPeerRequestId = stFault.HighestPeerRequestId
+            NextHighestLocalRequestId = stFault.HighestLocalRequestId
+            NextPeerMaxSubscribeId = stFault.PeerMaxSubscribeId
+            NextActiveAnnounceCount = stFault.ActiveAnnounceCount
+            NextActiveSubscribeCount = stFault.ActiveSubscribeCount
+            NextActiveFetchCount = stFault.ActiveFetchCount
+            State = stFault
+        }
+
+    let nonFatalTransition (st: MoqControlState) (err: MoqError) : MoqControlTransitionOutcome =
+        ensure (fun r ->
+            r.IsOk = false
+            && r.State.Phase = r.NextPhase
+            && r.State.HighestPeerRequestId = r.NextHighestPeerRequestId
+            && r.State.HighestLocalRequestId = r.NextHighestLocalRequestId
+            && r.State.PeerMaxSubscribeId = r.NextPeerMaxSubscribeId
+            && r.State.ActiveAnnounceCount = r.NextActiveAnnounceCount
+            && r.State.ActiveSubscribeCount = r.NextActiveSubscribeCount
+            && r.State.ActiveFetchCount = r.NextActiveFetchCount
+            && r.NextPhase = st.Phase
+            && r.NextHighestPeerRequestId = st.HighestPeerRequestId
+            && r.NextHighestLocalRequestId = st.HighestLocalRequestId
+            && r.NextPeerMaxSubscribeId = st.PeerMaxSubscribeId
+            && r.NextActiveAnnounceCount = st.ActiveAnnounceCount
+            && r.NextActiveSubscribeCount = st.ActiveSubscribeCount
+            && r.NextActiveFetchCount = st.ActiveFetchCount)
+        {
+            IsOk = false
+            ErrorCode = err
+            NextPhase = st.Phase
+            NextHighestPeerRequestId = st.HighestPeerRequestId
+            NextHighestLocalRequestId = st.HighestLocalRequestId
+            NextPeerMaxSubscribeId = st.PeerMaxSubscribeId
+            NextActiveAnnounceCount = st.ActiveAnnounceCount
+            NextActiveSubscribeCount = st.ActiveSubscribeCount
+            NextActiveFetchCount = st.ActiveFetchCount
+            State = st
+        }
+
+    /// Non-fatal request-level rejection (e.g., invalid Joining FETCH per draft-10 §8.12):
+    /// keeps the session in its current phase (MoqSessionEstablished) so FETCH_ERROR can be sent,
+    /// while recording the consumed peer request ID so it cannot be reused.
+    let nonFatalAdvancePeerTransition (st: MoqControlState) (err: MoqError) (peerReqId: int) : MoqControlTransitionOutcome =
+        ensure (fun r ->
+            r.IsOk = false
+            && r.State.Phase = r.NextPhase
+            && r.State.HighestPeerRequestId = r.NextHighestPeerRequestId
+            && r.State.HighestLocalRequestId = r.NextHighestLocalRequestId
+            && r.State.PeerMaxSubscribeId = r.NextPeerMaxSubscribeId
+            && r.State.ActiveAnnounceCount = r.NextActiveAnnounceCount
+            && r.State.ActiveSubscribeCount = r.NextActiveSubscribeCount
+            && r.State.ActiveFetchCount = r.NextActiveFetchCount
+            && r.NextPhase = st.Phase
+            && r.NextHighestPeerRequestId >= st.HighestPeerRequestId
+            && r.NextHighestLocalRequestId = st.HighestLocalRequestId
+            && r.NextPeerMaxSubscribeId = st.PeerMaxSubscribeId
+            && r.NextActiveAnnounceCount = st.ActiveAnnounceCount
+            && r.NextActiveSubscribeCount = st.ActiveSubscribeCount
+            && r.NextActiveFetchCount = st.ActiveFetchCount)
+        if peerReqId > st.HighestPeerRequestId && peerReqId <= QUIC_VARINT_MAX_8 then
+            let stAdv = rebuildState st st.Phase st.NegotiatedVersion st.LocalMaxSubscribeId st.PeerMaxSubscribeId st.HighestLocalRequestId peerReqId st.LastCursorFault st.ActiveAnnounceCount st.ActiveSubscribeCount st.ActiveFetchCount
+            {
+                IsOk = false
+                ErrorCode = err
+                NextPhase = stAdv.Phase
+                NextHighestPeerRequestId = stAdv.HighestPeerRequestId
+                NextHighestLocalRequestId = stAdv.HighestLocalRequestId
+                NextPeerMaxSubscribeId = stAdv.PeerMaxSubscribeId
+                NextActiveAnnounceCount = stAdv.ActiveAnnounceCount
+                NextActiveSubscribeCount = stAdv.ActiveSubscribeCount
+                NextActiveFetchCount = stAdv.ActiveFetchCount
+                State = stAdv
+            }
+        else
+            nonFatalTransition st err
+
+    /// ProofKernel-verified incoming control message transition.
+    /// Binds `r.State` directly to `r.Next*`, enforces bidirectional request direction ownership,
+    /// maintains exact occupancy counts via `updateTableStateSlot`, preserves monotonic request IDs
+    /// and PeerMaxSubscribeId, keeps request-level Joining FETCH rejections non-fatal, and faults
+    /// the session deterministically on every fatal protocol violation.
+    let applyControlTransition (st: MoqControlState) (msg: MoqControlMessage) : MoqControlTransitionOutcome =
+        ensure (fun r ->
+            r.State.Phase = r.NextPhase
+            && r.State.HighestPeerRequestId = r.NextHighestPeerRequestId
+            && r.State.HighestLocalRequestId = r.NextHighestLocalRequestId
+            && r.State.PeerMaxSubscribeId = r.NextPeerMaxSubscribeId
+            && r.State.ActiveAnnounceCount = r.NextActiveAnnounceCount
+            && r.State.ActiveSubscribeCount = r.NextActiveSubscribeCount
+            && r.State.ActiveFetchCount = r.NextActiveFetchCount
+            && r.NextHighestPeerRequestId >= st.HighestPeerRequestId
+            && r.NextHighestLocalRequestId >= st.HighestLocalRequestId
+            && r.NextPeerMaxSubscribeId >= st.PeerMaxSubscribeId
+            && 0 <= r.NextActiveAnnounceCount && r.NextActiveAnnounceCount <= MOQ_MAX_ANNOUNCEMENTS
+            && 0 <= r.NextActiveSubscribeCount && r.NextActiveSubscribeCount <= MOQ_MAX_SUBSCRIPTIONS
+            && 0 <= r.NextActiveFetchCount && r.NextActiveFetchCount <= MOQ_MAX_FETCHES)
+        if st.Phase = MoqSessionPhase.MoqSessionClosed || st.Phase = MoqSessionPhase.MoqSessionFaulted then
+            fatalTransition st MoqProtocolViolation
+        elif st.Phase = MoqSessionPhase.MoqSessionInit then
+            fatalTransition st MoqControlBeforeSetup
+        elif st.Phase = MoqSessionPhase.MoqSessionAwaitClientSetup then
+            match msg with
+            | MsgClientSetup m ->
+                let chosen = selectSupportedClientVersion m
+                if chosen = -1 then
+                    fatalTransition st MoqVersionUnsupported
+                else
+                    let peerMaxSub = if m.HasMaxSubscribeId then m.MaxSubscribeId else MOQ_DEFAULT_MAX_SUBSCRIBE_ID
+                    if chosen < 0 || chosen > QUIC_VARINT_MAX_8 || peerMaxSub < st.PeerMaxSubscribeId || peerMaxSub > QUIC_VARINT_MAX_8 then
+                        fatalTransition st MoqProtocolViolation
+                    else
+                        okTransition st (rebuildState st MoqSessionPhase.MoqSessionEstablished chosen st.LocalMaxSubscribeId peerMaxSub st.HighestLocalRequestId st.HighestPeerRequestId st.LastCursorFault st.ActiveAnnounceCount st.ActiveSubscribeCount st.ActiveFetchCount)
+            | _ ->
+                fatalTransition st MoqControlBeforeSetup
+        elif st.Phase = MoqSessionPhase.MoqSessionAwaitServerSetup then
+            match msg with
+            | MsgServerSetup m ->
+                if not (MoqTypes.isSupportedVersion m.SelectedVersion) then
+                    fatalTransition st MoqVersionUnsupported
+                else
+                    let peerMaxSub = if m.HasMaxSubscribeId then m.MaxSubscribeId else MOQ_DEFAULT_MAX_SUBSCRIBE_ID
+                    if m.SelectedVersion < 0 || m.SelectedVersion > QUIC_VARINT_MAX_8 || peerMaxSub < st.PeerMaxSubscribeId || peerMaxSub > QUIC_VARINT_MAX_8 then
+                        fatalTransition st MoqProtocolViolation
+                    else
+                        okTransition st (rebuildState st MoqSessionPhase.MoqSessionEstablished m.SelectedVersion st.LocalMaxSubscribeId peerMaxSub st.HighestLocalRequestId st.HighestPeerRequestId st.LastCursorFault st.ActiveAnnounceCount st.ActiveSubscribeCount st.ActiveFetchCount)
+            | _ ->
+                fatalTransition st MoqControlBeforeSetup
+        else
+            // MoqSessionEstablished or MoqSessionDraining
+            match msg with
+            | MsgClientSetup _ -> fatalTransition st MoqProtocolViolation
+            | MsgServerSetup _ -> fatalTransition st MoqProtocolViolation
+            | MsgAnnounce m ->
+                match insertAnnounce st m.Namespace false with
+                | Ok stNext -> okTransition st stNext
+                | Error MoqSessionDrainingError -> nonFatalTransition st MoqSessionDrainingError
+                | Error e -> fatalTransition st e
+
+            | MsgAnnounceOk m ->
+                // Peer ACK must match a locally initiated (DIR_LOCAL) pending ANNOUNCE.
+                let slot = findAnnounceSlotByDir st m.Namespace DIR_LOCAL
+                if slot < 0 || st.AnnState.[slot] <> SLOT_PENDING then
+                    fatalTransition st MoqProtocolViolation
+                else
+                    match activateAnnSlot st slot with
+                    | Ok stNext -> okTransition st stNext
+                    | Error e -> fatalTransition st e
+
+            | MsgAnnounceError m ->
+                // Peer error must match a locally initiated (DIR_LOCAL) pending ANNOUNCE.
+                let slot = findAnnounceSlotByDir st m.Namespace DIR_LOCAL
+                if slot < 0 || st.AnnState.[slot] <> SLOT_PENDING then
+                    fatalTransition st MoqProtocolViolation
+                else
+                    match removeAnnSlot st slot with
+                    | Ok stNext -> okTransition st stNext
+                    | Error e -> fatalTransition st e
+
+            | MsgUnannounce m ->
+                // Peer UNANNOUNCE cancels a peer-initiated (DIR_PEER) announcement.
+                let slot = findAnnounceSlotByDir st m.Namespace DIR_PEER
+                if slot < 0 then
+                    fatalTransition st MoqProtocolViolation
+                else
+                    match removeAnnSlot st slot with
+                    | Ok stNext -> okTransition st stNext
+                    | Error e -> fatalTransition st e
+
+            | MsgSubscribe m ->
+                match insertSubscribe st m false with
+                | Ok stNext -> okTransition st stNext
+                | Error MoqSessionDrainingError -> nonFatalTransition st MoqSessionDrainingError
+                | Error e -> fatalTransition st e
+
+            | MsgSubscribeOk m ->
+                // Peer SUBSCRIBE_OK must match a locally initiated (DIR_LOCAL) pending SUBSCRIBE.
+                let slot = findSubSlotByIdAndDir st m.SubscribeId DIR_LOCAL
+                if slot < 0 || st.SubState.[slot] <> SLOT_PENDING || m.GroupOrder = GroupOrder.GroupOrderOriginal then
+                    fatalTransition st MoqProtocolViolation
+                else
+                    match activateSubSlot st slot m.GroupOrder m.ExpiresMs with
+                    | Ok stNext -> okTransition st stNext
+                    | Error e -> fatalTransition st e
+
+            | MsgSubscribeError m ->
+                // Peer SUBSCRIBE_ERROR must match a locally initiated (DIR_LOCAL) pending SUBSCRIBE.
+                let slot = findSubSlotByIdAndDir st m.SubscribeId DIR_LOCAL
+                if slot < 0 || st.SubState.[slot] <> SLOT_PENDING then
+                    fatalTransition st MoqProtocolViolation
+                else
+                    match removeSubSlot st slot with
+                    | Ok stNext -> okTransition st stNext
+                    | Error e -> fatalTransition st e
+
+            | MsgSubscribeUpdate m ->
+                // Peer SUBSCRIBE_UPDATE updates a peer-initiated (DIR_PEER) subscription.
+                let slot = findSubSlotByIdAndDir st m.SubscribeId DIR_PEER
+                if slot < 0 then
+                    fatalTransition st MoqProtocolViolation
+                else
+                    let prevSg = st.SubStartGroup.[slot]
+                    let prevSo = st.SubStartObject.[slot]
+                    let prevHasEnd = st.SubHasEndGroup.[slot] = 1
+                    let prevEnd = st.SubEndGroup.[slot]
+                    if not (MoqTypes.isValidSubscribeUpdateRange prevSg prevSo prevHasEnd prevEnd m.StartGroup m.StartObject m.EndGroup) then
+                        fatalTransition st MoqInvalidRange
+                    else
+                        st.SubStartGroup.[slot] <- m.StartGroup
+                        st.SubStartObject.[slot] <- m.StartObject
+                        if m.EndGroup > 0 then
+                            st.SubHasEndGroup.[slot] <- 1
+                            st.SubEndGroup.[slot] <- m.EndGroup - 1
+                        else
+                            st.SubHasEndGroup.[slot] <- 0
+                            st.SubEndGroup.[slot] <- 0
+                        st.SubPriority.[slot] <- m.SubscriberPriority
+                        okTransition st st
+
+            | MsgUnsubscribe m ->
+                // Peer UNSUBSCRIBE cancels a peer-initiated (DIR_PEER) subscription.
+                let slot = findSubSlotByIdAndDir st m.SubscribeId DIR_PEER
+                if slot < 0 then
+                    fatalTransition st MoqProtocolViolation
+                else
+                    match removeSubSlot st slot with
+                    | Ok stNext -> okTransition st stNext
+                    | Error e -> fatalTransition st e
+
+            | MsgSubscribeDone m ->
+                // Peer SUBSCRIBE_DONE terminates a locally initiated (DIR_LOCAL) subscription.
+                let slot = findSubSlotByIdAndDir st m.SubscribeId DIR_LOCAL
+                if slot < 0 then
+                    fatalTransition st MoqProtocolViolation
+                else
+                    match removeSubSlot st slot with
+                    | Ok stNext -> okTransition st stNext
+                    | Error e -> fatalTransition st e
+
+            | MsgMaxSubscribeId m ->
+                // Draft-10 section 8.18: MAX_SUBSCRIBE_ID MUST strictly increase PeerMaxSubscribeId.
+                if m.SubscribeId <= st.PeerMaxSubscribeId || m.SubscribeId > QUIC_VARINT_MAX_8 then
+                    fatalTransition st MoqProtocolViolation
+                else
+                    okTransition st (rebuildState st st.Phase st.NegotiatedVersion st.LocalMaxSubscribeId m.SubscribeId st.HighestLocalRequestId st.HighestPeerRequestId st.LastCursorFault st.ActiveAnnounceCount st.ActiveSubscribeCount st.ActiveFetchCount)
+
+            | MsgFetch m ->
+                match insertFetch st m false with
+                | Ok stNext -> okTransition st stNext
+                | Error MoqSessionDrainingError -> nonFatalTransition st MoqSessionDrainingError
+                | Error MoqTrackDoesNotExist -> nonFatalAdvancePeerTransition st MoqTrackDoesNotExist m.SubscribeId
+                | Error MoqFetchInvalidJoiningSubscription -> nonFatalAdvancePeerTransition st MoqFetchInvalidJoiningSubscription m.SubscribeId
+                | Error e -> fatalTransition st e
+
+            | MsgFetchOk m ->
+                // Peer FETCH_OK must match a locally initiated (DIR_LOCAL) pending FETCH.
+                let slot = findFetchSlotByIdAndDir st m.SubscribeId DIR_LOCAL
+                if slot < 0 || st.FetchState.[slot] <> SLOT_PENDING || m.GroupOrder = GroupOrder.GroupOrderOriginal then
+                    fatalTransition st MoqProtocolViolation
+                else
+                    match activateFetchSlot st slot with
+                    | Ok stNext -> okTransition st stNext
+                    | Error e -> fatalTransition st e
+
+            | MsgFetchError m ->
+                // Peer FETCH_ERROR must match a locally initiated (DIR_LOCAL) pending FETCH.
+                let slot = findFetchSlotByIdAndDir st m.SubscribeId DIR_LOCAL
+                if slot < 0 || st.FetchState.[slot] <> SLOT_PENDING then
+                    fatalTransition st MoqProtocolViolation
+                else
+                    match removeFetchSlot st slot with
+                    | Ok stNext -> okTransition st stNext
+                    | Error e -> fatalTransition st e
+
+            | MsgFetchCancel m ->
+                // Peer FETCH_CANCEL cancels a peer-initiated (DIR_PEER) FETCH.
+                let slot = findFetchSlotByIdAndDir st m.SubscribeId DIR_PEER
+                if slot < 0 then
+                    fatalTransition st MoqProtocolViolation
+                else
+                    match removeFetchSlot st slot with
+                    | Ok stNext -> okTransition st stNext
+                    | Error e -> fatalTransition st e
+
+            | MsgTrackStatusRequest _ ->
+                if st.Phase = MoqSessionPhase.MoqSessionDraining then
+                    nonFatalTransition st MoqSessionDrainingError
+                else
+                    okTransition st st
+
+            | MsgTrackStatus m ->
+                if not (MoqTypes.isValidTrackStatusCoords m.StatusCode m.LastGroupId m.LastObjectId) then
+                    fatalTransition st MoqProtocolViolation
+                else
+                    okTransition st st
+
+            | MsgGoaway m ->
+                // Draft-10 section 8.3:
+                // 1. Receipt of a second GOAWAY is a Protocol Violation.
+                // 2. Client MUST NOT send a non-empty NewSessionUri (server rejects Len > 0).
+                if st.Phase = MoqSessionPhase.MoqSessionDraining then
+                    fatalTransition st MoqProtocolViolation
+                elif st.EndpointRole = MoqEndpointRole.MoqEndpointServer && m.NewSessionUri.Len > 0 then
+                    fatalTransition st MoqProtocolViolation
+                else
+                    okTransition st (rebuildState st MoqSessionPhase.MoqSessionDraining st.NegotiatedVersion st.LocalMaxSubscribeId st.PeerMaxSubscribeId st.HighestLocalRequestId st.HighestPeerRequestId st.LastCursorFault st.ActiveAnnounceCount st.ActiveSubscribeCount st.ActiveFetchCount)
+
+    /// Applies one decoded peer MoQ control message, returning `(Result, NextState)` where fatal
+    /// errors deterministically transition `NextState` to `MoqSessionFaulted`.
+    let onRecvControlMessage (st: MoqControlState) (msg: MoqControlMessage) : Result<MoqControlState, MoqError> * MoqControlState =
+        let tr = applyControlTransition st msg
+        if tr.IsOk then (Ok tr.State, tr.State)
+        else (Error tr.ErrorCode, tr.State)
+
+    /// Incremental bidirectional control stream step: decodes one frame and applies it to `st`.
+    /// Corrupt wire frames and fatal semantic errors transition cleanly to MoqSessionFaulted.
+    let stepControlStreamFrame
+        (st: MoqControlState)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor)
+        (isEndOfStream: bool) : Result<MoqControlMessage, MoqError> * MoqControlState * Cursor =
+        if Faults.isFaulted cur then
+            let stFault = faultSession st cur.Fault
+            (Error (MoqCursorFaulted cur.Fault), stFault, cur)
+        elif st.Phase = MoqSessionPhase.MoqSessionClosed || st.Phase = MoqSessionPhase.MoqSessionFaulted then
+            let stFault = faultSession st FaultKind.FaultProtocolViolation
+            (Error MoqProtocolViolation, stFault, Faults.fail cur FaultKind.FaultProtocolViolation)
+        else
+            match MoqWireCodec.decodeControlFrame src cur isEndOfStream with
+            | (Error MoqNeedMoreData, cSame) ->
+                (Error MoqNeedMoreData, st, cSame)
+            | (Error e, cErr) ->
+                let stFault = faultSession st cErr.Fault
+                (Error e, stFault, cErr)
+            | (Ok msg, cNext) ->
+                let tr = applyControlTransition st msg
+                if tr.IsOk then
+                    (Ok msg, tr.State, cNext)
+                else
+                    (Error tr.ErrorCode, tr.State, cNext)
+
+    let hasTrackAlias (st: MoqControlState) (trackAlias: int) : bool =
+        findSubSlotByAlias st trackAlias <> -1
+
+    /// Draft-10 section 9 single forwarding preference enforcement per TrackAlias:
+    /// binds a track to either StreamPerSubgroup or Datagram on first delivery and rejects any mix.
+    /// Also rejects delivery on tracks that have already reached EndOfTrack.
+    let bindTrackDeliveryMode (st: MoqControlState) (trackAlias: int) (mode: DeliveryMode) : Result<MoqControlState, MoqError> =
+        let slot = findSubSlotByAlias st trackAlias
+        if slot < 0 then
+            Error MoqTrackDoesNotExist
+        elif st.SubTrackEnded.[slot] <> 0 then
+            Error MoqProtocolViolation
+        else
+            let wanted = if mode = DeliveryMode.DeliveryDatagram then DELIVERY_MODE_DATAGRAM else DELIVERY_MODE_STREAM
+            let curMode = st.SubDeliveryMode.[slot]
+            if curMode = DELIVERY_MODE_UNSET then
+                st.SubDeliveryMode.[slot] <- wanted
+                Ok st
+            elif curMode = wanted then
+                Ok st
+            else
+                Error MoqProtocolViolation
+
+    let isTrackEnded (st: MoqControlState) (trackAlias: int) : bool =
+        let slot = findSubSlotByAlias st trackAlias
+        if slot < 0 then false
+        else st.SubTrackEnded.[slot] <> 0
+
+    let markTrackEnded (st: MoqControlState) (trackAlias: int) : Result<MoqControlState, MoqError> =
+        let slot = findSubSlotByAlias st trackAlias
+        if slot < 0 then
+            Error MoqTrackDoesNotExist
+        else
+            st.SubTrackEnded.[slot] <- 1
+            Ok st
+
+    let subscriptionInfoAt (st: MoqControlState) (slot: int) : Result<MoqSubscriptionInfo, MoqError> =
+        if slot < 0 || slot >= MOQ_MAX_SUBSCRIPTIONS || st.SubState.[slot] = SLOT_EMPTY then
+            Error MoqTrackDoesNotExist
+        else
+            let sid = st.SubId.[slot]
+            let alias = st.SubAlias.[slot]
+            let tidHash = st.SubTrackIdentityHash.[slot]
+            let prio = st.SubPriority.[slot]
+            let sg = st.SubStartGroup.[slot]
+            let so = st.SubStartObject.[slot]
+            let hasEg = st.SubHasEndGroup.[slot] = 1
+            let eg = st.SubEndGroup.[slot]
+            let exp = st.SubExpiresMs.[slot]
+            let goCode = st.SubGroupOrder.[slot]
+            let modeCode = st.SubDeliveryMode.[slot]
+            if sid < 0 || sid > QUIC_VARINT_MAX_8
+                || alias < 0 || alias > QUIC_VARINT_MAX_8
+                || tidHash < 0
+                || prio < 0 || prio > 255
+                || sg < 0 || sg > QUIC_VARINT_MAX_8
+                || so < 0 || so > QUIC_VARINT_MAX_8
+                || eg < 0 || eg > QUIC_VARINT_MAX_8
+                || exp < 0 || exp > QUIC_VARINT_MAX_8
+                || modeCode < 0 || modeCode > 2 then
+                Error MoqInternalError
+            else
+                let gOrder =
+                    if goCode = 1 then GroupOrder.GroupOrderAscending
+                    elif goCode = 2 then GroupOrder.GroupOrderDescending
+                    else GroupOrder.GroupOrderOriginal
+                Ok {
+                    SubscribeId = sid
+                    TrackAlias = alias
+                    TrackIdentityHash = tidHash
+                    SubscriberPriority = prio
+                    GroupOrder = gOrder
+                    StartGroup = sg
+                    StartObject = so
+                    HasEndGroup = hasEg
+                    EndGroup = eg
+                    ExpiresMs = exp
+                    IsActive = st.SubState.[slot] = SLOT_ACTIVE
+                    IsTrackEnded = st.SubTrackEnded.[slot] <> 0
+                    DeliveryModeCode = modeCode
+                }
+
+    let lookupSubscriptionByAlias (st: MoqControlState) (trackAlias: int) : Result<MoqSubscriptionInfo, MoqError> =
+        let slot = findSubSlotByAlias st trackAlias
+        if slot < 0 then Error MoqTrackDoesNotExist
+        else subscriptionInfoAt st slot
+
+    let lookupSubscriptionById (st: MoqControlState) (subscribeId: int) : Result<MoqSubscriptionInfo, MoqError> =
+        let slot = findSubSlotById st subscribeId
+        if slot < 0 then Error MoqTrackDoesNotExist
+        else subscriptionInfoAt st slot
+
+    let activeSubscriptionCount (st: MoqControlState) : int =
+        ensure (fun r -> 0 <= r && r <= MOQ_MAX_SUBSCRIPTIONS)
+        st.ActiveSubscribeCount
+
+    let activeAnnounceCount (st: MoqControlState) : int =
+        ensure (fun r -> 0 <= r && r <= MOQ_MAX_ANNOUNCEMENTS)
+        st.ActiveAnnounceCount
+
+    let activeFetchCount (st: MoqControlState) : int =
+        ensure (fun r -> 0 <= r && r <= MOQ_MAX_FETCHES)
+        st.ActiveFetchCount
+
+    let countOccupiedAnnSlots (st: MoqControlState) : int =
+        ensure (fun r -> 0 <= r && r <= MOQ_MAX_ANNOUNCEMENTS)
+        if st.AnnState.Length < MOQ_MAX_ANNOUNCEMENTS then 0
+        else countOccupiedInArray st.AnnState MOQ_MAX_ANNOUNCEMENTS
+
+    let countOccupiedSubSlots (st: MoqControlState) : int =
+        ensure (fun r -> 0 <= r && r <= MOQ_MAX_SUBSCRIPTIONS)
+        if st.SubState.Length < MOQ_MAX_SUBSCRIPTIONS then 0
+        else countOccupiedInArray st.SubState MOQ_MAX_SUBSCRIPTIONS
+
+    let countOccupiedFetchSlots (st: MoqControlState) : int =
+        ensure (fun r -> 0 <= r && r <= MOQ_MAX_FETCHES)
+        if st.FetchState.Length < MOQ_MAX_FETCHES then 0
+        else countOccupiedInArray st.FetchState MOQ_MAX_FETCHES
