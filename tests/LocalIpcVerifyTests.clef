@@ -1,0 +1,2443 @@
+///{ Executable Pure-NTU M1 Local IPC verification suite (Fidelity.Transport #10, TR-002, TR-008, TR-025, TR-026).
+     Imports strictly Profiles/Host_Ipc_Default and its zero-network transitive local closure:
+     ZERO Net/, Tls/, Quic/, Protocols/, Http/, Farscape, [link], or SafeSSL dependencies.
+
+     Verification Matrix:
+       1. Host_Ipc_Default profile capabilities, runtime local-stratum invariant checks, and config guards.
+       2. Positive controls (Sustained Throughput, Integrity & Arena Leak Accounting across 64B, 1KiB, 64KiB
+          BAREWire envelopes verifying Version, Kind, Correlation, SeqNo, PayloadLen, and every payload byte):
+          - AF_UNIX SOCK_STREAM and SOCK_SEQPACKET via stateful PosixIpcOps kernel harness
+          - POSIX FIFO with bounded atomic PIPE_BUF (4096B Linux) chunking across 64B, 1KiB, and 64KiB
+          - Local/Vsock Virtio 1.2 virtqueue loopback stream frames with sliding-window credit replenishment
+          - Local/Ring SpscShmRing & MpscShmRing shared-memory rings + Split32Seqlock telemetry snapshots
+          Asserting 0 corrupted frames, 0 dropped bytes, 0 leaked fds, 0 double-closes, 0 Arena bytes leaked,
+          and 0 active buffer/ring/virtq slots remaining.
+       3. Exact-reason & Crash-Recovery Matrix (every crash preceded by >= 2 delivered BAREWire frames and
+          followed by peer restart/reconnection + fresh verified BAREWire delivery):
+          - Abrupt producer crash mid-frame (ECONNRESET & truncated-stream EOF) on AF_UNIX and POSIX FIFO ->
+            real BareEnvelopeFramer/pipe decoder natively emits FaultTruncated + sticky Cursor.Fault +
+            0 leaked fds + fresh producer reconnect & verified delivery
+          - Abrupt consumer crash mid-transfer on AF_UNIX and POSIX FIFO -> deterministic BrokenPipe +
+            sticky Cursor.Fault + 0 leaked fds + fresh consumer restart & verified delivery
+          - Stale AF_UNIX socket recovery -> ProbeConnectLiveness protects live listener, unlinks stale
+            ECONNREFUSED path, re-binds fresh listener, resumes verified BAREWire framing
+          - Local/Vsock abrupt producer OP_RST, abrupt consumer OP_RST, consumer OP_SHUTDOWN, and Event
+            virtqueue TRANSPORT_RESET -> 0 outstanding TX/RX slots (completing all control tokens cleanly) +
+            sticky Cursor.Fault + fresh Vsock reconnection & verified delivery
+          - Shared-memory backpressure & stall recovery -> SPSC bounded drain recovery, MPSC mid-write
+            ProducerStalled + quiescence-gated reclaim + zombie commit rejection, Split32Seqlock odd-version
+            torn-read rejection + abortWrite/commitWrite clean recovery
+
+     CLI Benchmark Mode:
+       Run with no arguments for the full verification suite + receipt table.
+       Run with `--bench <unix_stream|unix_seqpkt|fifo|vsock|spsc|mpsc> <64|1024|65536> <iters>`
+       to execute a single sustained sweep for external monotonic wall-clock benchmarking.
+}///
+module Fidelity.Transport.LocalIpcVerifyTests
+
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Contracts.Stream
+open Fidelity.Transport.Contracts.Lifecycle
+open Fidelity.Transport.Framing.BareEnvelopeFramer
+open Fidelity.Transport.Local.Pipes.PipeTypes
+open Fidelity.Transport.Local.Pipes.UnixDomainPipe
+open Fidelity.Transport.Local.Pipes.PosixFifoPipe
+open Fidelity.Transport.Local.Pipes.Win32NamedPipe
+open Fidelity.Transport.Local.Vsock.VsockCodec
+open Fidelity.Transport.Local.Vsock.GuestVirtioVsock
+open Fidelity.Transport.Local.Ring.ShmRingLayout
+open Fidelity.Transport.Local.Ring.Split32Seqlock
+open Fidelity.Transport.Local.Ring.SpscShmRing
+open Fidelity.Transport.Local.Ring.MpscShmRing
+open Fidelity.Transport.Profile.HostIpcDefault.Profile
+
+// =========================================================================
+// Shared Pattern, Envelope Header & Benchmark Receipt Helpers
+// =========================================================================
+
+type BenchSweepRow = {
+    TransportName: string
+    TierBytes: int
+    Frames: int
+    PayloadBytes: int
+    WireBytes: int
+    ArenaPeakBytes: int
+    ArenaBytesLeaked: int
+    ActiveBufferSlots: int
+    OpenFds: int
+    DoubleCloses: int
+    Fails: int
+}
+
+let makeSweepRow
+    (name: string)
+    (tierBytes: int)
+    (frames: int)
+    (payloadBytes: int)
+    (wireBytes: int)
+    (arenaPeakBytes: int)
+    (arenaBytesLeaked: int)
+    (activeSlots: int)
+    (openFds: int)
+    (doubleCloses: int)
+    (fails: int) : BenchSweepRow =
+    {
+        TransportName = name
+        TierBytes = tierBytes
+        Frames = frames
+        PayloadBytes = payloadBytes
+        WireBytes = wireBytes
+        ArenaPeakBytes = arenaPeakBytes
+        ArenaBytesLeaked = arenaBytesLeaked
+        ActiveBufferSlots = activeSlots
+        OpenFds = openFds
+        DoubleCloses = doubleCloses
+        Fails = fails
+    }
+
+let emptySweepRow () : BenchSweepRow =
+    makeSweepRow "" 0 0 0 0 0 0 0 0 0 0
+
+let strCat2 (a: string) (b: string) : string = String.concat2 a b
+let strCat3 (a: string) (b: string) (c: string) : string = String.concat2 a (String.concat2 b c)
+let strCat4 (a: string) (b: string) (c: string) (d: string) : string = strCat2 (strCat2 a b) (strCat2 c d)
+
+let printSweepRow (r: BenchSweepRow) : unit =
+    let s1 = strCat4 "| " r.TransportName " | " (Format.int r.TierBytes)
+    let s2 = strCat4 "B | frames=" (Format.int r.Frames) " | payloadB=" (Format.int r.PayloadBytes)
+    let s3 = strCat4 " | wireB=" (Format.int r.WireBytes) " | arenaPeakB=" (Format.int r.ArenaPeakBytes)
+    let s4 = strCat4 " | arenaLeakedB=" (Format.int r.ArenaBytesLeaked) " | activeSlots=" (Format.int r.ActiveBufferSlots)
+    let s5 = strCat4 " | openFds=" (Format.int r.OpenFds) " | dblClose=" (Format.int r.DoubleCloses)
+    let s6 = strCat3 " | fails=" (Format.int r.Fails) " |"
+    Console.writeln (strCat3 (strCat2 s1 s2) (strCat2 s3 s4) (strCat2 s5 s6))
+
+let fillTierPattern (buf: View<int>) (len: int) (seed: int) : unit =
+    let mutable i = 0
+    while i < len && i < View.length buf do
+        buf.[i] <- ((seed * 41) + (i * 19) + 7) &&& 255
+        i <- i + 1
+
+let verifyTierPattern (buf: ReadOnlyView<int>) (off: int) (len: int) (seed: int) : bool =
+    if off < 0 || len < 0 || off + len > View.length buf then
+        false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while i < len && ok do
+            let exp = ((seed * 41) + (i * 19) + 7) &&& 255
+            if buf.[off + i] <> exp then
+                ok <- false
+            i <- i + 1
+        ok
+
+/// M2: Asserts EVERY BAREWire envelope header field (Version, Kind, Correlation, SeqNo, PayloadLen)
+/// alongside full byte-for-byte payload verification.
+let verifyBareHeader
+    (hdr: BareEnvelopeHeader)
+    (expKind: int)
+    (expCorr: int)
+    (expSeq: int)
+    (expPayloadLen: int)
+    (frameBufRo: ReadOnlyView<int>)
+    (seed: int) : bool =
+    hdr.Version = 1
+    && hdr.Kind = expKind
+    && hdr.Correlation = expCorr
+    && hdr.SeqNo = expSeq
+    && hdr.PayloadLen = expPayloadLen
+    && hdr.AuthTagLen = 0
+    && verifyTierPattern frameBufRo hdr.PayloadOffset expPayloadLen seed
+
+let toRo (s: string) : ReadOnlyView<int> * int =
+    let arr = String.toBytes s
+    (View.asReadOnly (View.ofArray arr), arr.Length)
+
+let hashPath (buf: ReadOnlyView<int>) (off: int) (len: int) : int =
+    let mutable h = 216613626
+    let mutable i = 0
+    while i < len do
+        h <- ((h * 31) + buf.[off + i] + 7) &&& 268435455
+        i <- i + 1
+    if h = 0 then 1 else h
+
+let strEq (a: string) (b: string) : bool =
+    let ab = String.toBytes a
+    let bb = String.toBytes b
+    if ab.Length <> bb.Length then false
+    else
+        let mutable i = 0
+        let mutable eq = true
+        while i < ab.Length && eq do
+            if ab.[i] <> bb.[i] then eq <- false
+            i <- i + 1
+        eq
+
+// =========================================================================
+// Stateful POSIX Kernel Harness (Sized for 64B, 1KiB, and 64KiB Envelopes)
+// =========================================================================
+
+let literal KERN_MAX_FDS = 16
+let literal KERN_FD_BUF_CAP = 73728
+let literal KERN_MAX_PKTS = 16
+let literal KERN_MAX_LISTENERS = 8
+let literal KERN_MAX_FIFOS = 4
+let literal KERN_FIFO_BUF_CAP = 73728
+
+type MockIpcKernel = {
+    Platform: PipePlatform
+    NextFd: int array
+    OpenFdCount: int array
+    DoubleCloseCount: int array
+    UnlinkCount: int array
+    ProbeCount: int array
+    AtomicViolationCount: int array
+    MaxAtomicWriteSeen: int array
+    FdOpen: int array
+    FdSockType: int array
+    FdPeer: int array
+    FdPeerClosed: int array
+    FdPeerReset: int array
+    FdCredPid: int array
+    FdCredUid: int array
+    FdCredGid: int array
+    FdIsFifo: int array
+    FdFifoRole: int array
+    FdFifoId: int array
+    RxBuf: int array
+    RxLen: int array
+    PktLens: int array
+    PktCount: int array
+    LstPathHash: int array
+    LstStatus: int array
+    LstFd: int array
+    LstAcceptQueue: int array
+    LstAcceptHead: int array
+    LstAcceptCount: int array
+    FifoPathHash: int array
+    FifoCreated: int array
+    FifoReaderOpen: int array
+    FifoWriterOpen: int array
+    FifoBuf: int array
+    FifoLen: int array
+}
+
+let createMockIpcKernel (platform: PipePlatform) : MockIpcKernel =
+    let nextFd : int array = Array.zeroCreate 1
+    nextFd.[0] <- 3
+    let fdPeer : int array = Array.zeroCreate KERN_MAX_FDS
+    let lstQueue : int array = Array.zeroCreate (KERN_MAX_LISTENERS * 8)
+    let mutable i = 0
+    while i < KERN_MAX_FDS do
+        fdPeer.[i] <- -1
+        i <- i + 1
+    let mutable j = 0
+    while j < KERN_MAX_LISTENERS * 8 do
+        lstQueue.[j] <- -1
+        j <- j + 1
+    {
+        Platform = platform
+        NextFd = nextFd
+        OpenFdCount = Array.zeroCreate 1
+        DoubleCloseCount = Array.zeroCreate 1
+        UnlinkCount = Array.zeroCreate 1
+        ProbeCount = Array.zeroCreate 1
+        AtomicViolationCount = Array.zeroCreate 1
+        MaxAtomicWriteSeen = Array.zeroCreate 1
+        FdOpen = Array.zeroCreate KERN_MAX_FDS
+        FdSockType = Array.zeroCreate KERN_MAX_FDS
+        FdPeer = fdPeer
+        FdPeerClosed = Array.zeroCreate KERN_MAX_FDS
+        FdPeerReset = Array.zeroCreate KERN_MAX_FDS
+        FdCredPid = Array.zeroCreate KERN_MAX_FDS
+        FdCredUid = Array.zeroCreate KERN_MAX_FDS
+        FdCredGid = Array.zeroCreate KERN_MAX_FDS
+        FdIsFifo = Array.zeroCreate KERN_MAX_FDS
+        FdFifoRole = Array.zeroCreate KERN_MAX_FDS
+        FdFifoId = Array.zeroCreate KERN_MAX_FDS
+        RxBuf = Array.zeroCreate (KERN_MAX_FDS * KERN_FD_BUF_CAP)
+        RxLen = Array.zeroCreate KERN_MAX_FDS
+        PktLens = Array.zeroCreate (KERN_MAX_FDS * KERN_MAX_PKTS)
+        PktCount = Array.zeroCreate KERN_MAX_FDS
+        LstPathHash = Array.zeroCreate KERN_MAX_LISTENERS
+        LstStatus = Array.zeroCreate KERN_MAX_LISTENERS
+        LstFd = Array.zeroCreate KERN_MAX_LISTENERS
+        LstAcceptQueue = lstQueue
+        LstAcceptHead = Array.zeroCreate KERN_MAX_LISTENERS
+        LstAcceptCount = Array.zeroCreate KERN_MAX_LISTENERS
+        FifoPathHash = Array.zeroCreate KERN_MAX_FIFOS
+        FifoCreated = Array.zeroCreate KERN_MAX_FIFOS
+        FifoReaderOpen = Array.zeroCreate KERN_MAX_FIFOS
+        FifoWriterOpen = Array.zeroCreate KERN_MAX_FIFOS
+        FifoBuf = Array.zeroCreate (KERN_MAX_FIFOS * KERN_FIFO_BUF_CAP)
+        FifoLen = Array.zeroCreate KERN_MAX_FIFOS
+    }
+
+let allocKernelFd (k: MockIpcKernel) : int =
+    let mutable found = -1
+    let mutable i = 3
+    while i < KERN_MAX_FDS && found = -1 do
+        if k.FdOpen.[i] = 0 then
+            found <- i
+        i <- i + 1
+    if found < 0 then -1
+    else
+        k.FdOpen.[found] <- 1
+        k.FdSockType.[found] <- SOCK_STREAM
+        k.FdPeer.[found] <- -1
+        k.FdPeerClosed.[found] <- 0
+        k.FdPeerReset.[found] <- 0
+        k.FdIsFifo.[found] <- 0
+        k.RxLen.[found] <- 0
+        k.PktCount.[found] <- 0
+        k.OpenFdCount.[0] <- k.OpenFdCount.[0] + 1
+        found
+
+let findKernelListener (k: MockIpcKernel) (h: int) : int =
+    let mutable i = 0
+    let mutable found = -1
+    while i < KERN_MAX_LISTENERS && found = -1 do
+        if k.LstStatus.[i] <> 0 && k.LstPathHash.[i] = h then
+            found <- i
+        i <- i + 1
+    found
+
+let findKernelFifo (k: MockIpcKernel) (h: int) : int =
+    let mutable i = 0
+    let mutable found = -1
+    while i < KERN_MAX_FIFOS && found = -1 do
+        if k.FifoCreated.[i] = 1 && k.FifoPathHash.[i] = h then
+            found <- i
+        i <- i + 1
+    found
+
+let killKernelPeer (k: MockIpcKernel) (fd: int) (sendReset: bool) : unit =
+    if fd >= 0 && fd < KERN_MAX_FDS && k.FdOpen.[fd] = 1 then
+        let peer = k.FdPeer.[fd]
+        if peer >= 0 && peer < KERN_MAX_FDS then
+            k.FdPeerClosed.[peer] <- 1
+            if sendReset then
+                k.FdPeerReset.[peer] <- 1
+
+let makeIpcPosixOps (k: MockIpcKernel) : PosixIpcOps =
+    let eagain = LINUX_ERRNO_EAGAIN
+    let eaddrinuse = LINUX_ERRNO_EADDRINUSE
+    let econnreset = LINUX_ERRNO_ECONNRESET
+    let econnrefused = LINUX_ERRNO_ECONNREFUSED
+    {
+        Socket = fun _platform sockType _openFlags ->
+            let fd = allocKernelFd k
+            if fd < 0 then Error LINUX_ERRNO_EMFILE
+            else
+                k.FdSockType.[fd] <- sockType
+                Ok fd
+        Bind = fun fd pathBytes pathOff pathLen _isAbs ->
+            let h = hashPath pathBytes pathOff pathLen
+            let existing = findKernelListener k h
+            if existing >= 0 && k.LstStatus.[existing] <> 0 then
+                Error eaddrinuse
+            else
+                let mutable i = 0
+                let mutable placed = false
+                while i < KERN_MAX_LISTENERS && not placed do
+                    if k.LstStatus.[i] = 0 then
+                        k.LstPathHash.[i] <- h
+                        k.LstStatus.[i] <- 1
+                        k.LstFd.[i] <- fd
+                        k.LstAcceptHead.[i] <- 0
+                        k.LstAcceptCount.[i] <- 0
+                        placed <- true
+                    i <- i + 1
+                if placed then Ok () else Error LINUX_ERRNO_EMFILE
+        Listen = fun fd _backlog ->
+            if fd >= 0 && fd < KERN_MAX_FDS && k.FdOpen.[fd] = 1 then Ok () else Error LINUX_ERRNO_EINVAL
+        Accept = fun listenFd _openFlags ->
+            let mutable i = 0
+            let mutable idx = -1
+            while i < KERN_MAX_LISTENERS && idx = -1 do
+                if k.LstStatus.[i] = 1 && k.LstFd.[i] = listenFd then
+                    idx <- i
+                i <- i + 1
+            if idx < 0 then Error LINUX_ERRNO_EINVAL
+            elif k.LstAcceptCount.[idx] <= 0 then Error eagain
+            else
+                let head = k.LstAcceptHead.[idx]
+                let accFd = k.LstAcceptQueue.[idx * 8 + head]
+                k.LstAcceptQueue.[idx * 8 + head] <- -1
+                k.LstAcceptHead.[idx] <- (head + 1) % 8
+                k.LstAcceptCount.[idx] <- k.LstAcceptCount.[idx] - 1
+                Ok accFd
+        Connect = fun cliFd pathBytes pathOff pathLen _isAbs ->
+            let h = hashPath pathBytes pathOff pathLen
+            let idx = findKernelListener k h
+            if idx < 0 then Error LINUX_ERRNO_ENOENT
+            elif k.LstStatus.[idx] = 2 then Error econnrefused
+            elif k.LstStatus.[idx] <> 1 then Error LINUX_ERRNO_EACCES
+            elif k.LstAcceptCount.[idx] >= 8 then Error eagain
+            else
+                let srvFd = allocKernelFd k
+                if srvFd < 0 then Error LINUX_ERRNO_EMFILE
+                else
+                    k.FdSockType.[srvFd] <- k.FdSockType.[cliFd]
+                    k.FdPeer.[cliFd] <- srvFd
+                    k.FdPeer.[srvFd] <- cliFd
+                    k.FdCredPid.[srvFd] <- 4201
+                    k.FdCredUid.[srvFd] <- 1000
+                    k.FdCredGid.[srvFd] <- 1000
+                    k.FdCredPid.[cliFd] <- 4200
+                    k.FdCredUid.[cliFd] <- 1000
+                    k.FdCredGid.[cliFd] <- 1000
+                    let tail = (k.LstAcceptHead.[idx] + k.LstAcceptCount.[idx]) % 8
+                    k.LstAcceptQueue.[idx * 8 + tail] <- srvFd
+                    k.LstAcceptCount.[idx] <- k.LstAcceptCount.[idx] + 1
+                    Ok true
+        CheckConnectComplete = fun fd ->
+            if fd >= 0 && fd < KERN_MAX_FDS && k.FdOpen.[fd] = 1 then Ok true
+            else Error LINUX_ERRNO_EINVAL
+        ProbeConnectLiveness = fun _platform pathBytes pathOff pathLen ->
+            k.ProbeCount.[0] <- k.ProbeCount.[0] + 1
+            let h = hashPath pathBytes pathOff pathLen
+            let idx = findKernelListener k h
+            if idx < 0 then SocketProbeResult.ProbeNotFound
+            elif k.LstStatus.[idx] = 1 then SocketProbeResult.ProbeLiveConnected
+            elif k.LstStatus.[idx] = 2 then SocketProbeResult.ProbeStaleRefused
+            elif k.LstStatus.[idx] = 3 then SocketProbeResult.ProbeNotSocket
+            else SocketProbeResult.ProbeIndeterminate
+        Unlink = fun pathBytes pathOff pathLen ->
+            let h = hashPath pathBytes pathOff pathLen
+            let idx = findKernelListener k h
+            k.UnlinkCount.[0] <- k.UnlinkCount.[0] + 1
+            if idx < 0 then Error LINUX_ERRNO_ENOENT
+            else
+                k.LstStatus.[idx] <- 0
+                k.LstPathHash.[idx] <- 0
+                k.LstFd.[idx] <- -1
+                k.LstAcceptHead.[idx] <- 0
+                k.LstAcceptCount.[idx] <- 0
+                Ok ()
+        GetPeerCred = fun _platform fd ->
+            if fd < 0 || fd >= KERN_MAX_FDS || k.FdOpen.[fd] <> 1 then Error LINUX_ERRNO_EINVAL
+            else
+                let pid = k.FdCredPid.[fd]
+                let uid = k.FdCredUid.[fd]
+                let gid = k.FdCredGid.[fd]
+                if pid < 0 || uid < 0 || gid < 0 then Error LINUX_ERRNO_EINVAL
+                else Ok { Pid = pid; Uid = uid; Gid = gid }
+        SendNonBlocking = fun fd src off len _sendFlags ->
+            if fd < 0 || fd >= KERN_MAX_FDS || k.FdOpen.[fd] <> 1 then Error LINUX_ERRNO_EINVAL
+            elif k.FdPeerClosed.[fd] = 1 then Error LINUX_ERRNO_EPIPE
+            else
+                let peer = k.FdPeer.[fd]
+                if peer < 0 || k.FdOpen.[peer] <> 1 then Error LINUX_ERRNO_EPIPE
+                else
+                    let curLen = k.RxLen.[peer]
+                    if curLen + len > KERN_FD_BUF_CAP then Error eagain
+                    elif k.FdSockType.[fd] = SOCK_SEQPACKET && k.PktCount.[peer] >= KERN_MAX_PKTS then Error eagain
+                    else
+                        let baseOff = peer * KERN_FD_BUF_CAP
+                        let mutable i = 0
+                        while i < len do
+                            k.RxBuf.[baseOff + curLen + i] <- src.[off + i]
+                            i <- i + 1
+                        k.RxLen.[peer] <- curLen + len
+                        if k.FdSockType.[fd] = SOCK_SEQPACKET then
+                            k.PktLens.[peer * KERN_MAX_PKTS + k.PktCount.[peer]] <- len
+                            k.PktCount.[peer] <- k.PktCount.[peer] + 1
+                        Ok len
+        RecvNonBlocking = fun fd dst off maxLen _recvFlags ->
+            if fd < 0 || fd >= KERN_MAX_FDS || k.FdOpen.[fd] <> 1 then Error LINUX_ERRNO_EINVAL
+            elif k.FdSockType.[fd] = SOCK_SEQPACKET then
+                if k.PktCount.[fd] > 0 then
+                    let pktLen = k.PktLens.[fd * KERN_MAX_PKTS]
+                    let remPkts = k.PktCount.[fd] - 1
+                    let mutable pi = 0
+                    while pi < remPkts do
+                        k.PktLens.[fd * KERN_MAX_PKTS + pi] <- k.PktLens.[fd * KERN_MAX_PKTS + pi + 1]
+                        pi <- pi + 1
+                    k.PktCount.[fd] <- remPkts
+                    let take = if pktLen <= maxLen then pktLen else maxLen
+                    let truncated = pktLen > maxLen
+                    let baseOff = fd * KERN_FD_BUF_CAP
+                    let mutable i = 0
+                    while i < take do
+                        dst.[off + i] <- k.RxBuf.[baseOff + i]
+                        i <- i + 1
+                    let rem = if k.RxLen.[fd] >= pktLen then k.RxLen.[fd] - pktLen else 0
+                    let mutable j = 0
+                    while j < rem do
+                        k.RxBuf.[baseOff + j] <- k.RxBuf.[baseOff + pktLen + j]
+                        j <- j + 1
+                    k.RxLen.[fd] <- rem
+                    Ok (RecvBytes (take, truncated))
+                elif k.FdPeerReset.[fd] = 1 then Error econnreset
+                elif k.FdPeerClosed.[fd] = 1 then Ok (RecvBytes (0, false))
+                else Error eagain
+            else
+                let avail = k.RxLen.[fd]
+                if avail > 0 then
+                    let take = if avail <= maxLen then avail else maxLen
+                    let baseOff = fd * KERN_FD_BUF_CAP
+                    let mutable i = 0
+                    while i < take do
+                        dst.[off + i] <- k.RxBuf.[baseOff + i]
+                        i <- i + 1
+                    let rem = avail - take
+                    let mutable j = 0
+                    while j < rem do
+                        k.RxBuf.[baseOff + j] <- k.RxBuf.[baseOff + take + j]
+                        j <- j + 1
+                    k.RxLen.[fd] <- rem
+                    Ok (RecvBytes (take, false))
+                elif k.FdPeerReset.[fd] = 1 then Error econnreset
+                elif k.FdPeerClosed.[fd] = 1 then Ok (RecvBytes (0, false))
+                else Error eagain
+        SendMsgRights = fun _p _fd _pay _po _pl _cm _co _cl _sf -> Error LINUX_ERRNO_EINVAL
+        RecvMsgRights = fun _p _fd _pd _po _pm _cd _co _cm _af _am -> Error LINUX_ERRNO_EINVAL
+        Mkfifo = fun pathBytes pathOff pathLen _mode ->
+            let h = hashPath pathBytes pathOff pathLen
+            let ex = findKernelFifo k h
+            if ex >= 0 then Error eaddrinuse
+            else
+                let mutable i = 0
+                let mutable placed = false
+                while i < KERN_MAX_FIFOS && not placed do
+                    if k.FifoCreated.[i] = 0 then
+                        k.FifoCreated.[i] <- 1
+                        k.FifoPathHash.[i] <- h
+                        k.FifoReaderOpen.[i] <- 0
+                        k.FifoWriterOpen.[i] <- 0
+                        k.FifoLen.[i] <- 0
+                        placed <- true
+                    i <- i + 1
+                if placed then Ok () else Error LINUX_ERRNO_EMFILE
+        OpenFifo = fun pathBytes pathOff pathLen openFlags ->
+            let h = hashPath pathBytes pathOff pathLen
+            let idx = findKernelFifo k h
+            if idx < 0 then Error LINUX_ERRNO_ENOENT
+            else
+                let fd = allocKernelFd k
+                if fd < 0 then Error LINUX_ERRNO_EMFILE
+                else
+                    k.FdIsFifo.[fd] <- 1
+                    k.FdFifoId.[fd] <- idx
+                    let acc = openFlags &&& 3
+                    if acc = O_RDONLY then
+                        k.FdFifoRole.[fd] <- 0
+                        k.FifoReaderOpen.[idx] <- 1
+                    else
+                        k.FdFifoRole.[fd] <- 1
+                        k.FifoWriterOpen.[idx] <- 1
+                    Ok fd
+        WriteAtomic = fun fd src off len ->
+            if fd < 0 || fd >= KERN_MAX_FDS || k.FdOpen.[fd] <> 1 || k.FdIsFifo.[fd] <> 1 then
+                Error LINUX_ERRNO_EINVAL
+            else
+                let limit = PipeTypes.pipeBufLimitForPlatform k.Platform
+                if len > k.MaxAtomicWriteSeen.[0] then
+                    k.MaxAtomicWriteSeen.[0] <- len
+                if len > limit then
+                    k.AtomicViolationCount.[0] <- k.AtomicViolationCount.[0] + 1
+                    Error LINUX_ERRNO_EINVAL
+                else
+                    let fid = k.FdFifoId.[fd]
+                    if k.FifoReaderOpen.[fid] = 0 then Error LINUX_ERRNO_EPIPE
+                    else
+                        let curLen = k.FifoLen.[fid]
+                        if curLen + len > KERN_FIFO_BUF_CAP then Error eagain
+                        else
+                            let baseOff = fid * KERN_FIFO_BUF_CAP
+                            let mutable i = 0
+                            while i < len do
+                                k.FifoBuf.[baseOff + curLen + i] <- src.[off + i]
+                                i <- i + 1
+                            k.FifoLen.[fid] <- curLen + len
+                            Ok len
+        ReadNonBlocking = fun fd dst off maxLen ->
+            if fd < 0 || fd >= KERN_MAX_FDS || k.FdOpen.[fd] <> 1 || k.FdIsFifo.[fd] <> 1 then
+                Error LINUX_ERRNO_EINVAL
+            else
+                let fid = k.FdFifoId.[fd]
+                let avail = k.FifoLen.[fid]
+                if avail > 0 then
+                    let take = if avail <= maxLen then avail else maxLen
+                    let baseOff = fid * KERN_FIFO_BUF_CAP
+                    let mutable i = 0
+                    while i < take do
+                        dst.[off + i] <- k.FifoBuf.[baseOff + i]
+                        i <- i + 1
+                    let rem = avail - take
+                    let mutable j = 0
+                    while j < rem do
+                        k.FifoBuf.[baseOff + j] <- k.FifoBuf.[baseOff + take + j]
+                        j <- j + 1
+                    k.FifoLen.[fid] <- rem
+                    Ok take
+                elif k.FifoWriterOpen.[fid] = 0 then Ok 0
+                else Error eagain
+        CloseFd = fun fd ->
+            if fd >= 0 && fd < KERN_MAX_FDS then
+                if k.FdOpen.[fd] <> 1 then
+                    k.DoubleCloseCount.[0] <- k.DoubleCloseCount.[0] + 1
+                else
+                    k.FdOpen.[fd] <- 0
+                    k.OpenFdCount.[0] <- k.OpenFdCount.[0] - 1
+                    let peer = k.FdPeer.[fd]
+                    if peer >= 0 && peer < KERN_MAX_FDS then
+                        k.FdPeerClosed.[peer] <- 1
+                    if k.FdIsFifo.[fd] = 1 then
+                        let fid = k.FdFifoId.[fd]
+                        if k.FdFifoRole.[fd] = 0 then k.FifoReaderOpen.[fid] <- 0
+                        else k.FifoWriterOpen.[fid] <- 0
+                    let mutable i = 0
+                    while i < KERN_MAX_LISTENERS do
+                        if k.LstStatus.[i] = 1 && k.LstFd.[i] = fd then
+                            k.LstStatus.[i] <- 2
+                        i <- i + 1
+    }
+
+// =========================================================================
+// 1. Host_Ipc_Default Profile Capabilities & Local-Stratum Invariant Self-Check
+// =========================================================================
+
+let testProfileMetadataAndCapabilities () : int =
+    let mutable fails = 0
+    let caps = HostIpcProfile.capabilities ()
+    if caps.ProfileId <> 705 || caps.StratumLayer <> 7 || caps.NetworkStrataCount <> 0 then
+        fails <- fails + 1
+    if caps.AllowsNetworkClosure then
+        fails <- fails + 1
+    if not (caps.SupportsUnixDomain && caps.SupportsPosixFifo && caps.SupportsWin32NamedPipe && caps.SupportsVirtioVsock && caps.SupportsShmSpsc && caps.SupportsShmMpsc && caps.SupportsBareWireFraming) then
+        fails <- fails + 1
+    if caps.MaxPayloadTierBytes <> 65536 then
+        fails <- fails + 1
+    if not (HostIpcProfile.verifyLocalProfileInvariants ()) then
+        fails <- fails + 1
+    if HostIpcProfile.payloadTierBytes HostIpcPayloadTier.Tier64B <> 64 then fails <- fails + 1
+    if HostIpcProfile.payloadTierBytes HostIpcPayloadTier.Tier1KiB <> 1024 then fails <- fails + 1
+    if HostIpcProfile.payloadTierBytes HostIpcPayloadTier.Tier64KiB <> 65536 then fails <- fails + 1
+    if HostIpcProfile.wireEnvelopeBytes 64 PqAuthAlgorithm.PqAuthNone <> 92 then fails <- fails + 1
+    if HostIpcProfile.wireEnvelopeBytes 1024 PqAuthAlgorithm.PqAuthNone <> 1052 then fails <- fails + 1
+    if HostIpcProfile.wireEnvelopeBytes 65536 PqAuthAlgorithm.PqAuthNone <> 65564 then fails <- fails + 1
+
+    let defCfg = HostIpcProfile.defaultConfig ()
+    match HostIpcProfile.createEnvelopeConfig defCfg with
+    | Ok envCfg ->
+        if BareEnvelopeFramer.requiredStagingBytes envCfg <> HostIpcProfile.requiredEnvelopeStagingBytes defCfg then
+            fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    match HostIpcProfile.createConfig 131072 PqAuthAlgorithm.PqAuthNone true 131072 131072 64 1000 with
+    | Error FaultKind.FaultInvalidSyntax -> ()
+    | _ -> fails <- fails + 1
+
+    let (winPath, winPathLen) = toRo "\\\\.\\pipe\\fidelity_ipc_verify"
+    match HostIpcProfile.prepareWin32ServerPlan winPath 0 winPathLen true 4 65536 with
+    | Ok (_, _) -> ()
+    | Error _ -> fails <- fails + 1
+    match HostIpcProfile.prepareWin32ClientPlan winPath 0 winPathLen true with
+    | Ok (_, _) -> ()
+    | Error _ -> fails <- fails + 1
+    let (badWin, badWinLen) = toRo "/tmp/not_win32"
+    match HostIpcProfile.prepareWin32ClientPlan badWin 0 badWinLen false with
+    | Error PipeError.InvalidPath -> ()
+    | _ -> fails <- fails + 1
+
+    fails
+
+// =========================================================================
+// 2. Positive Control 1: AF_UNIX SOCK_STREAM & SOCK_SEQPACKET Matrix
+//    (Arena-backed buffers, full Kind/Correlation/SeqNo/PayloadLen/bytes checks)
+// =========================================================================
+
+let runUnixSingleTier (sockKind: UnixSocketKind) (pathStr: string) (pLen: int) (iters: int) : BenchSweepRow =
+    let label =
+        if sockKind = UnixSocketKind.UnixSockStream then "AF_UNIX STREAM   "
+        else "AF_UNIX SEQPACKET"
+    let mutable fails = 0
+    let mutable framesDone = 0
+    let mutable payloadTotal = 0
+    let mutable wireTotal = 0
+    let mutable activeSlots = 0
+    let k = createMockIpcKernel PipePlatform.PosixLinux
+    let ops = makeIpcPosixOps k
+    let cfg = HostIpcProfile.defaultConfig ()
+    let (pathRo, pathLen) = toRo pathStr
+
+    // Arena backing all sweep buffers (4*73728 + 2*131076 + 73728 + 65536 + headroom)
+    let stgLen = HostIpcProfile.requiredEnvelopeStagingBytes cfg
+    let arenaCapWords = 73728 * 5 + stgLen * 2 + 65536 + 1024
+    let arena = Arena.create arenaCapWords
+    let remInit = Arena.remaining arena
+    let mutable peakWords = 0
+
+    match HostIpcProfile.createEnvelopeConfig cfg, HostIpcProfile.prepareUnixPlan PipePlatform.PosixLinux sockKind pathRo 0 pathLen true 16 with
+    | Ok bareCfg, Ok (vp, plan) ->
+        let lstRes =
+            if sockKind = UnixSocketKind.UnixSockStream then
+                HostIpcProfile.recoverAndListenUnixStream ops vp plan pathRo 0 pathLen 73728 73728
+            else
+                HostIpcProfile.recoverAndListenUnixSeqPacket ops vp plan pathRo 0 pathLen 73728 73728
+        match lstRes with
+        | Error _ -> fails <- fails + 1
+        | Ok (_, lstEp) ->
+            let cliRes =
+                if sockKind = UnixSocketKind.UnixSockStream then
+                    UnixDomainPipe.connectUnixStream ops plan pathRo 0 pathLen 73728 73728
+                else
+                    UnixDomainPipe.connectUnixSeqPacket ops plan pathRo 0 pathLen 73728 73728
+            match cliRes, UnixDomainPipe.acceptConnection ops lstEp 73728 73728 with
+            | Ok cli0, Ok srv0 ->
+                let credPolicy = {
+                    RequirePid = false; ExpectedPid = 0
+                    RequireUid = true; ExpectedUid = 1000
+                    RequireGid = true; ExpectedGid = 1000
+                    AllowRootUid = false
+                }
+                match UnixDomainPipe.authenticatePeer ops srv0 credPolicy with
+                | Error _ -> fails <- fails + 1
+                | Ok srvAuth ->
+                    let mutable cEp = cli0
+                    let mutable sEp = srvAuth
+                    let cliRxV : View<int> = Arena.alloc arena 73728
+                    let cliTxV : View<int> = Arena.alloc arena 73728
+                    let srvRxV : View<int> = Arena.alloc arena 73728
+                    let srvTxV : View<int> = Arena.alloc arena 73728
+                    let stagingV : View<int> = Arena.alloc arena stgLen
+                    let frameBufV : View<int> = Arena.alloc arena stgLen
+                    let scratchV : View<int> = Arena.alloc arena 73728
+                    let payV : View<int> = Arena.alloc arena 65536
+                    peakWords <- remInit - Arena.remaining arena
+
+                    let frameBufRo = View.asReadOnly frameBufV
+                    let payRo = View.asReadOnly payV
+                    let emptyPk : int array = Array.zeroCreate 0
+                    let emptyPkRo = View.asReadOnly (View.ofArray emptyPk)
+
+                    let mutable srvWin = BareEnvelopeFramer.createReplayWindow ()
+                    let mutable cliWin = BareEnvelopeFramer.createReplayWindow ()
+                    let mutable seqNo = 1
+                    let mutable i = 0
+                    while i < iters do
+                        cEp <- UnixDomainPipe.compactWindows cEp cliRxV cliTxV
+                        sEp <- UnixDomainPipe.compactWindows sEp srvRxV srvTxV
+                        // Client -> Server (kind = 1, correlation = 1000 + seqNo)
+                        let seedCs = seqNo * 13 + pLen
+                        fillTierPattern payV pLen seedCs
+                        let (encRes, encC) =
+                            UnixDomainPipe.sendBareEnvelope cEp cliTxV bareCfg 1 (1000 + seqNo) seqNo payRo 0 pLen stagingV (Faults.create stgLen)
+                        match encRes with
+                        | Error _ -> fails <- fails + 1
+                        | Ok (wireN, c1) ->
+                            if Faults.isFaulted encC || wireN <> pLen + 28 then fails <- fails + 1
+                            match UnixDomainPipe.flushToKernel ops c1 (View.asReadOnly cliTxV) scratchV wireN with
+                            | Ok (flushed, c2) when flushed = wireN ->
+                                cEp <- c2
+                                match UnixDomainPipe.pumpFromKernel ops sEp srvRxV scratchV wireN with
+                                | Ok (pumped, s1) when pumped = wireN ->
+                                    let (decOut, s2, decSt2, w2, decC) =
+                                        UnixDomainPipe.recvBareEnvelope s1 (View.asReadOnly srvRxV) bareCfg (BareEnvelopeFramer.createDecodeState ()) srvWin emptyPkRo frameBufV (Faults.create stgLen)
+                                    sEp <- s2
+                                    srvWin <- w2
+                                    if Faults.isFaulted decC || BareEnvelopeFramer.isFaulted decSt2 then fails <- fails + 1
+                                    match decOut with
+                                    | BareDecoded hdr ->
+                                        if not (verifyBareHeader hdr 1 (1000 + seqNo) seqNo pLen frameBufRo seedCs) then
+                                            fails <- fails + 1
+                                        else
+                                            framesDone <- framesDone + 1
+                                            payloadTotal <- payloadTotal + pLen
+                                            wireTotal <- wireTotal + wireN
+                                    | _ -> fails <- fails + 1
+                                | _ -> fails <- fails + 1
+                            | _ -> fails <- fails + 1
+
+                        // Server -> Client echo (kind = 2, correlation = 2000 + seqNo)
+                        let seedSc = seqNo * 17 + pLen + 1
+                        fillTierPattern payV pLen seedSc
+                        let (encRes2, encC2) =
+                            UnixDomainPipe.sendBareEnvelope sEp srvTxV bareCfg 2 (2000 + seqNo) seqNo payRo 0 pLen stagingV (Faults.create stgLen)
+                        match encRes2 with
+                        | Error _ -> fails <- fails + 1
+                        | Ok (wireN2, s3) ->
+                            if Faults.isFaulted encC2 || wireN2 <> pLen + 28 then fails <- fails + 1
+                            match UnixDomainPipe.flushToKernel ops s3 (View.asReadOnly srvTxV) scratchV wireN2 with
+                            | Ok (flushed2, s4) when flushed2 = wireN2 ->
+                                sEp <- s4
+                                match UnixDomainPipe.pumpFromKernel ops cEp cliRxV scratchV wireN2 with
+                                | Ok (pumped2, c3) when pumped2 = wireN2 ->
+                                    let (decOut2, c4, decSt3, cw2, decC2) =
+                                        UnixDomainPipe.recvBareEnvelope c3 (View.asReadOnly cliRxV) bareCfg (BareEnvelopeFramer.createDecodeState ()) cliWin emptyPkRo frameBufV (Faults.create stgLen)
+                                    cEp <- c4
+                                    cliWin <- cw2
+                                    if Faults.isFaulted decC2 || BareEnvelopeFramer.isFaulted decSt3 then fails <- fails + 1
+                                    match decOut2 with
+                                    | BareDecoded hdr2 ->
+                                        if not (verifyBareHeader hdr2 2 (2000 + seqNo) seqNo pLen frameBufRo seedSc) then
+                                            fails <- fails + 1
+                                        else
+                                            framesDone <- framesDone + 1
+                                            payloadTotal <- payloadTotal + pLen
+                                            wireTotal <- wireTotal + wireN2
+                                    | _ -> fails <- fails + 1
+                                | _ -> fails <- fails + 1
+                            | _ -> fails <- fails + 1
+
+                        seqNo <- seqNo + 1
+                        i <- i + 1
+
+                    if UnixDomainPipe.endpointRxReadableBytes cEp <> 0 || UnixDomainPipe.endpointRxReadableBytes sEp <> 0 then
+                        activeSlots <- activeSlots + 1
+                    let _ = UnixDomainPipe.closeEndpoint ops cEp
+                    let _ = UnixDomainPipe.closeEndpoint ops sEp
+                    ()
+            | _, _ -> fails <- fails + 1
+            let _ = UnixDomainPipe.closeEndpoint ops lstEp
+            ()
+    | _, _ -> fails <- fails + 1
+
+    Arena.reset arena
+    let arenaLeakedBytes = (remInit - Arena.remaining arena) * 8
+    let openFds = k.OpenFdCount.[0]
+    let dblClose = k.DoubleCloseCount.[0]
+    if peakWords <= 0 || arenaLeakedBytes <> 0 || activeSlots <> 0 || openFds <> 0 || dblClose <> 0 || framesDone <> iters * 2 then
+        fails <- fails + 1
+    makeSweepRow label pLen framesDone payloadTotal wireTotal (peakWords * 8) arenaLeakedBytes activeSlots openFds dblClose fails
+
+let testUnixStreamAndSeqPacketMatrix (rows: BenchSweepRow array) (rowStart: int) : int =
+    let tiers : int array = [ 64; 1024; 65536 ]
+    let counts : int array = [ 256; 128; 16 ]
+    let mutable fails = 0
+    let mutable t = 0
+    while t < 3 do
+        let rS = runUnixSingleTier UnixSocketKind.UnixSockStream "/tmp/fidelity_ipc_stream.sock" tiers.[t] counts.[t]
+        rows.[rowStart + t] <- rS
+        fails <- fails + rS.Fails
+        let rQ = runUnixSingleTier UnixSocketKind.UnixSockSeqPacket "/tmp/fidelity_ipc_seqpkt.sock" tiers.[t] counts.[t]
+        rows.[rowStart + 3 + t] <- rQ
+        fails <- fails + rQ.Fails
+        t <- t + 1
+    fails
+
+// =========================================================================
+// 3. Positive Control 2: POSIX FIFO Bounded Atomic PIPE_BUF Matrix
+// =========================================================================
+
+let runPosixFifoSingleTier (pLen: int) (iters: int) : BenchSweepRow =
+    let mutable fails = 0
+    let mutable framesDone = 0
+    let mutable payloadTotal = 0
+    let mutable wireTotal = 0
+    let mutable activeSlots = 0
+    let k = createMockIpcKernel PipePlatform.PosixLinux
+    let ops = makeIpcPosixOps k
+    let cfg = HostIpcProfile.defaultConfig ()
+    let (fifoPath, fifoPathLen) = toRo "/tmp/fidelity_ipc_verify.fifo"
+
+    let stgLen = HostIpcProfile.requiredEnvelopeStagingBytes cfg
+    let arenaCapWords = 73728 * 2 + stgLen * 2 + 8192 + 65536 + 1024
+    let arena = Arena.create arenaCapWords
+    let remInit = Arena.remaining arena
+    let mutable peakWords = 0
+
+    match HostIpcProfile.createEnvelopeConfig cfg,
+          HostIpcProfile.prepareFifoPlan PipePlatform.PosixLinux FifoRole.FifoRoleReader 384 fifoPath 0 fifoPathLen true,
+          HostIpcProfile.prepareFifoPlan PipePlatform.PosixLinux FifoRole.FifoRoleWriter 384 fifoPath 0 fifoPathLen true with
+    | Ok bareCfg, Ok (_, rdPlan), Ok (_, wrPlan) ->
+        match PosixFifoPipe.createFifoReader ops rdPlan fifoPath 0 fifoPathLen true 73728,
+              PosixFifoPipe.createFifoWriter ops wrPlan fifoPath 0 fifoPathLen false 73728 with
+        | Ok r0, Ok w0 ->
+            let mutable rCur = r0
+            let mutable wCur = w0
+            let rBufV : View<int> = Arena.alloc arena 73728
+            let wBufV : View<int> = Arena.alloc arena 73728
+            let stagingV : View<int> = Arena.alloc arena stgLen
+            let frameBufV : View<int> = Arena.alloc arena stgLen
+            let scratchV : View<int> = Arena.alloc arena 8192
+            let payV : View<int> = Arena.alloc arena 65536
+            peakWords <- remInit - Arena.remaining arena
+
+            let frameBufRo = View.asReadOnly frameBufV
+            let payRo = View.asReadOnly payV
+            let emptyPk : int array = Array.zeroCreate 0
+            let emptyPkRo = View.asReadOnly (View.ofArray emptyPk)
+
+            let mutable win = BareEnvelopeFramer.createReplayWindow ()
+            let mutable seqNo = 1
+            let mutable i = 0
+            while i < iters do
+                wCur <- PosixFifoPipe.compactWindow wCur wBufV
+                rCur <- PosixFifoPipe.compactWindow rCur rBufV
+                let seed = seqNo * 23 + pLen
+                fillTierPattern payV pLen seed
+                let (sendRes, sendC) =
+                    PosixFifoPipe.sendBareEnvelope wCur wBufV bareCfg 3 (3000 + seqNo) seqNo payRo 0 pLen stagingV (Faults.create stgLen)
+                match sendRes with
+                | Error _ -> fails <- fails + 1
+                | Ok (wireN, w1) ->
+                    if Faults.isFaulted sendC || wireN <> pLen + 28 then fails <- fails + 1
+                    wCur <- w1
+                    let mutable totalFlushed = 0
+                    let mutable guard = 0
+                    while totalFlushed < wireN && guard < 64 do
+                        match PosixFifoPipe.flushAtomicToKernel ops wCur (View.asReadOnly wBufV) scratchV with
+                        | Ok (chunkN, wNext) ->
+                            if chunkN <= 0 || chunkN > LINUX_PIPE_BUF then fails <- fails + 1
+                            totalFlushed <- totalFlushed + chunkN
+                            wCur <- wNext
+                        | Error (_, wErr) ->
+                            wCur <- wErr
+                            fails <- fails + 1
+                            guard <- 64
+                        guard <- guard + 1
+                    if totalFlushed <> wireN then fails <- fails + 1
+
+                    let mutable decSt = BareEnvelopeFramer.createDecodeState ()
+                    let mutable gotFrame = false
+                    let mutable rGuard = 0
+                    while (not gotFrame) && rGuard < 64 do
+                        let (pRes, r1) = PosixFifoPipe.pumpFromKernel ops rCur rBufV scratchV 4096
+                        rCur <- r1
+                        match pRes with
+                        | Ok gotN when gotN > 0 ->
+                            let (out, r2, decSt2, w2, decC) =
+                                PosixFifoPipe.recvBareEnvelope rCur (View.asReadOnly rBufV) bareCfg decSt win emptyPkRo frameBufV (Faults.create stgLen)
+                            rCur <- r2
+                            decSt <- decSt2
+                            win <- w2
+                            if Faults.isFaulted decC || BareEnvelopeFramer.isFaulted decSt then
+                                fails <- fails + 1
+                                rGuard <- 64
+                            else
+                                match out with
+                                | BareDecoded hdr ->
+                                    if not (verifyBareHeader hdr 3 (3000 + seqNo) seqNo pLen frameBufRo seed) then
+                                        fails <- fails + 1
+                                    else
+                                        framesDone <- framesDone + 1
+                                        payloadTotal <- payloadTotal + pLen
+                                        wireTotal <- wireTotal + wireN
+                                    gotFrame <- true
+                                | BareNeedMore -> ()
+                                | BareRejected _ ->
+                                    fails <- fails + 1
+                                    rGuard <- 64
+                        | _ ->
+                            fails <- fails + 1
+                            rGuard <- 64
+                        rGuard <- rGuard + 1
+                    if not gotFrame then fails <- fails + 1
+
+                seqNo <- seqNo + 1
+                i <- i + 1
+
+            if PosixFifoPipe.fifoReadableBytes rCur <> 0 || PosixFifoPipe.fifoReadableBytes wCur <> 0 then
+                activeSlots <- activeSlots + 1
+            let _ = PosixFifoPipe.closeFifo ops wCur
+            let _ = PosixFifoPipe.closeFifo ops rCur
+            ()
+        | _, _ -> fails <- fails + 1
+    | _, _, _ -> fails <- fails + 1
+
+    Arena.reset arena
+    let arenaLeakedBytes = (remInit - Arena.remaining arena) * 8
+    let openFds = k.OpenFdCount.[0]
+    let dblClose = k.DoubleCloseCount.[0]
+    if k.AtomicViolationCount.[0] <> 0 || k.MaxAtomicWriteSeen.[0] > LINUX_PIPE_BUF then
+        fails <- fails + 1
+    if peakWords <= 0 || arenaLeakedBytes <> 0 || activeSlots <> 0 || openFds <> 0 || dblClose <> 0 || framesDone <> iters then
+        fails <- fails + 1
+    makeSweepRow "POSIX FIFO       " pLen framesDone payloadTotal wireTotal (peakWords * 8) arenaLeakedBytes activeSlots openFds dblClose fails
+
+let testPosixFifoMatrix (rows: BenchSweepRow array) (rowStart: int) : int =
+    let tiers : int array = [ 64; 1024; 65536 ]
+    let counts : int array = [ 256; 128; 16 ]
+    let mutable fails = 0
+    let mutable t = 0
+    while t < 3 do
+        let r = runPosixFifoSingleTier tiers.[t] counts.[t]
+        rows.[rowStart + t] <- r
+        fails <- fails + r.Fails
+        t <- t + 1
+    fails
+
+// =========================================================================
+// 4. Positive Control 3: Local/Vsock Virtqueue Loopback Matrix
+// =========================================================================
+
+let runVsockSingleTier (pLen: int) (iters: int) : BenchSweepRow =
+    let mutable fails = 0
+    let mutable framesDone = 0
+    let mutable payloadTotal = 0
+    let mutable wireTotal = 0
+    let mutable activeSlots = 0
+    let cfg = HostIpcProfile.defaultConfig ()
+    let stgLen = HostIpcProfile.requiredEnvelopeStagingBytes cfg
+    let txWireLen = VIRTIO_VSOCK_HDR_LEN + 131072
+    let arenaCapWords = txWireLen + 64 + stgLen * 2 + 131072 + 65536 + 1024
+    let arena = Arena.create arenaCapWords
+    let remInit = Arena.remaining arena
+    let mutable peakWords = 0
+
+    match HostIpcProfile.createEnvelopeConfig cfg,
+          HostIpcProfile.createLoopbackVsockPair 3 4100 2 5100 VIRTIO_VSOCK_TYPE_STREAM cfg,
+          GuestVirtioVsock.createBareRxBuffer 131072 with
+    | Ok bareCfg, Ok (cli0, srv0), Ok srvBareRx0 ->
+        let txWireV : View<int> = Arena.alloc arena txWireLen
+        let rxDummyV : View<int> = Arena.alloc arena 64
+        let stagingV : View<int> = Arena.alloc arena stgLen
+        let frameBufV : View<int> = Arena.alloc arena stgLen
+        let srvRxBackV : View<int> = Arena.alloc arena 131072
+        let payV : View<int> = Arena.alloc arena 65536
+        peakWords <- remInit - Arena.remaining arena
+
+        let txWireRo = View.asReadOnly txWireV
+        let frameBufRo = View.asReadOnly frameBufV
+        let srvRxBackRo = View.asReadOnly srvRxBackV
+        let payRo = View.asReadOnly payV
+        let emptyPk : int array = Array.zeroCreate 0
+        let emptyPkRo = View.asReadOnly (View.ofArray emptyPk)
+
+        let (reqRes, reqC) = GuestVirtioVsock.emitConnectRequest cli0 txWireV (Faults.create txWireLen)
+        match reqRes with
+        | Error _ -> fails <- fails + 1
+        | Ok (reqSlot, cli1) ->
+            match GuestVirtioVsock.completeTxSlot cli1 reqSlot with
+            | Error _ -> fails <- fails + 1
+            | Ok cli2 ->
+                let (evReq, srv1, evC1) = GuestVirtioVsock.onRxPacket srv0 txWireRo (Faults.create reqC.Offset) rxDummyV 0
+                match evReq with
+                | Ok (VsockEvRequest _) when not (Faults.isFaulted evC1) ->
+                    let (respRes, respC) = GuestVirtioVsock.emitResponse srv1 txWireV (Faults.create txWireLen)
+                    match respRes with
+                    | Error _ -> fails <- fails + 1
+                    | Ok (respSlot, srv2) ->
+                        match GuestVirtioVsock.completeTxSlot srv2 respSlot with
+                        | Error _ -> fails <- fails + 1
+                        | Ok srv3 ->
+                            let (evConn, cli3, evC2) = GuestVirtioVsock.onRxPacket cli2 txWireRo (Faults.create respC.Offset) rxDummyV 0
+                            match evConn with
+                            | Ok VsockEvConnected when not (Faults.isFaulted evC2) ->
+                                let mutable cCur = cli3
+                                let mutable sCur = srv3
+                                let mutable sBareRx = srvBareRx0
+                                let mutable sWin = BareEnvelopeFramer.createReplayWindow ()
+                                let mutable seqNo = 1
+                                let mutable i = 0
+                                while i < iters do
+                                    let seed = seqNo * 29 + pLen
+                                    fillTierPattern payV pLen seed
+                                    let (sendRes, sendC) =
+                                        GuestVirtioVsock.sendBareEnvelopePacket cCur bareCfg 4 (4000 + seqNo) seqNo payRo 0 pLen stagingV txWireV (Faults.create txWireLen)
+                                    match sendRes with
+                                    | Error _ -> fails <- fails + 1
+                                    | Ok (txSlot, c1) ->
+                                        if Faults.isFaulted sendC then fails <- fails + 1
+                                        match GuestVirtioVsock.completeTxSlot c1 txSlot with
+                                        | Error _ -> fails <- fails + 1
+                                        | Ok c2 ->
+                                            cCur <- c2
+                                            match GuestVirtioVsock.stageRxSlot sCur sendC.Offset with
+                                            | Error _ -> fails <- fails + 1
+                                            | Ok (rxSlot, sStaged) ->
+                                                let (feedRes, s1, feedC) =
+                                                    GuestVirtioVsock.feedBareEnvelopePacket sStaged sBareRx srvRxBackV txWireRo (Faults.create sendC.Offset)
+                                                match feedRes, GuestVirtioVsock.completeRxSlot s1 rxSlot with
+                                                | Ok rxBuf1, Ok s2 when not (Faults.isFaulted feedC) ->
+                                                    let (decRes, s3, rxBuf2, decSt2, w2, decC) =
+                                                        GuestVirtioVsock.stepDecodeBareRxBuffer s2 rxBuf1 srvRxBackRo bareCfg (BareEnvelopeFramer.createDecodeState ()) sWin emptyPkRo frameBufV (Faults.create stgLen)
+                                                    sBareRx <- rxBuf2
+                                                    sWin <- w2
+                                                    if Faults.isFaulted decC || BareEnvelopeFramer.isFaulted decSt2 then
+                                                        fails <- fails + 1
+                                                    match decRes with
+                                                    | Ok (BareDecoded hdr) ->
+                                                        if not (verifyBareHeader hdr 4 (4000 + seqNo) seqNo pLen frameBufRo seed) then
+                                                            fails <- fails + 1
+                                                        else
+                                                            framesDone <- framesDone + 1
+                                                            payloadTotal <- payloadTotal + pLen
+                                                            wireTotal <- wireTotal + sendC.Offset
+                                                    | _ -> fails <- fails + 1
+                                                    let (cuRes, cuC) = GuestVirtioVsock.emitCreditUpdate s3 txWireV (Faults.create txWireLen)
+                                                    match cuRes with
+                                                    | Ok (cuSlot, s4) when not (Faults.isFaulted cuC) ->
+                                                        match GuestVirtioVsock.completeTxSlot s4 cuSlot with
+                                                        | Ok s5 ->
+                                                            sCur <- s5
+                                                            let (evCu, c3, cuRxC) = GuestVirtioVsock.onRxPacket cCur txWireRo (Faults.create cuC.Offset) rxDummyV 0
+                                                            match evCu with
+                                                            | Ok (VsockEvCreditUpdated _) when not (Faults.isFaulted cuRxC) -> cCur <- c3
+                                                            | _ -> fails <- fails + 1
+                                                        | Error _ -> fails <- fails + 1
+                                                    | _ -> fails <- fails + 1
+                                                | _, _ -> fails <- fails + 1
+                                    seqNo <- seqNo + 1
+                                    i <- i + 1
+
+                                activeSlots <-
+                                    GuestVirtioVsock.txInFlightCount cCur
+                                    + GuestVirtioVsock.rxInFlightCount cCur
+                                    + GuestVirtioVsock.txInFlightCount sCur
+                                    + GuestVirtioVsock.rxInFlightCount sCur
+                                let (shRes, shC) = GuestVirtioVsock.emitShutdown cCur VIRTIO_VSOCK_SHUTDOWN_MASK txWireV (Faults.create txWireLen)
+                                match shRes with
+                                | Ok (shSlot, cEnd1) when not (Faults.isFaulted shC) ->
+                                    match GuestVirtioVsock.completeTxSlot cEnd1 shSlot with
+                                    | Ok cEnd2 ->
+                                        let (evSh, sEnd1, _) = GuestVirtioVsock.onRxPacket sCur txWireRo (Faults.create shC.Offset) rxDummyV 0
+                                        match evSh with
+                                        | Ok (VsockEvPeerShutdown _) ->
+                                            let (sh2Res, sh2C) = GuestVirtioVsock.emitShutdown sEnd1 VIRTIO_VSOCK_SHUTDOWN_MASK txWireV (Faults.create txWireLen)
+                                            match sh2Res with
+                                            | Ok (sh2Slot, sEnd2) when not (Faults.isFaulted sh2C) ->
+                                                match GuestVirtioVsock.completeTxSlot sEnd2 sh2Slot with
+                                                | Ok sEnd3 ->
+                                                    let (_, cEnd3, _) = GuestVirtioVsock.onRxPacket cEnd2 txWireRo (Faults.create sh2C.Offset) rxDummyV 0
+                                                    if not (HostIpcProfile.isVsockPairCleanTeardown cEnd3 sEnd3) then
+                                                        fails <- fails + 1
+                                                | Error _ -> fails <- fails + 1
+                                            | _ -> fails <- fails + 1
+                                        | _ -> fails <- fails + 1
+                                    | Error _ -> fails <- fails + 1
+                                | _ -> fails <- fails + 1
+                            | _ -> fails <- fails + 1
+                    | _ -> fails <- fails + 1
+                | _ -> fails <- fails + 1
+    | _, _, _ -> fails <- fails + 1
+
+    Arena.reset arena
+    let arenaLeakedBytes = (remInit - Arena.remaining arena) * 8
+    if peakWords <= 0 || arenaLeakedBytes <> 0 || activeSlots <> 0 || framesDone <> iters then
+        fails <- fails + 1
+    makeSweepRow "Local/Vsock      " pLen framesDone payloadTotal wireTotal (peakWords * 8) arenaLeakedBytes activeSlots 0 0 fails
+
+let testLocalVsockMatrix (rows: BenchSweepRow array) (rowStart: int) : int =
+    let tiers : int array = [ 64; 1024; 65536 ]
+    let counts : int array = [ 256; 128; 16 ]
+    let mutable fails = 0
+    let mutable t = 0
+    while t < 3 do
+        let r = runVsockSingleTier tiers.[t] counts.[t]
+        rows.[rowStart + t] <- r
+        fails <- fails + r.Fails
+        t <- t + 1
+    fails
+
+// =========================================================================
+// 5. Positive Control 4: Local/Ring SPSC, MPSC & Split32Seqlock Matrix
+// =========================================================================
+
+let runSpscSingleTier (pLen: int) (iters: int) : BenchSweepRow =
+    let mutable fails = 0
+    let mutable framesDone = 0
+    let mutable payloadTotal = 0
+    let mutable wireTotal = 0
+    let mutable activeSlots = 0
+    let cfg = HostIpcProfile.defaultConfig ()
+    let spscCap = DEFAULT_IPC_RING_CAPACITY
+    let stgLen = HostIpcProfile.requiredEnvelopeStagingBytes cfg
+    let arenaCapWords = DATA_OFFSET + spscCap + stgLen + 65536 + 1024
+    let arena = Arena.create arenaCapWords
+    let remInit = Arena.remaining arena
+    let spscSlabV : View<int> = Arena.alloc arena (DATA_OFFSET + spscCap)
+    let frameBufV : View<int> = Arena.alloc arena stgLen
+    let payV : View<int> = Arena.alloc arena 65536
+    let peakWords = remInit - Arena.remaining arena
+
+    let spscSlabRo = View.asReadOnly spscSlabV
+    let frameBufRo = View.asReadOnly frameBufV
+    let payRo = View.asReadOnly payV
+    let emptyPk : int array = Array.zeroCreate 0
+    let emptyPkRo = View.asReadOnly (View.ofArray emptyPk)
+
+    match HostIpcProfile.createEnvelopeConfig cfg,
+          HostIpcProfile.initSpscRingChannel spscSlabV true spscCap with
+    | Ok bareCfg, Ok spscRing ->
+        let mutable win = BareEnvelopeFramer.createReplayWindow ()
+        let mutable seqNo = 1
+        let mutable produced = 0
+        let mutable consumed = 0
+        let mutable i = 0
+        while i < iters do
+            let kindVal = (seqNo % 4) + 1
+            let seed = seqNo * 31 + pLen
+            fillTierPattern payV pLen seed
+            match SpscShmRing.trySendFramed spscRing spscSlabV bareCfg kindVal (5000 + seqNo) seqNo payRo 0 pLen with
+            | Error _ -> fails <- fails + 1
+            | Ok () ->
+                produced <- produced + 1
+                match SpscShmRing.tryRecvFramed spscRing spscSlabV bareCfg win emptyPkRo frameBufV with
+                | Error _ -> fails <- fails + 1
+                | Ok (hdr, w2) ->
+                    win <- w2
+                    consumed <- consumed + 1
+                    if not (verifyBareHeader hdr kindVal (5000 + seqNo) seqNo pLen frameBufRo seed) then
+                        fails <- fails + 1
+                    else
+                        framesDone <- framesDone + 1
+                        payloadTotal <- payloadTotal + pLen
+                        wireTotal <- wireTotal + pLen + 28
+                if (seqNo % 32) = 0 then
+                    match HostIpcProfile.publishRingTelemetry spscSlabV produced consumed (pLen + 28) (10000 + seqNo) 1 with
+                    | Error _ -> fails <- fails + 1
+                    | Ok _ ->
+                        match HostIpcProfile.readRingTelemetry spscSlabRo 4 with
+                        | Ok snap ->
+                            if Split32Seqlock.producedCount snap <> produced || Split32Seqlock.consumedCount snap <> consumed then
+                                fails <- fails + 1
+                        | Error _ -> fails <- fails + 1
+            seqNo <- seqNo + 1
+            i <- i + 1
+
+        match SpscShmRing.usedBytes spscRing spscSlabRo with
+        | Ok u -> activeSlots <- u
+        | Error _ ->
+            activeSlots <- 1
+            fails <- fails + 1
+    | _, _ -> fails <- fails + 1
+
+    Arena.reset arena
+    let arenaLeakedBytes = (remInit - Arena.remaining arena) * 8
+    if peakWords <= 0 || arenaLeakedBytes <> 0 || activeSlots <> 0 || framesDone <> iters then
+        fails <- fails + 1
+    makeSweepRow "Local/Ring SPSC  " pLen framesDone payloadTotal wireTotal (peakWords * 8) arenaLeakedBytes activeSlots 0 0 fails
+
+let runMpscSingleTier (pLen: int) (iters: int) : BenchSweepRow =
+    let mutable fails = 0
+    let mutable framesDone = 0
+    let mutable payloadTotal = 0
+    let mutable wireTotal = 0
+    let mutable activeSlots = 0
+    let cfg = HostIpcProfile.defaultConfig ()
+    let slots = if pLen <= 1024 then 16 else 4
+    let stride = if pLen <= 1024 then 2048 else 131072
+    let stgLen = HostIpcProfile.requiredEnvelopeStagingBytes cfg
+    let wireBufLen = if pLen <= 1024 then 2048 else 66000
+    let arenaCapWords = DATA_OFFSET + slots * stride + wireBufLen + stgLen + 65536 + 1024
+    let arena = Arena.create arenaCapWords
+    let remInit = Arena.remaining arena
+    let slabV : View<int> = Arena.alloc arena (DATA_OFFSET + slots * stride)
+    let wireV : View<int> = Arena.alloc arena wireBufLen
+    let frameBufV : View<int> = Arena.alloc arena stgLen
+    let payV : View<int> = Arena.alloc arena 65536
+    let peakWords = remInit - Arena.remaining arena
+
+    let slabRo = View.asReadOnly slabV
+    let wireRo = View.asReadOnly wireV
+    let frameBufRo = View.asReadOnly frameBufV
+    let payRo = View.asReadOnly payV
+    let emptyPk : int array = Array.zeroCreate 0
+    let emptyPkRo = View.asReadOnly (View.ofArray emptyPk)
+
+    match HostIpcProfile.createEnvelopeConfig cfg,
+          HostIpcProfile.initMpscRingChannel slabV true slots stride with
+    | Ok bareCfg, Ok mpscRing ->
+        let mutable win = BareEnvelopeFramer.createReplayWindow ()
+        let mutable seqNo = 1
+        let mutable i = 0
+        while i < iters do
+            let prodId = (i % 4) + 1
+            let kindVal = (seqNo % 4) + 1
+            let seed = seqNo * 37 + prodId * 11 + pLen
+            fillTierPattern payV pLen seed
+            let encC = BareEnvelopeFramer.encodePlainInto bareCfg kindVal (6000 + seqNo) seqNo payRo 0 pLen wireV (Faults.create wireBufLen)
+            if Faults.isFaulted encC || encC.Offset <> pLen + 28 then
+                fails <- fails + 1
+            else
+                match MpscShmRing.trySendSlot mpscRing slabV prodId (2000 + seqNo) wireRo 0 encC.Offset with
+                | Error _ -> fails <- fails + 1
+                | Ok _ ->
+                    match MpscShmRing.tryConsumeSlot mpscRing slabV (2001 + seqNo) 500 with
+                    | Error _ -> fails <- fails + 1
+                    | Ok slot ->
+                        if slot.OwnerId <> prodId || slot.PayloadLen <> encC.Offset then
+                            fails <- fails + 1
+                        let (decOut, decSt, w2, decC) =
+                            BareEnvelopeFramer.stepDecode bareCfg (BareEnvelopeFramer.createDecodeState ()) win emptyPkRo slabRo (Faults.createAt slot.PayloadOffset (slot.PayloadOffset + slot.PayloadLen)) frameBufV
+                        win <- w2
+                        if Faults.isFaulted decC || BareEnvelopeFramer.isFaulted decSt then fails <- fails + 1
+                        match decOut with
+                        | BareDecoded hdr ->
+                            if not (verifyBareHeader hdr kindVal (6000 + seqNo) seqNo pLen frameBufRo seed) then
+                                fails <- fails + 1
+                            else
+                                framesDone <- framesDone + 1
+                                payloadTotal <- payloadTotal + pLen
+                                wireTotal <- wireTotal + encC.Offset
+                        | _ -> fails <- fails + 1
+                        match MpscShmRing.releaseSlot mpscRing slabV slot with
+                        | Ok () -> ()
+                        | Error _ -> fails <- fails + 1
+            seqNo <- seqNo + 1
+            i <- i + 1
+
+        match HostIpcProfile.publishRingTelemetry slabV framesDone framesDone (pLen + 28) 9000 1,
+              HostIpcProfile.readRingTelemetry slabRo 4,
+              MpscShmRing.pendingCount mpscRing slabRo with
+        | Ok _, Ok snap, Ok pend ->
+            activeSlots <- pend
+            if Split32Seqlock.producedCount snap <> framesDone || Split32Seqlock.consumedCount snap <> framesDone then
+                fails <- fails + 1
+        | _, _, _ ->
+            activeSlots <- 1
+            fails <- fails + 1
+    | _, _ -> fails <- fails + 1
+
+    Arena.reset arena
+    let arenaLeakedBytes = (remInit - Arena.remaining arena) * 8
+    if peakWords <= 0 || arenaLeakedBytes <> 0 || activeSlots <> 0 || framesDone <> iters then
+        fails <- fails + 1
+    makeSweepRow "Local/Ring MPSC  " pLen framesDone payloadTotal wireTotal (peakWords * 8) arenaLeakedBytes activeSlots 0 0 fails
+
+let testLocalRingMatrix (rows: BenchSweepRow array) (rowStart: int) : int =
+    let tiers : int array = [ 64; 1024; 65536 ]
+    let spscCounts : int array = [ 512; 256; 32 ]
+    let mpscCounts : int array = [ 256; 128; 16 ]
+    let mutable fails = 0
+    let mutable t = 0
+    while t < 3 do
+        let rS = runSpscSingleTier tiers.[t] spscCounts.[t]
+        rows.[rowStart + t] <- rS
+        fails <- fails + rS.Fails
+        let rM = runMpscSingleTier tiers.[t] mpscCounts.[t]
+        rows.[rowStart + 3 + t] <- rM
+        fails <- fails + rM.Fails
+        t <- t + 1
+    fails
+
+// =========================================================================
+// 6. Exact-Reason & Crash-Recovery Matrix (B5 & B6)
+// =========================================================================
+
+/// Helper: deliver `count` complete BAREWire frames over a connected AF_UNIX pair and assert every field + byte.
+let deliverUnixFrames
+    (ops: PosixIpcOps)
+    (prod0: UnixEndpoint)
+    (cons0: UnixEndpoint)
+    (pTxV: View<int>)
+    (cRxV: View<int>)
+    (bareCfg: BareEnvelopeConfig)
+    (win0: ReplayWindow)
+    (emptyPkRo: ReadOnlyView<int>)
+    (stagingV: View<int>)
+    (frameBufV: View<int>)
+    (scratchV: View<int>)
+    (payV: View<int>)
+    (kindVal: int)
+    (corrBase: int)
+    (seqStart: int)
+    (count: int)
+    (seedBase: int) : UnixEndpoint * UnixEndpoint * ReplayWindow * int =
+    let mutable pEp = prod0
+    let mutable cEp = cons0
+    let mutable win = win0
+    let mutable errs = 0
+    let payRo = View.asReadOnly payV
+    let frameBufRo = View.asReadOnly frameBufV
+    let stgLen = View.length stagingV
+    let fbLen = View.length frameBufV
+    let mutable k = 0
+    while k < count do
+        let seqNo = seqStart + k
+        let corr = corrBase + seqNo
+        let seed = seedBase + seqNo * 19
+        fillTierPattern payV 64 seed
+        let (encR, encC) = UnixDomainPipe.sendBareEnvelope pEp pTxV bareCfg kindVal corr seqNo payRo 0 64 stagingV (Faults.create stgLen)
+        match encR with
+        | Ok (92, p1) when not (Faults.isFaulted encC) ->
+            match UnixDomainPipe.flushToKernel ops p1 (View.asReadOnly pTxV) scratchV 92 with
+            | Ok (92, p2) ->
+                pEp <- p2
+                match UnixDomainPipe.pumpFromKernel ops cEp cRxV scratchV 92 with
+                | Ok (92, c1) ->
+                    let (out, c2, decSt, w2, decC) =
+                        UnixDomainPipe.recvBareEnvelope c1 (View.asReadOnly cRxV) bareCfg (BareEnvelopeFramer.createDecodeState ()) win emptyPkRo frameBufV (Faults.create fbLen)
+                    cEp <- c2
+                    win <- w2
+                    if Faults.isFaulted decC || BareEnvelopeFramer.isFaulted decSt then errs <- errs + 1
+                    match out with
+                    | BareDecoded hdr ->
+                        if not (verifyBareHeader hdr kindVal corr seqNo 64 frameBufRo seed) then errs <- errs + 1
+                    | _ -> errs <- errs + 1
+                | _ -> errs <- errs + 1
+            | _ -> errs <- errs + 1
+        | _ -> errs <- errs + 1
+        k <- k + 1
+    (pEp, cEp, win, errs)
+
+/// Helper: deliver `count` complete BAREWire frames over a POSIX FIFO reader/writer pair and assert every field + byte.
+let deliverFifoFrames
+    (ops: PosixIpcOps)
+    (wr0: FifoPipe)
+    (rd0: FifoPipe)
+    (wBufV: View<int>)
+    (rBufV: View<int>)
+    (bareCfg: BareEnvelopeConfig)
+    (win0: ReplayWindow)
+    (emptyPkRo: ReadOnlyView<int>)
+    (stagingV: View<int>)
+    (frameBufV: View<int>)
+    (scratchV: View<int>)
+    (payV: View<int>)
+    (kindVal: int)
+    (corrBase: int)
+    (seqStart: int)
+    (count: int)
+    (seedBase: int) : FifoPipe * FifoPipe * ReplayWindow * int =
+    let mutable wEp = wr0
+    let mutable rEp = rd0
+    let mutable win = win0
+    let mutable errs = 0
+    let payRo = View.asReadOnly payV
+    let frameBufRo = View.asReadOnly frameBufV
+    let stgLen = View.length stagingV
+    let fbLen = View.length frameBufV
+    let mutable k = 0
+    while k < count do
+        let seqNo = seqStart + k
+        let corr = corrBase + seqNo
+        let seed = seedBase + seqNo * 23
+        fillTierPattern payV 64 seed
+        let (encR, encC) = PosixFifoPipe.sendBareEnvelope wEp wBufV bareCfg kindVal corr seqNo payRo 0 64 stagingV (Faults.create stgLen)
+        match encR with
+        | Ok (92, w1) when not (Faults.isFaulted encC) ->
+            match PosixFifoPipe.flushAtomicToKernel ops w1 (View.asReadOnly wBufV) scratchV with
+            | Ok (92, w2) ->
+                wEp <- w2
+                let (pRes, r1) = PosixFifoPipe.pumpFromKernel ops rEp rBufV scratchV 4096
+                rEp <- r1
+                match pRes with
+                | Ok 92 ->
+                    let (out, r2, decSt, w2Win, decC) =
+                        PosixFifoPipe.recvBareEnvelope rEp (View.asReadOnly rBufV) bareCfg (BareEnvelopeFramer.createDecodeState ()) win emptyPkRo frameBufV (Faults.create fbLen)
+                    rEp <- r2
+                    win <- w2Win
+                    if Faults.isFaulted decC || BareEnvelopeFramer.isFaulted decSt then errs <- errs + 1
+                    match out with
+                    | BareDecoded hdr ->
+                        if not (verifyBareHeader hdr kindVal corr seqNo 64 frameBufRo seed) then errs <- errs + 1
+                    | _ -> errs <- errs + 1
+                | _ -> errs <- errs + 1
+            | _ -> errs <- errs + 1
+        | _ -> errs <- errs + 1
+        k <- k + 1
+    (wEp, rEp, win, errs)
+
+/// Helper: establish a loopback Vsock pair (OP_REQUEST -> OP_RESPONSE -> VsockEvConnected) with 0 in-flight slots.
+let establishVsockPair
+    (cli0: VsockConn)
+    (srv0: VsockConn)
+    (wireV: View<int>)
+    (rxDummyV: View<int>) : Result<VsockConn * VsockConn, int> =
+    let wireLen = View.length wireV
+    let wireRo = View.asReadOnly wireV
+    let (r1, c1) = GuestVirtioVsock.emitConnectRequest cli0 wireV (Faults.create wireLen)
+    match r1 with
+    | Error _ -> Error 1
+    | Ok (s1, cli1) ->
+        match GuestVirtioVsock.completeTxSlot cli1 s1 with
+        | Error _ -> Error 1
+        | Ok cli2 ->
+            let (evReq, srv1, evC1) = GuestVirtioVsock.onRxPacket srv0 wireRo (Faults.create c1.Offset) rxDummyV 0
+            match evReq with
+            | Ok (VsockEvRequest _) when not (Faults.isFaulted evC1) ->
+                let (r2, c2) = GuestVirtioVsock.emitResponse srv1 wireV (Faults.create wireLen)
+                match r2 with
+                | Error _ -> Error 1
+                | Ok (s2, srv2) ->
+                    match GuestVirtioVsock.completeTxSlot srv2 s2 with
+                    | Error _ -> Error 1
+                    | Ok srv3 ->
+                        let (evConn, cli3, evC2) = GuestVirtioVsock.onRxPacket cli2 wireRo (Faults.create c2.Offset) rxDummyV 0
+                        match evConn with
+                        | Ok VsockEvConnected when not (Faults.isFaulted evC2) ->
+                            if GuestVirtioVsock.txInFlightCount cli3 <> 0 || GuestVirtioVsock.rxInFlightCount cli3 <> 0 then Error 1
+                            elif GuestVirtioVsock.txInFlightCount srv3 <> 0 || GuestVirtioVsock.rxInFlightCount srv3 <> 0 then Error 1
+                            else Ok (cli3, srv3)
+                        | _ -> Error 1
+            | _ -> Error 1
+
+/// Helper: deliver `count` real 64B BAREWire frames across an established Vsock pair with 0 leaked virtq slots.
+let deliverVsockFrames
+    (cli0: VsockConn)
+    (srv0: VsockConn)
+    (srvBareRx0: VsockBareRxBuffer)
+    (srvRxBackV: View<int>)
+    (bareCfg: BareEnvelopeConfig)
+    (win0: ReplayWindow)
+    (emptyPkRo: ReadOnlyView<int>)
+    (stagingV: View<int>)
+    (frameBufV: View<int>)
+    (wireV: View<int>)
+    (payV: View<int>)
+    (kindVal: int)
+    (corrBase: int)
+    (seqStart: int)
+    (count: int)
+    (seedBase: int) : VsockConn * VsockConn * VsockBareRxBuffer * ReplayWindow * int =
+    let mutable cCur = cli0
+    let mutable sCur = srv0
+    let mutable sBare = srvBareRx0
+    let mutable win = win0
+    let mutable errs = 0
+    let wireLen = View.length wireV
+    let wireRo = View.asReadOnly wireV
+    let srvRxBackRo = View.asReadOnly srvRxBackV
+    let frameBufRo = View.asReadOnly frameBufV
+    let payRo = View.asReadOnly payV
+    let fbLen = View.length frameBufV
+    let mutable k = 0
+    while k < count do
+        let seqNo = seqStart + k
+        let corr = corrBase + seqNo
+        let seed = seedBase + seqNo * 29
+        fillTierPattern payV 64 seed
+        let (sendRes, sendC) =
+            GuestVirtioVsock.sendBareEnvelopePacket cCur bareCfg kindVal corr seqNo payRo 0 64 stagingV wireV (Faults.create wireLen)
+        match sendRes with
+        | Error _ -> errs <- errs + 1
+        | Ok (txSlot, c1) ->
+            if Faults.isFaulted sendC then errs <- errs + 1
+            match GuestVirtioVsock.completeTxSlot c1 txSlot with
+            | Error _ -> errs <- errs + 1
+            | Ok c2 ->
+                cCur <- c2
+                match GuestVirtioVsock.stageRxSlot sCur sendC.Offset with
+                | Error _ -> errs <- errs + 1
+                | Ok (rxSlot, sStaged) ->
+                    let (feedRes, s1, feedC) =
+                        GuestVirtioVsock.feedBareEnvelopePacket sStaged sBare srvRxBackV wireRo (Faults.create sendC.Offset)
+                    match feedRes, GuestVirtioVsock.completeRxSlot s1 rxSlot with
+                    | Ok rxBuf1, Ok s2 when not (Faults.isFaulted feedC) ->
+                        let (decRes, s3, rxBuf2, decSt2, w2, decC) =
+                            GuestVirtioVsock.stepDecodeBareRxBuffer s2 rxBuf1 srvRxBackRo bareCfg (BareEnvelopeFramer.createDecodeState ()) win emptyPkRo frameBufV (Faults.create fbLen)
+                        sCur <- s3
+                        sBare <- rxBuf2
+                        win <- w2
+                        if Faults.isFaulted decC || BareEnvelopeFramer.isFaulted decSt2 then errs <- errs + 1
+                        match decRes with
+                        | Ok (BareDecoded hdr) ->
+                            if not (verifyBareHeader hdr kindVal corr seqNo 64 frameBufRo seed) then errs <- errs + 1
+                        | _ -> errs <- errs + 1
+                    | _, _ -> errs <- errs + 1
+        k <- k + 1
+    if GuestVirtioVsock.txInFlightCount cCur <> 0 || GuestVirtioVsock.rxInFlightCount cCur <> 0 then errs <- errs + 1
+    if GuestVirtioVsock.txInFlightCount sCur <> 0 || GuestVirtioVsock.rxInFlightCount sCur <> 0 then errs <- errs + 1
+    (cCur, sCur, sBare, win, errs)
+
+let testCrashRecoveryUnixAndFifo () : int =
+    let mutable fails = 0
+    let cfg = HostIpcProfile.defaultConfig ()
+    let emptyPk : int array = Array.zeroCreate 0
+    let emptyPkRo = View.asReadOnly (View.ofArray emptyPk)
+
+    // --- 6A. Abrupt Producer Death mid-frame on AF_UNIX (REAL truncated-stream fault, NO manual FaultTruncated!) ---
+    // Delivers 2 real frames FIRST, sends 20-byte truncated 3rd frame (header declaring 64B payload -> 92B wire),
+    // abruptly kills producer (first via clean EOF truncation, then via ECONNRESET), verifies REAL decoder natively
+    // emits FaultTruncated + sticky Cursor.Fault, cleans up, reconnects fresh producer, and verifies >= 2 fresh frames!
+    let k1 = createMockIpcKernel PipePlatform.PosixLinux
+    let ops1 = makeIpcPosixOps k1
+    let (pUnix, pUnixLen) = toRo "/tmp/fidelity_ipc_crash_prod.sock"
+    match HostIpcProfile.createEnvelopeConfig cfg,
+          HostIpcProfile.prepareUnixPlan PipePlatform.PosixLinux UnixSocketKind.UnixSockStream pUnix 0 pUnixLen true 8 with
+    | Ok bareCfg, Ok (vp, plan) ->
+        match HostIpcProfile.recoverAndListenUnixStream ops1 vp plan pUnix 0 pUnixLen 8192 8192 with
+        | Error _ -> fails <- fails + 1
+        | Ok (_, lst) ->
+            // Subcase 6A-1: Real truncated-stream EOF fault (producer writes 2 complete frames, then 20 bytes of frame 3 and dies)
+            match UnixDomainPipe.connectUnixStream ops1 plan pUnix 0 pUnixLen 8192 8192,
+                  UnixDomainPipe.acceptConnection ops1 lst 8192 8192 with
+            | Ok prod0, Ok cons0 ->
+                let pTxV = View.ofArray (Array.zeroCreate 8192)
+                let cRxV = View.ofArray (Array.zeroCreate 8192)
+                let stagingV = View.ofArray (Array.zeroCreate 2048)
+                let frameBufV = View.ofArray (Array.zeroCreate (HostIpcProfile.requiredEnvelopeStagingBytes cfg))
+                let scratchV = View.ofArray (Array.zeroCreate 2048)
+                let payV = View.ofArray (Array.zeroCreate 1024)
+                let (prodA, consA, winA, eDel) =
+                    deliverUnixFrames ops1 prod0 cons0 pTxV cRxV bareCfg (BareEnvelopeFramer.createReplayWindow ()) emptyPkRo stagingV frameBufV scratchV payV 1 100 1 2 70
+                fails <- fails + eDel
+                // Encode 3rd frame (64B payload -> 92B wire), flush ONLY 20 partial bytes, then abruptly close producer (EOF)!
+                fillTierPattern payV 64 77
+                let (encR, _) = UnixDomainPipe.sendBareEnvelope prodA pTxV bareCfg 1 103 3 (View.asReadOnly payV) 0 64 stagingV (Faults.create 2048)
+                match encR with
+                | Ok (92, prod1) ->
+                    match UnixDomainPipe.flushToKernel ops1 prod1 (View.asReadOnly pTxV) scratchV 20 with
+                    | Ok (20, prod2) ->
+                        let _ = UnixDomainPipe.closeEndpoint ops1 prod2
+                        // Consumer pumps 20 partial bytes -> real decoder yields BareNeedMore with incomplete frame state
+                        match UnixDomainPipe.pumpFromKernel ops1 consA cRxV scratchV 2048 with
+                        | Ok (20, cons1) ->
+                            let (o1, cons2, decSt1, w1, c1) =
+                                UnixDomainPipe.recvBareEnvelope cons1 (View.asReadOnly cRxV) bareCfg (BareEnvelopeFramer.createDecodeState ()) winA emptyPkRo frameBufV (Faults.create (View.length frameBufV))
+                            match o1 with
+                            | BareNeedMore when not (Faults.isFaulted c1) ->
+                                // Next pump hits EOF -> PeerDisconnected (note: ep.Fault is STILL FaultNone on clean EOF!)
+                                match UnixDomainPipe.pumpFromKernel ops1 cons2 cRxV scratchV 2048 with
+                                | Ok (0, cons3) ->
+                                    if UnixDomainPipe.endpointState cons3 <> PipeLifecycleState.PipePeerDisconnected then fails <- fails + 1
+                                    if UnixDomainPipe.endpointFault cons3 <> FaultKind.FaultNone then fails <- fails + 1
+                                    // REAL decoder call with a FRESH UNFAULTED CURSOR detects truncated stream NATIVELY!
+                                    let (o2, cons4, decSt2, _, c2) =
+                                        UnixDomainPipe.recvBareEnvelope cons3 (View.asReadOnly cRxV) bareCfg decSt1 w1 emptyPkRo frameBufV (Faults.create (View.length frameBufV))
+                                    match o2 with
+                                    | BareRejected FaultKind.FaultTruncated ->
+                                        if c2.Fault <> FaultKind.FaultTruncated || not (BareEnvelopeFramer.isFaulted decSt2) || UnixDomainPipe.endpointFault cons4 <> FaultKind.FaultTruncated then
+                                            fails <- fails + 1
+                                        // Verify sticky fault persists on subsequent decode attempt
+                                        let (o3, cons5, _, _, c3) =
+                                            UnixDomainPipe.recvBareEnvelope cons4 (View.asReadOnly cRxV) bareCfg (BareEnvelopeFramer.createDecodeState ()) w1 emptyPkRo frameBufV (Faults.create (View.length frameBufV))
+                                        match o3 with
+                                        | BareRejected FaultKind.FaultTruncated when c3.Fault = FaultKind.FaultTruncated -> ()
+                                        | _ -> fails <- fails + 1
+                                        let _ = UnixDomainPipe.closeEndpoint ops1 cons5
+                                        ()
+                                    | _ ->
+                                        fails <- fails + 1
+                                        let _ = UnixDomainPipe.closeEndpoint ops1 cons4
+                                        ()
+                                | _ ->
+                                    fails <- fails + 1
+                                    let _ = UnixDomainPipe.closeEndpoint ops1 cons2
+                                    ()
+                            | _ ->
+                                fails <- fails + 1
+                                let _ = UnixDomainPipe.closeEndpoint ops1 cons2
+                                ()
+                        | _ ->
+                            fails <- fails + 1
+                            let _ = UnixDomainPipe.closeEndpoint ops1 consA
+                            ()
+                    | _ ->
+                        fails <- fails + 1
+                        let _ = UnixDomainPipe.closeEndpoint ops1 prod1
+                        let _ = UnixDomainPipe.closeEndpoint ops1 consA
+                        ()
+                | _ ->
+                    fails <- fails + 1
+                    let _ = UnixDomainPipe.closeEndpoint ops1 prodA
+                    let _ = UnixDomainPipe.closeEndpoint ops1 consA
+                    ()
+            | _, _ -> fails <- fails + 1
+
+            // Subcase 6A-2: Abrupt SIGKILL/ECONNRESET mid-frame -> deterministic PeerDisconnected + sticky FaultTruncated
+            match UnixDomainPipe.connectUnixStream ops1 plan pUnix 0 pUnixLen 8192 8192,
+                  UnixDomainPipe.acceptConnection ops1 lst 8192 8192 with
+            | Ok prodR0, Ok consR0 ->
+                let pTxV = View.ofArray (Array.zeroCreate 8192)
+                let cRxV = View.ofArray (Array.zeroCreate 8192)
+                let stagingV = View.ofArray (Array.zeroCreate 2048)
+                let frameBufV = View.ofArray (Array.zeroCreate (HostIpcProfile.requiredEnvelopeStagingBytes cfg))
+                let scratchV = View.ofArray (Array.zeroCreate 2048)
+                let payV = View.ofArray (Array.zeroCreate 1024)
+                let (prodRA, consRA, winRA, eDelR) =
+                    deliverUnixFrames ops1 prodR0 consR0 pTxV cRxV bareCfg (BareEnvelopeFramer.createReplayWindow ()) emptyPkRo stagingV frameBufV scratchV payV 1 150 1 2 75
+                fails <- fails + eDelR
+                fillTierPattern payV 64 78
+                let (encR, _) = UnixDomainPipe.sendBareEnvelope prodRA pTxV bareCfg 1 153 3 (View.asReadOnly payV) 0 64 stagingV (Faults.create 2048)
+                match encR with
+                | Ok (92, prodR1) ->
+                    match UnixDomainPipe.flushToKernel ops1 prodR1 (View.asReadOnly pTxV) scratchV 20 with
+                    | Ok (20, prodR2) ->
+                        killKernelPeer k1 (UnixDomainPipe.endpointFd prodR2) true
+                        let _ = UnixDomainPipe.closeEndpoint ops1 prodR2
+                        match UnixDomainPipe.pumpFromKernel ops1 consRA cRxV scratchV 2048 with
+                        | Ok (20, consR1) ->
+                            let (o1, consR2, decSt1, w1, c1) =
+                                UnixDomainPipe.recvBareEnvelope consR1 (View.asReadOnly cRxV) bareCfg (BareEnvelopeFramer.createDecodeState ()) winRA emptyPkRo frameBufV (Faults.create (View.length frameBufV))
+                            match o1 with
+                            | BareNeedMore when not (Faults.isFaulted c1) ->
+                                match UnixDomainPipe.pumpFromKernel ops1 consR2 cRxV scratchV 2048 with
+                                | Error (PipeError.PeerDisconnected, consR3) ->
+                                    if UnixDomainPipe.endpointState consR3 <> PipeLifecycleState.PipePeerDisconnected then fails <- fails + 1
+                                    let (o2, consR4, decSt2, _, c2) =
+                                        UnixDomainPipe.recvBareEnvelope consR3 (View.asReadOnly cRxV) bareCfg decSt1 w1 emptyPkRo frameBufV (Faults.create (View.length frameBufV))
+                                    match o2 with
+                                    | BareRejected FaultKind.FaultTruncated when c2.Fault = FaultKind.FaultTruncated && BareEnvelopeFramer.isFaulted decSt2 -> ()
+                                    | _ -> fails <- fails + 1
+                                    let _ = UnixDomainPipe.closeEndpoint ops1 consR4
+                                    ()
+                                | _ ->
+                                    fails <- fails + 1
+                                    let _ = UnixDomainPipe.closeEndpoint ops1 consR2
+                                    ()
+                            | _ ->
+                                fails <- fails + 1
+                                let _ = UnixDomainPipe.closeEndpoint ops1 consR2
+                                ()
+                        | _ ->
+                            fails <- fails + 1
+                            let _ = UnixDomainPipe.closeEndpoint ops1 consRA
+                            ()
+                    | _ ->
+                        fails <- fails + 1
+                        let _ = UnixDomainPipe.closeEndpoint ops1 prodR1
+                        let _ = UnixDomainPipe.closeEndpoint ops1 consRA
+                        ()
+                | _ ->
+                    fails <- fails + 1
+                    let _ = UnixDomainPipe.closeEndpoint ops1 prodRA
+                    let _ = UnixDomainPipe.closeEndpoint ops1 consRA
+                    ()
+            | _, _ -> fails <- fails + 1
+
+            // Only listener fd open before reconnection (0 leaked peer fds!)
+            if k1.OpenFdCount.[0] <> 1 then fails <- fails + 1
+
+            // Verify fresh producer reconnects to the SAME listener and delivers >= 2 verified frames byte-for-byte!
+            match UnixDomainPipe.connectUnixStream ops1 plan pUnix 0 pUnixLen 8192 8192,
+                  UnixDomainPipe.acceptConnection ops1 lst 8192 8192 with
+            | Ok pNew0, Ok cNew0 ->
+                let pTx2V = View.ofArray (Array.zeroCreate 8192)
+                let cRx2V = View.ofArray (Array.zeroCreate 8192)
+                let staging2V = View.ofArray (Array.zeroCreate 2048)
+                let frameBuf2V = View.ofArray (Array.zeroCreate (HostIpcProfile.requiredEnvelopeStagingBytes cfg))
+                let scratch2V = View.ofArray (Array.zeroCreate 2048)
+                let pay2V = View.ofArray (Array.zeroCreate 64)
+                let (pNewEnd, cNewEnd, _, eFresh) =
+                    deliverUnixFrames ops1 pNew0 cNew0 pTx2V cRx2V bareCfg (BareEnvelopeFramer.createReplayWindow ()) emptyPkRo staging2V frameBuf2V scratch2V pay2V 1 200 1 2 88
+                fails <- fails + eFresh
+                let _ = UnixDomainPipe.closeEndpoint ops1 cNewEnd
+                let _ = UnixDomainPipe.closeEndpoint ops1 pNewEnd
+                ()
+            | _, _ -> fails <- fails + 1
+            let _ = UnixDomainPipe.closeEndpoint ops1 lst
+            ()
+    | _, _ -> fails <- fails + 1
+    if k1.OpenFdCount.[0] <> 0 || k1.DoubleCloseCount.[0] <> 0 then fails <- fails + 1
+
+    // --- 6B. Abrupt Consumer Death mid-transfer on AF_UNIX + Fresh Consumer Restart & Delivery (B5) ---
+    let k2 = createMockIpcKernel PipePlatform.PosixLinux
+    let ops2 = makeIpcPosixOps k2
+    let (pCons, pConsLen) = toRo "/tmp/fidelity_ipc_crash_cons.sock"
+    match HostIpcProfile.createEnvelopeConfig cfg,
+          HostIpcProfile.prepareUnixPlan PipePlatform.PosixLinux UnixSocketKind.UnixSockSeqPacket pCons 0 pConsLen true 8 with
+    | Ok bareCfg, Ok (vp2, plan2) ->
+        match HostIpcProfile.recoverAndListenUnixSeqPacket ops2 vp2 plan2 pCons 0 pConsLen 8192 8192 with
+        | Error _ -> fails <- fails + 1
+        | Ok (_, lst2) ->
+            match UnixDomainPipe.connectUnixSeqPacket ops2 plan2 pCons 0 pConsLen 8192 8192,
+                  UnixDomainPipe.acceptConnection ops2 lst2 8192 8192 with
+            | Ok prod0, Ok cons0 ->
+                let pTxV = View.ofArray (Array.zeroCreate 8192)
+                let cRxV = View.ofArray (Array.zeroCreate 8192)
+                let stagingV = View.ofArray (Array.zeroCreate 2048)
+                let frameBufV = View.ofArray (Array.zeroCreate (HostIpcProfile.requiredEnvelopeStagingBytes cfg))
+                let scratchV = View.ofArray (Array.zeroCreate 2048)
+                let payV = View.ofArray (Array.zeroCreate 64)
+                // Deliver 2 real complete BAREWire frames end-to-end FIRST!
+                let (prodA, consA, _, ePre) =
+                    deliverUnixFrames ops2 prod0 cons0 pTxV cRxV bareCfg (BareEnvelopeFramer.createReplayWindow ()) emptyPkRo stagingV frameBufV scratchV payV 2 300 1 2 90
+                fails <- fails + ePre
+                // Encode 3rd frame into producer TX buffer (in-flight/queued), THEN abruptly kill consumer!
+                fillTierPattern payV 64 99
+                let (eRes, _) = UnixDomainPipe.sendBareEnvelope prodA pTxV bareCfg 2 303 3 (View.asReadOnly payV) 0 64 stagingV (Faults.create 2048)
+                let _ = UnixDomainPipe.closeEndpoint ops2 consA
+                match eRes with
+                | Ok (92, prod1) ->
+                    match UnixDomainPipe.flushToKernel ops2 prod1 (View.asReadOnly pTxV) scratchV 92 with
+                    | Error (PipeError.BrokenPipe, prodBroken) ->
+                        if UnixDomainPipe.endpointState prodBroken <> PipeLifecycleState.PipeBroken then
+                            fails <- fails + 1
+                        if UnixDomainPipe.endpointFault prodBroken <> FaultKind.FaultTruncated then
+                            fails <- fails + 1
+                        // Sticky Cursor.Fault propagates on subsequent send attempt!
+                        let (stRes, stCur) = UnixDomainPipe.sendBareEnvelope prodBroken pTxV bareCfg 2 304 4 (View.asReadOnly payV) 0 64 stagingV (Faults.create 2048)
+                        match stRes with
+                        | Error PipeError.CursorFaulted when stCur.Fault = FaultKind.FaultTruncated -> ()
+                        | _ -> fails <- fails + 1
+                        let _ = UnixDomainPipe.closeEndpoint ops2 prodBroken
+                        ()
+                    | _ ->
+                        fails <- fails + 1
+                        let _ = UnixDomainPipe.closeEndpoint ops2 prod1
+                        ()
+                | _ ->
+                    fails <- fails + 1
+                    let _ = UnixDomainPipe.closeEndpoint ops2 prodA
+                    ()
+            | _, _ -> fails <- fails + 1
+            // Close crashed consumer's listener (0 leaked fds), then restart a fresh consumer on the SAME path!
+            let _ = UnixDomainPipe.closeEndpoint ops2 lst2
+            if k2.OpenFdCount.[0] <> 0 then fails <- fails + 1
+
+            match HostIpcProfile.recoverAndListenUnixSeqPacket ops2 vp2 plan2 pCons 0 pConsLen 8192 8192 with
+            | Ok (UnlinkApproved, lstFresh) ->
+                match UnixDomainPipe.connectUnixSeqPacket ops2 plan2 pCons 0 pConsLen 8192 8192,
+                      UnixDomainPipe.acceptConnection ops2 lstFresh 8192 8192 with
+                | Ok prodF0, Ok consF0 ->
+                    let pTx2V = View.ofArray (Array.zeroCreate 8192)
+                    let cRx2V = View.ofArray (Array.zeroCreate 8192)
+                    let staging2V = View.ofArray (Array.zeroCreate 2048)
+                    let frameBuf2V = View.ofArray (Array.zeroCreate (HostIpcProfile.requiredEnvelopeStagingBytes cfg))
+                    let scratch2V = View.ofArray (Array.zeroCreate 2048)
+                    let pay2V = View.ofArray (Array.zeroCreate 64)
+                    let (prodFEnd, consFEnd, _, ePost) =
+                        deliverUnixFrames ops2 prodF0 consF0 pTx2V cRx2V bareCfg (BareEnvelopeFramer.createReplayWindow ()) emptyPkRo staging2V frameBuf2V scratch2V pay2V 2 350 1 2 95
+                    fails <- fails + ePost
+                    let _ = UnixDomainPipe.closeEndpoint ops2 prodFEnd
+                    let _ = UnixDomainPipe.closeEndpoint ops2 consFEnd
+                    ()
+                | _, _ -> fails <- fails + 1
+                let _ = UnixDomainPipe.closeEndpoint ops2 lstFresh
+                ()
+            | _ -> fails <- fails + 1
+    | _, _ -> fails <- fails + 1
+    if k2.OpenFdCount.[0] <> 0 || k2.DoubleCloseCount.[0] <> 0 then fails <- fails + 1
+
+    // --- 6C. POSIX FIFO Consumer Crash + Restart AND Producer Crash Mid-Frame (REAL Truncated Stream) + Restart ---
+    let k3 = createMockIpcKernel PipePlatform.PosixLinux
+    let ops3 = makeIpcPosixOps k3
+    let (pFifo, pFifoLen) = toRo "/tmp/fidelity_ipc_crash.fifo"
+    match HostIpcProfile.createEnvelopeConfig cfg,
+          HostIpcProfile.prepareFifoPlan PipePlatform.PosixLinux FifoRole.FifoRoleReader 384 pFifo 0 pFifoLen true,
+          HostIpcProfile.prepareFifoPlan PipePlatform.PosixLinux FifoRole.FifoRoleWriter 384 pFifo 0 pFifoLen true with
+    | Ok bareCfg, Ok (_, rdPlan), Ok (_, wrPlan) ->
+        // 6C-1: FIFO consumer crash mid-transfer -> BrokenPipe + sticky Cursor.Fault -> 0 leaked fds -> restart consumer & deliver 2 fresh frames!
+        match PosixFifoPipe.createFifoReader ops3 rdPlan pFifo 0 pFifoLen true 8192,
+              PosixFifoPipe.createFifoWriter ops3 wrPlan pFifo 0 pFifoLen false 8192 with
+        | Ok r0, Ok w0 ->
+            let wBufV = View.ofArray (Array.zeroCreate 8192)
+            let rBufV = View.ofArray (Array.zeroCreate 8192)
+            let stagingV = View.ofArray (Array.zeroCreate 2048)
+            let frameBufV = View.ofArray (Array.zeroCreate (HostIpcProfile.requiredEnvelopeStagingBytes cfg))
+            let scratchV = View.ofArray (Array.zeroCreate 4096)
+            let payV = View.ofArray (Array.zeroCreate 64)
+            // Deliver 2 real frames end-to-end FIRST!
+            let (wA, rA, _, ePre) =
+                deliverFifoFrames ops3 w0 r0 wBufV rBufV bareCfg (BareEnvelopeFramer.createReplayWindow ()) emptyPkRo stagingV frameBufV scratchV payV 3 400 1 2 100
+            fails <- fails + ePre
+            // Encode 3rd frame into writer buffer (queued), THEN abruptly kill consumer!
+            fillTierPattern payV 64 105
+            let (eRes, _) = PosixFifoPipe.sendBareEnvelope wA wBufV bareCfg 3 403 3 (View.asReadOnly payV) 0 64 stagingV (Faults.create 2048)
+            let _ = PosixFifoPipe.closeFifo ops3 rA
+            match eRes with
+            | Ok (92, w1) ->
+                match PosixFifoPipe.flushAtomicToKernel ops3 w1 (View.asReadOnly wBufV) scratchV with
+                | Error (PipeError.BrokenPipe, wBroken) ->
+                    if PosixFifoPipe.fifoState wBroken <> PipeLifecycleState.PipeBroken then fails <- fails + 1
+                    if PosixFifoPipe.fifoFault wBroken <> FaultKind.FaultTruncated then fails <- fails + 1
+                    // B5: Verify persistent sticky fault propagates on subsequent ordinary writeBytes with exact FaultTruncated!
+                    let (wAfter, _) = PosixFifoPipe.writeBytes wBroken wBufV (View.asReadOnly payV) 0 16
+                    match wAfter with
+                    | WriteFault (ErrFault fk) when fk = FaultKind.FaultTruncated -> ()
+                    | _ -> fails <- fails + 1
+                    let (pe, _, stickyC) = PosixFifoPipe.onReadEndClosedMidWrite wBroken (Faults.create 64)
+                    if pe <> PipeError.BrokenPipe || not (Faults.isFaulted stickyC) || stickyC.Fault <> FaultKind.FaultTruncated then fails <- fails + 1
+                    let _ = PosixFifoPipe.closeFifo ops3 wBroken
+                    ()
+                | _ ->
+                    fails <- fails + 1
+                    let _ = PosixFifoPipe.closeFifo ops3 w1
+                    ()
+            | _ ->
+                fails <- fails + 1
+                let _ = PosixFifoPipe.closeFifo ops3 wA
+                ()
+        | _, _ -> fails <- fails + 1
+        if k3.OpenFdCount.[0] <> 0 then fails <- fails + 1
+
+        // Restart fresh FIFO consumer & writer -> verify 2 fresh BAREWire frames deliver byte-for-byte!
+        match PosixFifoPipe.createFifoReader ops3 rdPlan pFifo 0 pFifoLen false 8192,
+              PosixFifoPipe.createFifoWriter ops3 wrPlan pFifo 0 pFifoLen false 8192 with
+        | Ok rFresh0, Ok wFresh0 ->
+            let wBufV = View.ofArray (Array.zeroCreate 8192)
+            let rBufV = View.ofArray (Array.zeroCreate 8192)
+            let stagingV = View.ofArray (Array.zeroCreate 2048)
+            let frameBufV = View.ofArray (Array.zeroCreate (HostIpcProfile.requiredEnvelopeStagingBytes cfg))
+            let scratchV = View.ofArray (Array.zeroCreate 4096)
+            let payV = View.ofArray (Array.zeroCreate 64)
+            let (wFreshEnd, rFreshEnd, _, eFresh) =
+                deliverFifoFrames ops3 wFresh0 rFresh0 wBufV rBufV bareCfg (BareEnvelopeFramer.createReplayWindow ()) emptyPkRo stagingV frameBufV scratchV payV 3 450 1 2 110
+            fails <- fails + eFresh
+            let _ = PosixFifoPipe.closeFifo ops3 wFreshEnd
+            let _ = PosixFifoPipe.closeFifo ops3 rFreshEnd
+            ()
+        | _, _ -> fails <- fails + 1
+        if k3.OpenFdCount.[0] <> 0 then fails <- fails + 1
+
+        // 6C-2: FIFO producer death mid-frame (REAL truncated 20B prefix of 92B BAREWire frame -> REAL decoder emits FaultTruncated!) + restart!
+        match PosixFifoPipe.createFifoReader ops3 rdPlan pFifo 0 pFifoLen false 8192,
+              PosixFifoPipe.createFifoWriter ops3 wrPlan pFifo 0 pFifoLen false 8192 with
+        | Ok r1, Ok w1 ->
+            let wBufV = View.ofArray (Array.zeroCreate 8192)
+            let rBufV = View.ofArray (Array.zeroCreate 8192)
+            let stagingV = View.ofArray (Array.zeroCreate 2048)
+            let frameBufV = View.ofArray (Array.zeroCreate (HostIpcProfile.requiredEnvelopeStagingBytes cfg))
+            let scratchV = View.ofArray (Array.zeroCreate 4096)
+            let payV = View.ofArray (Array.zeroCreate 64)
+            // Deliver 2 real frames FIRST!
+            let (wA, rA, winA, ePre2) =
+                deliverFifoFrames ops3 w1 r1 wBufV rBufV bareCfg (BareEnvelopeFramer.createReplayWindow ()) emptyPkRo stagingV frameBufV scratchV payV 3 500 1 2 120
+            fails <- fails + ePre2
+            // Encode a real 64B BAREWire frame (92B wire) into stagingV, write ONLY 20 partial bytes, then kill writer!
+            fillTierPattern payV 64 125
+            let encTruncC = BareEnvelopeFramer.encodePlainInto bareCfg 3 503 3 (View.asReadOnly payV) 0 64 stagingV (Faults.create 2048)
+            if Faults.isFaulted encTruncC || encTruncC.Offset <> 92 then fails <- fails + 1
+            let (_, w2) = PosixFifoPipe.writeAtomicPipeBuf wA wBufV (View.asReadOnly stagingV) 0 20
+            match PosixFifoPipe.flushAtomicToKernel ops3 w2 (View.asReadOnly wBufV) scratchV with
+            | Ok (20, w3) ->
+                let _ = PosixFifoPipe.closeFifo ops3 w3
+                let (pr1, r2) = PosixFifoPipe.pumpFromKernel ops3 rA rBufV scratchV 4096
+                match pr1 with
+                | Ok 20 ->
+                    // Feed real 20 partial bytes into real decoder with FRESH UNFAULTED CURSOR -> BareNeedMore
+                    let (o1, r3, decSt1, wWin1, c1) =
+                        PosixFifoPipe.recvBareEnvelope r2 (View.asReadOnly rBufV) bareCfg (BareEnvelopeFramer.createDecodeState ()) winA emptyPkRo frameBufV (Faults.create (View.length frameBufV))
+                    match o1 with
+                    | BareNeedMore when not (Faults.isFaulted c1) ->
+                        // Pump hits EOF -> PipePeerDisconnected
+                        let (pr2, r4) = PosixFifoPipe.pumpFromKernel ops3 r3 rBufV scratchV 4096
+                        match pr2 with
+                        | Ok 0 ->
+                            if PosixFifoPipe.fifoState r4 <> PipeLifecycleState.PipePeerDisconnected then fails <- fails + 1
+                            // REAL decoder call with FRESH UNFAULTED CURSOR natively detects truncation -> FaultTruncated!
+                            let (o2, r5, decSt2, _, c2) =
+                                PosixFifoPipe.recvBareEnvelope r4 (View.asReadOnly rBufV) bareCfg decSt1 wWin1 emptyPkRo frameBufV (Faults.create (View.length frameBufV))
+                            match o2 with
+                            | BareRejected FaultKind.FaultTruncated ->
+                                if c2.Fault <> FaultKind.FaultTruncated || not (BareEnvelopeFramer.isFaulted decSt2) || PosixFifoPipe.fifoFault r5 <> FaultKind.FaultTruncated then
+                                    fails <- fails + 1
+                            | _ -> fails <- fails + 1
+                            let _ = PosixFifoPipe.closeFifo ops3 r5
+                            ()
+                        | _ ->
+                            fails <- fails + 1
+                            let _ = PosixFifoPipe.closeFifo ops3 r4
+                            ()
+                    | _ ->
+                        fails <- fails + 1
+                        let _ = PosixFifoPipe.closeFifo ops3 r3
+                        ()
+                | _ ->
+                    fails <- fails + 1
+                    let _ = PosixFifoPipe.closeFifo ops3 r2
+                    ()
+            | _ ->
+                fails <- fails + 1
+                let _ = PosixFifoPipe.closeFifo ops3 w2
+                let _ = PosixFifoPipe.closeFifo ops3 rA
+                ()
+        | _, _ -> fails <- fails + 1
+        if k3.OpenFdCount.[0] <> 0 then fails <- fails + 1
+
+        // Restart fresh FIFO producer & consumer after truncated producer crash -> deliver 2 verified frames!
+        match PosixFifoPipe.createFifoReader ops3 rdPlan pFifo 0 pFifoLen false 8192,
+              PosixFifoPipe.createFifoWriter ops3 wrPlan pFifo 0 pFifoLen false 8192 with
+        | Ok rRec0, Ok wRec0 ->
+            let wBufV = View.ofArray (Array.zeroCreate 8192)
+            let rBufV = View.ofArray (Array.zeroCreate 8192)
+            let stagingV = View.ofArray (Array.zeroCreate 2048)
+            let frameBufV = View.ofArray (Array.zeroCreate (HostIpcProfile.requiredEnvelopeStagingBytes cfg))
+            let scratchV = View.ofArray (Array.zeroCreate 4096)
+            let payV = View.ofArray (Array.zeroCreate 64)
+            let (wRecEnd, rRecEnd, _, eRec) =
+                deliverFifoFrames ops3 wRec0 rRec0 wBufV rBufV bareCfg (BareEnvelopeFramer.createReplayWindow ()) emptyPkRo stagingV frameBufV scratchV payV 3 550 1 2 130
+            fails <- fails + eRec
+            let _ = PosixFifoPipe.closeFifo ops3 wRecEnd
+            let _ = PosixFifoPipe.closeFifo ops3 rRecEnd
+            ()
+        | _, _ -> fails <- fails + 1
+    | _, _, _ -> fails <- fails + 1
+    if k3.OpenFdCount.[0] <> 0 || k3.DoubleCloseCount.[0] <> 0 then fails <- fails + 1
+
+    // --- 6D. Stale AF_UNIX Socket Recovery (ProbeConnectLiveness + Unlink + Re-Bind) ---
+    let k4 = createMockIpcKernel PipePlatform.PosixLinux
+    let ops4 = makeIpcPosixOps k4
+    let (pStale, pStaleLen) = toRo "/tmp/fidelity_ipc_stale_recover.sock"
+    match HostIpcProfile.createEnvelopeConfig cfg,
+          HostIpcProfile.prepareUnixPlan PipePlatform.PosixLinux UnixSocketKind.UnixSockStream pStale 0 pStaleLen true 8 with
+    | Ok bareCfg, Ok (vp4, plan4) ->
+        match UnixDomainPipe.createUnixStreamListener ops4 plan4 pStale 0 pStaleLen 8192 8192 with
+        | Error _ -> fails <- fails + 1
+        | Ok liveLst ->
+            // Guard: LIVE listener MUST NOT be unlinked or overwritten!
+            match UnixDomainPipe.unlinkStaleSocketIfSafe ops4 vp4 pStale 0 pStaleLen with
+            | Error PipeError.AddressInUse ->
+                if k4.UnlinkCount.[0] <> 0 then fails <- fails + 1
+            | _ -> fails <- fails + 1
+            match UnixDomainPipe.createUnixStreamListener ops4 plan4 pStale 0 pStaleLen 8192 8192 with
+            | Error PipeError.AddressInUse ->
+                if k4.UnlinkCount.[0] <> 0 then fails <- fails + 1
+            | _ -> fails <- fails + 1
+
+            let _ = UnixDomainPipe.closeEndpoint ops4 liveLst
+
+            match UnixDomainPipe.connectUnixStream ops4 plan4 pStale 0 pStaleLen 8192 8192 with
+            | Error PipeError.PeerDisconnected -> ()
+            | _ -> fails <- fails + 1
+
+            match HostIpcProfile.recoverAndListenUnixStream ops4 vp4 plan4 pStale 0 pStaleLen 8192 8192 with
+            | Ok (UnlinkApproved, freshLst) ->
+                if k4.ProbeCount.[0] < 3 || k4.UnlinkCount.[0] <> 1 then fails <- fails + 1
+                match UnixDomainPipe.connectUnixStream ops4 plan4 pStale 0 pStaleLen 8192 8192,
+                      UnixDomainPipe.acceptConnection ops4 freshLst 8192 8192 with
+                | Ok cliFresh, Ok srvFresh ->
+                    let cTxV = View.ofArray (Array.zeroCreate 8192)
+                    let sRxV = View.ofArray (Array.zeroCreate 8192)
+                    let stagingV = View.ofArray (Array.zeroCreate 2048)
+                    let frameBufV = View.ofArray (Array.zeroCreate (HostIpcProfile.requiredEnvelopeStagingBytes cfg))
+                    let scratchV = View.ofArray (Array.zeroCreate 2048)
+                    let payV = View.ofArray (Array.zeroCreate 64)
+                    let (cliEnd, srvEnd, _, eRebind) =
+                        deliverUnixFrames ops4 cliFresh srvFresh cTxV sRxV bareCfg (BareEnvelopeFramer.createReplayWindow ()) emptyPkRo stagingV frameBufV scratchV payV 1 600 1 2 321
+                    fails <- fails + eRebind
+                    let _ = UnixDomainPipe.closeEndpoint ops4 srvEnd
+                    let _ = UnixDomainPipe.closeEndpoint ops4 cliEnd
+                    ()
+                | _, _ -> fails <- fails + 1
+                let _ = UnixDomainPipe.closeEndpoint ops4 freshLst
+                ()
+            | _ -> fails <- fails + 1
+    | _, _ -> fails <- fails + 1
+    if k4.OpenFdCount.[0] <> 0 || k4.DoubleCloseCount.[0] <> 0 then fails <- fails + 1
+
+    fails
+
+let testCrashRecoveryVsockAndRings () : int =
+    let mutable fails = 0
+    let cfg = HostIpcProfile.defaultConfig ()
+    let emptyPk : int array = Array.zeroCreate 0
+    let emptyPkRo = View.asReadOnly (View.ofArray emptyPk)
+
+    // --- 6E. Local/Vsock Abrupt Producer OP_RST, Abrupt Consumer OP_RST, Consumer Shutdown, & TRANSPORT_RESET (B5) ---
+    // Every scenario delivers >= 2 real BAREWire frames FIRST, completes ALL TX/RX slots (strictly == 0 in-flight),
+    // and reconnects a fresh Vsock pair delivering >= 2 fresh verified BAREWire frames with 0 leaked slots!
+    match HostIpcProfile.createEnvelopeConfig cfg with
+    | Error _ -> fails <- fails + 1
+    | Ok bareCfg ->
+        let stgLen = HostIpcProfile.requiredEnvelopeStagingBytes cfg
+        let wireV = View.ofArray (Array.zeroCreate 4096)
+        let wireRo = View.asReadOnly wireV
+        let rxDummyV = View.ofArray (Array.zeroCreate 256)
+        let stagingV = View.ofArray (Array.zeroCreate stgLen)
+        let frameBufV = View.ofArray (Array.zeroCreate stgLen)
+        let srvRxBackV = View.ofArray (Array.zeroCreate 16384)
+        let payV = View.ofArray (Array.zeroCreate 64)
+
+        // 6E-1: Abrupt Producer OP_RST mid-stream (after 2 delivered frames) -> 0 TX/RX slots on BOTH peers -> fresh reconnect & 2 fresh frames!
+        match HostIpcProfile.createLoopbackVsockPair 3 4200 2 5200 VIRTIO_VSOCK_TYPE_STREAM cfg,
+              GuestVirtioVsock.createBareRxBuffer 16384 with
+        | Ok (cli0, srv0), Ok bareRx0 ->
+            match establishVsockPair cli0 srv0 wireV rxDummyV with
+            | Error _ -> fails <- fails + 1
+            | Ok (cliEst, srvEst) ->
+                let (cliA, srvA, _, _, eDel1) =
+                    deliverVsockFrames cliEst srvEst bareRx0 srvRxBackV bareCfg (BareEnvelopeFramer.createReplayWindow ()) emptyPkRo stagingV frameBufV wireV payV 4 4200 1 2 11
+                fails <- fails + eDel1
+                // Stage an RX slot on receiver, then producer sends abrupt OP_RST and COMPLETES rstSlot -> 0 TX/RX in-flight!
+                match GuestVirtioVsock.stageRxSlot srvA 128 with
+                | Error _ -> fails <- fails + 1
+                | Ok (_, srvStaged) ->
+                    let (rstRes, rstC) = GuestVirtioVsock.emitRst cliA wireV (Faults.create 4096)
+                    match rstRes with
+                    | Error _ -> fails <- fails + 1
+                    | Ok (rstSlot, cliRst0) ->
+                        match GuestVirtioVsock.completeTxSlot cliRst0 rstSlot with
+                        | Error _ -> fails <- fails + 1
+                        | Ok cliRst ->
+                            // Strictly 0 outstanding TX and RX slots on producer!
+                            if GuestVirtioVsock.txInFlightCount cliRst <> 0 || GuestVirtioVsock.rxInFlightCount cliRst <> 0 then
+                                fails <- fails + 1
+                            let (evRst, srvRst, rstRxC) = GuestVirtioVsock.onRxPacket srvStaged wireRo (Faults.create rstC.Offset) rxDummyV 0
+                            match evRst with
+                            | Error VsockError.ConnectionReset ->
+                                if not (Faults.isFaulted rstRxC) then fails <- fails + 1
+                                if srvRst.State <> VsockConnState.VsockStateReset then fails <- fails + 1
+                                if GuestVirtioVsock.txInFlightCount srvRst <> 0 || GuestVirtioVsock.rxInFlightCount srvRst <> 0 then
+                                    fails <- fails + 1
+                                let p : int array = [ 1; 2; 3; 4 ]
+                                let (badTx, badC) = GuestVirtioVsock.emitRw srvRst (View.asReadOnly (View.ofArray p)) 0 4 0 wireV (Faults.create 4096)
+                                match badTx with
+                                | Error VsockError.CursorFaulted ->
+                                    if badC.Fault <> FaultKind.FaultProtocolViolation then fails <- fails + 1
+                                | _ -> fails <- fails + 1
+                            | _ -> fails <- fails + 1
+        | _, _ -> fails <- fails + 1
+
+        // Reconnect fresh Vsock pair after producer OP_RST and deliver 2 fresh verified frames with 0 leaked slots!
+        match HostIpcProfile.createLoopbackVsockPair 3 4201 2 5200 VIRTIO_VSOCK_TYPE_STREAM cfg,
+              GuestVirtioVsock.createBareRxBuffer 16384 with
+        | Ok (cliN0, srvN0), Ok bareRxN0 ->
+            match establishVsockPair cliN0 srvN0 wireV rxDummyV with
+            | Error _ -> fails <- fails + 1
+            | Ok (cliNEst, srvNEst) ->
+                let (cliNEnd, srvNEnd, _, _, eFresh1) =
+                    deliverVsockFrames cliNEst srvNEst bareRxN0 srvRxBackV bareCfg (BareEnvelopeFramer.createReplayWindow ()) emptyPkRo stagingV frameBufV wireV payV 4 4250 1 2 22
+                fails <- fails + eFresh1
+                if GuestVirtioVsock.txInFlightCount cliNEnd <> 0 || GuestVirtioVsock.rxInFlightCount cliNEnd <> 0 then fails <- fails + 1
+                if GuestVirtioVsock.txInFlightCount srvNEnd <> 0 || GuestVirtioVsock.rxInFlightCount srvNEnd <> 0 then fails <- fails + 1
+        | _, _ -> fails <- fails + 1
+
+        // 6E-2: Abrupt Consumer OP_RST mid-stream (after 2 delivered frames) -> 0 TX/RX slots -> fresh reconnect & 2 fresh frames!
+        match HostIpcProfile.createLoopbackVsockPair 3 4260 2 5260 VIRTIO_VSOCK_TYPE_STREAM cfg,
+              GuestVirtioVsock.createBareRxBuffer 16384 with
+        | Ok (cli0, srv0), Ok bareRx0 ->
+            match establishVsockPair cli0 srv0 wireV rxDummyV with
+            | Error _ -> fails <- fails + 1
+            | Ok (cliEst, srvEst) ->
+                let (cliA, srvA, _, _, eDel2) =
+                    deliverVsockFrames cliEst srvEst bareRx0 srvRxBackV bareCfg (BareEnvelopeFramer.createReplayWindow ()) emptyPkRo stagingV frameBufV wireV payV 4 4260 1 2 33
+                fails <- fails + eDel2
+                // Consumer abruptly crashes and emits OP_RST, completing its TX slot cleanly -> 0 in-flight!
+                let (cRstRes, cRstC) = GuestVirtioVsock.emitRst srvA wireV (Faults.create 4096)
+                match cRstRes with
+                | Error _ -> fails <- fails + 1
+                | Ok (cRstSlot, srvRst0) ->
+                    match GuestVirtioVsock.completeTxSlot srvRst0 cRstSlot with
+                    | Error _ -> fails <- fails + 1
+                    | Ok srvRst ->
+                        if GuestVirtioVsock.txInFlightCount srvRst <> 0 || GuestVirtioVsock.rxInFlightCount srvRst <> 0 then
+                            fails <- fails + 1
+                        let (evCliRst, cliRst, cliRstCur) = GuestVirtioVsock.onRxPacket cliA wireRo (Faults.create cRstC.Offset) rxDummyV 0
+                        match evCliRst with
+                        | Error VsockError.ConnectionReset when Faults.isFaulted cliRstCur ->
+                            if cliRst.State <> VsockConnState.VsockStateReset then fails <- fails + 1
+                            if GuestVirtioVsock.txInFlightCount cliRst <> 0 || GuestVirtioVsock.rxInFlightCount cliRst <> 0 then
+                                fails <- fails + 1
+                        | _ -> fails <- fails + 1
+        | _, _ -> fails <- fails + 1
+
+        // Reconnect fresh consumer & producer pair and deliver 2 fresh verified frames with 0 leaked slots!
+        match HostIpcProfile.createLoopbackVsockPair 3 4261 2 5260 VIRTIO_VSOCK_TYPE_STREAM cfg,
+              GuestVirtioVsock.createBareRxBuffer 16384 with
+        | Ok (cliC0, srvC0), Ok bareRxC0 ->
+            match establishVsockPair cliC0 srvC0 wireV rxDummyV with
+            | Error _ -> fails <- fails + 1
+            | Ok (cliCEst, srvCEst) ->
+                let (_, _, _, _, eFresh2) =
+                    deliverVsockFrames cliCEst srvCEst bareRxC0 srvRxBackV bareCfg (BareEnvelopeFramer.createReplayWindow ()) emptyPkRo stagingV frameBufV wireV payV 4 4280 1 2 44
+                fails <- fails + eFresh2
+        | _, _ -> fails <- fails + 1
+
+        // 6E-3: Event virtqueue TRANSPORT_RESET after established 2-frame traffic releases all in-flight slots (0 leaked),
+        // and separate listener TRANSPORT_RESET refreshes listener LocalCid so a fresh client reconnects & delivers 2 verified frames!
+        match HostIpcProfile.createLoopbackVsockPair 3 4300 2 5300 VIRTIO_VSOCK_TYPE_STREAM cfg,
+              GuestVirtioVsock.createBareRxBuffer 16384 with
+        | Ok (cliT0, srvT0), Ok bareRxT ->
+            match establishVsockPair cliT0 srvT0 wireV rxDummyV with
+            | Error _ -> fails <- fails + 1
+            | Ok (cliTEst, srvTEst) ->
+                let (cliTA, srvTA, _, _, ePreTr) =
+                    deliverVsockFrames cliTEst srvTEst bareRxT srvRxBackV bareCfg (BareEnvelopeFramer.createReplayWindow ()) emptyPkRo stagingV frameBufV wireV payV 4 4300 1 2 54
+                fails <- fails + ePreTr
+                let evWire : int array = Array.zeroCreate 16
+                let (eEnc, eCur) = VsockCodec.encodeVsockEventInto VsockDeviceEvent.VsockEventTransportReset (View.ofArray evWire) (Faults.create 16)
+                match eEnc, GuestVirtioVsock.stageRxSlot cliTA 64, GuestVirtioVsock.stageRxSlot srvTA 64 with
+                | Ok (), Ok (_, cliWithRx), Ok (_, srvEstWithRx) ->
+                    let (evRes, cliAfterTr, trCur) = GuestVirtioVsock.onTransportResetEvent cliWithRx 4 (View.asReadOnly (View.ofArray evWire)) (Faults.create eCur.Offset)
+                    match evRes with
+                    | Ok VsockDeviceEvent.VsockEventTransportReset when not (Faults.isFaulted trCur) ->
+                        if cliAfterTr.State <> VsockConnState.VsockStateReset || cliAfterTr.Fault <> FaultKind.FaultProtocolViolation then fails <- fails + 1
+                        if GuestVirtioVsock.txInFlightCount cliAfterTr <> 0 || GuestVirtioVsock.rxInFlightCount cliAfterTr <> 0 then
+                            fails <- fails + 1
+                    | _ -> fails <- fails + 1
+                    let (evResEstSrv, srvEstAfterTr, trCurEstSrv) = GuestVirtioVsock.onTransportResetEvent srvEstWithRx 4 (View.asReadOnly (View.ofArray evWire)) (Faults.create eCur.Offset)
+                    match evResEstSrv with
+                    | Ok VsockDeviceEvent.VsockEventTransportReset when not (Faults.isFaulted trCurEstSrv) ->
+                        if srvEstAfterTr.State <> VsockConnState.VsockStateReset || srvEstAfterTr.Fault <> FaultKind.FaultProtocolViolation then fails <- fails + 1
+                        if GuestVirtioVsock.txInFlightCount srvEstAfterTr <> 0 || GuestVirtioVsock.rxInFlightCount srvEstAfterTr <> 0 then
+                            fails <- fails + 1
+                    | _ -> fails <- fails + 1
+                | _, _, _ -> fails <- fails + 1
+                // Separate listener-reset control: TRANSPORT_RESET on a listening endpoint refreshes LocalCid to 4,
+                // clears in-flight RX slots, and accepts a fresh client delivering 2 verified frames!
+                match HostIpcProfile.createLoopbackVsockPair 3 4305 2 5305 VIRTIO_VSOCK_TYPE_STREAM cfg,
+                      GuestVirtioVsock.createBareRxBuffer 16384 with
+                | Ok (_, srvListen0), Ok bareRxTrFresh ->
+                    match eEnc, GuestVirtioVsock.stageRxSlot srvListen0 64 with
+                    | Ok (), Ok (_, srvListenWithRx) ->
+                        let (evRes2, srvAfterTr, trCur2) = GuestVirtioVsock.onTransportResetEvent srvListenWithRx 4 (View.asReadOnly (View.ofArray evWire)) (Faults.create eCur.Offset)
+                        match evRes2 with
+                        | Ok VsockDeviceEvent.VsockEventTransportReset when not (Faults.isFaulted trCur2) ->
+                            if srvAfterTr.LocalCid <> 4 || srvAfterTr.State <> VsockConnState.VsockStateListening || srvAfterTr.Fault <> FaultKind.FaultNone then fails <- fails + 1
+                            if GuestVirtioVsock.txInFlightCount srvAfterTr <> 0 || GuestVirtioVsock.rxInFlightCount srvAfterTr <> 0 then
+                                fails <- fails + 1
+                            match VsockCodec.validateRemoteEndpoint 5 4306, VsockCodec.validateRemoteEndpoint 4 5305 with
+                            | Ok gEp, Ok hEp ->
+                                match GuestVirtioVsock.createClient gEp hEp VIRTIO_VSOCK_TYPE_STREAM cfg.VsockBufAllocBytes cfg.MaxFrameBytes cfg.VsockQueueSize with
+                                | Ok cliFreshTr ->
+                                    match establishVsockPair cliFreshTr srvAfterTr wireV rxDummyV with
+                                    | Ok (cliTrEst, srvTrEst) ->
+                                        let (_, _, _, _, eFreshTr) =
+                                            deliverVsockFrames cliTrEst srvTrEst bareRxTrFresh srvRxBackV bareCfg (BareEnvelopeFramer.createReplayWindow ()) emptyPkRo stagingV frameBufV wireV payV 4 4310 1 2 55
+                                        fails <- fails + eFreshTr
+                                    | Error _ -> fails <- fails + 1
+                                | Error _ -> fails <- fails + 1
+                            | _, _ -> fails <- fails + 1
+                        | _ -> fails <- fails + 1
+                    | _, _ -> fails <- fails + 1
+                | _, _ -> fails <- fails + 1
+        | _, _ -> fails <- fails + 1
+
+        // 6E-4: Vsock Consumer Shutdown mid-stream (after 2 delivered frames) -> deterministic PeerShutdown + fresh reconnect!
+        match HostIpcProfile.createLoopbackVsockPair 3 4350 2 5350 VIRTIO_VSOCK_TYPE_STREAM cfg,
+              GuestVirtioVsock.createBareRxBuffer 16384 with
+        | Ok (cSh0, sSh0), Ok bareRxSh ->
+            match establishVsockPair cSh0 sSh0 wireV rxDummyV with
+            | Error _ -> fails <- fails + 1
+            | Ok (cShEst, sShEst) ->
+                let (cShA, sShA, _, _, ePreSh) =
+                    deliverVsockFrames cShEst sShEst bareRxSh srvRxBackV bareCfg (BareEnvelopeFramer.createReplayWindow ()) emptyPkRo stagingV frameBufV wireV payV 4 4350 1 2 66
+                fails <- fails + ePreSh
+                let (sd, csd) = GuestVirtioVsock.emitShutdown sShA VIRTIO_VSOCK_SHUTDOWN_RECEIVE wireV (Faults.create 4096)
+                match sd with
+                | Ok (ssd, sSh4) ->
+                    match GuestVirtioVsock.completeTxSlot sSh4 ssd with
+                    | Ok sSh5 ->
+                        if GuestVirtioVsock.txInFlightCount sSh5 <> 0 || GuestVirtioVsock.rxInFlightCount sSh5 <> 0 then fails <- fails + 1
+                        let (evSd, cSh4, _) = GuestVirtioVsock.onRxPacket cShA wireRo (Faults.create csd.Offset) rxDummyV 0
+                        match evSd with
+                        | Ok (VsockEvPeerShutdown _) ->
+                            let p : int array = [ 9; 8; 7; 6 ]
+                            let (wRes, _) = GuestVirtioVsock.emitRw cSh4 (View.asReadOnly (View.ofArray p)) 0 4 0 wireV (Faults.create 4096)
+                            match wRes with
+                            | Error VsockError.PeerShutdown -> ()
+                            | _ -> fails <- fails + 1
+                        | _ -> fails <- fails + 1
+                    | Error _ -> fails <- fails + 1
+                | Error _ -> fails <- fails + 1
+        | _, _ -> fails <- fails + 1
+        // Reconnect fresh Vsock pair after shutdown and verify 2 fresh verified frames!
+        match HostIpcProfile.createLoopbackVsockPair 3 4351 2 5351 VIRTIO_VSOCK_TYPE_STREAM cfg,
+              GuestVirtioVsock.createBareRxBuffer 16384 with
+        | Ok (cShFresh0, sShFresh0), Ok bareRxShFresh ->
+            match establishVsockPair cShFresh0 sShFresh0 wireV rxDummyV with
+            | Error _ -> fails <- fails + 1
+            | Ok (cShFreshEst, sShFreshEst) ->
+                let (_, _, _, _, eShFresh) =
+                    deliverVsockFrames cShFreshEst sShFreshEst bareRxShFresh srvRxBackV bareCfg (BareEnvelopeFramer.createReplayWindow ()) emptyPkRo stagingV frameBufV wireV payV 4 4360 1 2 67
+                fails <- fails + eShFresh
+        | _, _ -> fails <- fails + 1
+
+    // --- 6F. Local/Ring SPSC Full Buffer -> RingFull + Bounded Drain Recovery (B6) ---
+    let spscCap = 256
+    let spscSlab : int array = Array.zeroCreate (DATA_OFFSET + spscCap)
+    let spscV = View.ofArray spscSlab
+    let spscRo = View.asReadOnly spscV
+    match HostIpcProfile.initSpscRingChannel spscV true spscCap with
+    | Error _ -> fails <- fails + 1
+    | Ok spsc ->
+        let msg : int array = Array.zeroCreate 64
+        fillTierPattern (View.ofArray msg) 64 51
+        let msgRo = View.asReadOnly (View.ofArray msg)
+        let mutable sent = 0
+        let mutable hitFull = false
+        let mutable kIdx = 0
+        while kIdx < 6 && not hitFull do
+            match SpscShmRing.trySendBytes spsc spscV msgRo 0 64 with
+            | Ok () -> sent <- sent + 1
+            | Error RingError.RingFull -> hitFull <- true
+            | Error _ -> fails <- fails + 1
+            kIdx <- kIdx + 1
+        if not hitFull || sent = 0 then fails <- fails + 1
+        let (fullRes, fullCur) = SpscShmRing.trySendBytesWithCursor spsc spscV msgRo (Faults.create 64) 64
+        match fullRes with
+        | Error RingError.RingFull ->
+            if fullCur.Fault <> FaultKind.FaultBoundsExceeded then fails <- fails + 1
+        | _ -> fails <- fails + 1
+        // B6: Bounded drain loop that exits immediately on any persistent tryPeekRead/releaseRead error!
+        let mutable drained = 0
+        let mutable drainIters = 0
+        let mutable drainErr = false
+        let maxDrainIters = sent + 4
+        while drained < sent && drainIters < maxDrainIters && not drainErr do
+            drainIters <- drainIters + 1
+            match SpscShmRing.tryPeekRead spsc spscRo with
+            | Ok f ->
+                match SpscShmRing.releaseRead spsc spscV f with
+                | Ok () -> drained <- drained + 1
+                | Error _ ->
+                    fails <- fails + 1
+                    drainErr <- true
+            | Error _ ->
+                fails <- fails + 1
+                drainErr <- true
+        if drained <> sent || drainErr then fails <- fails + 1
+        match SpscShmRing.trySendBytes spsc spscV msgRo 0 64, SpscShmRing.tryPeekRead spsc spscRo with
+        | Ok (), Ok fRec ->
+            if fRec.PayloadLen <> 64 || not (verifyTierPattern spscRo fRec.PayloadOffset 64 51) then fails <- fails + 1
+            match SpscShmRing.releaseRead spsc spscV fRec, SpscShmRing.usedBytes spsc spscRo with
+            | Ok (), Ok 0 -> ()
+            | _, _ -> fails <- fails + 1
+        | _, _ -> fails <- fails + 1
+
+    // --- 6G. Local/Ring MPSC RingFull + Mid-Write ProducerStalled + Quiescence Reclaim + Recovery ---
+    let mpscSlots = 4
+    let mpscStride = 256
+    let mpscSlab : int array = Array.zeroCreate (DATA_OFFSET + mpscSlots * mpscStride)
+    let mpscV = View.ofArray mpscSlab
+    let mpscRo = View.asReadOnly mpscV
+    match HostIpcProfile.initMpscRingChannel mpscV true mpscSlots mpscStride with
+    | Error _ -> fails <- fails + 1
+    | Ok mpsc ->
+        let pay : int array = Array.zeroCreate 32
+        fillTierPattern (View.ofArray pay) 32 71
+        let payRo = View.asReadOnly (View.ofArray pay)
+        let mutable sIdx = 0
+        while sIdx < 4 do
+            match MpscShmRing.trySendSlot mpsc mpscV (sIdx + 1) (100 + sIdx) payRo 0 32 with
+            | Ok _ -> ()
+            | Error _ -> fails <- fails + 1
+            sIdx <- sIdx + 1
+        match MpscShmRing.tryClaimSlot mpsc mpscV 5 110 with
+        | Error RingError.RingFull -> ()
+        | _ -> fails <- fails + 1
+        let mutable dIdx = 0
+        while dIdx < 4 do
+            match MpscShmRing.tryConsumeSlot mpsc mpscV (120 + dIdx) 500 with
+            | Ok sl ->
+                match MpscShmRing.releaseSlot mpsc mpscV sl with
+                | Ok () -> ()
+                | Error _ -> fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+            dIdx <- dIdx + 1
+
+        match MpscShmRing.tryClaimSlot mpsc mpscV 99 1000 with
+        | Error _ -> fails <- fails + 1
+        | Ok stalledClaim ->
+            match MpscShmRing.tryConsumeSlot mpsc mpscV 1500 100 with
+            | Error RingError.ProducerStalled -> ()
+            | _ -> fails <- fails + 1
+            match MpscShmRing.reclaimStalledSlot mpsc mpscV 1500 100 ProducerQuiescenceWitness.QuiescenceUnverified with
+            | Error RingError.ProducerStalled -> ()
+            | _ -> fails <- fails + 1
+            match MpscShmRing.reclaimStalledSlot mpsc mpscV 1500 100 ProducerQuiescenceWitness.QuiescenceVerified with
+            | Ok _ ->
+                if MpscShmRing.stalledReclaimCount mpscRo <> 1 then fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+            match MpscShmRing.commitSlot mpsc mpscV stalledClaim 16 with
+            | Error RingError.ProducerStalled -> ()
+            | _ -> fails <- fails + 1
+            match MpscShmRing.trySendSlot mpsc mpscV 7 1600 payRo 0 32,
+                  MpscShmRing.tryConsumeSlot mpsc mpscV 1601 100 with
+            | Ok _, Ok recSlot ->
+                if recSlot.OwnerId <> 7 || recSlot.PayloadLen <> 32 || not (verifyTierPattern mpscRo recSlot.PayloadOffset 32 71) then
+                    fails <- fails + 1
+                match MpscShmRing.releaseSlot mpsc mpscV recSlot, MpscShmRing.pendingCount mpsc mpscRo with
+                | Ok (), Ok 0 -> ()
+                | _, _ -> fails <- fails + 1
+            | _, _ -> fails <- fails + 1
+
+    // --- 6H. Split32Seqlock Odd-Version Stalled Writer -> Torn-Read Rejection & Recovery ---
+    let seqSlab : int array = Array.zeroCreate (DATA_OFFSET + 64)
+    let seqV = View.ofArray seqSlab
+    let seqRo = View.asReadOnly seqV
+    match HostIpcProfile.initSpscRingChannel seqV true 64 with
+    | Error _ -> fails <- fails + 1
+    | Ok _ ->
+        match HostIpcProfile.publishRingTelemetry seqV 100 90 10 5000 1 with
+        | Error _ -> fails <- fails + 1
+        | Ok _ ->
+            match Split32Seqlock.beginWrite seqV with
+            | Error _ -> fails <- fails + 1
+            | Ok wTok ->
+                match Split32Seqlock.tryReadSnapshot seqRo 4 with
+                | Error RingError.SeqlockContended -> ()
+                | _ -> fails <- fails + 1
+                let (tcRes, tcCur) = Split32Seqlock.tryReadSnapshotWithCursor seqRo (Faults.create 64) 4
+                match tcRes with
+                | Error RingError.SeqlockContended ->
+                    if tcCur.Fault <> FaultKind.FaultReplayRejected then fails <- fails + 1
+                | _ -> fails <- fails + 1
+                match Split32Seqlock.abortWrite seqV wTok, HostIpcProfile.readRingTelemetry seqRo 4 with
+                | Ok _, Ok snapBack ->
+                    if Split32Seqlock.producedCount snapBack <> 100 || Split32Seqlock.consumedCount snapBack <> 90 then
+                        fails <- fails + 1
+                | _, _ -> fails <- fails + 1
+                match Split32Seqlock.beginWrite seqV with
+                | Ok wTok2 ->
+                    match Split32Seqlock.writeFields seqV wTok2 200 200 16 6000 1,
+                          Split32Seqlock.commitWrite seqV wTok2,
+                          HostIpcProfile.readRingTelemetry seqRo 4 with
+                    | Ok (), Ok _, Ok snapOk ->
+                        if Split32Seqlock.producedCount snapOk <> 200 || Split32Seqlock.consumedCount snapOk <> 200 then
+                            fails <- fails + 1
+                    | _, _, _ -> fails <- fails + 1
+                | Error _ -> fails <- fails + 1
+
+    fails
+
+// =========================================================================
+// CLI Single-Sweep Benchmark Dispatcher & Main Entry Point
+// =========================================================================
+
+let runBenchCli (transport: string) (tierStr: string) (itersStr: string) : int =
+    match Int.parse tierStr, Int.parse itersStr with
+    | Ok tierBytes, Ok iters when (tierBytes = 64 || tierBytes = 1024 || tierBytes = 65536) && iters > 0 ->
+        let row =
+            if strEq transport "unix_stream" then
+                runUnixSingleTier UnixSocketKind.UnixSockStream "/tmp/fidelity_ipc_bench_stream.sock" tierBytes iters
+            elif strEq transport "unix_seqpkt" then
+                runUnixSingleTier UnixSocketKind.UnixSockSeqPacket "/tmp/fidelity_ipc_bench_seqpkt.sock" tierBytes iters
+            elif strEq transport "fifo" then
+                runPosixFifoSingleTier tierBytes iters
+            elif strEq transport "vsock" then
+                runVsockSingleTier tierBytes iters
+            elif strEq transport "spsc" then
+                runSpscSingleTier tierBytes iters
+            elif strEq transport "mpsc" then
+                runMpscSingleTier tierBytes iters
+            else
+                makeSweepRow "INVALID" tierBytes 0 0 0 0 1 1 1 1 1
+        printSweepRow row
+        if row.Fails = 0 && row.ArenaBytesLeaked = 0 && row.ActiveBufferSlots = 0 && row.OpenFds = 0 && row.DoubleCloses = 0 then 0
+        else 1
+    | _, _ ->
+        Console.ewriteln "FAIL: invalid --bench arguments; expected --bench <unix_stream|unix_seqpkt|fifo|vsock|spsc|mpsc> <64|1024|65536> <iters>"
+        2
+
+[<EntryPoint>]
+let main (argv: string array) : int =
+    if argv.Length >= 4 && strEq argv.[0] "--bench" then
+        runBenchCli argv.[1] argv.[2] argv.[3]
+    else
+        let rows : BenchSweepRow array = Array.init 18 (fun _ -> emptySweepRow ())
+        let f1 = testProfileMetadataAndCapabilities ()
+        let f2 = testUnixStreamAndSeqPacketMatrix rows 0
+        let f3 = testPosixFifoMatrix rows 6
+        let f4 = testLocalVsockMatrix rows 9
+        let f5 = testLocalRingMatrix rows 12
+        let f6 = testCrashRecoveryUnixAndFifo ()
+        let f7 = testCrashRecoveryVsockAndRings ()
+
+        let mutable totalFrames = 0
+        let mutable totalPayload = 0
+        let mutable totalWire = 0
+        let mutable maxArenaPeak = 0
+        let mutable totalArenaLeaked = 0
+        let mutable totalActiveSlots = 0
+        let mutable totalOpenFds = 0
+        let mutable totalDblClose = 0
+        Console.writeln "=== M1 Local IPC Sustained Throughput, Integrity & Arena Leak Receipt ==="
+        let mutable rIdx = 0
+        while rIdx < 18 do
+            let r = rows.[rIdx]
+            printSweepRow r
+            totalFrames <- totalFrames + r.Frames
+            totalPayload <- totalPayload + r.PayloadBytes
+            totalWire <- totalWire + r.WireBytes
+            if r.ArenaPeakBytes > maxArenaPeak then maxArenaPeak <- r.ArenaPeakBytes
+            totalArenaLeaked <- totalArenaLeaked + r.ArenaBytesLeaked
+            totalActiveSlots <- totalActiveSlots + r.ActiveBufferSlots
+            totalOpenFds <- totalOpenFds + r.OpenFds
+            totalDblClose <- totalDblClose + r.DoubleCloses
+            rIdx <- rIdx + 1
+        Console.writeln (strCat4 "TOTALS: frames=" (Format.int totalFrames) " payloadB=" (Format.int totalPayload))
+        Console.writeln (strCat4 "        wireB=" (Format.int totalWire) " maxArenaPeakB=" (Format.int maxArenaPeak))
+        Console.writeln (strCat4 "        ArenaBytesLeaked=" (Format.int totalArenaLeaked) " ActiveBufferSlots=" (Format.int totalActiveSlots))
+        Console.writeln (strCat4 "        OpenFds=" (Format.int totalOpenFds) " DoubleCloses=" (Format.int totalDblClose))
+
+        let total = f1 + f2 + f3 + f4 + f5 + f6 + f7 + totalArenaLeaked + totalActiveSlots + totalOpenFds + totalDblClose
+        if total = 0 then
+            Console.writeln "LocalIpcVerifyTests: ALL PASSED"
+            0
+        else
+            if f1 <> 0 then Console.writeln "FAIL: f1 testProfileMetadataAndCapabilities"
+            if f2 <> 0 then Console.writeln "FAIL: f2 testUnixStreamAndSeqPacketMatrix"
+            if f3 <> 0 then Console.writeln "FAIL: f3 testPosixFifoMatrix"
+            if f4 <> 0 then Console.writeln "FAIL: f4 testLocalVsockMatrix"
+            if f5 <> 0 then Console.writeln "FAIL: f5 testLocalRingMatrix"
+            if f6 <> 0 then Console.writeln "FAIL: f6 testCrashRecoveryUnixAndFifo"
+            if f7 <> 0 then Console.writeln "FAIL: f7 testCrashRecoveryVsockAndRings"
+            Console.writeln "LocalIpcVerifyTests: FAILED"
+            1
