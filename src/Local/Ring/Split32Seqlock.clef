@@ -1,0 +1,579 @@
+///{ Stratum 2A: Lock-free Split32Seqlock telemetry/watermark reader & writer stored at
+     SEQLOCK_OFFSET (Cache Line 3: offsets 192..255) plus explicit FenceKind ordering wrappers
+     (Fidelity.Transport #7, TR-002, TR-003, TR-005, TR-008, spec rule.atomic.split32-seqlock@0231).
+     - Splits 64-bit counters (up to 62-bit non-negative values) into explicit lo32/hi32 carriers
+       on independent 4-element-strided `View<int>` indices so 32-bit and 64-bit targets never tear.
+     - Supports full 32-bit sequence rollover (`0xFFFFFFFE -> 0xFFFFFFFF -> 0x00000000`) paired with
+       a 32-bit high wrap epoch (`SEQLOCK_EPOCH_HI_OFFSET`) incremented while `SEQLOCK_OFFSET` is
+       odd (`0xFFFFFFFF`). Readers validate BOTH `(SeqEpochHi, Seq)` before and after sampling,
+       requiring 2^63 completed publications (~292 years at 1 GHz) for ABA to recur.
+     - Pre-validates all snapshot fields BEFORE acquiring the odd write sequence so invalid input
+       can never poison the seqlock. `beginWrite` snapshots the previously committed split-32 words
+       inside `SeqlockWriteToken`, and `abortWrite` restores all saved `Prev*` words back before
+       publishing the next even sequence so abandoned writes never expose partial or uncommitted data.
+     - Both `beginRead` and `finishRead` sandwich `SEQLOCK_EPOCH_HI_OFFSET` between two acquire loads
+       of `SEQLOCK_OFFSET`, preventing cross-rollover torn `(EpochHi, SeqLo)` pairs.
+     100% Pure-NTU Zone A core: zero heap allocation, zero exceptions, signature-sealed gradeZero.
+}///
+module Fidelity.Transport.Local.Ring.Split32Seqlock
+
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Local.Ring.ShmRingLayout
+
+/// Explicit hardware memory fence ordering boundary wrapper over Clef Atomic intrinsics.
+type FenceKind =
+    | FenceAcquire = 0
+    | FenceRelease = 1
+    | FenceAcqRel = 2
+    | FenceSeqCst = 3
+    | FenceRelaxed = 4
+
+/// Consistent torn-free telemetry & watermark snapshot captured from Cache Line 3.
+type SeqlockSnapshot : struct = {
+    Seq: int
+    SeqEpochHi: int
+    ProducedCountLo: int
+    ProducedCountHi: int
+    ConsumedCountLo: int
+    ConsumedCountHi: int
+    HighWatermark: int
+    LastTimestampLo: int
+    LastTimestampHi: int
+    HealthFlags: int
+}
+    invariant (0 <= Seq && 0 <= SeqEpochHi && 0 <= ProducedCountLo && 0 <= ProducedCountHi && 0 <= ConsumedCountLo && 0 <= ConsumedCountHi && 0 <= HighWatermark && 0 <= LastTimestampLo && 0 <= LastTimestampHi && 0 <= HealthFlags)
+
+/// Active single-writer odd-sequence write token returned by beginWrite and consumed by commitWrite/abortWrite.
+/// Captures the previously committed split-32 payload words so `abortWrite` performs a true rollback.
+type SeqlockWriteToken : struct = {
+    OddSeq: int
+    EpochHi: int
+    PrevProdLo: int
+    PrevProdHi: int
+    PrevConsLo: int
+    PrevConsHi: int
+    PrevWatermark: int
+    PrevTsLo: int
+    PrevTsHi: int
+    PrevFlags: int
+}
+    invariant (OddSeq >= 1 && EpochHi >= 0 && PrevProdLo >= 0 && PrevProdHi >= 0 && PrevConsLo >= 0 && PrevConsHi >= 0 && PrevWatermark >= 0 && PrevTsLo >= 0 && PrevTsHi >= 0 && PrevFlags >= 0)
+
+/// Proof-carrying acquire barrier witness threaded across seqlock read transitions (B11):
+/// every acquire fence increments `Count` by 1 and `requireAcquireBarriers` statically verifies
+/// the exact required barrier count so deleting OR relaxing any fence fails compilation/ProofKernel.
+type AcquireFenceWitness : struct = {
+    Count: int
+}
+    invariant (Count >= 0)
+
+/// Proof-carrying release barrier witness threaded across seqlock write transitions (B11).
+type ReleaseFenceWitness : struct = {
+    Count: int
+}
+    invariant (Count >= 0)
+
+/// Consistent even-sequence + high-epoch read token returned by beginRead and verified by finishRead.
+/// Carries `BeginAcquireBarriers = 3` proving all three beginRead acquire barriers executed.
+type SeqlockReadToken : struct = {
+    SeqLo: int
+    EpochHi: int
+    BeginAcquireBarriers: int
+}
+    invariant (SeqLo >= 0 && EpochHi >= 0 && BeginAcquireBarriers = 3)
+
+signature
+    val isAcquireFence (kind: FenceKind) : bool
+    val isReleaseFence (kind: FenceKind) : bool
+    val checkedAcquireFence (kind: FenceKind) : FenceKind
+    val checkedReleaseFence (kind: FenceKind) : FenceKind
+    val applyAcquireFence (prev: AcquireFenceWitness) (kind: FenceKind) : AcquireFenceWitness
+    val applyReleaseFence (prev: ReleaseFenceWitness) (kind: FenceKind) : ReleaseFenceWitness
+    val requireAcquireBarriers (w: AcquireFenceWitness) (expected: int) : int
+    val requireReleaseBarriers (w: ReleaseFenceWitness) (expected: int) : int
+    val memoryFence (kind: FenceKind) : unit
+    val splitU64 (value: int) : int * int
+    val joinU64 (lo32: int) (hi32: int) : int
+    val validateSnapshotArgs
+        (produced: int)
+        (consumed: int)
+        (highWatermark: int)
+        (timestamp: int)
+        (healthFlags: int) : bool
+    val producedCount (snap: SeqlockSnapshot) : int
+    val consumedCount (snap: SeqlockSnapshot) : int
+    val lastTimestamp (snap: SeqlockSnapshot) : int
+    val initSeqlock (backing: View<int>) : Result<unit, RingError>
+    val beginWrite (backing: View<int>) : Result<SeqlockWriteToken, RingError>
+    val writeFields
+        (backing: View<int>)
+        (tok: SeqlockWriteToken)
+        (produced: int)
+        (consumed: int)
+        (highWatermark: int)
+        (timestamp: int)
+        (healthFlags: int) : Result<unit, RingError>
+    val commitWrite (backing: View<int>) (tok: SeqlockWriteToken) : Result<int, RingError>
+    val abortWrite (backing: View<int>) (tok: SeqlockWriteToken) : Result<int, RingError>
+    val publishSnapshot
+        (backing: View<int>)
+        (produced: int)
+        (consumed: int)
+        (highWatermark: int)
+        (timestamp: int)
+        (healthFlags: int) : Result<int, RingError>
+    val beginRead (backing: ReadOnlyView<int>) : Result<SeqlockReadToken, RingError>
+    val sampleFields (backing: ReadOnlyView<int>) (tok: SeqlockReadToken) : Result<SeqlockSnapshot, RingError>
+    val finishRead
+        (backing: ReadOnlyView<int>)
+        (tok: SeqlockReadToken)
+        (snap: SeqlockSnapshot) : Result<SeqlockSnapshot, RingError>
+    val tryReadSnapshot (backing: ReadOnlyView<int>) (maxRetries: int) : Result<SeqlockSnapshot, RingError>
+    val tryReadSnapshotWithCursor
+        (backing: ReadOnlyView<int>)
+        (cur: Cursor)
+        (maxRetries: int) : Result<SeqlockSnapshot, RingError> * Cursor
+end
+module Split32Seqlock : gradeZero =
+    let literal MASK_U32 = 4294967295
+    let literal MAX_U31_HI = 1073741823
+    let literal MAX_SAFE_U62 = 4611686018427387903
+    let literal SEQ_MAX_EVEN = 4294967294
+    let literal SEQ_MAX_ODD = 4294967295
+
+    /// Predicate establishing whether a fence kind provides at least Acquire ordering (B11).
+    let isAcquireFence (kind: FenceKind) : bool =
+        kind = FenceKind.FenceAcquire || kind = FenceKind.FenceAcqRel || kind = FenceKind.FenceSeqCst
+
+    /// Predicate establishing whether a fence kind provides at least Release ordering (B11).
+    let isReleaseFence (kind: FenceKind) : bool =
+        kind = FenceKind.FenceRelease || kind = FenceKind.FenceAcqRel || kind = FenceKind.FenceSeqCst
+
+    /// ProofKernel-enforced Acquire-ordering contract gate (B11): dropping or relaxing the fence
+    /// to FenceRelaxed or FenceRelease fails static ProofKernel verification (CCS8483).
+    let checkedAcquireFence (kind: FenceKind) : FenceKind =
+        require (kind = FenceKind.FenceAcquire || kind = FenceKind.FenceAcqRel || kind = FenceKind.FenceSeqCst)
+        ensure (fun r -> r = kind && (r = FenceKind.FenceAcquire || r = FenceKind.FenceAcqRel || r = FenceKind.FenceSeqCst))
+        kind
+
+    /// ProofKernel-enforced Release-ordering contract gate (B11): dropping or relaxing the fence
+    /// to FenceRelaxed or FenceAcquire fails static ProofKernel verification (CCS8483).
+    let checkedReleaseFence (kind: FenceKind) : FenceKind =
+        require (kind = FenceKind.FenceRelease || kind = FenceKind.FenceAcqRel || kind = FenceKind.FenceSeqCst)
+        ensure (fun r -> r = kind && (r = FenceKind.FenceRelease || r = FenceKind.FenceAcqRel || r = FenceKind.FenceSeqCst))
+        kind
+
+    /// Proof-carrying Acquire fence boundary (B11): requires Acquire/AcqRel/SeqCst ordering
+    /// (CCS8482 on FenceRelaxed/FenceRelease), emits the hardware barrier intrinsic, and advances
+    /// the threaded `AcquireFenceWitness` count by +1 so omitting or bypassing any call fails
+    /// static compilation/ProofKernel verification.
+    let applyAcquireFence (prev: AcquireFenceWitness) (kind: FenceKind) : AcquireFenceWitness =
+        require (prev.Count >= 0 && (kind = FenceKind.FenceAcquire || kind = FenceKind.FenceAcqRel || kind = FenceKind.FenceSeqCst))
+        ensure (fun w -> w.Count = prev.Count + 1)
+        let _ = checkedAcquireFence kind
+        if kind = FenceKind.FenceAcquire then
+            Atomic.fenceAcquire ()
+        else
+            Atomic.fenceSeqCst ()
+        { Count = prev.Count + 1 }
+
+    /// Proof-carrying Release fence boundary (B11): requires Release/AcqRel/SeqCst ordering
+    /// (CCS8482 on FenceRelaxed/FenceAcquire), emits the hardware barrier intrinsic, and advances
+    /// the threaded `ReleaseFenceWitness` count by +1 so omitting or bypassing any call fails
+    /// static compilation/ProofKernel verification.
+    let applyReleaseFence (prev: ReleaseFenceWitness) (kind: FenceKind) : ReleaseFenceWitness =
+        require (prev.Count >= 0 && (kind = FenceKind.FenceRelease || kind = FenceKind.FenceAcqRel || kind = FenceKind.FenceSeqCst))
+        ensure (fun w -> w.Count = prev.Count + 1)
+        let _ = checkedReleaseFence kind
+        if kind = FenceKind.FenceRelease then
+            Atomic.fenceRelease ()
+        else
+            Atomic.fenceSeqCst ()
+        { Count = prev.Count + 1 }
+
+    let requireAcquireBarriers (w: AcquireFenceWitness) (expected: int) : int =
+        require (w.Count = expected && expected >= 1)
+        ensure (fun r -> r = expected)
+        w.Count
+
+    let requireReleaseBarriers (w: ReleaseFenceWitness) (expected: int) : int =
+        require (w.Count = expected && expected >= 1)
+        ensure (fun r -> r = expected)
+        w.Count
+
+    /// Issue a hardware memory fence matching Clef atomic ordering semantics:
+    /// - FenceAcquire: orders subsequent loads after this fence (`Atomic.fenceAcquire`).
+    /// - FenceRelease: orders preceding stores before this fence (`Atomic.fenceRelease`).
+    /// - FenceAcqRel: bidirectional release+acquire barrier (`Atomic.fenceSeqCst`).
+    /// - FenceSeqCst: total-order sequentially consistent fence (`Atomic.fenceSeqCst`).
+    /// - FenceRelaxed: no-op (rejected statically by checkedAcquireFence / checkedReleaseFence).
+    let memoryFence (kind: FenceKind) : unit =
+        if kind = FenceKind.FenceAcquire then
+            Atomic.fenceAcquire ()
+        elif kind = FenceKind.FenceRelease then
+            Atomic.fenceRelease ()
+        elif kind = FenceKind.FenceRelaxed then
+            ()
+        else
+            Atomic.fenceSeqCst ()
+
+    let splitLo32 (value: int) : int =
+        require (value >= 0 && value <= MAX_SAFE_U62)
+        ensure (fun r -> r = (value &&& MASK_U32) && 0 <= r && r <= MASK_U32)
+        let r = value &&& MASK_U32
+        prove (0 <= r && r <= MASK_U32)
+        r
+
+    let splitHi32 (value: int) : int =
+        require (value >= 0 && value <= MAX_SAFE_U62)
+        ensure (fun r -> 0 <= r && r <= MAX_U31_HI)
+        let hiRaw = (Bits.shrUnsigned value 32) &&& MAX_U31_HI
+        if hiRaw >= 0 && hiRaw <= MAX_U31_HI then hiRaw else 0
+
+    let splitU64 (value: int) : int * int =
+        require (value >= 0 && value <= MAX_SAFE_U62)
+        (splitLo32 value, splitHi32 value)
+
+    let joinU64 (lo32: int) (hi32: int) : int =
+        require (0 <= lo32 && lo32 <= MASK_U32 && 0 <= hi32 && hi32 <= MAX_U31_HI)
+        ensure (fun r -> r >= 0)
+        let joined = (lo32 &&& MASK_U32) ||| ((hi32 &&& MAX_U31_HI) <<< 32)
+        if joined >= 0 then joined else 0
+
+    let validateSnapshotArgs
+        (produced: int)
+        (consumed: int)
+        (highWatermark: int)
+        (timestamp: int)
+        (healthFlags: int) : bool =
+        produced >= 0
+        && produced <= MAX_SAFE_U62
+        && consumed >= 0
+        && consumed <= MAX_SAFE_U62
+        && highWatermark >= 0
+        && highWatermark <= MASK_U32
+        && timestamp >= 0
+        && timestamp <= MAX_SAFE_U62
+        && healthFlags >= 0
+        && healthFlags <= MASK_U32
+
+    let clampU32 (v: int) : int =
+        ensure (fun r -> 0 <= r && r <= MASK_U32)
+        let m = v &&& MASK_U32
+        if m >= 0 && m <= MASK_U32 then m else 0
+
+    let clampHi31 (v: int) : int =
+        ensure (fun r -> 0 <= r && r <= MAX_U31_HI)
+        let m = v &&& MAX_U31_HI
+        if m >= 0 && m <= MAX_U31_HI then m else 0
+
+    let producedCount (snap: SeqlockSnapshot) : int =
+        let lo = clampU32 snap.ProducedCountLo
+        let hi = clampHi31 snap.ProducedCountHi
+        joinU64 lo hi
+
+    let consumedCount (snap: SeqlockSnapshot) : int =
+        let lo = clampU32 snap.ConsumedCountLo
+        let hi = clampHi31 snap.ConsumedCountHi
+        joinU64 lo hi
+
+    let lastTimestamp (snap: SeqlockSnapshot) : int =
+        let lo = clampU32 snap.LastTimestampLo
+        let hi = clampHi31 snap.LastTimestampHi
+        joinU64 lo hi
+
+    let initSeqlock (backing: View<int>) : Result<unit, RingError> =
+        if View.length backing < DATA_OFFSET then
+            Error RingError.InvalidLayout
+        else
+            Atomic.Relaxed.storeAt backing SEQLOCK_EPOCH_HI_OFFSET 0
+            Atomic.Relaxed.storeAt backing SEQLOCK_PRODUCED_LO_OFFSET 0
+            Atomic.Relaxed.storeAt backing SEQLOCK_PRODUCED_HI_OFFSET 0
+            Atomic.Relaxed.storeAt backing SEQLOCK_CONSUMED_LO_OFFSET 0
+            Atomic.Relaxed.storeAt backing SEQLOCK_CONSUMED_HI_OFFSET 0
+            Atomic.Relaxed.storeAt backing SEQLOCK_HIGH_WATERMARK_OFFSET 0
+            Atomic.Relaxed.storeAt backing SEQLOCK_TIMESTAMP_LO_OFFSET 0
+            Atomic.Relaxed.storeAt backing SEQLOCK_TIMESTAMP_HI_OFFSET 0
+            Atomic.Relaxed.storeAt backing SEQLOCK_HEALTH_FLAGS_OFFSET 0
+            Atomic.Release.storeAt backing SEQLOCK_OFFSET 0
+            Ok ()
+
+    /// Begin a split-32 seqlock write by atomically transitioning seq from even -> odd.
+    /// Fails closed with ProducerStalled if the sequence counter is already odd or out of range.
+    let beginWrite (backing: View<int>) : Result<SeqlockWriteToken, RingError> =
+        if View.length backing < DATA_OFFSET then
+            Error RingError.InvalidLayout
+        else
+            let seq = Atomic.Acquire.loadAt backing SEQLOCK_OFFSET
+            let epochHi = Atomic.Acquire.loadAt backing SEQLOCK_EPOCH_HI_OFFSET
+            if seq < 0 || seq > SEQ_MAX_EVEN || (seq &&& 1) <> 0 || epochHi < 0 || epochHi > MASK_U32 then
+                Error RingError.ProducerStalled
+            elif seq = SEQ_MAX_EVEN && epochHi >= MASK_U32 then
+                Error RingError.CursorFaulted
+            else
+                let oddSeq = seq + 1
+                let prev = Atomic.AcquireRelease.compareExchangeAt backing SEQLOCK_OFFSET seq oddSeq
+                if prev <> seq then
+                    Error RingError.ProducerStalled
+                else
+                    let r0 : ReleaseFenceWitness = { Count = 0 }
+                    let r1 = applyReleaseFence r0 FenceKind.FenceRelease
+                    let _ = requireReleaseBarriers r1 1
+                    let prevProdLo = clampU32 (Atomic.Relaxed.loadAt backing SEQLOCK_PRODUCED_LO_OFFSET)
+                    let prevProdHi = clampHi31 (Atomic.Relaxed.loadAt backing SEQLOCK_PRODUCED_HI_OFFSET)
+                    let prevConsLo = clampU32 (Atomic.Relaxed.loadAt backing SEQLOCK_CONSUMED_LO_OFFSET)
+                    let prevConsHi = clampHi31 (Atomic.Relaxed.loadAt backing SEQLOCK_CONSUMED_HI_OFFSET)
+                    let prevWatermark = clampU32 (Atomic.Relaxed.loadAt backing SEQLOCK_HIGH_WATERMARK_OFFSET)
+                    let prevTsLo = clampU32 (Atomic.Relaxed.loadAt backing SEQLOCK_TIMESTAMP_LO_OFFSET)
+                    let prevTsHi = clampHi31 (Atomic.Relaxed.loadAt backing SEQLOCK_TIMESTAMP_HI_OFFSET)
+                    let prevFlags = clampU32 (Atomic.Relaxed.loadAt backing SEQLOCK_HEALTH_FLAGS_OFFSET)
+                    Ok {
+                        OddSeq = oddSeq
+                        EpochHi = epochHi
+                        PrevProdLo = prevProdLo
+                        PrevProdHi = prevProdHi
+                        PrevConsLo = prevConsLo
+                        PrevConsHi = prevConsHi
+                        PrevWatermark = prevWatermark
+                        PrevTsLo = prevTsLo
+                        PrevTsHi = prevTsHi
+                        PrevFlags = prevFlags
+                    }
+
+    /// Write split-32 payload words while holding an active odd SeqlockWriteToken.
+    let writeFields
+        (backing: View<int>)
+        (tok: SeqlockWriteToken)
+        (produced: int)
+        (consumed: int)
+        (highWatermark: int)
+        (timestamp: int)
+        (healthFlags: int) : Result<unit, RingError> =
+        if View.length backing < DATA_OFFSET then
+            Error RingError.InvalidLayout
+        elif produced < 0 || produced > MAX_SAFE_U62 || consumed < 0 || consumed > MAX_SAFE_U62 then
+            Error RingError.InvalidLayout
+        elif timestamp < 0 || timestamp > MAX_SAFE_U62 || highWatermark < 0 || highWatermark > MASK_U32 then
+            Error RingError.InvalidLayout
+        elif healthFlags < 0 || healthFlags > MASK_U32 then
+            Error RingError.InvalidLayout
+        else
+            let curSeq = Atomic.Acquire.loadAt backing SEQLOCK_OFFSET
+            let curEpoch = Atomic.Acquire.loadAt backing SEQLOCK_EPOCH_HI_OFFSET
+            if curSeq <> tok.OddSeq || curEpoch <> tok.EpochHi || (curSeq &&& 1) = 0 then
+                Error RingError.ProducerStalled
+            else
+                let (pLo, pHi) = splitU64 produced
+                let (cLo, cHi) = splitU64 consumed
+                let (tLo, tHi) = splitU64 timestamp
+                Atomic.Relaxed.storeAt backing SEQLOCK_PRODUCED_LO_OFFSET pLo
+                Atomic.Relaxed.storeAt backing SEQLOCK_PRODUCED_HI_OFFSET pHi
+                Atomic.Relaxed.storeAt backing SEQLOCK_CONSUMED_LO_OFFSET cLo
+                Atomic.Relaxed.storeAt backing SEQLOCK_CONSUMED_HI_OFFSET cHi
+                Atomic.Relaxed.storeAt backing SEQLOCK_HIGH_WATERMARK_OFFSET highWatermark
+                Atomic.Relaxed.storeAt backing SEQLOCK_TIMESTAMP_LO_OFFSET tLo
+                Atomic.Relaxed.storeAt backing SEQLOCK_TIMESTAMP_HI_OFFSET tHi
+                Atomic.Relaxed.storeAt backing SEQLOCK_HEALTH_FLAGS_OFFSET healthFlags
+                Ok ()
+
+    /// Internal helper closing an active odd sequence to the next even sequence, handling
+    /// 32-bit rollover (`0xFFFFFFFE -> 0xFFFFFFFF -> 0x00000000`) with atomic `EpochHi` increment
+    /// while `SEQLOCK_OFFSET` remains odd.
+    let finishEvenTransition (backing: View<int>) (tok: SeqlockWriteToken) : Result<int, RingError> =
+        if View.length backing < DATA_OFFSET then
+            Error RingError.InvalidLayout
+        else
+            let curSeq = Atomic.Acquire.loadAt backing SEQLOCK_OFFSET
+            let curEpoch = Atomic.Acquire.loadAt backing SEQLOCK_EPOCH_HI_OFFSET
+            if curSeq <> tok.OddSeq || curEpoch <> tok.EpochHi || (curSeq &&& 1) = 0 then
+                Error RingError.ProducerStalled
+            elif tok.OddSeq >= SEQ_MAX_ODD then
+                if tok.EpochHi >= MASK_U32 then
+                    Error RingError.CursorFaulted
+                else
+                    // Increment high 32-bit wrap epoch while low sequence is still odd (0xFFFFFFFF),
+                    // then release-publish wrapped even sequence 0x00000000.
+                    let r0 : ReleaseFenceWitness = { Count = 0 }
+                    Atomic.Release.storeAt backing SEQLOCK_EPOCH_HI_OFFSET (tok.EpochHi + 1)
+                    let r1 = applyReleaseFence r0 FenceKind.FenceRelease
+                    let _ = requireReleaseBarriers r1 1
+                    Atomic.Release.storeAt backing SEQLOCK_OFFSET 0
+                    Ok 0
+            else
+                let r0 : ReleaseFenceWitness = { Count = 0 }
+                let nextEven = tok.OddSeq + 1
+                let r1 = applyReleaseFence r0 FenceKind.FenceRelease
+                let _ = requireReleaseBarriers r1 1
+                Atomic.Release.storeAt backing SEQLOCK_OFFSET nextEven
+                Ok nextEven
+
+    /// Commit an active seqlock write by publishing the next even sequence number with release ordering.
+    let commitWrite (backing: View<int>) (tok: SeqlockWriteToken) : Result<int, RingError> =
+        finishEvenTransition backing tok
+
+    /// Safely abandon a multi-phase seqlock write with true rollback (B5):
+    /// restores ALL previously committed split-32 payload words snapshotted in `tok` back into
+    /// `backing` BEFORE closing the odd sequence to the next even sequence, so abandoned writes
+    /// never expose uncommitted fields even when `writeFields` was called prior to `abortWrite`.
+    let abortWrite (backing: View<int>) (tok: SeqlockWriteToken) : Result<int, RingError> =
+        if View.length backing < DATA_OFFSET then
+            Error RingError.InvalidLayout
+        else
+            let curSeq = Atomic.Acquire.loadAt backing SEQLOCK_OFFSET
+            let curEpoch = Atomic.Acquire.loadAt backing SEQLOCK_EPOCH_HI_OFFSET
+            if curSeq <> tok.OddSeq || curEpoch <> tok.EpochHi || (curSeq &&& 1) = 0 then
+                Error RingError.ProducerStalled
+            else
+                Atomic.Relaxed.storeAt backing SEQLOCK_PRODUCED_LO_OFFSET tok.PrevProdLo
+                Atomic.Relaxed.storeAt backing SEQLOCK_PRODUCED_HI_OFFSET tok.PrevProdHi
+                Atomic.Relaxed.storeAt backing SEQLOCK_CONSUMED_LO_OFFSET tok.PrevConsLo
+                Atomic.Relaxed.storeAt backing SEQLOCK_CONSUMED_HI_OFFSET tok.PrevConsHi
+                Atomic.Relaxed.storeAt backing SEQLOCK_HIGH_WATERMARK_OFFSET tok.PrevWatermark
+                Atomic.Relaxed.storeAt backing SEQLOCK_TIMESTAMP_LO_OFFSET tok.PrevTsLo
+                Atomic.Relaxed.storeAt backing SEQLOCK_TIMESTAMP_HI_OFFSET tok.PrevTsHi
+                Atomic.Relaxed.storeAt backing SEQLOCK_HEALTH_FLAGS_OFFSET tok.PrevFlags
+                finishEvenTransition backing tok
+
+    /// Atomic single-call snapshot publication: validates all bounds BEFORE acquiring the odd
+    /// sequence so invalid arguments NEVER leave the seqlock stuck in an odd state.
+    let publishSnapshot
+        (backing: View<int>)
+        (produced: int)
+        (consumed: int)
+        (highWatermark: int)
+        (timestamp: int)
+        (healthFlags: int) : Result<int, RingError> =
+        if View.length backing < DATA_OFFSET then
+            Error RingError.InvalidLayout
+        elif not (validateSnapshotArgs produced consumed highWatermark timestamp healthFlags) then
+            Error RingError.InvalidLayout
+        else
+            match beginWrite backing with
+            | Error err -> Error err
+            | Ok tok ->
+                match writeFields backing tok produced consumed highWatermark timestamp healthFlags with
+                | Error err ->
+                    let _ = abortWrite backing tok
+                    Error err
+                | Ok () -> commitWrite backing tok
+
+    /// Phase 1 of a seqlock read (B6): sandwich `EpochHi` between two acquire loads of `SeqLo`.
+    /// Rejects immediately unless `(seq1a &&& 1) = 0 && seq1a = seq1b`, preventing torn
+    /// cross-rollover `(EpochHi, SeqLo)` pairs.
+    let beginRead (backing: ReadOnlyView<int>) : Result<SeqlockReadToken, RingError> =
+        if View.length backing < DATA_OFFSET then
+            Error RingError.InvalidLayout
+        else
+            let f0 : AcquireFenceWitness = { Count = 0 }
+            let seq1a = Atomic.Acquire.loadAt backing SEQLOCK_OFFSET
+            let f1 = applyAcquireFence f0 FenceKind.FenceAcquire
+            let epoch1 = Atomic.Acquire.loadAt backing SEQLOCK_EPOCH_HI_OFFSET
+            let f2 = applyAcquireFence f1 FenceKind.FenceAcquire
+            let seq1b = Atomic.Acquire.loadAt backing SEQLOCK_OFFSET
+            if seq1a < 0 || seq1a > SEQ_MAX_EVEN || (seq1a &&& 1) <> 0 || seq1a <> seq1b || epoch1 < 0 || epoch1 > MASK_U32 then
+                Error RingError.SeqlockContended
+            else
+                let f3 = applyAcquireFence f2 FenceKind.FenceAcquire
+                let verifiedBarriers = requireAcquireBarriers f3 3
+                Ok { SeqLo = seq1a; EpochHi = epoch1; BeginAcquireBarriers = verifiedBarriers }
+
+    /// Phase 2 of a seqlock read: capture all split-32 payload words for validation by finishRead.
+    let sampleFields (backing: ReadOnlyView<int>) (tok: SeqlockReadToken) : Result<SeqlockSnapshot, RingError> =
+        if View.length backing < DATA_OFFSET then
+            Error RingError.InvalidLayout
+        elif tok.SeqLo < 0 || tok.SeqLo > SEQ_MAX_EVEN || (tok.SeqLo &&& 1) <> 0 || tok.EpochHi < 0 || tok.EpochHi > MASK_U32 then
+            Error RingError.SeqlockContended
+        else
+            let pLo = clampU32 (Atomic.Relaxed.loadAt backing SEQLOCK_PRODUCED_LO_OFFSET)
+            let pHi = clampHi31 (Atomic.Relaxed.loadAt backing SEQLOCK_PRODUCED_HI_OFFSET)
+            let cLo = clampU32 (Atomic.Relaxed.loadAt backing SEQLOCK_CONSUMED_LO_OFFSET)
+            let cHi = clampHi31 (Atomic.Relaxed.loadAt backing SEQLOCK_CONSUMED_HI_OFFSET)
+            let hwm = clampU32 (Atomic.Relaxed.loadAt backing SEQLOCK_HIGH_WATERMARK_OFFSET)
+            let tLo = clampU32 (Atomic.Relaxed.loadAt backing SEQLOCK_TIMESTAMP_LO_OFFSET)
+            let tHi = clampHi31 (Atomic.Relaxed.loadAt backing SEQLOCK_TIMESTAMP_HI_OFFSET)
+            let flags = clampU32 (Atomic.Relaxed.loadAt backing SEQLOCK_HEALTH_FLAGS_OFFSET)
+            Ok {
+                Seq = tok.SeqLo
+                SeqEpochHi = tok.EpochHi
+                ProducedCountLo = pLo
+                ProducedCountHi = pHi
+                ConsumedCountLo = cLo
+                ConsumedCountHi = cHi
+                HighWatermark = hwm
+                LastTimestampLo = tLo
+                LastTimestampHi = tHi
+                HealthFlags = flags
+            }
+
+    /// Phase 3 of a seqlock read (B6): sandwich `EpochHi` between two acquire loads of `SeqLo`
+    /// after an acquire fence. Succeeds iff `seq2a = tok.SeqLo && seq2b = tok.SeqLo && epoch2 = tok.EpochHi`,
+    /// eliminating cross-rollover torn `(EpochHi, SeqLo)` ABA acceptance.
+    let finishRead
+        (backing: ReadOnlyView<int>)
+        (tok: SeqlockReadToken)
+        (snap: SeqlockSnapshot) : Result<SeqlockSnapshot, RingError> =
+        if View.length backing < DATA_OFFSET then
+            Error RingError.InvalidLayout
+        elif tok.SeqLo < 0 || tok.SeqLo > SEQ_MAX_EVEN || (tok.SeqLo &&& 1) <> 0 || tok.EpochHi < 0 || tok.EpochHi > MASK_U32 then
+            Error RingError.SeqlockContended
+        else
+            let f0 : AcquireFenceWitness = { Count = 0 }
+            let f1 = applyAcquireFence f0 FenceKind.FenceAcquire
+            let seq2a = Atomic.Acquire.loadAt backing SEQLOCK_OFFSET
+            let f2 = applyAcquireFence f1 FenceKind.FenceAcquire
+            let epoch2 = Atomic.Acquire.loadAt backing SEQLOCK_EPOCH_HI_OFFSET
+            let f3 = applyAcquireFence f2 FenceKind.FenceAcquire
+            let seq2b = Atomic.Acquire.loadAt backing SEQLOCK_OFFSET
+            let _ = requireAcquireBarriers f3 3
+            if seq2a = tok.SeqLo && seq2b = tok.SeqLo && epoch2 = tok.EpochHi then
+                Ok snap
+            else
+                Error RingError.SeqlockContended
+
+    /// Bounded wait-free retry reader (`maxRetries > 0`).
+    /// Never returns torn 64-bit values; returns SeqlockContended deterministically if odd or changed across all retries.
+    let tryReadSnapshot (backing: ReadOnlyView<int>) (maxRetries: int) : Result<SeqlockSnapshot, RingError> =
+        if View.length backing < DATA_OFFSET || maxRetries <= 0 then
+            Error RingError.InvalidLayout
+        else
+            let mutable attempt = 0
+            let mutable found = false
+            let mutable resultSnap =
+                {
+                    Seq = 0
+                    SeqEpochHi = 0
+                    ProducedCountLo = 0
+                    ProducedCountHi = 0
+                    ConsumedCountLo = 0
+                    ConsumedCountHi = 0
+                    HighWatermark = 0
+                    LastTimestampLo = 0
+                    LastTimestampHi = 0
+                    HealthFlags = 0
+                }
+            while attempt < maxRetries && not found do
+                match beginRead backing with
+                | Error _ -> ()
+                | Ok tok ->
+                    match sampleFields backing tok with
+                    | Error _ -> ()
+                    | Ok candidate ->
+                        match finishRead backing tok candidate with
+                        | Ok verified ->
+                            resultSnap <- verified
+                            found <- true
+                        | Error _ -> ()
+                attempt <- attempt + 1
+            if found then Ok resultSnap
+            else Error RingError.SeqlockContended
+
+    let tryReadSnapshotWithCursor
+        (backing: ReadOnlyView<int>)
+        (cur: Cursor)
+        (maxRetries: int) : Result<SeqlockSnapshot, RingError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error RingError.CursorFaulted, cur)
+        else
+            match tryReadSnapshot backing maxRetries with
+            | Ok snap -> (Ok snap, cur)
+            | Error err -> (Error err, ShmRingLayout.propagateCursorFault cur err)

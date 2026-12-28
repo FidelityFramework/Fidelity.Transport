@@ -1,0 +1,1367 @@
+///{ Executable Pure-NTU test suite for Stratum 2A Local/Ring (Fidelity.Transport #7).
+     TR-003 boundary note: this Pure-NTU Zone A suite verifies lock-free layout, BAREWire ABI
+     schemas, Split32Seqlock rollover/ABA defense, SPSC/MPSC state-machine invariants, and
+     million-message stress over caller-owned View<int> slabs. OS shm_open/mmap multi-process
+     exchange bindings live strictly at Fidelity.Platform/Environments/Linux/x86_64/Bindings/PosixIpc.
+
+     Covers:
+       1. Static 64-byte cache-line separation, BAREWire.Schema + BAREWire.Hardware 32/64-bit
+          ABI verification (B8), alignment enforcement, and exact InvalidLayout taxonomy (B10).
+       2. 1,000,000 BAREWire-framed messages through SpscShmRing with continuous wrap-around
+          padding and Split32Seqlock snapshots.
+       3. SPSC exact capacity - 16 boundary (M1), wrapping boundary, forged token rejection (B7),
+          and single-bit payload corruption.
+       4. 1,000,000 interleaved messages across 4 producers through MpscShmRing (B11) plus
+          out-of-order commit gating.
+       5. MPSC deterministic concurrency interleavings & crash-recovery controls:
+          - B1 zombie commit racing mid-reclaim & post-reclaim without mutating SlotSeq.
+          - B2 exclusive SlotReclaiming blocks premature producer claims until cleanup finishes.
+          - B3 QuiescenceUnverified rejected with ProducerStalled; QuiescenceVerified succeeds.
+          - B4 BOTH crash windows (Window 1: post-HEAD-CAS SlotFree; Window 2: post-SlotCommitted
+            pre-SlotSeq) deterministically detected as ProducerStalled and recovered cleanly.
+          - B7 forged/mismatched MpscReadSlot tokens rejected cleanly.
+          - M2 RingContended distinct from RingFull.
+       6. Split32Seqlock pre-validation without poisoning (B5), multi-phase abortWrite (B5),
+          true 32-bit rollover 0xFFFFFFFE -> 0xFFFFFFFF -> 0x00000000 with SeqEpochHi increment
+          and 32-bit ABA rejection (B6).
+       7. Sticky Cursor.Fault propagation across Layout, Seqlock, SPSC, and MPSC entry points.
+}///
+module Fidelity.Transport.LocalRingTests
+
+open BAREWire.Framing
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Framing.BareEnvelopeFramer
+open Fidelity.Transport.Local.Ring.ShmRingLayout
+open Fidelity.Transport.Local.Ring.Split32Seqlock
+open Fidelity.Transport.Local.Ring.SpscShmRing
+open Fidelity.Transport.Local.Ring.MpscShmRing
+
+let writeU32LeBuf (buf: View<int>) (off: int) (v: int) : unit =
+    if off >= 0 && off + 4 <= View.length buf then
+        buf.[off] <- v &&& 255
+        buf.[off + 1] <- (Bits.shrUnsigned v 8) &&& 255
+        buf.[off + 2] <- (Bits.shrUnsigned v 16) &&& 255
+        buf.[off + 3] <- (Bits.shrUnsigned v 24) &&& 255
+
+let readU32LeBuf (buf: ReadOnlyView<int>) (off: int) : int =
+    if off >= 0 && off + 4 <= View.length buf then
+        let b0 = buf.[off] &&& 255
+        let b1 = buf.[off + 1] &&& 255
+        let b2 = buf.[off + 2] &&& 255
+        let b3 = buf.[off + 3] &&& 255
+        b0 ||| (b1 <<< 8) ||| (b2 <<< 16) ||| (b3 <<< 24)
+    else -1
+
+// =========================================================================
+// 1. Static Cache-Line Separation, BAREWire ABI Verification (B8), & Exact InvalidLayout (B10)
+// =========================================================================
+
+let testCacheLineSeparationAndLayoutNegatives () : int =
+    let mutable fails = 0
+
+    // Positive: 64-byte cache-line separation verified statically & at runtime
+    if HEAD_OFFSET - MAGIC_OFFSET < 64 then fails <- fails + 1
+    if TAIL_OFFSET - HEAD_OFFSET < 64 then fails <- fails + 1
+    if SEQLOCK_OFFSET - TAIL_OFFSET < 64 then fails <- fails + 1
+    if DATA_OFFSET - SEQLOCK_OFFSET < 64 then fails <- fails + 1
+    if DATA_OFFSET < 256 then fails <- fails + 1
+    if not (ShmRingLayout.verifyCacheLineSeparation ()) then fails <- fails + 1
+    if ShmRingLayout.minCacheLineSeparation () <> 64 then fails <- fails + 1
+
+    // B8: BAREWire.Schema + BAREWire.Hardware cross-ABI verification (sysv-amd64, aarch64, arm-aapcs, i386-sysv)
+    // and exact View<int> physical byte-offset correspondence on both 64-bit and 32-bit targets.
+    if not (ShmRingLayout.verifyBareWireHeaderSchema ()) then fails <- fails + 1
+    if not (ShmRingLayout.verifyHardwareRegionMap 512) then fails <- fails + 1
+    if ShmRingLayout.verifyHardwareRegionMap 100 then fails <- fails + 1
+    if ShmRingLayout.physicalByteOffset HEAD_OFFSET WORD_BYTES_64 <> 512 then fails <- fails + 1
+    if ShmRingLayout.physicalByteOffset HEAD_OFFSET WORD_BYTES_32 <> 256 then fails <- fails + 1
+    if ShmRingLayout.requiredPhysicalBackingBytes 512 WORD_BYTES_64 <> (DATA_OFFSET + 512) * 8 then fails <- fails + 1
+    if ShmRingLayout.requiredPhysicalBackingBytes 512 WORD_BYTES_32 <> (DATA_OFFSET + 512) * 4 then fails <- fails + 1
+
+    // Exact-reason negatives: non-power-of-two / too-small capacities (100, 0, 32, 63, 65, -64)
+    let slab : int array = Array.zeroCreate 1024
+    let slabV = View.ofArray slab
+    let slabRo = View.asReadOnly slabV
+    slab.[HEAD_OFFSET] <- 777
+    slab.[TAIL_OFFSET] <- 555
+
+    // B8: Unaligned shared-memory base rejected fail-closed with InvalidLayout without touching cursors
+    match ShmRingLayout.initLayout slabV false RingRole.RingRoleSpsc 512 0 0 with
+    | Error RingError.InvalidLayout -> ()
+    | _ -> fails <- fails + 1
+    if slab.[HEAD_OFFSET] <> 777 || slab.[TAIL_OFFSET] <> 555 then fails <- fails + 1
+
+    let badCaps : int array = [ 100; 0; 32; 63; 65; -64 ]
+    let mutable i = 0
+    while i < badCaps.Length do
+        match ShmRingLayout.initLayout slabV true RingRole.RingRoleSpsc badCaps.[i] 0 0 with
+        | Error RingError.InvalidLayout -> ()
+        | _ -> fails <- fails + 1
+        i <- i + 1
+
+    if slab.[HEAD_OFFSET] <> 777 || slab.[TAIL_OFFSET] <> 555 then
+        fails <- fails + 1
+
+    // Undersized backing slab -> InvalidLayout
+    let tinySlab : int array = Array.zeroCreate 300
+    match ShmRingLayout.initLayout (View.ofArray tinySlab) true RingRole.RingRoleSpsc 64 0 0 with
+    | Error RingError.InvalidLayout -> ()
+    | _ -> fails <- fails + 1
+
+    // Valid init + attach round-trip
+    match ShmRingLayout.initLayout slabV true RingRole.RingRoleSpsc 512 0 0 with
+    | Error _ -> fails <- fails + 1
+    | Ok hdr ->
+        if hdr.Magic <> RING_MAGIC || hdr.Version <> RING_VERSION || hdr.CapacityBytes <> 512 || hdr.Mask <> 511 then
+            fails <- fails + 1
+        if ShmRingLayout.diagnoseLayout slabRo true RingRole.RingRoleSpsc <> LayoutDiagnostic.DiagOk then
+            fails <- fails + 1
+        match ShmRingLayout.attachLayout slabRo true RingRole.RingRoleSpsc with
+        | Ok hdr2 ->
+            if hdr2.HeaderCrc32c <> hdr.HeaderCrc32c || hdr2.DataOffset <> DATA_OFFSET then
+                fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+
+        // B8: Unaligned attach -> InvalidLayout (DiagUnalignedBase)
+        match ShmRingLayout.attachLayout slabRo false RingRole.RingRoleSpsc with
+        | Error RingError.InvalidLayout -> ()
+        | _ -> fails <- fails + 1
+        if ShmRingLayout.diagnoseLayout slabRo false RingRole.RingRoleSpsc <> LayoutDiagnostic.DiagUnalignedBase then
+            fails <- fails + 1
+
+        // Role mismatch -> InvalidLayout (DiagRoleMismatch)
+        match ShmRingLayout.attachLayout slabRo true RingRole.RingRoleMpsc with
+        | Error RingError.InvalidLayout -> ()
+        | _ -> fails <- fails + 1
+        if ShmRingLayout.diagnoseLayout slabRo true RingRole.RingRoleMpsc <> LayoutDiagnostic.DiagRoleMismatch then
+            fails <- fails + 1
+
+        // B10: Corrupt magic -> exact InvalidLayout (DiagBadMagic) without touching cursors
+        slab.[HEAD_OFFSET] <- 32
+        slab.[TAIL_OFFSET] <- 16
+        let savedMagic0 = slab.[MAGIC_OFFSET]
+        slab.[MAGIC_OFFSET] <- savedMagic0 ^^^ 1
+        match ShmRingLayout.attachLayout slabRo true RingRole.RingRoleSpsc with
+        | Error RingError.InvalidLayout -> ()
+        | _ -> fails <- fails + 1
+        if ShmRingLayout.diagnoseLayout slabRo true RingRole.RingRoleSpsc <> LayoutDiagnostic.DiagBadMagic then
+            fails <- fails + 1
+        if slab.[HEAD_OFFSET] <> 32 || slab.[TAIL_OFFSET] <> 16 then fails <- fails + 1
+        slab.[MAGIC_OFFSET] <- savedMagic0
+
+        // B10: Corrupt version -> exact InvalidLayout (DiagBadVersion)
+        let savedVer0 = slab.[VERSION_OFFSET]
+        slab.[VERSION_OFFSET] <- 99
+        match ShmRingLayout.attachLayout slabRo true RingRole.RingRoleSpsc with
+        | Error RingError.InvalidLayout -> ()
+        | _ -> fails <- fails + 1
+        if ShmRingLayout.diagnoseLayout slabRo true RingRole.RingRoleSpsc <> LayoutDiagnostic.DiagBadVersion then
+            fails <- fails + 1
+        slab.[VERSION_OFFSET] <- savedVer0
+
+        // B10: Corrupt header CRC -> exact InvalidLayout (DiagBadHeaderCrc)
+        let savedCrc0 = slab.[HEADER_CRC_OFFSET]
+        slab.[HEADER_CRC_OFFSET] <- savedCrc0 ^^^ 0x40
+        match ShmRingLayout.attachLayout slabRo true RingRole.RingRoleSpsc with
+        | Error RingError.InvalidLayout -> ()
+        | _ -> fails <- fails + 1
+        if ShmRingLayout.diagnoseLayout slabRo true RingRole.RingRoleSpsc <> LayoutDiagnostic.DiagBadHeaderCrc then
+            fails <- fails + 1
+        slab.[HEADER_CRC_OFFSET] <- savedCrc0
+
+    fails
+
+// =========================================================================
+// 2. SPSC 1,000,000 Framed Messages + Wrap-Around + Split32Seqlock Snapshots
+// =========================================================================
+
+let testSpscOneMillionFramed () : int =
+    let mutable fails = 0
+    let cap = 2048
+    let slab : int array = Array.zeroCreate (DATA_OFFSET + cap)
+    let slabV = View.ofArray slab
+    let slabRo = View.asReadOnly slabV
+
+    match SpscShmRing.initRing slabV true cap, BareEnvelopeFramer.createConfig 256 PqAuthAlgorithm.PqAuthNone true with
+    | Ok ring, Ok envCfg ->
+        let mutable win = BareEnvelopeFramer.createReplayWindow ()
+        let emptyPk : int array = Array.zeroCreate 0
+        let emptyPkRo = View.asReadOnly (View.ofArray emptyPk)
+        let frameBuf : int array = Array.zeroCreate (BareEnvelopeFramer.requiredStagingBytes envCfg)
+        let frameBufV = View.ofArray frameBuf
+        let frameBufRo = View.asReadOnly frameBufV
+        let payloadArr : int array = Array.zeroCreate 16
+        let payloadV = View.ofArray payloadArr
+        let payloadRo = View.asReadOnly payloadV
+
+        // Verify abortReservation does not advance Head and allows subsequent reserve
+        match SpscShmRing.tryReserveWrite ring slabV 16 with
+        | Error _ -> fails <- fails + 1
+        | Ok abRes ->
+            match SpscShmRing.tryReserveWrite ring slabV 16 with
+            | Error RingError.ProducerStalled -> ()
+            | _ -> fails <- fails + 1
+            match SpscShmRing.abortReservation ring slabV abRes with
+            | Ok () -> ()
+            | Error _ -> fails <- fails + 1
+            if slab.[HEAD_OFFSET] <> 0 || slab.[TAIL_OFFSET] <> 0 then fails <- fails + 1
+
+        // Verify explicit wrap-around padding skip marker triggers cleanly
+        let mutable wrapSawPad = false
+        let mutable w = 0
+        while w < 64 && not wrapSawPad do
+            let varLen = 20 + (w % 13)
+            let tmp : int array = Array.zeroCreate 40
+            tmp.[0] <- w &&& 255
+            tmp.[1] <- (w + 7) &&& 255
+            match SpscShmRing.trySendBytes ring slabV (View.asReadOnly (View.ofArray tmp)) 0 varLen with
+            | Error _ -> fails <- fails + 1
+            | Ok () ->
+                match SpscShmRing.tryPeekRead ring slabRo with
+                | Error _ -> fails <- fails + 1
+                | Ok rf ->
+                    if rf.SkippedPadBytes > 0 then wrapSawPad <- true
+                    if rf.PayloadLen <> varLen || slab.[rf.PayloadOffset] <> (w &&& 255) then
+                        fails <- fails + 1
+                    match SpscShmRing.releaseRead ring slabV rf with
+                    | Ok () -> ()
+                    | Error _ -> fails <- fails + 1
+            w <- w + 1
+        if not wrapSawPad then fails <- fails + 1
+
+        // Re-initialize clean ring for the 1,000,000 BAREWire-framed FIFO stress test
+        match SpscShmRing.initRing slabV true cap with
+        | Error _ -> fails <- fails + 1
+        | Ok ring2 ->
+            let totalMsgs = 1000000
+            let mutable seq = 1
+            let mutable sent = 0
+            let mutable recvd = 0
+            let mutable hwm = 0
+            let batchSize = 8
+            while recvd < totalMsgs && fails = 0 do
+                let mutable b = 0
+                while b < batchSize && sent < totalMsgs && fails = 0 do
+                    let pLen = 4 + (seq &&& 7)
+                    writeU32LeBuf payloadV 0 seq
+                    let mutable k = 4
+                    while k < pLen do
+                        payloadArr.[k] <- (seq + k * 13) &&& 255
+                        k <- k + 1
+                    match SpscShmRing.trySendFramed ring2 slabV envCfg KindTell (seq &&& 0xFFFF) seq payloadRo 0 pLen with
+                    | Ok () ->
+                        sent <- sent + 1
+                        seq <- seq + 1
+                    | Error _ ->
+                        fails <- fails + 1
+                    b <- b + 1
+
+                match SpscShmRing.usedBytes ring2 slabRo with
+                | Ok u -> if u > hwm then hwm <- u
+                | Error _ -> fails <- fails + 1
+
+                let mutable r = 0
+                while r < batchSize && recvd < sent && fails = 0 do
+                    let expectedSeq = recvd + 1
+                    let expectedLen = 4 + (expectedSeq &&& 7)
+                    match SpscShmRing.tryRecvFramed ring2 slabV envCfg win emptyPkRo frameBufV with
+                    | Error _ ->
+                        fails <- fails + 1
+                    | Ok (hdr, nextWin) ->
+                        win <- nextWin
+                        if hdr.SeqNo <> expectedSeq
+                           || hdr.Correlation <> (expectedSeq &&& 0xFFFF)
+                           || hdr.PayloadLen <> expectedLen then
+                            fails <- fails + 1
+                        else
+                            let decodedSeq = readU32LeBuf frameBufRo hdr.PayloadOffset
+                            if decodedSeq <> expectedSeq then
+                                fails <- fails + 1
+                            else
+                                let mutable k = 4
+                                while k < expectedLen do
+                                    if frameBuf.[hdr.PayloadOffset + k] <> ((expectedSeq + k * 13) &&& 255) then
+                                        fails <- fails + 1
+                                    k <- k + 1
+                        recvd <- recvd + 1
+                    r <- r + 1
+
+                if (recvd &&& 65535) = 0 then
+                    let ts64 = 0x0000001200000000 + recvd
+                    match Split32Seqlock.publishSnapshot slabV sent recvd hwm ts64 0x00000001 with
+                    | Error _ -> fails <- fails + 1
+                    | Ok _ ->
+                        match Split32Seqlock.tryReadSnapshot slabRo 4 with
+                        | Error _ -> fails <- fails + 1
+                        | Ok snap ->
+                            if Split32Seqlock.producedCount snap <> sent
+                               || Split32Seqlock.consumedCount snap <> recvd
+                               || snap.HighWatermark <> hwm
+                               || Split32Seqlock.lastTimestamp snap <> ts64
+                               || snap.HealthFlags <> 1 then
+                                fails <- fails + 1
+
+            if sent <> totalMsgs || recvd <> totalMsgs || win.SeenCount <> totalMsgs then
+                fails <- fails + 1
+
+            let finalTs = 0x00000123456789AB
+            match Split32Seqlock.publishSnapshot slabV sent recvd hwm finalTs 0x00000007 with
+            | Error _ -> fails <- fails + 1
+            | Ok _ ->
+                match Split32Seqlock.tryReadSnapshot slabRo 4 with
+                | Error _ -> fails <- fails + 1
+                | Ok snap ->
+                    if Split32Seqlock.producedCount snap <> totalMsgs
+                       || Split32Seqlock.consumedCount snap <> totalMsgs
+                       || Split32Seqlock.lastTimestamp snap <> finalTs
+                       || snap.HealthFlags <> 7 then
+                        fails <- fails + 1
+    | _ ->
+        fails <- fails + 1
+
+    fails
+
+// =========================================================================
+// 3. SPSC Boundary (M1), Forged Tokens (B7), Negatives & Fault Injection
+// =========================================================================
+
+let testSpscNegativesAndFaultInjection () : int =
+    let mutable fails = 0
+    let cap = 256
+    let slab : int array = Array.zeroCreate (DATA_OFFSET + cap)
+    let slabV = View.ofArray slab
+    let slabRo = View.asReadOnly slabV
+
+    match SpscShmRing.initRing slabV true cap with
+    | Error _ -> fails <- fails + 1
+    | Ok ring ->
+        if ring.MaxFrameBytes <> cap - SPSC_FRAME_HEADER_BYTES then fails <- fails + 1
+
+        // Empty ring peek -> RingEmpty
+        match SpscShmRing.tryPeekRead ring slabRo with
+        | Error RingError.RingEmpty -> ()
+        | _ -> fails <- fails + 1
+
+        // M1: Exact capacity - 15 (241 bytes) -> FrameTooLarge without touching head/tail
+        match SpscShmRing.tryReserveWrite ring slabV (cap - 15) with
+        | Error RingError.FrameTooLarge -> ()
+        | _ -> fails <- fails + 1
+        if slab.[HEAD_OFFSET] <> 0 || slab.[TAIL_OFFSET] <> 0 then fails <- fails + 1
+
+        // M1: Exact capacity - 16 (240 bytes) at offset 0 -> SUCCEEDS!
+        let maxMsg : int array = Array.zeroCreate (cap - 16)
+        let mutable mi = 0
+        while mi < cap - 16 do
+            maxMsg.[mi] <- (mi * 7 + 3) &&& 255
+            mi <- mi + 1
+        let maxMsgRo = View.asReadOnly (View.ofArray maxMsg)
+        match SpscShmRing.trySendBytes ring slabV maxMsgRo 0 (cap - 16) with
+        | Ok () -> ()
+        | Error _ -> fails <- fails + 1
+        match SpscShmRing.tryPeekRead ring slabRo with
+        | Error _ -> fails <- fails + 1
+        | Ok rfMax ->
+            if rfMax.PayloadLen <> cap - 16 || rfMax.FrameOffset <> 0 || rfMax.NextTail <> cap then
+                fails <- fails + 1
+            let mutable vi = 0
+            while vi < cap - 16 do
+                if slab.[rfMax.PayloadOffset + vi] <> ((vi * 7 + 3) &&& 255) then fails <- fails + 1
+                vi <- vi + 1
+            match SpscShmRing.releaseRead ring slabV rfMax with
+            | Ok () -> ()
+            | Error _ -> fails <- fails + 1
+
+        // M1: Empty-ring contiguous-placement contract when parked at non-zero cursor (head = tail = 32):
+        // 240-byte frame (capacity - 16) cannot wrap contiguously and returns RingFull without mutating cursors,
+        // while maxWrapGuaranteedFrameBytes (capacity / 2 - 16 = 112) fits contiguously from any cursor offset!
+        match SpscShmRing.initRing slabV true cap with
+        | Error _ -> fails <- fails + 1
+        | Ok ringM1 ->
+            if SpscShmRing.maxWrapGuaranteedFrameBytes cap <> 112 then fails <- fails + 1
+            let seed16 : int array = Array.zeroCreate 16
+            match SpscShmRing.trySendBytes ringM1 slabV (View.asReadOnly (View.ofArray seed16)) 0 16 with
+            | Error _ -> fails <- fails + 1
+            | Ok () ->
+                match SpscShmRing.tryPeekRead ringM1 slabRo with
+                | Error _ -> fails <- fails + 1
+                | Ok rfSeed ->
+                    match SpscShmRing.releaseRead ringM1 slabV rfSeed with
+                    | Ok () -> ()
+                    | Error _ -> fails <- fails + 1
+            if slab.[HEAD_OFFSET] <> 32 || slab.[TAIL_OFFSET] <> 32 then fails <- fails + 1
+            // 240 bytes at head = tail = 32 -> RingFull without cursor mutation
+            match SpscShmRing.tryReserveWrite ringM1 slabV (cap - 16) with
+            | Error RingError.RingFull -> ()
+            | _ -> fails <- fails + 1
+            if slab.[HEAD_OFFSET] <> 32 || slab.[TAIL_OFFSET] <> 32 then fails <- fails + 1
+            // 112 bytes (maxWrapGuaranteedFrameBytes 256) succeeds cleanly at head = tail = 32 and round-trips!
+            let guarMsg : int array = Array.zeroCreate 112
+            let mutable gi = 0
+            while gi < 112 do
+                guarMsg.[gi] <- (gi * 5 + 11) &&& 255
+                gi <- gi + 1
+            match SpscShmRing.trySendBytes ringM1 slabV (View.asReadOnly (View.ofArray guarMsg)) 0 112 with
+            | Ok () ->
+                match SpscShmRing.tryPeekRead ringM1 slabRo with
+                | Error _ -> fails <- fails + 1
+                | Ok rfGuar ->
+                    if rfGuar.PayloadLen <> 112 then fails <- fails + 1
+                    else
+                        let mutable vi = 0
+                        while vi < 112 do
+                            if slab.[rfGuar.PayloadOffset + vi] <> ((vi * 5 + 11) &&& 255) then fails <- fails + 1
+                            vi <- vi + 1
+                    match SpscShmRing.releaseRead ringM1 slabV rfGuar with
+                    | Ok () -> ()
+                    | Error _ -> fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+
+        // Re-init fresh ring for wrap + full + forged-token + bit-flip controls
+        match SpscShmRing.initRing slabV true cap with
+        | Error _ -> fails <- fails + 1
+        | Ok ring2 ->
+            // Fill ring completely using 64-byte aligned frames (48-byte payload + 16-byte header = 64 bytes -> 4 frames)
+            let msg48 : int array = Array.zeroCreate 48
+            let mutable m = 0
+            while m < 48 do
+                msg48.[m] <- (m + 1) &&& 255
+                m <- m + 1
+            let msg48Ro = View.asReadOnly (View.ofArray msg48)
+
+            let mutable k = 0
+            while k < 4 do
+                match SpscShmRing.trySendBytes ring2 slabV msg48Ro 0 48 with
+                | Ok () -> ()
+                | Error _ -> fails <- fails + 1
+                k <- k + 1
+
+            let headBeforeFull = slab.[HEAD_OFFSET]
+            let tailBeforeFull = slab.[TAIL_OFFSET]
+            if headBeforeFull <> 256 || tailBeforeFull <> 0 then fails <- fails + 1
+
+            // Full ring reservation -> RingFull without touching head/tail
+            match SpscShmRing.tryReserveWrite ring2 slabV 16 with
+            | Error RingError.RingFull -> ()
+            | _ -> fails <- fails + 1
+            if slab.[HEAD_OFFSET] <> headBeforeFull || slab.[TAIL_OFFSET] <> tailBeforeFull then
+                fails <- fails + 1
+
+            // B7: Forged SpscReadFrame tokens MUST be rejected without mutating TAIL_OFFSET!
+            match SpscShmRing.tryPeekRead ring2 slabRo with
+            | Error _ -> fails <- fails + 1
+            | Ok realFrame ->
+                // Forge 1: NextTail beyond publishedHead
+                let forgedBeyondHead = {
+                    StartTail = 0
+                    NextTail = 320
+                    FrameOffset = 0
+                    PayloadOffset = DATA_OFFSET + SPSC_FRAME_HEADER_BYTES
+                    PayloadLen = 48
+                    SkippedPadBytes = 0
+                    FrameCrc = realFrame.FrameCrc
+                }
+                match SpscShmRing.releaseRead ring2 slabV forgedBeyondHead with
+                | Error RingError.InvalidLayout -> ()
+                | _ -> fails <- fails + 1
+                if slab.[TAIL_OFFSET] <> 0 then fails <- fails + 1
+
+                // Forge 2: NextTail within publishedHead (128) but skipping past real frame (64)!
+                let forgedSkip = {
+                    StartTail = 0
+                    NextTail = 128
+                    FrameOffset = 0
+                    PayloadOffset = DATA_OFFSET + SPSC_FRAME_HEADER_BYTES
+                    PayloadLen = 48
+                    SkippedPadBytes = 0
+                    FrameCrc = realFrame.FrameCrc
+                }
+                match SpscShmRing.releaseRead ring2 slabV forgedSkip with
+                | Error RingError.InvalidLayout -> ()
+                | _ -> fails <- fails + 1
+                if slab.[TAIL_OFFSET] <> 0 then fails <- fails + 1
+
+                // Forge 3: Mismatched StartTail
+                let forgedStart = {
+                    StartTail = 64
+                    NextTail = 128
+                    FrameOffset = 64
+                    PayloadOffset = DATA_OFFSET + 64 + SPSC_FRAME_HEADER_BYTES
+                    PayloadLen = 48
+                    SkippedPadBytes = 0
+                    FrameCrc = realFrame.FrameCrc
+                }
+                match SpscShmRing.releaseRead ring2 slabV forgedStart with
+                | Error RingError.InvalidLayout -> ()
+                | _ -> fails <- fails + 1
+                if slab.[TAIL_OFFSET] <> 0 then fails <- fails + 1
+
+                // Forge 4: Tampered FrameCrc
+                let forgedCrc = {
+                    StartTail = 0
+                    NextTail = 64
+                    FrameOffset = 0
+                    PayloadOffset = DATA_OFFSET + SPSC_FRAME_HEADER_BYTES
+                    PayloadLen = 48
+                    SkippedPadBytes = 0
+                    FrameCrc = realFrame.FrameCrc ^^^ 1
+                }
+                match SpscShmRing.releaseRead ring2 slabV forgedCrc with
+                | Error RingError.InvalidLayout -> ()
+                | _ -> fails <- fails + 1
+                if slab.[TAIL_OFFSET] <> 0 then fails <- fails + 1
+
+                // Fault injection: flip 1 bit in first frame payload -> CorruptedFrame without advancing tail
+                let firstPayloadIdx = DATA_OFFSET + SPSC_FRAME_HEADER_BYTES
+                slab.[firstPayloadIdx] <- slab.[firstPayloadIdx] ^^^ 0x01
+                match SpscShmRing.tryPeekRead ring2 slabRo with
+                | Error RingError.CorruptedFrame -> ()
+                | _ -> fails <- fails + 1
+                if slab.[TAIL_OFFSET] <> 0 then fails <- fails + 1
+
+                // Repair bit flip and release realFrame cleanly
+                slab.[firstPayloadIdx] <- slab.[firstPayloadIdx] ^^^ 0x01
+                match SpscShmRing.releaseRead ring2 slabV realFrame with
+                | Ok () -> ()
+                | Error _ -> fails <- fails + 1
+                if slab.[TAIL_OFFSET] <> 64 then fails <- fails + 1
+
+            // B7: Forged SpscWriteReservation tokens MUST be rejected by commitWrite without moving HEAD!
+            // Includes BOTH inconsistent geometry AND self-consistent forged enlargement (PayloadLen 16 -> 32, NextHead 288 -> 304).
+            match SpscShmRing.tryReserveWrite ring2 slabV 16 with
+            | Error _ -> fails <- fails + 1
+            | Ok realRes ->
+                let ep = if realRes.Epoch >= 0 then realRes.Epoch else 0
+                // Forge A: Inconsistent NextHead (PayloadLen 16, NextHead 304)
+                let forgedInconsistent = {
+                    StartHead = 256
+                    NextHead = 304
+                    FrameOffset = 0
+                    PayloadOffset = DATA_OFFSET + SPSC_FRAME_HEADER_BYTES
+                    PayloadLen = 16
+                    AlignedRecordBytes = 32
+                    NeedsWrapPad = false
+                    PadOffset = 0
+                    PadBytes = 0
+                    Epoch = ep
+                }
+                match SpscShmRing.commitWrite ring2 slabV forgedInconsistent with
+                | Error RingError.InvalidLayout -> ()
+                | _ -> fails <- fails + 1
+                if slab.[HEAD_OFFSET] <> headBeforeFull then fails <- fails + 1
+
+                // Forge B (Cycle 2 exact counterexample): Self-consistent forged enlargement
+                // (StartHead = 256, PayloadLen 16 -> 32, AlignedRecordBytes 32 -> 48, NextHead 288 -> 304, valid Epoch)
+                let forgedEnlargement = {
+                    StartHead = 256
+                    NextHead = 304
+                    FrameOffset = 0
+                    PayloadOffset = DATA_OFFSET + SPSC_FRAME_HEADER_BYTES
+                    PayloadLen = 32
+                    AlignedRecordBytes = 48
+                    NeedsWrapPad = false
+                    PadOffset = 0
+                    PadBytes = 0
+                    Epoch = ep
+                }
+                match SpscShmRing.commitWrite ring2 slabV forgedEnlargement with
+                | Error RingError.InvalidLayout -> ()
+                | _ -> fails <- fails + 1
+                if slab.[HEAD_OFFSET] <> headBeforeFull then fails <- fails + 1
+
+                match SpscShmRing.abortReservation ring2 slabV realRes with
+                | Ok () -> ()
+                | Error _ -> fails <- fails + 1
+
+    fails
+
+// =========================================================================
+// 4. MPSC 1,000,000 Interleaved Multi-Producer Stress (B11) + Out-of-Order Gating
+// =========================================================================
+
+let testMpscOneMillionInterleaved () : int =
+    let mutable fails = 0
+    let slotCount = 64
+    let slotStride = 128
+    let cap = slotCount * slotStride
+    let slab : int array = Array.zeroCreate (DATA_OFFSET + cap)
+    let slabV = View.ofArray slab
+    let slabRo = View.asReadOnly slabV
+
+    match MpscShmRing.initRing slabV true slotCount slotStride with
+    | Error _ -> fails <- fails + 1
+    | Ok ring ->
+        // Attach check (aligned succeeds, unaligned fails with InvalidLayout)
+        match MpscShmRing.attachRing slabRo true with
+        | Ok r2 -> if r2.SlotCount <> slotCount || r2.MaxPayloadBytes <> 64 then fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+        match MpscShmRing.attachRing slabRo false with
+        | Error RingError.InvalidLayout -> ()
+        | _ -> fails <- fails + 1
+
+        // Out-of-order claim/commit ordering test
+        match MpscShmRing.tryClaimSlot ring slabV 0 100, MpscShmRing.tryClaimSlot ring slabV 1 101 with
+        | Ok c0, Ok c1 ->
+            writeU32LeBuf slabV c1.PayloadOffset 1111
+            match MpscShmRing.commitSlot ring slabV c1 4 with
+            | Ok () -> ()
+            | Error _ -> fails <- fails + 1
+            match MpscShmRing.tryConsumeSlot ring slabV 120 100 with
+            | Error RingError.RingEmpty -> ()
+            | _ -> fails <- fails + 1
+            writeU32LeBuf slabV c0.PayloadOffset 1000
+            match MpscShmRing.commitSlot ring slabV c0 4 with
+            | Ok () -> ()
+            | Error _ -> fails <- fails + 1
+            match MpscShmRing.tryConsumeSlot ring slabV 120 100 with
+            | Ok s0 ->
+                if s0.OwnerId <> 0 || readU32LeBuf slabRo s0.PayloadOffset <> 1000 then fails <- fails + 1
+                match MpscShmRing.releaseSlot ring slabV s0 with
+                | Ok () -> ()
+                | Error _ -> fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+            match MpscShmRing.tryConsumeSlot ring slabV 120 100 with
+            | Ok s1 ->
+                if s1.OwnerId <> 1 || readU32LeBuf slabRo s1.PayloadOffset <> 1111 then fails <- fails + 1
+                match MpscShmRing.releaseSlot ring slabV s1 with
+                | Ok () -> ()
+                | Error _ -> fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        // 1,000,000 interleaved messages across 4 producers (250,000 per producer -> 15,625+ revolutions)
+        let numProducers = 4
+        let perProducer = 250000
+        let totalMsgs = numProducers * perProducer
+        let sentByProd : int array = Array.zeroCreate 4
+        let seenByProd : int array = Array.zeroCreate 4
+        let payBuf : int array = Array.zeroCreate 16
+        let payV = View.ofArray payBuf
+        let payRo = View.asReadOnly payV
+
+        let mutable totalSent = 0
+        let mutable totalConsumed = 0
+        let mutable tickMs = 1000
+        while totalConsumed < totalMsgs && fails = 0 do
+            let mutable burst = 0
+            while burst < 16 && totalSent < totalMsgs && fails = 0 do
+                let pid = (totalSent + (totalSent / 7)) &&& 3
+                let actualPid =
+                    if sentByProd.[pid] < perProducer then pid
+                    elif sentByProd.[0] < perProducer then 0
+                    elif sentByProd.[1] < perProducer then 1
+                    elif sentByProd.[2] < perProducer then 2
+                    else 3
+                let pSeq = sentByProd.[actualPid]
+                writeU32LeBuf payV 0 actualPid
+                writeU32LeBuf payV 4 pSeq
+                writeU32LeBuf payV 8 (totalSent ^^^ 0x5A5A5A5A)
+                match MpscShmRing.trySendSlot ring slabV actualPid tickMs payRo 0 12 with
+                | Ok _ ->
+                    sentByProd.[actualPid] <- pSeq + 1
+                    totalSent <- totalSent + 1
+                    tickMs <- tickMs + 1
+                | Error _ ->
+                    fails <- fails + 1
+                burst <- burst + 1
+
+            while totalConsumed < totalSent && fails = 0 do
+                match MpscShmRing.tryConsumeSlot ring slabV tickMs 500 with
+                | Error _ -> fails <- fails + 1
+                | Ok slot ->
+                    let pid = readU32LeBuf slabRo slot.PayloadOffset
+                    let pSeq = readU32LeBuf slabRo (slot.PayloadOffset + 4)
+                    let tagWord = readU32LeBuf slabRo (slot.PayloadOffset + 8)
+                    let expectedTagWord = (totalConsumed ^^^ 0x5A5A5A5A) &&& 0xFFFFFFFF
+                    if pid < 0
+                       || pid >= 4
+                       || slot.OwnerId <> pid
+                       || slot.PayloadLen <> 12
+                       || pSeq <> seenByProd.[pid]
+                       || tagWord <> expectedTagWord then
+                        fails <- fails + 1
+                    else
+                        seenByProd.[pid] <- pSeq + 1
+                        totalConsumed <- totalConsumed + 1
+                    match MpscShmRing.releaseSlot ring slabV slot with
+                    | Ok () -> ()
+                    | Error _ -> fails <- fails + 1
+
+        if totalConsumed <> totalMsgs
+           || seenByProd.[0] <> perProducer
+           || seenByProd.[1] <> perProducer
+           || seenByProd.[2] <> perProducer
+           || seenByProd.[3] <> perProducer then
+            fails <- fails + 1
+
+    fails
+
+// =========================================================================
+// 5. MPSC Deterministic Race, Crash-Window, Quiescence, Token & Contention Controls
+//    (B1, B2, B3, B4, B7, M2)
+// =========================================================================
+
+let testMpscRaceCrashAndRecoveryControls () : int =
+    let mutable fails = 0
+    let slotCount = 4
+    let slotStride = 128
+    let cap = slotCount * slotStride
+    let slab : int array = Array.zeroCreate (DATA_OFFSET + cap)
+    let slabV = View.ofArray slab
+    let slabRo = View.asReadOnly slabV
+
+    // Invalid MPSC slotCount (3, not power of two) -> InvalidLayout
+    match MpscShmRing.initRing slabV true 3 128 with
+    | Error RingError.InvalidLayout -> ()
+    | _ -> fails <- fails + 1
+
+    // ---------------------------------------------------------------------
+    // 5A. Standard stalled reservation + B3 quiescence guard + B1 zombie race + B7 forged MpscReadSlot
+    // ---------------------------------------------------------------------
+    match MpscShmRing.initRing slabV true slotCount slotStride with
+    | Error _ -> fails <- fails + 1
+    | Ok ring ->
+        match MpscShmRing.tryConsumeSlot ring slabV 100 50 with
+        | Error RingError.RingEmpty -> ()
+        | _ -> fails <- fails + 1
+
+        // Oversized payload -> FrameTooLarge without touching head/tail
+        let bigBuf : int array = Array.zeroCreate 80
+        match MpscShmRing.trySendSlot ring slabV 0 100 (View.asReadOnly (View.ofArray bigBuf)) 0 65 with
+        | Error RingError.FrameTooLarge -> ()
+        | _ -> fails <- fails + 1
+        if slab.[HEAD_OFFSET] <> 0 || slab.[TAIL_OFFSET] <> 0 then fails <- fails + 1
+
+        let msgA : int array = [ 0xAA; 0xAA; 0x01; 0x02 ]
+        let msgB : int array = [ 0xBB; 0xBB; 0x03; 0x04 ]
+        let msgC : int array = [ 0xCC; 0xCC; 0x05; 0x06 ]
+
+        match MpscShmRing.trySendSlot ring slabV 0 1000 (View.asReadOnly (View.ofArray msgA)) 0 4 with
+        | Ok 0 -> ()
+        | _ -> fails <- fails + 1
+
+        match MpscShmRing.tryClaimSlot ring slabV 1 1000 with
+        | Error _ -> fails <- fails + 1
+        | Ok stalledClaim ->
+            match MpscShmRing.trySendSlot ring slabV 2 1001 (View.asReadOnly (View.ofArray msgB)) 0 4 with
+            | Ok 2 -> ()
+            | _ -> fails <- fails + 1
+            match MpscShmRing.trySendSlot ring slabV 3 1002 (View.asReadOnly (View.ofArray msgC)) 0 4 with
+            | Ok 3 -> ()
+            | _ -> fails <- fails + 1
+
+            // Full ring (4 occupied) -> exact RingFull (NOT RingContended!)
+            let hFull = slab.[HEAD_OFFSET]
+            let tFull = slab.[TAIL_OFFSET]
+            match MpscShmRing.tryClaimSlot ring slabV 0 1003 with
+            | Error RingError.RingFull -> ()
+            | _ -> fails <- fails + 1
+            if slab.[HEAD_OFFSET] <> hFull || slab.[TAIL_OFFSET] <> tFull then fails <- fails + 1
+
+            // Consume slot 0 + test B7 forged MpscReadSlot rejections
+            match MpscShmRing.tryConsumeSlot ring slabV 1050 100 with
+            | Error _ -> fails <- fails + 1
+            | Ok s0 ->
+                if s0.SeqPos <> 0 || s0.OwnerId <> 0 || s0.PayloadLen <> 4 || slab.[s0.PayloadOffset] <> 0xAA then
+                    fails <- fails + 1
+                // B7 Forge 1: wrong SlotIndex
+                let badIdx = {
+                    SlotIndex = 1
+                    SeqPos = 0
+                    OwnerId = 0
+                    PayloadOffset = DATA_OFFSET + MPSC_SLOT_HEADER_BYTES
+                    PayloadLen = 4
+                    PayloadCrc = s0.PayloadCrc
+                }
+                match MpscShmRing.releaseSlot ring slabV badIdx with
+                | Error RingError.InvalidLayout -> ()
+                | _ -> fails <- fails + 1
+                if slab.[TAIL_OFFSET] <> 0 then fails <- fails + 1
+                // B7 Forge 2: wrong SeqPos
+                let badSeq = {
+                    SlotIndex = 2
+                    SeqPos = 2
+                    OwnerId = 0
+                    PayloadOffset = DATA_OFFSET + 2 * slotStride + MPSC_SLOT_HEADER_BYTES
+                    PayloadLen = 4
+                    PayloadCrc = s0.PayloadCrc
+                }
+                match MpscShmRing.releaseSlot ring slabV badSeq with
+                | Error RingError.InvalidLayout -> ()
+                | _ -> fails <- fails + 1
+                if slab.[TAIL_OFFSET] <> 0 then fails <- fails + 1
+                // B7 Forge 3: wrong OwnerId / CRC
+                let badOwner = {
+                    SlotIndex = 0
+                    SeqPos = 0
+                    OwnerId = 3
+                    PayloadOffset = DATA_OFFSET + MPSC_SLOT_HEADER_BYTES
+                    PayloadLen = 4
+                    PayloadCrc = s0.PayloadCrc
+                }
+                match MpscShmRing.releaseSlot ring slabV badOwner with
+                | Error RingError.InvalidLayout -> ()
+                | _ -> fails <- fails + 1
+                let badCrc = {
+                    SlotIndex = 0
+                    SeqPos = 0
+                    OwnerId = 0
+                    PayloadOffset = DATA_OFFSET + MPSC_SLOT_HEADER_BYTES
+                    PayloadLen = 4
+                    PayloadCrc = s0.PayloadCrc ^^^ 1
+                }
+                match MpscShmRing.releaseSlot ring slabV badCrc with
+                | Error RingError.InvalidLayout -> ()
+                | _ -> fails <- fails + 1
+                if slab.[TAIL_OFFSET] <> 0 then fails <- fails + 1
+
+                // Valid release succeeds
+                match MpscShmRing.releaseSlot ring slabV s0 with
+                | Ok () -> ()
+                | Error _ -> fails <- fails + 1
+
+                // Double release fails closed
+                match MpscShmRing.releaseSlot ring slabV s0 with
+                | Error RingError.InvalidLayout -> ()
+                | _ -> fails <- fails + 1
+
+            // Elapsed 50 <= 100 -> RingEmpty
+            match MpscShmRing.tryConsumeSlot ring slabV 1050 100 with
+            | Error RingError.RingEmpty -> ()
+            | _ -> fails <- fails + 1
+
+            // Elapsed 200 > 100 -> deterministic ProducerStalled!
+            match MpscShmRing.tryConsumeSlot ring slabV 1200 100 with
+            | Error RingError.ProducerStalled -> ()
+            | _ -> fails <- fails + 1
+
+            // B3: reclaimStalledSlot with QuiescenceUnverified MUST fail closed without mutating TAIL/SlotState/SlotSeq!
+            let slot1Base = MpscShmRing.checkedSlotBase DATA_OFFSET 1 slotStride slotCount
+            match MpscShmRing.reclaimStalledSlot ring slabV 1200 100 ProducerQuiescenceWitness.QuiescenceUnverified with
+            | Error RingError.ProducerStalled -> ()
+            | _ -> fails <- fails + 1
+            if slab.[TAIL_OFFSET] <> 1 || slab.[slot1Base + MPSC_OFF_SEQ] <> 1 then fails <- fails + 1
+
+            // B1 mid-reclaim interleaving: simulate consumer having won CAS -> SlotReclaiming while SlotSeq is still 1!
+            // Zombie producer's commitSlot MUST fail CAS immediately and NEVER mutate SlotSeq!
+            let savedState1 = slab.[slot1Base + MPSC_OFF_STATE]
+            Atomic.Release.storeAt slabV (slot1Base + MPSC_OFF_STATE) (MpscShmRing.packSlotState64 1 MpscSlotState.SlotReclaiming)
+            match MpscShmRing.commitSlot ring slabV stalledClaim 4 with
+            | Error RingError.ProducerStalled -> ()
+            | _ -> fails <- fails + 1
+            if slab.[slot1Base + MPSC_OFF_SEQ] <> 1 then fails <- fails + 1
+            // Restore SlotReserved so genuine reclaimStalledSlot executes end-to-end
+            Atomic.Release.storeAt slabV (slot1Base + MPSC_OFF_STATE) savedState1
+
+            // B3: reclaimStalledSlot with QuiescenceVerified succeeds cleanly!
+            match MpscShmRing.reclaimStalledSlot ring slabV 1200 100 ProducerQuiescenceWitness.QuiescenceVerified with
+            | Ok reclaimedSeq ->
+                if reclaimedSeq <> 1 || MpscShmRing.stalledReclaimCount slabRo <> 1 then fails <- fails + 1
+                // B2: Verify metadata cleaned & reusable epoch 1 + 4 = 5 published with SlotFree
+                if slab.[slot1Base + MPSC_OFF_OWNER] <> -1
+                   || slab.[slot1Base + MPSC_OFF_RESERVED_MS] <> 0
+                   || slab.[slot1Base + MPSC_OFF_PAYLOAD_LEN] <> 0
+                   || slab.[slot1Base + MPSC_OFF_SEQ] <> 5
+                   || slab.[slot1Base + MPSC_OFF_STATE] <> MpscShmRing.packSlotState64 5 MpscSlotState.SlotFree then
+                    fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+
+            // B1 post-reclaim zombie commit: MUST fail with ProducerStalled and NEVER roll SlotSeq backward from 5!
+            match MpscShmRing.commitSlot ring slabV stalledClaim 4 with
+            | Error RingError.ProducerStalled -> ()
+            | _ -> fails <- fails + 1
+            if slab.[slot1Base + MPSC_OFF_SEQ] <> 5 then fails <- fails + 1
+
+            // Subsequent committed slots 2 (msgB) and 3 (msgC) remain 100% intact!
+            match MpscShmRing.tryConsumeSlot ring slabV 1201 100 with
+            | Ok s2 ->
+                if s2.SeqPos <> 2 || s2.OwnerId <> 2 || s2.PayloadLen <> 4 || slab.[s2.PayloadOffset] <> 0xBB then
+                    fails <- fails + 1
+                match MpscShmRing.releaseSlot ring slabV s2 with
+                | Ok () -> ()
+                | Error _ -> fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+
+            // Inject 1-bit payload corruption on slot 3 -> CorruptedFrame without advancing tail
+            let slot3Base = MpscShmRing.checkedSlotBase DATA_OFFSET 3 slotStride slotCount
+            let slot3Pay = slot3Base + MPSC_SLOT_HEADER_BYTES
+            slab.[slot3Pay] <- slab.[slot3Pay] ^^^ 0x80
+            match MpscShmRing.tryConsumeSlot ring slabV 1202 100 with
+            | Error RingError.CorruptedFrame -> ()
+            | _ -> fails <- fails + 1
+            if slab.[TAIL_OFFSET] <> 3 then fails <- fails + 1
+
+            slab.[slot3Pay] <- slab.[slot3Pay] ^^^ 0x80
+            match MpscShmRing.tryConsumeSlot ring slabV 1202 100 with
+            | Ok s3 ->
+                if s3.SeqPos <> 3 || s3.OwnerId <> 3 || s3.PayloadLen <> 4 || slab.[s3.PayloadOffset] <> 0xCC then
+                    fails <- fails + 1
+                match MpscShmRing.releaseSlot ring slabV s3 with
+                | Ok () -> ()
+                | Error _ -> fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+
+    // ---------------------------------------------------------------------
+    // 5B. B4 Crash Window 1: crash right after HEAD CAS (SlotState == SlotFree, SlotSeq == Tail)
+    //     + B2 / M2: verify SlotReclaiming blocks new claims with RingContended!
+    // ---------------------------------------------------------------------
+    match MpscShmRing.initRing slabV true slotCount slotStride with
+    | Error _ -> fails <- fails + 1
+    | Ok ringW1 ->
+        // B2 + M2 check: while slot 0 is in SlotReclaiming (before cleanup publishes next epoch),
+        // tryClaimSlotBounded exhausts contention spins and returns exact RingContended (NOT RingFull)!
+        let s0Base = MpscShmRing.checkedSlotBase DATA_OFFSET 0 slotStride slotCount
+        Atomic.Release.storeAt slabV (s0Base + MPSC_OFF_STATE) (MpscShmRing.packSlotState64 0 MpscSlotState.SlotReclaiming)
+        match MpscShmRing.tryClaimSlotBounded ringW1 slabV 0 100 8 with
+        | Error RingError.RingContended -> ()
+        | _ -> fails <- fails + 1
+        if slab.[HEAD_OFFSET] <> 0 then fails <- fails + 1
+        // Restore SlotFree
+        Atomic.Release.storeAt slabV (s0Base + MPSC_OFF_STATE) (MpscShmRing.packSlotState64 0 MpscSlotState.SlotFree)
+
+        // Simulate Window 1 crash: producer 0 wins HEAD CAS (0 -> 1) and CRASHES BEFORE setting SlotReserved!
+        Atomic.Release.storeAt slabV HEAD_OFFSET 1
+        // Producer 1 claims & commits slot 1 cleanly
+        let okMsg : int array = [ 0x11; 0x22; 0x33; 0x44 ]
+        match MpscShmRing.trySendSlot ringW1 slabV 1 1000 (View.asReadOnly (View.ofArray okMsg)) 0 4 with
+        | Ok 1 -> ()
+        | _ -> fails <- fails + 1
+
+        // Consumer first observes Head > Tail && SlotSeq == Tail with SlotFree at t=1000 -> records stall start, returns RingEmpty
+        match MpscShmRing.tryConsumeSlot ringW1 slabV 1000 100 with
+        | Error RingError.RingEmpty -> ()
+        | _ -> fails <- fails + 1
+        // At t=1050 (elapsed 50 <= 100) -> still RingEmpty
+        match MpscShmRing.tryConsumeSlot ringW1 slabV 1050 100 with
+        | Error RingError.RingEmpty -> ()
+        | _ -> fails <- fails + 1
+        // At t=1150 (elapsed 150 > 100) -> deterministic ProducerStalled!
+        match MpscShmRing.tryConsumeSlot ringW1 slabV 1150 100 with
+        | Error RingError.ProducerStalled -> ()
+        | _ -> fails <- fails + 1
+
+        // Recover Window 1 crash cleanly (requires QuiescenceVerified)
+        match MpscShmRing.reclaimStalledSlot ringW1 slabV 1150 100 ProducerQuiescenceWitness.QuiescenceUnverified with
+        | Error RingError.ProducerStalled -> ()
+        | _ -> fails <- fails + 1
+        match MpscShmRing.reclaimStalledSlot ringW1 slabV 1150 100 ProducerQuiescenceWitness.QuiescenceVerified with
+        | Ok 0 -> ()
+        | _ -> fails <- fails + 1
+
+        // Slot 1 consumes completely intact after Window 1 recovery!
+        match MpscShmRing.tryConsumeSlot ringW1 slabV 1160 100 with
+        | Ok s1 ->
+            if s1.SeqPos <> 1 || s1.OwnerId <> 1 || slab.[s1.PayloadOffset] <> 0x11 then fails <- fails + 1
+            match MpscShmRing.releaseSlot ringW1 slabV s1 with
+            | Ok () -> ()
+            | Error _ -> fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+
+    // ---------------------------------------------------------------------
+    // 5C. B4 Crash Window 2: crash inside SlotCommitting BEFORE single-word SlotCommitted CAS
+    // ---------------------------------------------------------------------
+    match MpscShmRing.initRing slabV true slotCount slotStride with
+    | Error _ -> fails <- fails + 1
+    | Ok ringW2 ->
+        match MpscShmRing.tryClaimSlot ringW2 slabV 0 1000 with
+        | Error _ -> fails <- fails + 1
+        | Ok c0 ->
+            // Simulate producer crashing inside SlotCommitting before final SlotCommitting -> SlotCommitted CAS!
+            let s0Base = MpscShmRing.checkedSlotBase DATA_OFFSET 0 slotStride slotCount
+            Atomic.Release.storeAt slabV (s0Base + MPSC_OFF_STATE) (MpscShmRing.packSlotState64 0 MpscSlotState.SlotCommitting)
+            // Producer 1 sends slot 1 normally
+            let okMsg2 : int array = [ 0x55; 0x66; 0x77; 0x88 ]
+            match MpscShmRing.trySendSlot ringW2 slabV 1 1001 (View.asReadOnly (View.ofArray okMsg2)) 0 4 with
+            | Ok 1 -> ()
+            | _ -> fails <- fails + 1
+
+            // At t=1200 (elapsed 200 > 100): deterministic ProducerStalled while stuck in SlotCommitting!
+            match MpscShmRing.tryConsumeSlot ringW2 slabV 1200 100 with
+            | Error RingError.ProducerStalled -> ()
+            | _ -> fails <- fails + 1
+
+            // Recover Window 2 crash cleanly with QuiescenceVerified
+            match MpscShmRing.reclaimStalledSlot ringW2 slabV 1200 100 ProducerQuiescenceWitness.QuiescenceVerified with
+            | Ok 0 -> ()
+            | _ -> fails <- fails + 1
+
+            // Zombie producer attempting commit after Window 2 reclaim fails closed without mutating SlotSeq
+            match MpscShmRing.commitSlot ringW2 slabV c0 4 with
+            | Error RingError.ProducerStalled -> ()
+            | _ -> fails <- fails + 1
+            if slab.[s0Base + MPSC_OFF_SEQ] <> slotCount then fails <- fails + 1
+
+            // Slot 1 consumes intact!
+            match MpscShmRing.tryConsumeSlot ringW2 slabV 1205 100 with
+            | Ok s1 ->
+                if s1.SeqPos <> 1 || s1.OwnerId <> 1 || slab.[s1.PayloadOffset] <> 0x55 then fails <- fails + 1
+                match MpscShmRing.releaseSlot ringW2 slabV s1 with
+                | Ok () -> ()
+                | Error _ -> fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+
+    // ---------------------------------------------------------------------
+    // 5D. B1 Single-Atomic-Word Exclusion: SlotCommitting vs SlotReclaiming / SlotCommitted
+    // ---------------------------------------------------------------------
+    match MpscShmRing.initRing slabV true slotCount slotStride with
+    | Error _ -> fails <- fails + 1
+    | Ok ringB1 ->
+        // Case 1: Producer wins SlotCommitting -> SlotCommitted first; reclamation MUST NOT steal SlotCommitted!
+        let winMsg : int array = [ 0xDE; 0xAD; 0xBE; 0xEF ]
+        match MpscShmRing.trySendSlot ringB1 slabV 0 1000 (View.asReadOnly (View.ofArray winMsg)) 0 4 with
+        | Ok 0 -> ()
+        | _ -> fails <- fails + 1
+        // Even past stallTimeoutMs with QuiescenceVerified, reclaimStalledSlot MUST return RingEmpty (never steal SlotCommitted!)
+        match MpscShmRing.reclaimStalledSlot ringB1 slabV 5000 100 ProducerQuiescenceWitness.QuiescenceVerified with
+        | Error RingError.RingEmpty -> ()
+        | _ -> fails <- fails + 1
+        // Consumer consumes the committed message intact!
+        match MpscShmRing.tryConsumeSlot ringB1 slabV 5001 100 with
+        | Ok sc ->
+            if sc.SeqPos <> 0 || sc.OwnerId <> 0 || sc.PayloadLen <> 4 || slab.[sc.PayloadOffset] <> 0xDE then
+                fails <- fails + 1
+            match MpscShmRing.releaseSlot ringB1 slabV sc with
+            | Ok () -> ()
+            | Error _ -> fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+
+        // Case 2: Producer paused in SlotCommitting; reclamation wins SlotCommitting -> SlotReclaiming first!
+        match MpscShmRing.tryClaimSlot ringB1 slabV 2 2000 with
+        | Error _ -> fails <- fails + 1
+        | Ok pausedClaim ->
+            let s1Base = MpscShmRing.checkedSlotBase DATA_OFFSET 1 slotStride slotCount
+            let committingWord = MpscShmRing.packSlotState64 1 MpscSlotState.SlotCommitting
+            let committedWord = MpscShmRing.packSlotState64 1 MpscSlotState.SlotCommitted
+            // Advance slot 1 into SlotCommitting (paused right before final publication CAS)
+            Atomic.Release.storeAt slabV (s1Base + MPSC_OFF_STATE) committingWord
+            // Reclamation runs first and wins single-word CAS SlotCommitting -> SlotReclaiming -> nextEpoch SlotFree
+            match MpscShmRing.reclaimStalledSlot ringB1 slabV 2500 100 ProducerQuiescenceWitness.QuiescenceVerified with
+            | Ok 1 -> ()
+            | _ -> fails <- fails + 1
+            // Now the paused producer wakes up and attempts its final publication CAS (SlotCommitting -> SlotCommitted):
+            // CAS MUST FAIL because MPSC_OFF_STATE is now (1 + slotCount, SlotFree)!
+            let prevCas = Atomic.AcquireRelease.compareExchangeAt slabV (s1Base + MPSC_OFF_STATE) committingWord committedWord
+            if prevCas = committingWord then fails <- fails + 1
+            if slab.[s1Base + MPSC_OFF_STATE] <> MpscShmRing.packSlotState64 (1 + slotCount) MpscSlotState.SlotFree then
+                fails <- fails + 1
+            if slab.[s1Base + MPSC_OFF_SEQ] <> 1 + slotCount then
+                fails <- fails + 1
+            // Also verify full commitSlot fails closed with ProducerStalled
+            match MpscShmRing.commitSlot ringB1 slabV pausedClaim 4 with
+            | Error RingError.ProducerStalled -> ()
+            | _ -> fails <- fails + 1
+
+    fails
+
+// =========================================================================
+// 6. Split32Seqlock Validation (B5), Abandonment (B5), 32-bit Rollover & ABA Defense (B6)
+// =========================================================================
+
+let testSplit32SeqlockFaultsAndRollover () : int =
+    let mutable fails = 0
+    let slab : int array = Array.zeroCreate (DATA_OFFSET + 64)
+    let slabV = View.ofArray slab
+    let slabRo = View.asReadOnly slabV
+
+    // Verify explicit FenceKind Acquire/Release contract predicates & witness-threading gates (B11)
+    if not (Split32Seqlock.isAcquireFence FenceKind.FenceAcquire) || not (Split32Seqlock.isAcquireFence FenceKind.FenceAcqRel) || not (Split32Seqlock.isAcquireFence FenceKind.FenceSeqCst) then
+        fails <- fails + 1
+    if Split32Seqlock.isAcquireFence FenceKind.FenceRelease || Split32Seqlock.isAcquireFence FenceKind.FenceRelaxed then
+        fails <- fails + 1
+    if not (Split32Seqlock.isReleaseFence FenceKind.FenceRelease) || not (Split32Seqlock.isReleaseFence FenceKind.FenceAcqRel) || not (Split32Seqlock.isReleaseFence FenceKind.FenceSeqCst) then
+        fails <- fails + 1
+    if Split32Seqlock.isReleaseFence FenceKind.FenceAcquire || Split32Seqlock.isReleaseFence FenceKind.FenceRelaxed then
+        fails <- fails + 1
+    let acqW1 = Split32Seqlock.applyAcquireFence { Count = 0 } FenceKind.FenceAcquire
+    if Split32Seqlock.requireAcquireBarriers acqW1 1 <> 1 then fails <- fails + 1
+    let relW1 = Split32Seqlock.applyReleaseFence { Count = 0 } FenceKind.FenceRelease
+    if Split32Seqlock.requireReleaseBarriers relW1 1 <> 1 then fails <- fails + 1
+    Split32Seqlock.memoryFence (Split32Seqlock.checkedAcquireFence FenceKind.FenceAcquire)
+    Split32Seqlock.memoryFence (Split32Seqlock.checkedReleaseFence FenceKind.FenceRelease)
+    Split32Seqlock.memoryFence FenceKind.FenceAcqRel
+    Split32Seqlock.memoryFence FenceKind.FenceSeqCst
+
+    // B8: Verify target-specific 32-bit vs 64-bit MPSC atomic carrier capacity bounds & fail-closed rejection
+    let max32 = MpscShmRing.maxEpochForWordBytes 4
+    let max64 = MpscShmRing.maxEpochForWordBytes 8
+    let claimMax32 = MpscShmRing.maxClaimPosForWordBytes 4 64
+    if max32 <> 268435455 || max64 <> 100000000000000 || claimMax32 <> 268435391 then
+        fails <- fails + 1
+    match MpscShmRing.packSlotStateForWordBytes 4 max32 MpscSlotState.SlotReclaiming with
+    | Ok packedMax32 ->
+        if packedMax32 < 0 || packedMax32 > 2147483647 then fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+    // Exact Cycle 3 counterexample: epoch 536870912 on 4-byte carrier MUST fail closed with CursorFaulted (never fall through to 64-bit!)
+    match MpscShmRing.packSlotStateForWordBytes 4 536870912 MpscSlotState.SlotCommitting with
+    | Error RingError.CursorFaulted -> ()
+    | _ -> fails <- fails + 1
+    match MpscShmRing.packSlotStateForWordBytes 4 (max32 + 1) MpscSlotState.SlotFree with
+    | Error RingError.CursorFaulted -> ()
+    | _ -> fails <- fails + 1
+    match MpscShmRing.packSlotStateForWordBytes 2 0 MpscSlotState.SlotFree with
+    | Error RingError.InvalidLayout -> ()
+    | _ -> fails <- fails + 1
+    // End-to-end 32-bit MpscRingHandle enforcement (WordBytes = 4): rejects oversized HEAD/TAIL with CursorFaulted!
+    let slab32 : int array = Array.zeroCreate (DATA_OFFSET + 4 * 128)
+    let slab32V = View.ofArray slab32
+    let slab32Ro = View.asReadOnly slab32V
+    match MpscShmRing.initRingForWordBytes slab32V true 4 4 128 with
+    | Error _ -> fails <- fails + 1
+    | Ok ring32 ->
+        if ring32.WordBytes <> 4 then fails <- fails + 1
+        match MpscShmRing.attachRingForWordBytes slab32Ro true 4 with
+        | Ok r32a -> if r32a.WordBytes <> 4 then fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+        let msg32 : int array = [ 0x42; 0x43; 0x44; 0x45 ]
+        match MpscShmRing.trySendSlot ring32 slab32V 0 100 (View.asReadOnly (View.ofArray msg32)) 0 4 with
+        | Ok 0 -> ()
+        | _ -> fails <- fails + 1
+        match MpscShmRing.tryConsumeSlot ring32 slab32V 101 50 with
+        | Ok s32 ->
+            match MpscShmRing.releaseSlot ring32 slab32V s32 with
+            | Ok () -> ()
+            | Error _ -> fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+        // Inject oversized 32-bit epoch 536870912 into HEAD_OFFSET -> tryClaimSlot MUST fail closed with CursorFaulted!
+        Atomic.Release.storeAt slab32V HEAD_OFFSET 536870912
+        match MpscShmRing.tryClaimSlot ring32 slab32V 0 200 with
+        | Error RingError.CursorFaulted -> ()
+        | _ -> fails <- fails + 1
+        Atomic.Release.storeAt slab32V TAIL_OFFSET 536870912
+        match MpscShmRing.tryConsumeSlot ring32 slab32V 201 50 with
+        | Error RingError.CursorFaulted -> ()
+        | _ -> fails <- fails + 1
+
+    // Verify splitU64 / joinU64 exactness on 62-bit value
+    let testVal = 0x00000123456789AB
+    let (lo, hi) = Split32Seqlock.splitU64 testVal
+    if lo < 0 || lo > 4294967295 || hi < 0 || hi > 1073741823 then
+        fails <- fails + 1
+    elif Split32Seqlock.joinU64 lo hi <> testVal then
+        fails <- fails + 1
+
+    match Split32Seqlock.initSeqlock slabV with
+    | Error _ -> fails <- fails + 1
+    | Ok () ->
+        // B5: Invalid publishSnapshot args (produced = -1, consumed = -1, hwm = -1, ts = -1, flags = -1)
+        // MUST return InvalidLayout WITHOUT poisoning the seqlock into an odd sequence!
+        match Split32Seqlock.publishSnapshot slabV (-1) 0 0 0 0 with
+        | Error RingError.InvalidLayout -> ()
+        | _ -> fails <- fails + 1
+        if (slab.[SEQLOCK_OFFSET] &&& 1) <> 0 then fails <- fails + 1
+
+        match Split32Seqlock.publishSnapshot slabV 0 (-1) 0 0 0 with
+        | Error RingError.InvalidLayout -> ()
+        | _ -> fails <- fails + 1
+        match Split32Seqlock.publishSnapshot slabV 0 0 (-1) 0 0 with
+        | Error RingError.InvalidLayout -> ()
+        | _ -> fails <- fails + 1
+        match Split32Seqlock.publishSnapshot slabV 0 0 0 (-1) 0 with
+        | Error RingError.InvalidLayout -> ()
+        | _ -> fails <- fails + 1
+        match Split32Seqlock.publishSnapshot slabV 0 0 0 0 (-1) with
+        | Error RingError.InvalidLayout -> ()
+        | _ -> fails <- fails + 1
+
+        // Verify seqlock remained healthy: immediate read & write both succeed!
+        match Split32Seqlock.tryReadSnapshot slabRo 4 with
+        | Ok snap0 -> if snap0.Seq <> 0 || snap0.SeqEpochHi <> 0 then fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+
+        match Split32Seqlock.publishSnapshot slabV 0x0000000500000011 0x0000000400000022 4096 0x00000009AABBCCDD 0x0F with
+        | Ok seqEven -> if (seqEven &&& 1) <> 0 then fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+
+        // B5: Multi-phase abortWrite true rollback counterexample:
+        // Publish snapshot A -> beginWrite -> writeFields with snapshot B -> abortWrite ->
+        // tryReadSnapshot MUST return snapshot A verbatim (NOT snapshot B)!
+        match Split32Seqlock.beginWrite slabV with
+        | Error _ -> fails <- fails + 1
+        | Ok abTok ->
+            // While active odd: reader returns SeqlockContended, second writer returns ProducerStalled
+            match Split32Seqlock.tryReadSnapshot slabRo 4 with
+            | Error RingError.SeqlockContended -> ()
+            | _ -> fails <- fails + 1
+            match Split32Seqlock.beginWrite slabV with
+            | Error RingError.ProducerStalled -> ()
+            | _ -> fails <- fails + 1
+            // Overwrite fields with abandoned snapshot B during the odd phase
+            match Split32Seqlock.writeFields slabV abTok 0x00000007DEADBEEF 0x00000006CAFEBABE 9999 0x0000000111222333 0xFF with
+            | Ok () -> ()
+            | Error _ -> fails <- fails + 1
+            // Abort write MUST roll back ALL fields to snapshot A before advancing to next even sequence!
+            match Split32Seqlock.abortWrite slabV abTok with
+            | Ok evSeq -> if (evSeq &&& 1) <> 0 then fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+            // Subsequent read MUST return snapshot A verbatim!
+            match Split32Seqlock.tryReadSnapshot slabRo 4 with
+            | Ok snapAfterAbort ->
+                if Split32Seqlock.producedCount snapAfterAbort <> 0x0000000500000011
+                   || Split32Seqlock.consumedCount snapAfterAbort <> 0x0000000400000022
+                   || snapAfterAbort.HighWatermark <> 4096
+                   || Split32Seqlock.lastTimestamp snapAfterAbort <> 0x00000009AABBCCDD
+                   || snapAfterAbort.HealthFlags <> 0x0F then
+                    fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+
+        // Fault injection: concurrent mid-read sequence bump -> finishRead rejects torn snapshot!
+        match Split32Seqlock.beginRead slabRo with
+        | Error _ -> fails <- fails + 1
+        | Ok rTok ->
+            match Split32Seqlock.sampleFields slabRo rTok with
+            | Error _ -> fails <- fails + 1
+            | Ok candidate ->
+                match Split32Seqlock.publishSnapshot slabV 999 888 777 666 5 with
+                | Error _ -> fails <- fails + 1
+                | Ok _ -> ()
+                match Split32Seqlock.finishRead slabRo rTok candidate with
+                | Error RingError.SeqlockContended -> ()
+                | _ -> fails <- fails + 1
+
+        // B6: True 32-bit rollover across 0xFFFFFFFE -> 0xFFFFFFFF -> 0x00000000 with SeqEpochHi increment!
+        Atomic.Release.storeAt slabV SEQLOCK_EPOCH_HI_OFFSET 0
+        Atomic.Release.storeAt slabV SEQLOCK_OFFSET 4294967294
+        match Split32Seqlock.beginWrite slabV with
+        | Error _ -> fails <- fails + 1
+        | Ok wrapTok ->
+            if wrapTok.OddSeq <> 4294967295 || wrapTok.EpochHi <> 0 then fails <- fails + 1
+            // While at 0xFFFFFFFF (odd), reader must see SeqlockContended
+            match Split32Seqlock.tryReadSnapshot slabRo 4 with
+            | Error RingError.SeqlockContended -> ()
+            | _ -> fails <- fails + 1
+            match Split32Seqlock.writeFields slabV wrapTok 123456 654321 2048 9876543210 0x1A with
+            | Error _ -> fails <- fails + 1
+            | Ok () ->
+                match Split32Seqlock.commitWrite slabV wrapTok with
+                | Ok wrappedSeq ->
+                    if wrappedSeq <> 0 || slab.[SEQLOCK_OFFSET] <> 0 || slab.[SEQLOCK_EPOCH_HI_OFFSET] <> 1 then
+                        fails <- fails + 1
+                | Error _ -> fails <- fails + 1
+
+        // Fresh read after rollover observes Seq = 0, SeqEpochHi = 1, and exact fields!
+        match Split32Seqlock.tryReadSnapshot slabRo 4 with
+        | Error _ -> fails <- fails + 1
+        | Ok wrapSnap ->
+            if wrapSnap.Seq <> 0
+               || wrapSnap.SeqEpochHi <> 1
+               || Split32Seqlock.producedCount wrapSnap <> 123456
+               || Split32Seqlock.consumedCount wrapSnap <> 654321
+               || wrapSnap.HighWatermark <> 2048
+               || Split32Seqlock.lastTimestamp wrapSnap <> 9876543210
+               || wrapSnap.HealthFlags <> 0x1A then
+                fails <- fails + 1
+
+        // B6 ABA & Mid-Rollover Defense Controls (sandwiched seq1a/epoch1/seq1b and seq2a/epoch2/seq2b):
+        // Control 1: Delayed reader captures (SeqLo = 0, EpochHi = 1); writer publishes once (SeqLo = 2, EpochHi = 1) ->
+        // finishRead rejects immediately on seq2a = 2 <> 0 (blocking the Cycle 2 pre-rollover epoch2-first window).
+        match Split32Seqlock.beginRead slabRo with
+        | Error _ -> fails <- fails + 1
+        | Ok abaTok ->
+            match Split32Seqlock.sampleFields slabRo abaTok with
+            | Error _ -> fails <- fails + 1
+            | Ok abaCand ->
+                match Split32Seqlock.publishSnapshot slabV 200000 100000 3000 9999999999 0x2B with
+                | Ok 2 -> ()
+                | _ -> fails <- fails + 1
+                match Split32Seqlock.finishRead slabRo abaTok abaCand with
+                | Error RingError.SeqlockContended -> ()
+                | _ -> fails <- fails + 1
+
+                // Control 2: Mid-rollover odd sequence (SeqLo = 0xFFFFFFFF, EpochHi = 2) -> both beginRead and finishRead reject!
+                Atomic.Release.storeAt slabV SEQLOCK_EPOCH_HI_OFFSET 2
+                Atomic.Release.storeAt slabV SEQLOCK_OFFSET 4294967295
+                match Split32Seqlock.beginRead slabRo with
+                | Error RingError.SeqlockContended -> ()
+                | _ -> fails <- fails + 1
+                match Split32Seqlock.finishRead slabRo abaTok abaCand with
+                | Error RingError.SeqlockContended -> ()
+                | _ -> fails <- fails + 1
+
+                // Control 3: Full 2^31 rollover wraps SeqLo back to 0 with EpochHi = 2 -> finishRead rejects on epoch2 = 2 <> 1!
+                Atomic.Release.storeAt slabV SEQLOCK_OFFSET 0
+                match Split32Seqlock.finishRead slabRo abaTok abaCand with
+                | Error RingError.SeqlockContended -> ()
+                | _ -> fails <- fails + 1
+
+        // Invalid maxRetries <= 0 -> InvalidLayout
+        match Split32Seqlock.tryReadSnapshot slabRo 0 with
+        | Error RingError.InvalidLayout -> ()
+        | _ -> fails <- fails + 1
+
+    fails
+
+// =========================================================================
+// 7. Sticky Cursor.Fault Propagation
+// =========================================================================
+
+let testStickyCursorPropagation () : int =
+    let mutable fails = 0
+    let slab : int array = Array.zeroCreate (DATA_OFFSET + 256)
+    let slabV = View.ofArray slab
+    let slabRo = View.asReadOnly slabV
+    let srcBuf : int array = [ 1; 2; 3; 4 ]
+    let srcRo = View.asReadOnly (View.ofArray srcBuf)
+
+    let preFault = Faults.fail (Faults.createAt 2 4) FaultKind.FaultInvalidSyntax
+
+    let (r1, c1) = ShmRingLayout.initLayoutWithCursor slabV true preFault RingRole.RingRoleSpsc 256 0 0
+    match r1 with
+    | Error RingError.CursorFaulted ->
+        if c1.Fault <> FaultKind.FaultInvalidSyntax || c1.Offset <> 2 then fails <- fails + 1
+    | _ -> fails <- fails + 1
+
+    let (r2, c2) = ShmRingLayout.attachLayoutWithCursor slabRo true preFault RingRole.RingRoleSpsc
+    match r2 with
+    | Error RingError.CursorFaulted ->
+        if c2.Fault <> FaultKind.FaultInvalidSyntax || c2.Offset <> 2 then fails <- fails + 1
+    | _ -> fails <- fails + 1
+
+    let (r3, c3) = Split32Seqlock.tryReadSnapshotWithCursor slabRo preFault 4
+    match r3 with
+    | Error RingError.CursorFaulted ->
+        if c3.Fault <> FaultKind.FaultInvalidSyntax || c3.Offset <> 2 then fails <- fails + 1
+    | _ -> fails <- fails + 1
+
+    match SpscShmRing.initRing slabV true 256 with
+    | Error _ -> fails <- fails + 1
+    | Ok spscRing ->
+        let (r4, c4) = SpscShmRing.trySendBytesWithCursor spscRing slabV srcRo preFault 2
+        match r4 with
+        | Error RingError.CursorFaulted ->
+            if c4.Fault <> FaultKind.FaultInvalidSyntax || c4.Offset <> 2 then fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        let healthyCur = Faults.create 4
+        let (_, badLayoutCur) = ShmRingLayout.initLayoutWithCursor slabV true healthyCur RingRole.RingRoleSpsc 100 0 0
+        if badLayoutCur.Fault <> FaultKind.FaultInvalidSyntax then fails <- fails + 1
+        let stillSticky = ShmRingLayout.propagateCursorFault badLayoutCur RingError.FrameTooLarge
+        if stillSticky.Fault <> FaultKind.FaultInvalidSyntax then fails <- fails + 1
+
+    let mpscSlab : int array = Array.zeroCreate (DATA_OFFSET + 256)
+    let mpscV = View.ofArray mpscSlab
+    match MpscShmRing.initRing mpscV true 2 128 with
+    | Error _ -> fails <- fails + 1
+    | Ok mpscRing ->
+        let (r5, c5) = MpscShmRing.trySendSlotWithCursor mpscRing mpscV 0 100 srcRo preFault 2
+        match r5 with
+        | Error RingError.CursorFaulted ->
+            if c5.Fault <> FaultKind.FaultInvalidSyntax || c5.Offset <> 2 then fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+    fails
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let f1 = testCacheLineSeparationAndLayoutNegatives ()
+    let f2 = testSpscOneMillionFramed ()
+    let f3 = testSpscNegativesAndFaultInjection ()
+    let f4 = testMpscOneMillionInterleaved ()
+    let f5 = testMpscRaceCrashAndRecoveryControls ()
+    let f6 = testSplit32SeqlockFaultsAndRollover ()
+    let f7 = testStickyCursorPropagation ()
+    let total = f1 + f2 + f3 + f4 + f5 + f6 + f7
+    if total = 0 then
+        Console.writeln $"LocalRingTests: ALL PASSED (layout={f1} spsc1M={f2} spscNeg={f3} mpsc1M={f4} mpscRaceCrash={f5} seqlockRollover={f6} stickyCursor={f7})"
+        0
+    else
+        Console.ewriteln $"LocalRingTests: FAILED (layout={f1} spsc1M={f2} spscNeg={f3} mpsc1M={f4} mpscRaceCrash={f5} seqlockRollover={f6} stickyCursor={f7})"
+        1

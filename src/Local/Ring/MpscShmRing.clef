@@ -1,0 +1,911 @@
+///{ Stratum 2A: Bounded multi-producer single-consumer (MPSC) Vyukov-style shared-memory ring
+     with epoch-packed atomic `MpscSlotState` ownership CAS machine, per-slot atomic sequence epochs,
+     fixed SlotStride cache-line-aligned slots, CRC-32C payload verification, complete crash-window
+     stall detection (`Head > Tail && SlotSeq == Tail`), and quiescence-gated exclusive CAS recovery
+     (Fidelity.Transport #7, TR-002, TR-003, TR-005, TR-008).
+     100% Pure-NTU Zone A core: zero FFI, zero OS bindings, zero heap allocation in hot paths,
+     inline ProofKernel contracts, signature-sealed gradeZero.
+
+     Concurrency & Crash-Recovery Safety Invariants (B1, B2, B3, B4, B9):
+       - `MPSC_OFF_STATE` (`(epoch <<< 3) ||| stateCode`, where `stateCode` is in
+         `{SlotFree=0, SlotReserved=1, SlotCommitting=2, SlotCommitted=3, SlotReclaiming=4}`)
+         is the SINGLE authoritative atomic ownership AND publication word (zero split-word
+         publication race between `SlotState` and `SlotSeq`). Because the sequence epoch is
+         embedded inside the CAS word, zombie commits from earlier revolutions can never collide
+         with later epochs (ABA-free up to 2^59 - 1 messages).
+       - `commitSlot` MUST win exclusive CAS `(pos, SlotReserved) -> (pos, SlotCommitting)` while
+         verifying `SlotSeq == pos && Owner == claim.ProducerId`, write finalized length/CRC/tag,
+         and then perform the SINGLE atomic release-CAS `(pos, SlotCommitting) -> (pos, SlotCommitted)`.
+         That single CAS IS publication! `commitSlot` never mutates `SlotSeq`.
+       - `tryConsumeSlot` acquire-loads `MPSC_OFF_STATE`; when `SlotState == (tail, SlotCommitted)`,
+         the slot is published and ready to consume.
+       - `reclaimStalledSlot` requires `ProducerQuiescenceWitness.QuiescenceVerified` (complete
+         producer quiescence: zero outstanding payload or metadata writes for the reclaimed epoch),
+         ONLY transitions from `{SlotFree, SlotReserved, SlotCommitting}` (NEVER `SlotCommitted`!)
+         via single exclusive CAS `(tail, st) -> (tail, SlotReclaiming)` on `MPSC_OFF_STATE`.
+         Commit publication and reclamation compete on the SAME atomic word and are 100% mutually
+         exclusive: if producer wins `-> SlotCommitted`, reclamation fails and consumer reads the
+         committed slot; if reclamation wins `-> SlotReclaiming`, producer's CAS fails with
+         `ProducerStalled`.
+       - Both `releaseSlot` and `reclaimStalledSlot` clear all metadata first, advance `TAIL`,
+         transition `SlotState -> (tail + SlotCount, SlotFree)`, and ONLY AS THE VERY LAST STEP
+         release-store `SlotSeq = tail + SlotCount` to publish the reusable epoch.
+       - Counter lifetime bound: epoch-packed monotonic slot sequences fail closed with
+         `CursorFaulted` before `MPSC_MAX_SEQ` = 10^15 messages (~31.7 years continuous at
+         1M msg/s; statically overflow-free in ProofKernel `i64` arithmetic).
+}///
+module Fidelity.Transport.Local.Ring.MpscShmRing
+
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Framing.CobsCrcFramer
+open Fidelity.Transport.Local.Ring.ShmRingLayout
+
+/// Per-slot exclusive lifecycle state packed with its sequence epoch in `MPSC_OFF_STATE`.
+type MpscSlotState =
+    | SlotFree = 0
+    | SlotReserved = 1
+    | SlotCommitting = 2
+    | SlotCommitted = 3
+    | SlotReclaiming = 4
+
+/// Explicit witness confirming complete producer quiescence for the reclaimed epoch:
+/// the stalled producer has terminated or passed a full quiescence barrier and has zero
+/// outstanding payload or metadata writes targeting the reclaimed slot.
+type ProducerQuiescenceWitness =
+    | QuiescenceUnverified = 0
+    | QuiescenceVerified = 1
+
+/// Validated MPSC shared-memory ring handle referencing a caller-owned View<int> slab.
+type MpscRingHandle : struct = {
+    Header: ShmRingHeader
+    SlotCount: int
+    SlotMask: int
+    SlotStride: int
+    MaxPayloadBytes: int
+    WordBytes: int
+}
+    invariant (SlotCount >= 2 && SlotMask = SlotCount - 1 && SlotStride >= 64 && MaxPayloadBytes = SlotStride - 64 && (WordBytes = 4 || WordBytes = 8))
+
+/// Active producer slot reservation returned by tryClaimSlot and finalized by commitSlot.
+type MpscSlotClaim : struct = {
+    SlotIndex: int
+    SeqPos: int
+    PayloadOffset: int
+    MaxPayloadBytes: int
+    ProducerId: int
+    ReservedAtMs: int
+}
+    invariant (0 <= SlotIndex && 0 <= SeqPos && 256 <= PayloadOffset && 0 <= MaxPayloadBytes && 0 <= ProducerId && 0 <= ReservedAtMs)
+
+/// Zero-copy committed slot view returned by tryConsumeSlot and released by releaseSlot.
+type MpscReadSlot : struct = {
+    SlotIndex: int
+    SeqPos: int
+    OwnerId: int
+    PayloadOffset: int
+    PayloadLen: int
+    PayloadCrc: int
+}
+    invariant (0 <= SlotIndex && 0 <= SeqPos && 0 <= OwnerId && 256 <= PayloadOffset && 0 <= PayloadLen)
+
+// Per-slot 64-byte cache-line-aligned header offsets relative to slotBase (8-aligned carriers).
+let literal MPSC_SLOT_HEADER_BYTES = 64
+let literal MPSC_OFF_SEQ = 0
+let literal MPSC_OFF_STATE = 8
+let literal MPSC_OFF_OWNER = 16
+let literal MPSC_OFF_RESERVED_MS = 24
+let literal MPSC_OFF_PAYLOAD_LEN = 32
+let literal MPSC_OFF_PAYLOAD_CRC = 40
+let literal MPSC_OFF_COMMIT_TAG = 48
+let literal MPSC_COMMIT_TAG = 0x4D505343
+let literal MPSC_MAX_SEQ_32 = 268435455
+let literal MPSC_MAX_SEQ_64 = 100000000000000
+let literal MPSC_MAX_SEQ = 100000000000000
+let literal MPSC_MAX_SLOTS = 1048576
+let literal MPSC_MAX_STRIDE = 33554432
+
+signature
+    val slotHeaderBytes () : int
+    val maxEpochForWordBytes (wordBytes: int) : int
+    val maxClaimPosForWordBytes (wordBytes: int) (slotCount: int) : int
+    val packSlotState32 (seqPos: int) (st: MpscSlotState) : int
+    val packSlotState64 (seqPos: int) (st: MpscSlotState) : int
+    val packSlotStateForWordBytes (wordBytes: int) (seqPos: int) (st: MpscSlotState) : Result<int, RingError>
+    val packSlotState (wordBytes: int) (seqPos: int) (st: MpscSlotState) : int
+    val unpackSlotState (packed: int) : int
+    val unpackSlotEpoch (packed: int) : int
+    val maskSlotIndex (seqPos: int) (slotCount: int) (slotMask: int) : int
+    val checkedSlotBase (dataOffset: int) (slotIdx: int) (slotStride: int) (slotCount: int) : int
+    val checkedMpscReleaseTail (head: int) (tail: int) (slotCount: int) : int
+    val checkedMpscAdvanceHead (pos: int) (tail: int) (slotCount: int) : int
+    val initRingForWordBytes (backing: View<int>) (baseAligned64: bool) (wordBytes: int) (slotCount: int) (slotStride: int) : Result<MpscRingHandle, RingError>
+    val initRing (backing: View<int>) (baseAligned64: bool) (slotCount: int) (slotStride: int) : Result<MpscRingHandle, RingError>
+    val attachRingForWordBytes (backing: ReadOnlyView<int>) (baseAligned64: bool) (wordBytes: int) : Result<MpscRingHandle, RingError>
+    val attachRing (backing: ReadOnlyView<int>) (baseAligned64: bool) : Result<MpscRingHandle, RingError>
+    val tryClaimSlotBounded
+        (ring: MpscRingHandle)
+        (backing: View<int>)
+        (producerId: int)
+        (nowMs: int)
+        (maxSpins: int) : Result<MpscSlotClaim, RingError>
+    val tryClaimSlot
+        (ring: MpscRingHandle)
+        (backing: View<int>)
+        (producerId: int)
+        (nowMs: int) : Result<MpscSlotClaim, RingError>
+    val commitSlot
+        (ring: MpscRingHandle)
+        (backing: View<int>)
+        (claim: MpscSlotClaim)
+        (payloadLen: int) : Result<unit, RingError>
+    val trySendSlot
+        (ring: MpscRingHandle)
+        (backing: View<int>)
+        (producerId: int)
+        (nowMs: int)
+        (src: ReadOnlyView<int>)
+        (srcOff: int)
+        (payloadLen: int) : Result<int, RingError>
+    val trySendSlotWithCursor
+        (ring: MpscRingHandle)
+        (backing: View<int>)
+        (producerId: int)
+        (nowMs: int)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor)
+        (payloadLen: int) : Result<int, RingError> * Cursor
+    val tryConsumeSlot
+        (ring: MpscRingHandle)
+        (backing: View<int>)
+        (nowMs: int)
+        (stallTimeoutMs: int) : Result<MpscReadSlot, RingError>
+    val releaseSlot
+        (ring: MpscRingHandle)
+        (backing: View<int>)
+        (slot: MpscReadSlot) : Result<unit, RingError>
+    val reclaimStalledSlot
+        (ring: MpscRingHandle)
+        (backing: View<int>)
+        (nowMs: int)
+        (stallTimeoutMs: int)
+        (quiescence: ProducerQuiescenceWitness) : Result<int, RingError>
+    val stalledReclaimCount (backing: ReadOnlyView<int>) : int
+    val pendingCount (ring: MpscRingHandle) (backing: ReadOnlyView<int>) : Result<int, RingError>
+end
+module MpscShmRing : gradeZero =
+    let literal MAX_CAS_SPINS = 64
+    let literal STATE_SHIFT = 3
+    let literal STATE_MASK = 7
+
+    let slotHeaderBytes () : int =
+        ensure (fun r -> r = 64)
+        MPSC_SLOT_HEADER_BYTES
+
+    /// Target-specific maximum representable MPSC epoch for a 32-bit (4-byte) or 64-bit (8-byte)
+    /// atomic carrier word (B8): guarantees `(epoch <<< 3) ||| 7` never exceeds signed 32-bit max
+    /// (`2147483647`) on 32-bit targets (`268435455 * 8 + 7 = 2147483647`) or `MPSC_MAX_SEQ_64` on 64-bit.
+    let maxEpochForWordBytes (wordBytes: int) : int =
+        require (wordBytes = 4 || wordBytes = 8)
+        ensure (fun r -> (wordBytes = 4 && r = MPSC_MAX_SEQ_32) || (wordBytes = 8 && r = MPSC_MAX_SEQ_64))
+        if wordBytes = 4 then MPSC_MAX_SEQ_32 else MPSC_MAX_SEQ_64
+
+    /// Target-specific maximum claimable cursor position ensuring reusable epoch `pos + slotCount`
+    /// remains strictly representable in the target atomic carrier word (B8).
+    let maxClaimPosForWordBytes (wordBytes: int) (slotCount: int) : int =
+        require ((wordBytes = 4 || wordBytes = 8) && 2 <= slotCount && slotCount <= MPSC_MAX_SLOTS)
+        ensure (fun r ->
+            (wordBytes = 4 && r = MPSC_MAX_SEQ_32 - slotCount && r >= 0 && r + slotCount <= MPSC_MAX_SEQ_32) ||
+            (wordBytes = 8 && r = MPSC_MAX_SEQ_64 - slotCount && r >= 0 && r + slotCount <= MPSC_MAX_SEQ_64))
+        if wordBytes = 4 then MPSC_MAX_SEQ_32 - slotCount else MPSC_MAX_SEQ_64 - slotCount
+
+    let slotStateCode (st: MpscSlotState) : int =
+        ensure (fun c -> 0 <= c && c <= 4)
+        if st = MpscSlotState.SlotFree then 0
+        elif st = MpscSlotState.SlotReserved then 1
+        elif st = MpscSlotState.SlotCommitting then 2
+        elif st = MpscSlotState.SlotCommitted then 3
+        else 4
+
+    /// Target-word-checked 32-bit epoch-packed MPSC slot state encoder (B8): statically proves
+    /// 32-bit packed states stay within `[0, 2147483647]` with zero narrowing overflow.
+    let packSlotState32 (seqPos: int) (st: MpscSlotState) : int =
+        require (0 <= seqPos && seqPos <= MPSC_MAX_SEQ_32)
+        ensure (fun p -> 0 <= p && p <= 2147483647)
+        let safeCode = slotStateCode st
+        let p2 = seqPos + seqPos
+        let p4 = p2 + p2
+        let p8 = p4 + p4
+        p8 + safeCode
+
+    /// Target-word-checked 64-bit epoch-packed MPSC slot state encoder (B8).
+    let packSlotState64 (seqPos: int) (st: MpscSlotState) : int =
+        require (0 <= seqPos && seqPos <= MPSC_MAX_SEQ_64)
+        ensure (fun p -> 0 <= p)
+        let safeCode = slotStateCode st
+        let p2 = seqPos + seqPos
+        let p4 = p2 + p2
+        let p8 = p4 + p4
+        p8 + safeCode
+
+    /// Checked target-word epoch packer (B8): rejects oversized 32-bit epochs (`seqPos > MPSC_MAX_SEQ_32`
+    /// when `wordBytes = 4`) fail-closed with `CursorFaulted` and NEVER falls through to 64-bit arithmetic.
+    let packSlotStateForWordBytes (wordBytes: int) (seqPos: int) (st: MpscSlotState) : Result<int, RingError> =
+        if wordBytes = 4 then
+            if 0 <= seqPos && seqPos <= MPSC_MAX_SEQ_32 then
+                Ok (packSlotState32 seqPos st)
+            else
+                Error RingError.CursorFaulted
+        elif wordBytes = 8 then
+            if 0 <= seqPos && seqPos <= MPSC_MAX_SEQ_64 then
+                Ok (packSlotState64 seqPos st)
+            else
+                Error RingError.CursorFaulted
+        else
+            Error RingError.InvalidLayout
+
+    /// Statically verified word-width-aware epoch-packed MPSC slot state encoder (B8):
+    /// requires exact carrier-width bounds (`wordBytes = 4 => seqPos <= MPSC_MAX_SEQ_32` and
+    /// `p <= 2147483647`; `wordBytes = 8 => seqPos <= MPSC_MAX_SEQ_64`).
+    let packSlotState (wordBytes: int) (seqPos: int) (st: MpscSlotState) : int =
+        require ((wordBytes = 4 && 0 <= seqPos && seqPos <= MPSC_MAX_SEQ_32)
+                 || (wordBytes = 8 && 0 <= seqPos && seqPos <= MPSC_MAX_SEQ_64))
+        ensure (fun p -> 0 <= p && (wordBytes = 8 || p <= 2147483647))
+        if wordBytes = 4 then
+            packSlotState32 seqPos st
+        else
+            packSlotState64 seqPos st
+
+    let unpackSlotState (packed: int) : int =
+        packed &&& STATE_MASK
+
+    let unpackSlotEpoch (packed: int) : int =
+        Bits.shrUnsigned packed STATE_SHIFT
+
+    /// Exact ProofKernel-verified power-of-two slot index masking with zero fallback.
+    let maskSlotIndex (seqPos: int) (slotCount: int) (slotMask: int) : int =
+        require (seqPos >= 0 && slotCount >= 2 && slotCount <= MPSC_MAX_SLOTS && slotMask = slotCount - 1)
+        ensure (fun r -> r = (seqPos &&& slotMask) && 0 <= r && r < slotCount)
+        let r = seqPos &&& slotMask
+        prove (slotMask >= 0)
+        prove (0 <= (seqPos &&& slotMask))
+        prove ((seqPos &&& slotMask) <= slotMask)
+        prove ((seqPos &&& slotMask) < slotCount)
+        r
+
+    /// Exact ProofKernel-verified slot base offset with full slot extent containment and zero fallback.
+    let checkedSlotBase (dataOffset: int) (slotIdx: int) (slotStride: int) (slotCount: int) : int =
+        require (256 <= dataOffset && dataOffset <= 1048576
+                 && 2 <= slotCount && slotCount <= MPSC_MAX_SLOTS
+                 && 0 <= slotIdx && slotIdx < slotCount
+                 && 64 <= slotStride && slotStride <= MPSC_MAX_STRIDE)
+        ensure (fun r -> r = dataOffset + slotIdx * slotStride
+                         && r >= dataOffset
+                         && r + slotStride <= dataOffset + slotCount * slotStride)
+        let r = dataOffset + slotIdx * slotStride
+        prove (0 <= slotIdx * slotStride)
+        prove (r >= dataOffset)
+        prove (slotIdx * slotStride + slotStride = (slotIdx + 1) * slotStride)
+        prove ((slotIdx + 1) * slotStride <= slotCount * slotStride)
+        prove (slotIdx * slotStride + slotStride <= slotCount * slotStride)
+        prove (dataOffset + (slotIdx * slotStride + slotStride) <= dataOffset + slotCount * slotStride)
+        prove ((dataOffset + slotIdx * slotStride) + slotStride = dataOffset + (slotIdx * slotStride + slotStride))
+        prove ((dataOffset + slotIdx * slotStride) + slotStride <= dataOffset + slotCount * slotStride)
+        prove (r + slotStride = (dataOffset + slotIdx * slotStride) + slotStride)
+        prove (r + slotStride <= dataOffset + slotCount * slotStride)
+        r
+
+    /// ProofKernel preservation guard across MPSC consumer tail advance.
+    let checkedMpscReleaseTail (head: int) (tail: int) (slotCount: int) : int =
+        require (0 <= tail && tail < head && head <= MPSC_MAX_SEQ
+                 && 2 <= slotCount && slotCount <= MPSC_MAX_SLOTS
+                 && head - tail <= slotCount)
+        ensure (fun nextTail -> nextTail = tail + 1 && 0 <= head - nextTail && head - nextTail < head - tail && head - nextTail <= slotCount)
+        tail + 1
+
+    /// ProofKernel preservation guard directly binding the MPSC producer HEAD CAS target (B9):
+    /// proves `nextHead = pos + 1`, `nextHead > pos`, `nextHead <= MPSC_MAX_SEQ`, and
+    /// `1 <= nextHead - tail <= slotCount`.
+    let checkedMpscAdvanceHead (pos: int) (tail: int) (slotCount: int) : int =
+        require (0 <= tail && tail <= pos && pos < MPSC_MAX_SEQ
+                 && 2 <= slotCount && slotCount <= MPSC_MAX_SLOTS
+                 && pos - tail < slotCount)
+        ensure (fun nextHead -> nextHead = pos + 1 && nextHead > pos && nextHead <= MPSC_MAX_SEQ && 1 <= nextHead - tail && nextHead - tail <= slotCount)
+        pos + 1
+
+    let initRingForWordBytes
+        (backing: View<int>)
+        (baseAligned64: bool)
+        (wordBytes: int)
+        (slotCount: int)
+        (slotStride: int) : Result<MpscRingHandle, RingError> =
+        if not baseAligned64
+           || (wordBytes <> 4 && wordBytes <> 8)
+           || slotCount < 2
+           || slotCount > MPSC_MAX_SLOTS
+           || slotStride < MPSC_SLOT_HEADER_BYTES
+           || slotStride > MPSC_MAX_STRIDE
+           || not (ShmRingLayout.isPowerOfTwoAtLeast slotCount 2)
+           || not (ShmRingLayout.isPowerOfTwoAtLeast slotStride MPSC_SLOT_HEADER_BYTES) then
+            Error RingError.InvalidLayout
+        elif slotCount > MAX_CAPACITY_BYTES / slotStride then
+            Error RingError.InvalidLayout
+        else
+            let cap = slotCount * slotStride
+            match ShmRingLayout.initLayout backing baseAligned64 RingRole.RingRoleMpsc cap slotStride slotCount with
+            | Error err -> Error err
+            | Ok hdr ->
+                if hdr.DataOffset < 256 || hdr.DataOffset > 1048576 || cap > MAX_CAPACITY_BYTES then
+                    Error RingError.InvalidLayout
+                else
+                    let mutable s = 0
+                    while s < slotCount do
+                        invariant (0 <= s && s <= slotCount)
+                        let baseOff = checkedSlotBase hdr.DataOffset s slotStride slotCount
+                        if baseOff + MPSC_SLOT_HEADER_BYTES <= View.length backing then
+                            Atomic.Relaxed.storeAt backing (baseOff + MPSC_OFF_OWNER) (-1)
+                            Atomic.Relaxed.storeAt backing (baseOff + MPSC_OFF_RESERVED_MS) 0
+                            Atomic.Relaxed.storeAt backing (baseOff + MPSC_OFF_PAYLOAD_LEN) 0
+                            Atomic.Relaxed.storeAt backing (baseOff + MPSC_OFF_PAYLOAD_CRC) 0
+                            Atomic.Relaxed.storeAt backing (baseOff + MPSC_OFF_COMMIT_TAG) 0
+                            let initState =
+                                if wordBytes = 4 then packSlotState32 s MpscSlotState.SlotFree
+                                else packSlotState64 s MpscSlotState.SlotFree
+                            Atomic.Release.storeAt backing (baseOff + MPSC_OFF_STATE) initState
+                            Atomic.Release.storeAt backing (baseOff + MPSC_OFF_SEQ) s
+                        s <- s + 1
+                    Atomic.fenceRelease ()
+                    if wordBytes = 4 then
+                        Ok {
+                            Header = hdr
+                            SlotCount = slotCount
+                            SlotMask = slotCount - 1
+                            SlotStride = slotStride
+                            MaxPayloadBytes = slotStride - MPSC_SLOT_HEADER_BYTES
+                            WordBytes = 4
+                        }
+                    else
+                        Ok {
+                            Header = hdr
+                            SlotCount = slotCount
+                            SlotMask = slotCount - 1
+                            SlotStride = slotStride
+                            MaxPayloadBytes = slotStride - MPSC_SLOT_HEADER_BYTES
+                            WordBytes = 8
+                        }
+
+    let initRing
+        (backing: View<int>)
+        (baseAligned64: bool)
+        (slotCount: int)
+        (slotStride: int) : Result<MpscRingHandle, RingError> =
+        initRingForWordBytes backing baseAligned64 WORD_BYTES_64 slotCount slotStride
+
+    let attachRingForWordBytes
+        (backing: ReadOnlyView<int>)
+        (baseAligned64: bool)
+        (wordBytes: int) : Result<MpscRingHandle, RingError> =
+        if wordBytes <> 4 && wordBytes <> 8 then
+            Error RingError.InvalidLayout
+        else
+            match ShmRingLayout.attachLayout backing baseAligned64 RingRole.RingRoleMpsc with
+            | Error err -> Error err
+            | Ok hdr ->
+                if hdr.SlotCount < 2 || hdr.SlotStride < MPSC_SLOT_HEADER_BYTES then
+                    Error RingError.InvalidLayout
+                elif wordBytes = 4 then
+                    Ok {
+                        Header = hdr
+                        SlotCount = hdr.SlotCount
+                        SlotMask = hdr.SlotCount - 1
+                        SlotStride = hdr.SlotStride
+                        MaxPayloadBytes = hdr.SlotStride - MPSC_SLOT_HEADER_BYTES
+                        WordBytes = 4
+                    }
+                else
+                    Ok {
+                        Header = hdr
+                        SlotCount = hdr.SlotCount
+                        SlotMask = hdr.SlotCount - 1
+                        SlotStride = hdr.SlotStride
+                        MaxPayloadBytes = hdr.SlotStride - MPSC_SLOT_HEADER_BYTES
+                        WordBytes = 8
+                    }
+
+    let attachRing (backing: ReadOnlyView<int>) (baseAligned64: bool) : Result<MpscRingHandle, RingError> =
+        attachRingForWordBytes backing baseAligned64 WORD_BYTES_64
+
+    /// Bounded CAS slot claim: distinguishes genuine capacity exhaustion (`RingFull`)
+    /// from contention spin exhaustion (`RingContended`), and acquires `(pos, SlotReserved)`
+    /// via an epoch-bound atomic CAS on `MPSC_OFF_STATE`.
+    let tryClaimSlotBounded
+        (ring: MpscRingHandle)
+        (backing: View<int>)
+        (producerId: int)
+        (nowMs: int)
+        (maxSpins: int) : Result<MpscSlotClaim, RingError> =
+        let cap = ring.Header.CapacityBytes
+        let dataOff = ring.Header.DataOffset
+        if dataOff < 256 || dataOff > 1048576
+           || ring.SlotCount < 2 || ring.SlotCount > MPSC_MAX_SLOTS
+           || ring.SlotStride < 64 || ring.SlotStride > MPSC_MAX_STRIDE
+           || ring.SlotCount * ring.SlotStride <> cap || cap > MAX_CAPACITY_BYTES
+           || View.length backing < dataOff + cap then
+            Error RingError.InvalidLayout
+        elif producerId < 0 || nowMs < 0 || maxSpins <= 0 then
+            Error RingError.InvalidLayout
+        else
+            let mutable spin = 0
+            let mutable doneClaim = false
+            let mutable err = RingError.RingContended
+            let mutable claimOut =
+                {
+                    SlotIndex = 0
+                    SeqPos = 0
+                    PayloadOffset = dataOff + MPSC_SLOT_HEADER_BYTES
+                    MaxPayloadBytes = ring.MaxPayloadBytes
+                    ProducerId = producerId
+                    ReservedAtMs = nowMs
+                }
+            let wb = ring.WordBytes
+            let maxClaim = maxClaimPosForWordBytes wb ring.SlotCount
+            while spin < maxSpins && not doneClaim do
+                let pos = Atomic.Acquire.loadAt backing HEAD_OFFSET
+                if pos < 0 || pos > maxClaim || pos >= MPSC_MAX_SEQ - ring.SlotCount || pos > MPSC_MAX_SEQ then
+                    err <- RingError.CursorFaulted
+                    doneClaim <- true
+                else
+                    let slotIdx = maskSlotIndex pos ring.SlotCount ring.SlotMask
+                    let slotBase = checkedSlotBase dataOff slotIdx ring.SlotStride ring.SlotCount
+                    if slotBase + ring.SlotStride > View.length backing then
+                        err <- RingError.InvalidLayout
+                        doneClaim <- true
+                    else
+                        let seq = Atomic.Acquire.loadAt backing (slotBase + MPSC_OFF_SEQ)
+                        let diff = seq - pos
+                        if diff = 0 then
+                            match packSlotStateForWordBytes wb pos MpscSlotState.SlotFree, packSlotStateForWordBytes wb pos MpscSlotState.SlotReserved with
+                            | Ok expectedFree, Ok reservedState ->
+                                let curState = Atomic.Acquire.loadAt backing (slotBase + MPSC_OFF_STATE)
+                                if curState = expectedFree then
+                                    let tailSnap = Atomic.Acquire.loadAt backing TAIL_OFFSET
+                                    let sc = ring.SlotCount
+                                    if tailSnap >= 0 && tailSnap <= pos && pos < MPSC_MAX_SEQ && 2 <= sc && sc <= MPSC_MAX_SLOTS && pos - tailSnap < sc then
+                                        let verifiedNextHead = checkedMpscAdvanceHead pos tailSnap sc
+                                        let prevHead = Atomic.AcquireRelease.compareExchangeAt backing HEAD_OFFSET pos verifiedNextHead
+                                        if prevHead = pos then
+                                            let prevSt = Atomic.AcquireRelease.compareExchangeAt backing (slotBase + MPSC_OFF_STATE) expectedFree reservedState
+                                            if prevSt <> expectedFree then
+                                                // Reclaim intervened between HEAD CAS and state CAS.
+                                                err <- RingError.ProducerStalled
+                                                doneClaim <- true
+                                            else
+                                                Atomic.Release.storeAt backing (slotBase + MPSC_OFF_OWNER) producerId
+                                                Atomic.Release.storeAt backing (slotBase + MPSC_OFF_RESERVED_MS) nowMs
+                                                Atomic.Release.storeAt backing (slotBase + MPSC_OFF_PAYLOAD_LEN) 0
+                                                Atomic.Release.storeAt backing (slotBase + MPSC_OFF_PAYLOAD_CRC) 0
+                                                Atomic.Release.storeAt backing (slotBase + MPSC_OFF_COMMIT_TAG) 0
+                                                Atomic.Release.storeAt backing PRODUCER_HEARTBEAT_OFFSET nowMs
+                                                claimOut <- {
+                                                    SlotIndex = slotIdx
+                                                    SeqPos = pos
+                                                    PayloadOffset = slotBase + MPSC_SLOT_HEADER_BYTES
+                                                    MaxPayloadBytes = ring.MaxPayloadBytes
+                                                    ProducerId = producerId
+                                                    ReservedAtMs = nowMs
+                                                }
+                                                err <- RingError.RingOk
+                                                doneClaim <- true
+                            | _ ->
+                                err <- RingError.CursorFaulted
+                                doneClaim <- true
+                        elif diff < 0 then
+                            err <- RingError.RingFull
+                            doneClaim <- true
+                spin <- spin + 1
+            if err = RingError.RingOk then Ok claimOut
+            else Error err
+
+    let tryClaimSlot
+        (ring: MpscRingHandle)
+        (backing: View<int>)
+        (producerId: int)
+        (nowMs: int) : Result<MpscSlotClaim, RingError> =
+        tryClaimSlotBounded ring backing producerId nowMs MAX_CAS_SPINS
+
+    /// Single-atomic-word exclusive CAS commit protocol (B1):
+    /// 1. Validates payload bounds, octets, token geometry, `SlotSeq == claim.SeqPos`, and `Owner == claim.ProducerId`.
+    /// 2. Atomically transitions `MPSC_OFF_STATE`: `(pos, SlotReserved) -> (pos, SlotCommitting)` via CAS.
+    ///    If reclamation already moved the slot to `SlotReclaiming` or a later epoch, CAS FAILS immediately
+    ///    with `ProducerStalled` and NEVER mutates metadata or `SlotSeq`.
+    /// 3. Writes finalized length/CRC/tag, then performs the SINGLE atomic release-CAS
+    ///    `(pos, SlotCommitting) -> (pos, SlotCommitted)` on `MPSC_OFF_STATE`.
+    ///    That single CAS IS publication; `commitSlot` NEVER writes `SlotSeq`, eliminating all
+    ///    split-word publication vs reclamation races.
+    let commitSlot
+        (ring: MpscRingHandle)
+        (backing: View<int>)
+        (claim: MpscSlotClaim)
+        (payloadLen: int) : Result<unit, RingError> =
+        let cap = ring.Header.CapacityBytes
+        let dataOff = ring.Header.DataOffset
+        if dataOff < 256 || dataOff > 1048576
+           || ring.SlotCount < 2 || ring.SlotCount > MPSC_MAX_SLOTS
+           || ring.SlotStride < 64 || ring.SlotStride > MPSC_MAX_STRIDE
+           || ring.SlotCount * ring.SlotStride <> cap || cap > MAX_CAPACITY_BYTES
+           || View.length backing < dataOff + cap then
+            Error RingError.InvalidLayout
+        elif payloadLen < 0 || payloadLen > ring.MaxPayloadBytes || payloadLen > claim.MaxPayloadBytes then
+            Error RingError.FrameTooLarge
+        elif claim.SeqPos > maxEpochForWordBytes ring.WordBytes || claim.SeqPos > MPSC_MAX_SEQ - 1 || claim.SeqPos > MPSC_MAX_SEQ then
+            Error RingError.CursorFaulted
+        else
+            let expectedIdx = maskSlotIndex claim.SeqPos ring.SlotCount ring.SlotMask
+            if claim.SlotIndex <> expectedIdx then
+                Error RingError.InvalidLayout
+            else
+                let slotBase = checkedSlotBase dataOff expectedIdx ring.SlotStride ring.SlotCount
+                if slotBase + ring.SlotStride > View.length backing || claim.PayloadOffset <> slotBase + MPSC_SLOT_HEADER_BYTES then
+                    Error RingError.InvalidLayout
+                elif Faults.findInvalidOctetInRange (View.asReadOnly backing) claim.PayloadOffset payloadLen <> -1 then
+                    Error RingError.CorruptedFrame
+                else
+                    let curSeq = Atomic.Acquire.loadAt backing (slotBase + MPSC_OFF_SEQ)
+                    let curOwner = Atomic.Acquire.loadAt backing (slotBase + MPSC_OFF_OWNER)
+                    if curSeq <> claim.SeqPos || curOwner <> claim.ProducerId then
+                        Error RingError.ProducerStalled
+                    else
+                        // Compute CRC before entering SlotCommitting so payload read completes first.
+                        let crc = CobsCrcFramer.crc32c (View.asReadOnly backing) claim.PayloadOffset payloadLen
+                        match packSlotStateForWordBytes ring.WordBytes claim.SeqPos MpscSlotState.SlotReserved,
+                              packSlotStateForWordBytes ring.WordBytes claim.SeqPos MpscSlotState.SlotCommitting,
+                              packSlotStateForWordBytes ring.WordBytes claim.SeqPos MpscSlotState.SlotCommitted with
+                        | Ok expectedReserved, Ok committingState, Ok committedState ->
+                            let prev1 = Atomic.AcquireRelease.compareExchangeAt backing (slotBase + MPSC_OFF_STATE) expectedReserved committingState
+                            if prev1 <> expectedReserved then
+                                // Reclamation won the exclusive ownership transition; never touch metadata!
+                                Error RingError.ProducerStalled
+                            else
+                                let seqAfterLock = Atomic.Acquire.loadAt backing (slotBase + MPSC_OFF_SEQ)
+                                let ownerAfterLock = Atomic.Acquire.loadAt backing (slotBase + MPSC_OFF_OWNER)
+                                if seqAfterLock <> claim.SeqPos || ownerAfterLock <> claim.ProducerId then
+                                    Error RingError.ProducerStalled
+                                else
+                                    Atomic.Relaxed.storeAt backing (slotBase + MPSC_OFF_PAYLOAD_LEN) payloadLen
+                                    Atomic.Relaxed.storeAt backing (slotBase + MPSC_OFF_PAYLOAD_CRC) crc
+                                    Atomic.Relaxed.storeAt backing (slotBase + MPSC_OFF_COMMIT_TAG) MPSC_COMMIT_TAG
+                                    // Single atomic publication CAS: competes directly against reclamation's
+                                    // SlotCommitting -> SlotReclaiming CAS on the SAME word (MPSC_OFF_STATE).
+                                    let prev2 = Atomic.AcquireRelease.compareExchangeAt backing (slotBase + MPSC_OFF_STATE) committingState committedState
+                                    if prev2 <> committingState then
+                                        Error RingError.ProducerStalled
+                                    else
+                                        Ok ()
+                        | _ -> Error RingError.CursorFaulted
+
+    let trySendSlot
+        (ring: MpscRingHandle)
+        (backing: View<int>)
+        (producerId: int)
+        (nowMs: int)
+        (src: ReadOnlyView<int>)
+        (srcOff: int)
+        (payloadLen: int) : Result<int, RingError> =
+        if payloadLen < 0 || payloadLen > ring.MaxPayloadBytes then
+            Error RingError.FrameTooLarge
+        elif srcOff < 0 || srcOff > View.length src || payloadLen > View.length src - srcOff then
+            Error RingError.CursorFaulted
+        elif Faults.findInvalidOctetInRange src srcOff payloadLen <> -1 then
+            Error RingError.CorruptedFrame
+        else
+            match tryClaimSlot ring backing producerId nowMs with
+            | Error err -> Error err
+            | Ok claim ->
+                let mutable i = 0
+                while i < payloadLen do
+                    backing.[claim.PayloadOffset + i] <- src.[srcOff + i]
+                    i <- i + 1
+                match commitSlot ring backing claim payloadLen with
+                | Ok () -> Ok claim.SeqPos
+                | Error err -> Error err
+
+    let trySendSlotWithCursor
+        (ring: MpscRingHandle)
+        (backing: View<int>)
+        (producerId: int)
+        (nowMs: int)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor)
+        (payloadLen: int) : Result<int, RingError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error RingError.CursorFaulted, cur)
+        elif payloadLen < 0 || payloadLen > cur.Limit - cur.Offset || cur.Limit > View.length src then
+            let fc = Faults.fail cur FaultKind.FaultBoundsExceeded
+            (Error RingError.CursorFaulted, fc)
+        else
+            match trySendSlot ring backing producerId nowMs src cur.Offset payloadLen with
+            | Ok seqPos -> (Ok seqPos, Faults.advance cur payloadLen)
+            | Error err -> (Error err, ShmRingLayout.propagateCursorFault cur err)
+
+    /// Consumer-side stall-start tracking on Cache Line 2 (B4):
+    /// Detects stalled producers across ALL uncommitted intermediate states where
+    /// `Head > Tail && SlotSeq == Tail && SlotState != (Tail, SlotCommitted)`, including
+    /// Crash Window 1 (after HEAD CAS with `SlotState == SlotFree`) and Crash Window 2
+    /// (in `SlotCommitting` before the single-word `SlotCommitted` publication CAS).
+    let observeStallStartMs (backing: View<int>) (tail: int) (slotBase: int) (nowMs: int) : int =
+        let packed = Atomic.Acquire.loadAt backing (slotBase + MPSC_OFF_STATE)
+        let st = unpackSlotState packed
+        let ep = unpackSlotEpoch packed
+        let reservedAt =
+            if ep = tail && st <> int MpscSlotState.SlotFree then
+                Atomic.Acquire.loadAt backing (slotBase + MPSC_OFF_RESERVED_MS)
+            else
+                0
+        let trackedTail = Atomic.Relaxed.loadAt backing CONSUMER_STALL_TAIL_OFFSET
+        let trackedSince = Atomic.Relaxed.loadAt backing CONSUMER_STALL_SINCE_MS_OFFSET
+        if trackedTail <> tail then
+            let sinceMs =
+                if reservedAt > 0 && reservedAt <= nowMs then reservedAt
+                else nowMs
+            Atomic.Relaxed.storeAt backing CONSUMER_STALL_TAIL_OFFSET tail
+            Atomic.Relaxed.storeAt backing CONSUMER_STALL_SINCE_MS_OFFSET sinceMs
+            sinceMs
+        else
+            let sinceMs =
+                if reservedAt > 0 && reservedAt < trackedSince then
+                    Atomic.Relaxed.storeAt backing CONSUMER_STALL_SINCE_MS_OFFSET reservedAt
+                    reservedAt
+                else
+                    trackedSince
+            sinceMs
+
+    let tryConsumeSlot
+        (ring: MpscRingHandle)
+        (backing: View<int>)
+        (nowMs: int)
+        (stallTimeoutMs: int) : Result<MpscReadSlot, RingError> =
+        let cap = ring.Header.CapacityBytes
+        let dataOff = ring.Header.DataOffset
+        if dataOff < 256 || dataOff > 1048576
+           || ring.SlotCount < 2 || ring.SlotCount > MPSC_MAX_SLOTS
+           || ring.SlotStride < 64 || ring.SlotStride > MPSC_MAX_STRIDE
+           || ring.SlotCount * ring.SlotStride <> cap || cap > MAX_CAPACITY_BYTES
+           || View.length backing < dataOff + cap
+           || nowMs < 0 || stallTimeoutMs < 0 then
+            Error RingError.InvalidLayout
+        else
+            let tail = Atomic.Relaxed.loadAt backing TAIL_OFFSET
+            let maxEp = maxEpochForWordBytes ring.WordBytes
+            if tail < 0 || tail > maxEp || tail > MPSC_MAX_SEQ then
+                Error RingError.CursorFaulted
+            else
+                let slotIdx = maskSlotIndex tail ring.SlotCount ring.SlotMask
+                let slotBase = checkedSlotBase dataOff slotIdx ring.SlotStride ring.SlotCount
+                if slotBase + ring.SlotStride > View.length backing then
+                    Error RingError.InvalidLayout
+                else
+                    // B1: Acquire-load the single authoritative publication word MPSC_OFF_STATE.
+                    match packSlotStateForWordBytes ring.WordBytes tail MpscSlotState.SlotCommitted with
+                    | Error err -> Error err
+                    | Ok expectedCommitted ->
+                        let packedState = Atomic.Acquire.loadAt backing (slotBase + MPSC_OFF_STATE)
+                        let seq = Atomic.Acquire.loadAt backing (slotBase + MPSC_OFF_SEQ)
+                        if packedState = expectedCommitted then
+                            let ownerId = Atomic.Relaxed.loadAt backing (slotBase + MPSC_OFF_OWNER)
+                            let payloadLen = Atomic.Relaxed.loadAt backing (slotBase + MPSC_OFF_PAYLOAD_LEN)
+                            let storedCrc = Atomic.Relaxed.loadAt backing (slotBase + MPSC_OFF_PAYLOAD_CRC)
+                            let tag = Atomic.Relaxed.loadAt backing (slotBase + MPSC_OFF_COMMIT_TAG)
+                            let payOff = slotBase + MPSC_SLOT_HEADER_BYTES
+                            let ro = View.asReadOnly backing
+                            if seq <> tail
+                               || tag <> MPSC_COMMIT_TAG
+                               || ownerId < 0
+                               || payloadLen < 0
+                               || payloadLen > ring.MaxPayloadBytes
+                               || payOff < 256
+                               || Faults.findInvalidOctetInRange ro payOff payloadLen <> -1 then
+                                Error RingError.CorruptedFrame
+                            else
+                                let computedCrc = CobsCrcFramer.crc32c ro payOff payloadLen
+                                if computedCrc <> storedCrc then
+                                    Error RingError.CorruptedFrame
+                                else
+                                    if Atomic.Relaxed.loadAt backing CONSUMER_STALL_TAIL_OFFSET = tail then
+                                        Atomic.Relaxed.storeAt backing CONSUMER_STALL_TAIL_OFFSET (-1)
+                                        Atomic.Relaxed.storeAt backing CONSUMER_STALL_SINCE_MS_OFFSET 0
+                                    Ok {
+                                        SlotIndex = slotIdx
+                                        SeqPos = tail
+                                        OwnerId = ownerId
+                                        PayloadOffset = payOff
+                                        PayloadLen = payloadLen
+                                        PayloadCrc = storedCrc
+                                    }
+                        elif seq = tail then
+                            let head = Atomic.Acquire.loadAt backing HEAD_OFFSET
+                            if head <= tail then
+                                Error RingError.RingEmpty
+                            else
+                                // B4: Detect ANY stalled uncommitted slot (SlotFree, SlotReserved, SlotCommitting) with Head > Tail.
+                                let sinceMs = observeStallStartMs backing tail slotBase nowMs
+                                if nowMs >= sinceMs && (nowMs - sinceMs) > stallTimeoutMs then
+                                    Error RingError.ProducerStalled
+                                else
+                                    Error RingError.RingEmpty
+                        else
+                            Error RingError.CorruptedFrame
+
+    /// Authoritatively validates `slot` against `TAIL_OFFSET`, derived `SlotIndex`, `PayloadOffset`,
+    /// `SlotSeq == slot.SeqPos`, and `SlotState == (slot.SeqPos, SlotCommitted)` before clearing
+    /// metadata, advancing `TAIL_OFFSET`, resetting `SlotState -> (nextEpoch, SlotFree)`, and
+    /// release-storing `SlotSeq = nextEpoch` LAST (B1, B2, B7).
+    let releaseSlot
+        (ring: MpscRingHandle)
+        (backing: View<int>)
+        (slot: MpscReadSlot) : Result<unit, RingError> =
+        let cap = ring.Header.CapacityBytes
+        let dataOff = ring.Header.DataOffset
+        if dataOff < 256 || dataOff > 1048576
+           || ring.SlotCount < 2 || ring.SlotCount > MPSC_MAX_SLOTS
+           || ring.SlotStride < 64 || ring.SlotStride > MPSC_MAX_STRIDE
+           || ring.SlotCount * ring.SlotStride <> cap || cap > MAX_CAPACITY_BYTES
+           || View.length backing < dataOff + cap then
+            Error RingError.InvalidLayout
+        else
+            let tail = Atomic.Relaxed.loadAt backing TAIL_OFFSET
+            let head = Atomic.Acquire.loadAt backing HEAD_OFFSET
+            let maxEp = maxEpochForWordBytes ring.WordBytes
+            let maxClaim = maxClaimPosForWordBytes ring.WordBytes ring.SlotCount
+            if tail < 0 || head <= tail || head > maxEp || head > MPSC_MAX_SEQ || head - tail > ring.SlotCount || tail > maxClaim || tail > MPSC_MAX_SEQ - ring.SlotCount || tail > MPSC_MAX_SEQ then
+                Error RingError.CursorFaulted
+            elif slot.SeqPos <> tail then
+                Error RingError.InvalidLayout
+            else
+                let expectedIdx = maskSlotIndex slot.SeqPos ring.SlotCount ring.SlotMask
+                if slot.SlotIndex <> expectedIdx then
+                    Error RingError.InvalidLayout
+                else
+                    let slotBase = checkedSlotBase dataOff expectedIdx ring.SlotStride ring.SlotCount
+                    if slotBase + ring.SlotStride > View.length backing || slot.PayloadOffset <> slotBase + MPSC_SLOT_HEADER_BYTES then
+                        Error RingError.InvalidLayout
+                    else
+                        let curSeq = Atomic.Acquire.loadAt backing (slotBase + MPSC_OFF_SEQ)
+                        let curState = Atomic.Acquire.loadAt backing (slotBase + MPSC_OFF_STATE)
+                        let curOwner = Atomic.Relaxed.loadAt backing (slotBase + MPSC_OFF_OWNER)
+                        let curLen = Atomic.Relaxed.loadAt backing (slotBase + MPSC_OFF_PAYLOAD_LEN)
+                        let curCrc = Atomic.Relaxed.loadAt backing (slotBase + MPSC_OFF_PAYLOAD_CRC)
+                        let nextTail = checkedMpscReleaseTail head tail ring.SlotCount
+                        let nextEpoch = tail + ring.SlotCount
+                        match packSlotStateForWordBytes ring.WordBytes slot.SeqPos MpscSlotState.SlotCommitted,
+                              packSlotStateForWordBytes ring.WordBytes nextEpoch MpscSlotState.SlotFree with
+                        | Ok expectedCommitted, Ok nextFreeState ->
+                            if curSeq <> slot.SeqPos
+                               || curState <> expectedCommitted
+                               || curOwner <> slot.OwnerId
+                               || curLen <> slot.PayloadLen
+                               || curCrc <> slot.PayloadCrc then
+                                Error RingError.InvalidLayout
+                            elif nextEpoch >= 0 && nextEpoch <= maxEp && nextEpoch <= MPSC_MAX_SEQ then
+                                Atomic.Relaxed.storeAt backing (slotBase + MPSC_OFF_OWNER) (-1)
+                                Atomic.Relaxed.storeAt backing (slotBase + MPSC_OFF_RESERVED_MS) 0
+                                Atomic.Relaxed.storeAt backing (slotBase + MPSC_OFF_PAYLOAD_LEN) 0
+                                Atomic.Relaxed.storeAt backing (slotBase + MPSC_OFF_PAYLOAD_CRC) 0
+                                Atomic.Relaxed.storeAt backing (slotBase + MPSC_OFF_COMMIT_TAG) 0
+                                Atomic.Relaxed.storeAt backing CONSUMER_STALL_TAIL_OFFSET (-1)
+                                Atomic.Relaxed.storeAt backing CONSUMER_STALL_SINCE_MS_OFFSET 0
+                                Atomic.Release.storeAt backing TAIL_OFFSET nextTail
+                                Atomic.Release.storeAt backing (slotBase + MPSC_OFF_STATE) nextFreeState
+                                // Publish reusable epoch LAST so no producer observes it before cleanup completes.
+                                Atomic.Release.storeAt backing (slotBase + MPSC_OFF_SEQ) nextEpoch
+                                Ok ()
+                            else
+                                Error RingError.CursorFaulted
+                        | _ -> Error RingError.CursorFaulted
+
+    /// Quiescence-gated exclusive recovery for a stalled/crashed head producer slot (B1, B2, B3, B4):
+    /// 1. Rejects `QuiescenceUnverified` immediately with `ProducerStalled` (B3).
+    /// 2. Verifies `Head > Tail`, `SlotSeq == Tail`, and elapsed stall duration > `stallTimeoutMs`
+    ///    across uncommitted states `{SlotFree, SlotReserved, SlotCommitting}` ONLY (NEVER `SlotCommitted`!).
+    /// 3. Acquires exclusive reclamation ownership via single-word atomic CAS `(tail, st) -> (tail, SlotReclaiming)`
+    ///    on `MPSC_OFF_STATE` (100% mutually exclusive with producer's `SlotCommitting -> SlotCommitted` CAS).
+    /// 4. Completes ALL metadata cleanup, updates telemetry, advances `TAIL`, sets
+    ///    `SlotState = (tail + SlotCount, SlotFree)`, and ONLY AS THE VERY LAST STEP release-stores
+    ///    `SlotSeq = tail + SlotCount` so no next producer can claim before cleanup finishes (B2).
+    let reclaimStalledSlot
+        (ring: MpscRingHandle)
+        (backing: View<int>)
+        (nowMs: int)
+        (stallTimeoutMs: int)
+        (quiescence: ProducerQuiescenceWitness) : Result<int, RingError> =
+        let cap = ring.Header.CapacityBytes
+        let dataOff = ring.Header.DataOffset
+        if dataOff < 256 || dataOff > 1048576
+           || ring.SlotCount < 2 || ring.SlotCount > MPSC_MAX_SLOTS
+           || ring.SlotStride < 64 || ring.SlotStride > MPSC_MAX_STRIDE
+           || ring.SlotCount * ring.SlotStride <> cap || cap > MAX_CAPACITY_BYTES
+           || View.length backing < dataOff + cap
+           || nowMs < 0 || stallTimeoutMs < 0 then
+            Error RingError.InvalidLayout
+        elif quiescence <> ProducerQuiescenceWitness.QuiescenceVerified then
+            // B3: Timeout alone NEVER recycles writable payload memory without complete producer quiescence.
+            Error RingError.ProducerStalled
+        else
+            let tail = Atomic.Relaxed.loadAt backing TAIL_OFFSET
+            let head = Atomic.Acquire.loadAt backing HEAD_OFFSET
+            let maxEp = maxEpochForWordBytes ring.WordBytes
+            let maxClaim = maxClaimPosForWordBytes ring.WordBytes ring.SlotCount
+            if tail < 0 || head < tail || head > maxEp || head > MPSC_MAX_SEQ || head - tail > ring.SlotCount || tail > maxClaim || tail > MPSC_MAX_SEQ - ring.SlotCount || tail > MPSC_MAX_SEQ then
+                Error RingError.CursorFaulted
+            elif head = tail then
+                Error RingError.RingEmpty
+            else
+                let slotIdx = maskSlotIndex tail ring.SlotCount ring.SlotMask
+                let slotBase = checkedSlotBase dataOff slotIdx ring.SlotStride ring.SlotCount
+                if slotBase + ring.SlotStride > View.length backing then
+                    Error RingError.InvalidLayout
+                else
+                    let seq = Atomic.Acquire.loadAt backing (slotBase + MPSC_OFF_SEQ)
+                    if seq <> tail then
+                        Error RingError.RingEmpty
+                    else
+                        let sinceMs = observeStallStartMs backing tail slotBase nowMs
+                        if nowMs < sinceMs || (nowMs - sinceMs) <= stallTimeoutMs then
+                            Error RingError.RingEmpty
+                        else
+                            let packed = Atomic.Acquire.loadAt backing (slotBase + MPSC_OFF_STATE)
+                            let st = unpackSlotState packed
+                            let ep = unpackSlotEpoch packed
+                            // B1: NEVER reclaim SlotCommitted! Only uncommitted states compete on MPSC_OFF_STATE.
+                            let reclaimable =
+                                ep = tail
+                                && (st = int MpscSlotState.SlotFree
+                                    || st = int MpscSlotState.SlotReserved
+                                    || st = int MpscSlotState.SlotCommitting)
+                            if not reclaimable then
+                                Error RingError.RingEmpty
+                            else
+                                let nextTail = checkedMpscReleaseTail head tail ring.SlotCount
+                                let nextEpoch = tail + ring.SlotCount
+                                match packSlotStateForWordBytes ring.WordBytes tail MpscSlotState.SlotReclaiming,
+                                      packSlotStateForWordBytes ring.WordBytes nextEpoch MpscSlotState.SlotFree with
+                                | Ok reclaimingState, Ok nextFreeState ->
+                                    let prevState = Atomic.AcquireRelease.compareExchangeAt backing (slotBase + MPSC_OFF_STATE) packed reclaimingState
+                                    if prevState <> packed then
+                                        // Producer won SlotCommitting -> SlotCommitted (or state changed); consumer reads committed slot!
+                                        Error RingError.RingEmpty
+                                    elif nextEpoch >= 0 && nextEpoch <= maxEp && nextEpoch <= MPSC_MAX_SEQ then
+                                        // Complete ALL metadata cleanup while exclusively holding SlotReclaiming.
+                                        Atomic.Relaxed.storeAt backing (slotBase + MPSC_OFF_OWNER) (-1)
+                                        Atomic.Relaxed.storeAt backing (slotBase + MPSC_OFF_RESERVED_MS) 0
+                                        Atomic.Relaxed.storeAt backing (slotBase + MPSC_OFF_PAYLOAD_LEN) 0
+                                        Atomic.Relaxed.storeAt backing (slotBase + MPSC_OFF_PAYLOAD_CRC) 0
+                                        Atomic.Relaxed.storeAt backing (slotBase + MPSC_OFF_COMMIT_TAG) 0
+                                        Atomic.Relaxed.storeAt backing CONSUMER_STALL_TAIL_OFFSET (-1)
+                                        Atomic.Relaxed.storeAt backing CONSUMER_STALL_SINCE_MS_OFFSET 0
+                                        let dropped = Atomic.Relaxed.loadAt backing CONSUMER_DROPPED_OFFSET
+                                        let reclaimed = Atomic.Relaxed.loadAt backing CONSUMER_STALLED_RECLAIMS_OFFSET
+                                        Atomic.Release.storeAt backing CONSUMER_DROPPED_OFFSET (dropped + 1)
+                                        Atomic.Release.storeAt backing CONSUMER_STALLED_RECLAIMS_OFFSET (reclaimed + 1)
+                                        Atomic.Release.storeAt backing CONSUMER_LAST_ERR_OFFSET (int RingError.ProducerStalled)
+                                        Atomic.Release.storeAt backing TAIL_OFFSET nextTail
+                                        Atomic.Release.storeAt backing (slotBase + MPSC_OFF_STATE) nextFreeState
+                                        // VERY LAST STEP (B2): publish reusable epoch so no producer sees it pre-cleanup.
+                                        Atomic.Release.storeAt backing (slotBase + MPSC_OFF_SEQ) nextEpoch
+                                        Ok tail
+                                    else
+                                        Error RingError.CursorFaulted
+                                | _ -> Error RingError.CursorFaulted
+
+    let stalledReclaimCount (backing: ReadOnlyView<int>) : int =
+        if View.length backing < DATA_OFFSET then 0
+        else Atomic.Acquire.loadAt backing CONSUMER_STALLED_RECLAIMS_OFFSET
+
+    let pendingCount (ring: MpscRingHandle) (backing: ReadOnlyView<int>) : Result<int, RingError> =
+        if View.length backing < ring.Header.DataOffset + ring.Header.CapacityBytes then
+            Error RingError.InvalidLayout
+        else
+            let head = Atomic.Acquire.loadAt backing HEAD_OFFSET
+            let tail = Atomic.Acquire.loadAt backing TAIL_OFFSET
+            if tail < 0 || head < tail || head - tail > ring.SlotCount then
+                Error RingError.CursorFaulted
+            else
+                Ok (head - tail)

@@ -1,0 +1,663 @@
+///{ Stratum 2A: Cache-line-aligned (64-byte separated) shared-memory ring header layout
+     backed by verified BAREWire.Schema + BAREWire.Hardware ABI descriptors over caller-owned
+     View<int> slabs (Fidelity.Transport #7, TR-002, TR-003, TR-005, TR-008, TR-013).
+     100% Pure-NTU Zone A core: zero FFI, zero OS bindings, zero exceptions, zero heap
+     allocation on hot paths, inline ProofKernel invariants, signature-sealed gradeZero.
+
+     Atomic Carrier & Physical Representation Contract (TR-008 / B8 / atomic-operations):
+       - Callers MUST confirm backing shared-memory base is 64-byte aligned (`baseAligned64 = true`);
+         unaligned bases are rejected fail-closed with `RingError.InvalidLayout`.
+       - Pure-NTU `View<int>` indexes native machine-word elements (`WORD_BYTES_64 = 8` bytes per
+         element on `word_size = 64` as built in `Fidelity.Transport.Local.Ring.fidproj`;
+         `WORD_BYTES_32 = 4` bytes per element on `word_size = 32`).
+       - Every `*_OFFSET` constant and `requiredBackingBytes` (word-element count `DATA_OFFSET + capacityBytes`)
+         is an index into `View<int>`. The exact physical byte offset of element `idx` is
+         `physicalByteOffset idx wordBytes = idx * wordBytes`, and the physical slab byte extent is
+         `requiredPhysicalBackingBytes capacityBytes wordBytes = (DATA_OFFSET + capacityBytes) * wordBytes`.
+       - Every `Atomic.*At backing idx` operates on a single naturally aligned machine-word element
+         at physical byte offset `idx * wordBytes`, with explicit 4-element or 8-element stride
+         separation across fields and 64-element separation across producer, consumer, seqlock, and
+         data regions (`512` physical bytes on 64-bit targets, `256` physical bytes on 32-bit targets).
+         `verifyBareWireHeaderSchema` and `verifyHardwareRegionMap` verify both the logical 36-byte
+         BAREWire header wire schema AND the exact scaled physical `View<int>` layouts/regions on
+         both 64-bit (`word_size = 64`) and 32-bit (`word_size = 32`) ABI profiles. Zero atomic
+         carriers alias or straddle cache lines on either 32-bit or 64-bit targets.
+       - All 64-bit counters in Cache Line 3 (`Split32Seqlock`) are split into explicit 32-bit
+         lo/hi carriers with a 32-bit rollover epoch (`SEQLOCK_EPOCH_HI_OFFSET`), preventing
+         torn reads on 32-bit targets and requiring 2^63 publications for seqlock ABA.
+       - SPSC byte cursors are strictly monotonic up to 10^15 bytes (`SPSC_MAX_SEQ`,
+         `CursorFaulted` fail-closed bound; ~3.17 years continuous at 10 GB/s, statically
+         overflow-free in ProofKernel `i64` arithmetic). MPSC epoch-packed slot cursors are
+         strictly monotonic up to 10^15 messages (`MPSC_MAX_SEQ`, `CursorFaulted` fail-closed
+         bound; ~31.7 years continuous at 1M msg/s, statically overflow-free in ProofKernel).
+}///
+module Fidelity.Transport.Local.Ring.ShmRingLayout
+
+open BAREWire.Schema
+open BAREWire.Hardware
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Framing.CobsCrcFramer
+
+/// Ring topology role stored in Cache Line 0 immutable metadata.
+type RingRole =
+    | RingRoleSpsc = 1
+    | RingRoleMpsc = 2
+
+/// Exact closed error taxonomy for shared-memory ring layout, seqlock, SPSC, and MPSC operations.
+/// Per Issue #7 acceptance criteria, all mismatched magic/version/role/CRC/alignment/geometry
+/// layout failures return exact `InvalidLayout`; MPSC CAS spin exhaustion returns `RingContended`
+/// distinct from `RingFull`.
+type RingError =
+    | RingOk = 0
+    | InvalidLayout = 1
+    | RingFull = 2
+    | RingEmpty = 3
+    | FrameTooLarge = 4
+    | ProducerStalled = 5
+    | SeqlockContended = 6
+    | CorruptedFrame = 7
+    | CursorFaulted = 8
+    | RingContended = 9
+
+/// Detailed cold-path diagnostic classifier explaining why `attachLayout` returned `InvalidLayout`.
+type LayoutDiagnostic =
+    | DiagOk = 0
+    | DiagUnalignedBase = 1
+    | DiagUndersizedSlab = 2
+    | DiagBadMagic = 3
+    | DiagBadVersion = 4
+    | DiagBadHeaderCrc = 5
+    | DiagRoleMismatch = 6
+    | DiagBadGeometry = 7
+
+/// Immutable shared-memory ring metadata decoded from Cache Line 0 (offsets 0..63).
+type ShmRingHeader : struct = {
+    Magic: int
+    Version: int
+    Role: RingRole
+    CapacityBytes: int
+    Mask: int
+    SlotStride: int
+    SlotCount: int
+    DataOffset: int
+    HeaderCrc32c: int
+}
+    invariant (CapacityBytes >= 64 && Mask = CapacityBytes - 1 && DataOffset >= 256 && SlotStride >= 0 && SlotCount >= 0)
+
+// =========================================================================
+// Static 64-byte cache-line-separated layout constants (offsets in backing View<int>)
+// =========================================================================
+
+// Cache Line 0 (offsets 0..63): immutable layout metadata + Castagnoli CRC-32C over 0..31.
+let literal RING_MAGIC = 0x52494E47
+let literal RING_VERSION = 1
+let literal CACHE_LINE_BYTES = 64
+let literal WORD_BYTES_32 = 4
+let literal WORD_BYTES_64 = 8
+
+let literal MAGIC_OFFSET = 0
+let literal VERSION_OFFSET = 4
+let literal ROLE_OFFSET = 8
+let literal CAPACITY_OFFSET = 12
+let literal MASK_OFFSET = 16
+let literal SLOT_STRIDE_OFFSET = 20
+let literal SLOT_COUNT_OFFSET = 24
+let literal DATA_OFFSET_FIELD = 28
+let literal HEADER_CRC_OFFSET = 32
+let literal HEADER_IMMUTABLE_BYTES = 32
+let literal HEADER_TOTAL_BYTES = 36
+
+// Cache Line 1 (offsets 64..127): producer write cursor, reservation epoch & authoritative reserved extent (8-aligned carriers).
+let literal HEAD_OFFSET = 64
+let literal PRODUCER_HEARTBEAT_OFFSET = 72
+let literal PRODUCER_RESERVED_OFFSET = 80
+let literal PRODUCER_EPOCH_OFFSET = 88
+let literal PRODUCER_RESERVED_LEN_OFFSET = 96
+let literal PRODUCER_RESERVED_NEXT_HEAD_OFFSET = 104
+
+// Cache Line 2 (offsets 128..191): consumer read cursor, drop/reclaim telemetry & stall tracker (8-aligned carriers).
+let literal TAIL_OFFSET = 128
+let literal CONSUMER_DROPPED_OFFSET = 136
+let literal CONSUMER_STALLED_RECLAIMS_OFFSET = 144
+let literal CONSUMER_LAST_ERR_OFFSET = 152
+let literal CONSUMER_STALL_TAIL_OFFSET = 160
+let literal CONSUMER_STALL_SINCE_MS_OFFSET = 168
+
+// Cache Line 3 (offsets 192..255): Split32Seqlock sequence, high wrap epoch, and split-32 telemetry (4-aligned carriers).
+let literal SEQLOCK_OFFSET = 192
+let literal SEQLOCK_EPOCH_HI_OFFSET = 196
+let literal SEQLOCK_PRODUCED_LO_OFFSET = 200
+let literal SEQLOCK_PRODUCED_HI_OFFSET = 204
+let literal SEQLOCK_CONSUMED_LO_OFFSET = 208
+let literal SEQLOCK_CONSUMED_HI_OFFSET = 212
+let literal SEQLOCK_HIGH_WATERMARK_OFFSET = 216
+let literal SEQLOCK_TIMESTAMP_LO_OFFSET = 220
+let literal SEQLOCK_TIMESTAMP_HI_OFFSET = 224
+let literal SEQLOCK_HEALTH_FLAGS_OFFSET = 228
+
+// Data region starts at offset 256 (64-byte aligned, length CapacityBytes).
+let literal DATA_OFFSET = 256
+let literal MIN_CAPACITY_BYTES = 64
+let literal MAX_CAPACITY_BYTES = 67108864
+
+signature
+    val verifyCacheLineSeparation () : bool
+    val minCacheLineSeparation () : int
+    val verifyBareWireHeaderSchema () : bool
+    val verifyHardwareRegionMap (capacityBytes: int) : bool
+    val isPowerOfTwoCapacity (capacity: int) : bool
+    val isPowerOfTwoAtLeast (value: int) (minVal: int) : bool
+    val requiredBackingBytes (capacityBytes: int) : int
+    val physicalByteOffset (wordIndex: int) (wordBytes: int) : int
+    val requiredPhysicalBackingBytes (capacityBytes: int) (wordBytes: int) : int
+    val maskIndex (idx: int) (capacity: int) (mask: int) : int
+    val checkedDataSpan (dataOffset: int) (capacity: int) (physOff: int) (len: int) : int
+    val ringErrorCode (err: RingError) : int
+    val ringErrorToFaultKind (err: RingError) : FaultKind
+    val propagateCursorFault (cur: Cursor) (err: RingError) : Cursor
+    val diagnoseLayout
+        (backing: ReadOnlyView<int>)
+        (baseAligned64: bool)
+        (expectedRole: RingRole) : LayoutDiagnostic
+    val initLayout
+        (backing: View<int>)
+        (baseAligned64: bool)
+        (role: RingRole)
+        (capacityBytes: int)
+        (slotStride: int)
+        (slotCount: int) : Result<ShmRingHeader, RingError>
+    val initLayoutWithCursor
+        (backing: View<int>)
+        (baseAligned64: bool)
+        (cur: Cursor)
+        (role: RingRole)
+        (capacityBytes: int)
+        (slotStride: int)
+        (slotCount: int) : Result<ShmRingHeader, RingError> * Cursor
+    val attachLayout
+        (backing: ReadOnlyView<int>)
+        (baseAligned64: bool)
+        (expectedRole: RingRole) : Result<ShmRingHeader, RingError>
+    val attachLayoutWithCursor
+        (backing: ReadOnlyView<int>)
+        (baseAligned64: bool)
+        (cur: Cursor)
+        (expectedRole: RingRole) : Result<ShmRingHeader, RingError> * Cursor
+end
+module ShmRingLayout : gradeZero =
+    let literal ACC_RO = 1
+    let literal ACC_RW = 3
+
+    let checkedCacheLineGap (lowerOff: int) (upperOff: int) : int =
+        require (0 <= lowerOff && lowerOff + 64 <= upperOff && upperOff <= 1048576)
+        ensure (fun gap -> gap >= 64 && gap = upperOff - lowerOff)
+        upperOff - lowerOff
+
+    let minCacheLineSeparation () : int =
+        ensure (fun r -> r >= 64)
+        let g1 = checkedCacheLineGap MAGIC_OFFSET HEAD_OFFSET
+        let g2 = checkedCacheLineGap HEAD_OFFSET TAIL_OFFSET
+        let g3 = checkedCacheLineGap TAIL_OFFSET SEQLOCK_OFFSET
+        let g4 = checkedCacheLineGap SEQLOCK_OFFSET DATA_OFFSET
+        let m12 = if g1 <= g2 then g1 else g2
+        let m34 = if g3 <= g4 then g3 else g4
+        if m12 <= m34 then m12 else m34
+
+    let verifyCacheLineSeparation () : bool =
+        let g = minCacheLineSeparation ()
+        g >= CACHE_LINE_BYTES
+        && DATA_OFFSET >= 256
+        && HEADER_CRC_OFFSET + 4 <= HEAD_OFFSET
+        && PRODUCER_EPOCH_OFFSET + 8 <= TAIL_OFFSET
+        && PRODUCER_RESERVED_NEXT_HEAD_OFFSET + 8 <= TAIL_OFFSET
+        && CONSUMER_STALL_SINCE_MS_OFFSET + 8 <= SEQLOCK_OFFSET
+        && SEQLOCK_HEALTH_FLAGS_OFFSET + 4 <= DATA_OFFSET
+
+    /// Cold-path BAREWire.Schema + BAREWire.Hardware cross-ABI verification for ShmRingHeader
+    /// across both 64-bit (`sysvAmd64`, `aarch64`) and 32-bit (`armAapcs`, `i386SysV`) profiles:
+    /// 1. Confirms the logical 36-byte pointer-free packed BAREWire header wire layout.
+    /// 2. Confirms the exact physical `View<int>` word-element storage layout at `wordBytes = 8`
+    ///    (`ReprI64`, 4 elements per u32 field, 288 physical bytes on 64-bit targets) and
+    ///    `wordBytes = 4` (`ReprI32`, 4 elements per u32 field, 144 physical bytes on 32-bit targets),
+    ///    binding every `*_OFFSET` index directly to `idx * wordBytes`.
+    let verifyBareWireHeaderSchema () : bool =
+        let names : string array = [
+            "Magic"; "Version"; "Role"; "CapacityBytes"; "Mask";
+            "SlotStride"; "SlotCount"; "DataOffset"; "HeaderCrc32c"
+        ]
+        let primKinds : int array = [
+            PrimU32; PrimU32; PrimU32; PrimU32; PrimU32;
+            PrimU32; PrimU32; PrimU32; PrimU32
+        ]
+        let primParams : int array = [ 0; 0; 0; 0; 0; 0; 0; 0; 0 ]
+        let schema = {
+            Name = "ShmRingHeader"
+            FieldCount = 9
+            FieldNames = names
+            FieldKinds = primKinds
+            FieldParams = primParams
+        }
+        let wireOk =
+            match wireBoundsOfStruct schema with
+            | Ok wb -> wb.IsFixed && wb.IsBounded && wb.Min = HEADER_TOTAL_BYTES && wb.Max = HEADER_TOTAL_BYTES
+            | Error _ -> false
+        if not wireOk then
+            false
+        else
+            let offsets : int array = [
+                MAGIC_OFFSET; VERSION_OFFSET; ROLE_OFFSET; CAPACITY_OFFSET; MASK_OFFSET;
+                SLOT_STRIDE_OFFSET; SLOT_COUNT_OFFSET; DATA_OFFSET_FIELD; HEADER_CRC_OFFSET
+            ]
+            let reprs : int array = [
+                ReprU32; ReprU32; ReprU32; ReprU32; ReprU32;
+                ReprU32; ReprU32; ReprU32; ReprU32
+            ]
+            let counts : int array = [ 1; 1; 1; 1; 1; 1; 1; 1; 1 ]
+            let access : int array = [
+                ACC_RO; ACC_RO; ACC_RO; ACC_RO; ACC_RO;
+                ACC_RO; ACC_RO; ACC_RO; ACC_RO
+            ]
+            let layout = {
+                Name = "ShmRingHeader"
+                Size = HEADER_TOTAL_BYTES
+                Alignment = 4
+                FieldCount = 9
+                FieldNames = names
+                FieldOffsets = offsets
+                FieldReprs = reprs
+                FieldCounts = counts
+                FieldAccess = access
+            }
+            let vAmd64 = validateLayout (sysvAmd64 ()) layout
+            let vArm64 = validateLayout (aarch64 ()) layout
+            let vArm32 = validateLayout (armAapcs ()) layout
+            let vI386 = validateLayout (i386SysV ()) layout
+            // Physical View<int> word-indexed header layout (4 machine-word octet carriers per u32 field).
+            let offsets64 : int array = [
+                MAGIC_OFFSET * WORD_BYTES_64; VERSION_OFFSET * WORD_BYTES_64; ROLE_OFFSET * WORD_BYTES_64;
+                CAPACITY_OFFSET * WORD_BYTES_64; MASK_OFFSET * WORD_BYTES_64; SLOT_STRIDE_OFFSET * WORD_BYTES_64;
+                SLOT_COUNT_OFFSET * WORD_BYTES_64; DATA_OFFSET_FIELD * WORD_BYTES_64; HEADER_CRC_OFFSET * WORD_BYTES_64
+            ]
+            let reprs64 : int array = [
+                ReprI64; ReprI64; ReprI64; ReprI64; ReprI64;
+                ReprI64; ReprI64; ReprI64; ReprI64
+            ]
+            let wordCounts : int array = [ 4; 4; 4; 4; 4; 4; 4; 4; 4 ]
+            let physSize64 = HEADER_TOTAL_BYTES * WORD_BYTES_64
+            let physLayout64 = {
+                Name = "ShmRingHeaderView64"
+                Size = physSize64
+                Alignment = WORD_BYTES_64
+                FieldCount = 9
+                FieldNames = names
+                FieldOffsets = offsets64
+                FieldReprs = reprs64
+                FieldCounts = wordCounts
+                FieldAccess = access
+            }
+            let pAmd64 = validateLayout (sysvAmd64 ()) physLayout64
+            let pArm64 = validateLayout (aarch64 ()) physLayout64
+
+            let offsets32 : int array = [
+                MAGIC_OFFSET * WORD_BYTES_32; VERSION_OFFSET * WORD_BYTES_32; ROLE_OFFSET * WORD_BYTES_32;
+                CAPACITY_OFFSET * WORD_BYTES_32; MASK_OFFSET * WORD_BYTES_32; SLOT_STRIDE_OFFSET * WORD_BYTES_32;
+                SLOT_COUNT_OFFSET * WORD_BYTES_32; DATA_OFFSET_FIELD * WORD_BYTES_32; HEADER_CRC_OFFSET * WORD_BYTES_32
+            ]
+            let reprs32 : int array = [
+                ReprI32; ReprI32; ReprI32; ReprI32; ReprI32;
+                ReprI32; ReprI32; ReprI32; ReprI32
+            ]
+            let physSize32 = HEADER_TOTAL_BYTES * WORD_BYTES_32
+            let physLayout32 = {
+                Name = "ShmRingHeaderView32"
+                Size = physSize32
+                Alignment = WORD_BYTES_32
+                FieldCount = 9
+                FieldNames = names
+                FieldOffsets = offsets32
+                FieldReprs = reprs32
+                FieldCounts = wordCounts
+                FieldAccess = access
+            }
+            let pArm32 = validateLayout (armAapcs ()) physLayout32
+            let pI386 = validateLayout (i386SysV ()) physLayout32
+
+            isPointerFree layout
+            && isPointerFree physLayout64
+            && isPointerFree physLayout32
+            && vAmd64.Agrees && vAmd64.ExpectedSize = HEADER_TOTAL_BYTES
+            && vArm64.Agrees && vArm64.ExpectedSize = HEADER_TOTAL_BYTES
+            && vArm32.Agrees && vArm32.ExpectedSize = HEADER_TOTAL_BYTES
+            && vI386.Agrees && vI386.ExpectedSize = HEADER_TOTAL_BYTES
+            && pAmd64.Agrees && pAmd64.ExpectedSize = physSize64
+            && pArm64.Agrees && pArm64.ExpectedSize = physSize64
+            && pArm32.Agrees && pArm32.ExpectedSize = physSize32
+            && pI386.Agrees && pI386.ExpectedSize = physSize32
+
+    let validateScaledRegionMap (capacityBytes: int) (wordBytes: int) : bool =
+        let regNames : string array = [ "CL0_Header"; "CL1_Producer"; "CL2_Consumer"; "CL3_Seqlock"; "DataRegion" ]
+        let regKinds : int array = [ RegionSram; RegionSram; RegionSram; RegionSram; RegionDma ]
+        let regBases : int array = [
+            MAGIC_OFFSET * wordBytes
+            HEAD_OFFSET * wordBytes
+            TAIL_OFFSET * wordBytes
+            SEQLOCK_OFFSET * wordBytes
+            DATA_OFFSET * wordBytes
+        ]
+        let regSizes : int array = [
+            CACHE_LINE_BYTES * wordBytes
+            CACHE_LINE_BYTES * wordBytes
+            CACHE_LINE_BYTES * wordBytes
+            CACHE_LINE_BYTES * wordBytes
+            capacityBytes * wordBytes
+        ]
+        let regAlign : int array = [ CACHE_LINE_BYTES; CACHE_LINE_BYTES; CACHE_LINE_BYTES; CACHE_LINE_BYTES; CACHE_LINE_BYTES ]
+        let regAcc : int array = [ ACC_RO; ACC_RW; ACC_RW; ACC_RW; ACC_RW ]
+        let rmap = {
+            RegionCount = 5
+            Names = regNames
+            Kinds = regKinds
+            BaseAddrs = regBases
+            Sizes = regSizes
+            Alignments = regAlign
+            Access = regAcc
+        }
+        match validateRegionMap rmap with
+        | Ok 5 -> true
+        | _ -> false
+
+    /// Cold-path BAREWire.Hardware MemoryRegionMap verification confirming all 5 shared-memory
+    /// ring regions (CL0 metadata, CL1 producer, CL2 consumer, CL3 seqlock, data slab) at their
+    /// exact physical byte extents (`wordIndex * wordBytes`) are 64-byte aligned and pairwise
+    /// disjoint on both 64-bit (`word_size = 64`) and 32-bit (`word_size = 32`) targets.
+    let verifyHardwareRegionMap (capacityBytes: int) : bool =
+        if capacityBytes < MIN_CAPACITY_BYTES
+           || capacityBytes > MAX_CAPACITY_BYTES
+           || (capacityBytes &&& (capacityBytes - 1)) <> 0 then
+            false
+        else
+            validateScaledRegionMap capacityBytes WORD_BYTES_64
+            && validateScaledRegionMap capacityBytes WORD_BYTES_32
+
+    let isPowerOfTwoCapacity (capacity: int) : bool =
+        capacity >= MIN_CAPACITY_BYTES
+        && capacity <= MAX_CAPACITY_BYTES
+        && (capacity &&& (capacity - 1)) = 0
+
+    let isPowerOfTwoAtLeast (value: int) (minVal: int) : bool =
+        minVal >= 1
+        && value >= minVal
+        && value <= MAX_CAPACITY_BYTES
+        && (value &&& (value - 1)) = 0
+
+    let requiredBackingBytes (capacityBytes: int) : int =
+        require (capacityBytes >= MIN_CAPACITY_BYTES && capacityBytes <= MAX_CAPACITY_BYTES)
+        ensure (fun r -> r = DATA_OFFSET + capacityBytes && r >= 320)
+        DATA_OFFSET + capacityBytes
+
+    /// Exact physical byte offset of `View<int>` index `wordIndex` on a target with `wordBytes` (4 or 8) bytes per `int`.
+    let physicalByteOffset (wordIndex: int) (wordBytes: int) : int =
+        require (0 <= wordIndex && wordIndex <= DATA_OFFSET + MAX_CAPACITY_BYTES && (wordBytes = WORD_BYTES_32 || wordBytes = WORD_BYTES_64))
+        ensure (fun r -> r = wordIndex * wordBytes && r >= 0)
+        wordIndex * wordBytes
+
+    /// Exact physical backing slab size in bytes for a `View<int>` of length `DATA_OFFSET + capacityBytes`.
+    let requiredPhysicalBackingBytes (capacityBytes: int) (wordBytes: int) : int =
+        require (capacityBytes >= MIN_CAPACITY_BYTES && capacityBytes <= MAX_CAPACITY_BYTES && (wordBytes = WORD_BYTES_32 || wordBytes = WORD_BYTES_64))
+        ensure (fun r -> r = (DATA_OFFSET + capacityBytes) * wordBytes && r >= 320 * wordBytes)
+        (DATA_OFFSET + capacityBytes) * wordBytes
+
+    /// Exact ProofKernel-verified power-of-two ring index masking with zero fallback.
+    let maskIndex (idx: int) (capacity: int) (mask: int) : int =
+        require (idx >= 0 && capacity >= MIN_CAPACITY_BYTES && capacity <= MAX_CAPACITY_BYTES && mask = capacity - 1)
+        ensure (fun r -> r = (idx &&& mask) && 0 <= r && r < capacity)
+        let r = idx &&& mask
+        prove (mask >= 0)
+        prove (0 <= (idx &&& mask))
+        prove ((idx &&& mask) <= mask)
+        prove ((idx &&& mask) < capacity)
+        r
+
+    let checkedDataSpan (dataOffset: int) (capacity: int) (physOff: int) (len: int) : int =
+        require (256 <= dataOffset && dataOffset <= 1048576 && 64 <= capacity && capacity <= 67108864 && 0 <= physOff && 0 <= len && physOff <= capacity - len)
+        ensure (fun r -> r = dataOffset + physOff && dataOffset <= r && r + len <= dataOffset + capacity)
+        dataOffset + physOff
+
+    let ringErrorCode (err: RingError) : int =
+        int err
+
+    let ringErrorToFaultKind (err: RingError) : FaultKind =
+        if err = RingError.RingOk then FaultKind.FaultNone
+        elif err = RingError.InvalidLayout then FaultKind.FaultInvalidSyntax
+        elif err = RingError.RingFull then FaultKind.FaultBoundsExceeded
+        elif err = RingError.RingEmpty then FaultKind.FaultTruncated
+        elif err = RingError.FrameTooLarge then FaultKind.FaultLengthOverflow
+        elif err = RingError.ProducerStalled then FaultKind.FaultProtocolViolation
+        elif err = RingError.SeqlockContended then FaultKind.FaultReplayRejected
+        elif err = RingError.CorruptedFrame then FaultKind.FaultChecksumMismatch
+        elif err = RingError.RingContended then FaultKind.FaultReplayRejected
+        else FaultKind.FaultProtocolViolation
+
+    let propagateCursorFault (cur: Cursor) (err: RingError) : Cursor =
+        ensure (fun r ->
+            (cur.Fault = FaultKind.FaultNone || (r.Fault = cur.Fault && r.Offset = cur.Offset))
+            && (err = RingError.RingOk || r.Fault <> FaultKind.FaultNone))
+        if cur.Fault <> FaultKind.FaultNone then
+            cur
+        elif err = RingError.RingOk then
+            cur
+        else
+            Faults.fail cur (ringErrorToFaultKind err)
+
+    let validateRoleGeometry (role: RingRole) (capacityBytes: int) (slotStride: int) (slotCount: int) : bool =
+        if not (isPowerOfTwoCapacity capacityBytes) then
+            false
+        elif role = RingRole.RingRoleSpsc then
+            slotStride = 0 && slotCount = 0
+        elif role = RingRole.RingRoleMpsc then
+            isPowerOfTwoAtLeast slotCount 2
+            && isPowerOfTwoAtLeast slotStride CACHE_LINE_BYTES
+            && slotStride <= capacityBytes
+            && slotCount <= capacityBytes / slotStride
+            && slotCount * slotStride = capacityBytes
+        else
+            false
+
+    let decodeRole (raw: int) : RingRole * bool =
+        if raw = int RingRole.RingRoleSpsc then (RingRole.RingRoleSpsc, true)
+        elif raw = int RingRole.RingRoleMpsc then (RingRole.RingRoleMpsc, true)
+        else (RingRole.RingRoleSpsc, false)
+
+    let diagnoseLayout
+        (backing: ReadOnlyView<int>)
+        (baseAligned64: bool)
+        (expectedRole: RingRole) : LayoutDiagnostic =
+        if not baseAligned64 then
+            LayoutDiagnostic.DiagUnalignedBase
+        elif View.length backing < DATA_OFFSET + MIN_CAPACITY_BYTES then
+            LayoutDiagnostic.DiagUndersizedSlab
+        else
+            let c0 = Faults.create CACHE_LINE_BYTES
+            let (magic, c1) = Faults.tryReadU32Le backing c0
+            let (ver, c2) = Faults.tryReadU32Le backing c1
+            let (roleRaw, c3) = Faults.tryReadU32Le backing c2
+            let (cap, c4) = Faults.tryReadU32Le backing c3
+            let (mask, c5) = Faults.tryReadU32Le backing c4
+            let (stride, c6) = Faults.tryReadU32Le backing c5
+            let (slotCnt, c7) = Faults.tryReadU32Le backing c6
+            let (dataOff, c8) = Faults.tryReadU32Le backing c7
+            let (storedCrc, c9) = Faults.tryReadU32Le backing c8
+            if Faults.isFaulted c9 then
+                LayoutDiagnostic.DiagBadMagic
+            elif magic <> RING_MAGIC then
+                LayoutDiagnostic.DiagBadMagic
+            elif ver <> RING_VERSION then
+                LayoutDiagnostic.DiagBadVersion
+            else
+                let computedCrc = CobsCrcFramer.crc32c backing MAGIC_OFFSET HEADER_IMMUTABLE_BYTES
+                if storedCrc <> computedCrc then
+                    LayoutDiagnostic.DiagBadHeaderCrc
+                else
+                    let (role, roleOk) = decodeRole roleRaw
+                    if not roleOk || role <> expectedRole then
+                        LayoutDiagnostic.DiagRoleMismatch
+                    elif dataOff <> DATA_OFFSET
+                         || cap < MIN_CAPACITY_BYTES
+                         || cap > MAX_CAPACITY_BYTES
+                         || stride < 0
+                         || slotCnt < 0
+                         || not (validateRoleGeometry role cap stride slotCnt)
+                         || mask <> cap - 1
+                         || View.length backing < DATA_OFFSET + cap then
+                        LayoutDiagnostic.DiagBadGeometry
+                    else
+                        LayoutDiagnostic.DiagOk
+
+    let initLayout
+        (backing: View<int>)
+        (baseAligned64: bool)
+        (role: RingRole)
+        (capacityBytes: int)
+        (slotStride: int)
+        (slotCount: int) : Result<ShmRingHeader, RingError> =
+        if not baseAligned64
+           || capacityBytes < MIN_CAPACITY_BYTES
+           || capacityBytes > MAX_CAPACITY_BYTES
+           || slotStride < 0
+           || slotCount < 0
+           || not (validateRoleGeometry role capacityBytes slotStride slotCount) then
+            Error RingError.InvalidLayout
+        else
+            let needBytes = requiredBackingBytes capacityBytes
+            if View.length backing < needBytes then
+                Error RingError.InvalidLayout
+            else
+                let mask = capacityBytes - 1
+                let c0 = Faults.create CACHE_LINE_BYTES
+                let c1 = Faults.writeU32Le backing c0 RING_MAGIC
+                let c2 = Faults.writeU32Le backing c1 RING_VERSION
+                let c3 = Faults.writeU32Le backing c2 (int role)
+                let c4 = Faults.writeU32Le backing c3 capacityBytes
+                let c5 = Faults.writeU32Le backing c4 mask
+                let c6 = Faults.writeU32Le backing c5 slotStride
+                let c7 = Faults.writeU32Le backing c6 slotCount
+                let c8 = Faults.writeU32Le backing c7 DATA_OFFSET
+                if Faults.isFaulted c8 || c8.Offset <> HEADER_IMMUTABLE_BYTES then
+                    Error RingError.CursorFaulted
+                else
+                    let crc = CobsCrcFramer.crc32c (View.asReadOnly backing) MAGIC_OFFSET HEADER_IMMUTABLE_BYTES
+                    let c9 = Faults.writeU32Le backing c8 crc
+                    if Faults.isFaulted c9 then
+                        Error RingError.CursorFaulted
+                    else
+                        let mutable z = HEADER_TOTAL_BYTES
+                        while z < DATA_OFFSET do
+                            if z >= 0 && z < View.length backing then
+                                backing.[z] <- 0
+                            z <- z + 1
+                        Atomic.Release.storeAt backing HEAD_OFFSET 0
+                        Atomic.Release.storeAt backing PRODUCER_HEARTBEAT_OFFSET 0
+                        Atomic.Release.storeAt backing PRODUCER_RESERVED_OFFSET 0
+                        Atomic.Release.storeAt backing PRODUCER_EPOCH_OFFSET 0
+                        Atomic.Release.storeAt backing PRODUCER_RESERVED_LEN_OFFSET 0
+                        Atomic.Release.storeAt backing PRODUCER_RESERVED_NEXT_HEAD_OFFSET 0
+                        Atomic.Release.storeAt backing TAIL_OFFSET 0
+                        Atomic.Release.storeAt backing CONSUMER_DROPPED_OFFSET 0
+                        Atomic.Release.storeAt backing CONSUMER_STALLED_RECLAIMS_OFFSET 0
+                        Atomic.Release.storeAt backing CONSUMER_LAST_ERR_OFFSET 0
+                        Atomic.Release.storeAt backing CONSUMER_STALL_TAIL_OFFSET (-1)
+                        Atomic.Release.storeAt backing CONSUMER_STALL_SINCE_MS_OFFSET 0
+                        Atomic.Release.storeAt backing SEQLOCK_EPOCH_HI_OFFSET 0
+                        Atomic.Release.storeAt backing SEQLOCK_OFFSET 0
+                        Atomic.fenceRelease ()
+                        Ok {
+                            Magic = RING_MAGIC
+                            Version = RING_VERSION
+                            Role = role
+                            CapacityBytes = capacityBytes
+                            Mask = mask
+                            SlotStride = slotStride
+                            SlotCount = slotCount
+                            DataOffset = DATA_OFFSET
+                            HeaderCrc32c = crc
+                        }
+
+    let initLayoutWithCursor
+        (backing: View<int>)
+        (baseAligned64: bool)
+        (cur: Cursor)
+        (role: RingRole)
+        (capacityBytes: int)
+        (slotStride: int)
+        (slotCount: int) : Result<ShmRingHeader, RingError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error RingError.CursorFaulted, cur)
+        else
+            match initLayout backing baseAligned64 role capacityBytes slotStride slotCount with
+            | Ok hdr -> (Ok hdr, cur)
+            | Error err -> (Error err, propagateCursorFault cur err)
+
+    let attachLayout
+        (backing: ReadOnlyView<int>)
+        (baseAligned64: bool)
+        (expectedRole: RingRole) : Result<ShmRingHeader, RingError> =
+        if not baseAligned64 || View.length backing < DATA_OFFSET + MIN_CAPACITY_BYTES then
+            Error RingError.InvalidLayout
+        else
+            let c0 = Faults.create CACHE_LINE_BYTES
+            let (magic, c1) = Faults.tryReadU32Le backing c0
+            let (ver, c2) = Faults.tryReadU32Le backing c1
+            let (roleRaw, c3) = Faults.tryReadU32Le backing c2
+            let (cap, c4) = Faults.tryReadU32Le backing c3
+            let (mask, c5) = Faults.tryReadU32Le backing c4
+            let (stride, c6) = Faults.tryReadU32Le backing c5
+            let (slotCnt, c7) = Faults.tryReadU32Le backing c6
+            let (dataOff, c8) = Faults.tryReadU32Le backing c7
+            let (storedCrc, c9) = Faults.tryReadU32Le backing c8
+            if Faults.isFaulted c9 then
+                Error RingError.InvalidLayout
+            elif magic <> RING_MAGIC || ver <> RING_VERSION then
+                Error RingError.InvalidLayout
+            else
+                let computedCrc = CobsCrcFramer.crc32c backing MAGIC_OFFSET HEADER_IMMUTABLE_BYTES
+                if storedCrc <> computedCrc then
+                    Error RingError.InvalidLayout
+                else
+                    let (role, roleOk) = decodeRole roleRaw
+                    if not roleOk || role <> expectedRole then
+                        Error RingError.InvalidLayout
+                    elif dataOff <> DATA_OFFSET then
+                        Error RingError.InvalidLayout
+                    elif cap < MIN_CAPACITY_BYTES || cap > MAX_CAPACITY_BYTES || stride < 0 || slotCnt < 0 then
+                        Error RingError.InvalidLayout
+                    elif not (validateRoleGeometry role cap stride slotCnt) then
+                        Error RingError.InvalidLayout
+                    elif mask <> cap - 1 then
+                        Error RingError.InvalidLayout
+                    elif View.length backing < DATA_OFFSET + cap then
+                        Error RingError.InvalidLayout
+                    else
+                        Atomic.fenceAcquire ()
+                        Ok {
+                            Magic = magic
+                            Version = ver
+                            Role = role
+                            CapacityBytes = cap
+                            Mask = mask
+                            SlotStride = stride
+                            SlotCount = slotCnt
+                            DataOffset = dataOff
+                            HeaderCrc32c = storedCrc
+                        }
+
+    let attachLayoutWithCursor
+        (backing: ReadOnlyView<int>)
+        (baseAligned64: bool)
+        (cur: Cursor)
+        (expectedRole: RingRole) : Result<ShmRingHeader, RingError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error RingError.CursorFaulted, cur)
+        else
+            match attachLayout backing baseAligned64 expectedRole with
+            | Ok hdr -> (Ok hdr, cur)
+            | Error err -> (Error err, propagateCursorFault cur err)

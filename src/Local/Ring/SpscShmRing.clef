@@ -1,0 +1,738 @@
+///{ Stratum 2A: Lock-free single-producer single-consumer (SPSC) zero-copy framed shared-memory ring
+     over ShmRingLayout with contiguous wrap-around padding markers, CRC-32C frame integrity,
+     authoritative token re-validation, and zero-allocation BAREWire envelope helpers
+     (Fidelity.Transport #7, TR-002, TR-003, TR-005, TR-008).
+     100% Pure-NTU Zone A core: zero FFI, zero OS bindings, zero heap allocation in hot paths,
+     inline ProofKernel contracts proving 0 <= used <= capacity, publication-bound cursor
+     preservation (`checkedPublishNextHead` / `checkedReleaseAdvance`), exact mask equality,
+     and 0 <= physOff <= capacity - len.
+     Contiguous-Placement Contract (M1):
+       - Maximum frame payload size at physical offset 0 in an empty ring is
+         `maxFrameBytesForCapacity capacity = capacity - 16`.
+       - Because SPSC preserves strict single-writer cache-line isolation (producer never mutates
+         `TAIL_OFFSET`) and monotonic cursors (`0 <= head - tail <= capacity`), a frame whose aligned
+         size exceeds `capacity - physHead` requires a wrap-around pad of `tailSpace = capacity - physHead`
+         bytes plus `alignedTotal` bytes at offset 0. Consequently, the maximum wrap-guaranteed
+         contiguous frame size from ANY cursor offset in an empty ring is
+         `maxWrapGuaranteedFrameBytes capacity = (capacity / 2) - 16`. Frames larger than
+         `capacity / 2 - 16` up to `capacity - 16` succeed whenever either contiguous tail space
+         fits (`alignedTotal <= capacity - physHead`) or wrap padding plus payload fits within
+         free space (`(capacity - physHead) + alignedTotal <= freeBytes`), and return `RingFull`
+         otherwise without advancing cursors.
+     Counter lifetime bound: monotonic byte cursors fail closed with `CursorFaulted` before
+     `SPSC_MAX_SEQ` = 10^15 bytes (~3.17 years continuous at 10 GB/s; statically overflow-free
+     in ProofKernel `i64` arithmetic).
+}///
+module Fidelity.Transport.Local.Ring.SpscShmRing
+
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Framing.CobsCrcFramer
+open Fidelity.Transport.Framing.BareEnvelopeFramer
+open Fidelity.Transport.Local.Ring.ShmRingLayout
+
+/// Validated SPSC shared-memory ring handle referencing a caller-owned View<int> slab.
+type SpscRingHandle : struct = {
+    Header: ShmRingHeader
+    CapacityBytes: int
+    MaxFrameBytes: int
+}
+    invariant (64 <= CapacityBytes && 48 <= MaxFrameBytes && MaxFrameBytes = CapacityBytes - 16)
+
+/// Active contiguous write reservation inside an SPSC ring backing slab.
+/// Payload slice is always contiguous at backing.[PayloadOffset .. PayloadOffset + PayloadLen - 1].
+type SpscWriteReservation : struct = {
+    StartHead: int
+    NextHead: int
+    FrameOffset: int
+    PayloadOffset: int
+    PayloadLen: int
+    AlignedRecordBytes: int
+    NeedsWrapPad: bool
+    PadOffset: int
+    PadBytes: int
+    Epoch: int
+}
+    invariant (0 <= StartHead && StartHead <= NextHead && 0 <= FrameOffset && 256 <= PayloadOffset && 0 <= PayloadLen && 16 <= AlignedRecordBytes && 0 <= PadOffset && 0 <= PadBytes && 0 <= Epoch)
+
+/// Zero-copy peeked read frame inside an SPSC ring backing slab.
+/// Payload slice is contiguous at backing.[PayloadOffset .. PayloadOffset + PayloadLen - 1].
+type SpscReadFrame : struct = {
+    StartTail: int
+    NextTail: int
+    FrameOffset: int
+    PayloadOffset: int
+    PayloadLen: int
+    SkippedPadBytes: int
+    FrameCrc: int
+}
+    invariant (0 <= StartTail && StartTail <= NextTail && 0 <= FrameOffset && 256 <= PayloadOffset && 0 <= PayloadLen && 0 <= SkippedPadBytes)
+
+let literal SPSC_ALIGN = 16
+let literal SPSC_FRAME_HEADER_BYTES = 16
+let literal SPSC_MAGIC_DATA = 0x53504652
+let literal SPSC_MAGIC_PAD = 0x53505044
+let literal SPSC_MAX_SEQ = 1000000000000000
+
+signature
+    val align16 (n: int) : int
+    val maxFrameBytesForCapacity (capacity: int) : int
+    val maxWrapGuaranteedFrameBytes (capacity: int) : int
+    val checkedContiguousSpan (capacity: int) (physOff: int) (len: int) : int
+    val checkedPublishNextHead (head: int) (tail: int) (advance: int) (capacity: int) : int
+    val checkedReleaseAdvance (head: int) (tail: int) (nextTail: int) (capacity: int) : int
+    val initRing (backing: View<int>) (baseAligned64: bool) (capacityBytes: int) : Result<SpscRingHandle, RingError>
+    val attachRing (backing: ReadOnlyView<int>) (baseAligned64: bool) : Result<SpscRingHandle, RingError>
+    val usedBytes (ring: SpscRingHandle) (backing: ReadOnlyView<int>) : Result<int, RingError>
+    val freeBytes (ring: SpscRingHandle) (backing: ReadOnlyView<int>) : Result<int, RingError>
+    val tryReserveWrite
+        (ring: SpscRingHandle)
+        (backing: View<int>)
+        (payloadLen: int) : Result<SpscWriteReservation, RingError>
+    val commitWrite
+        (ring: SpscRingHandle)
+        (backing: View<int>)
+        (res: SpscWriteReservation) : Result<unit, RingError>
+    val abortReservation
+        (ring: SpscRingHandle)
+        (backing: View<int>)
+        (res: SpscWriteReservation) : Result<unit, RingError>
+    val tryPeekRead (ring: SpscRingHandle) (backing: ReadOnlyView<int>) : Result<SpscReadFrame, RingError>
+    val releaseRead (ring: SpscRingHandle) (backing: View<int>) (frame: SpscReadFrame) : Result<unit, RingError>
+    val trySendBytes
+        (ring: SpscRingHandle)
+        (backing: View<int>)
+        (src: ReadOnlyView<int>)
+        (srcOff: int)
+        (srcLen: int) : Result<unit, RingError>
+    val trySendBytesWithCursor
+        (ring: SpscRingHandle)
+        (backing: View<int>)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor)
+        (len: int) : Result<unit, RingError> * Cursor
+    val trySendFramed
+        (ring: SpscRingHandle)
+        (backing: View<int>)
+        (envCfg: BareEnvelopeConfig)
+        (kind: int)
+        (correlation: int)
+        (seqNo: int)
+        (payload: ReadOnlyView<int>)
+        (payloadOff: int)
+        (payloadLen: int) : Result<unit, RingError>
+    val tryRecvFramed
+        (ring: SpscRingHandle)
+        (backing: View<int>)
+        (envCfg: BareEnvelopeConfig)
+        (win: ReplayWindow)
+        (peerPk: ReadOnlyView<int>)
+        (frameBuf: View<int>) : Result<BareEnvelopeHeader * ReplayWindow, RingError>
+end
+module SpscShmRing : gradeZero =
+    let literal CRC32C_POLY_REFLECTED = 0x82F63B78
+
+    let align16 (n: int) : int =
+        require (0 <= n && n <= MAX_CAPACITY_BYTES)
+        ensure (fun r -> r >= n && r < n + 16 && r >= 0)
+        let rem = n &&& 15
+        if rem > 0 && rem < 16 then n + (16 - rem)
+        else n
+
+    /// Exact Issue #7 maximum frame payload size: `capacity - SPSC_FRAME_HEADER_BYTES`.
+    /// Fits contiguously from physical offset 0 in an empty ring; wrapping reservations
+    /// succeed whenever `tailSpace + alignedTotal <= free`.
+    let maxFrameBytesForCapacity (capacity: int) : int =
+        require (64 <= capacity && capacity <= 67108864)
+        ensure (fun r -> r = capacity - SPSC_FRAME_HEADER_BYTES && r >= 48 && r < capacity)
+        capacity - SPSC_FRAME_HEADER_BYTES
+
+    /// Maximum contiguous frame payload size guaranteed to fit in an empty ring at ANY
+    /// 16-byte-aligned physical cursor offset (with or without wrap-around padding):
+    /// `(capacity / 2) - SPSC_FRAME_HEADER_BYTES` (M1).
+    let maxWrapGuaranteedFrameBytes (capacity: int) : int =
+        require (64 <= capacity && capacity <= 67108864)
+        ensure (fun r -> r = (capacity / 2) - SPSC_FRAME_HEADER_BYTES && r >= 16 && r < capacity)
+        let half = capacity / 2
+        let r = half - SPSC_FRAME_HEADER_BYTES
+        prove (32 <= half)
+        prove (half < capacity)
+        prove (r >= 16)
+        prove (r < capacity)
+        r
+
+    /// Inline ProofKernel conservation guards: 0 <= used <= capacity, 0 <= free <= capacity, used + free = capacity.
+    let checkedUsedBytes (head: int) (tail: int) (capacity: int) : int =
+        require (0 <= tail && tail <= head && head <= SPSC_MAX_SEQ && head - tail <= capacity && 64 <= capacity && capacity <= 67108864)
+        ensure (fun used -> 0 <= used && used <= capacity && used = head - tail)
+        head - tail
+
+    let checkedFreeBytes (head: int) (tail: int) (capacity: int) : int =
+        require (0 <= tail && tail <= head && head <= SPSC_MAX_SEQ && head - tail <= capacity && 64 <= capacity && capacity <= 67108864)
+        ensure (fun free -> 0 <= free && free <= capacity && (head - tail) + free = capacity)
+        let used = head - tail
+        capacity - used
+
+    /// Inline ProofKernel preservation guard directly binding the published SPSC HEAD value (B9):
+    /// proves `nextHead = head + advance`, `nextHead > head`, `nextHead <= SPSC_MAX_SEQ`, and
+    /// `16 <= nextHead - tail <= capacity`.
+    let checkedPublishNextHead (head: int) (tail: int) (advance: int) (capacity: int) : int =
+        require (0 <= tail && tail <= head && head <= SPSC_MAX_SEQ - MAX_CAPACITY_BYTES
+                 && 64 <= capacity && capacity <= MAX_CAPACITY_BYTES
+                 && head - tail <= capacity
+                 && 16 <= advance && (head - tail) + advance <= capacity)
+        ensure (fun nextHead -> nextHead = head + advance && nextHead > head && nextHead <= SPSC_MAX_SEQ && 16 <= nextHead - tail && nextHead - tail <= capacity)
+        prove (0 <= head - tail)
+        prove (advance <= capacity)
+        prove (advance <= MAX_CAPACITY_BYTES)
+        prove (head + advance <= SPSC_MAX_SEQ)
+        head + advance
+
+    /// Inline ProofKernel preservation guard across SPSC tail release: 0 <= head - nextTail < head - tail <= capacity.
+    let checkedReleaseAdvance (head: int) (tail: int) (nextTail: int) (capacity: int) : int =
+        require (0 <= tail && tail < nextTail && nextTail <= head && head <= SPSC_MAX_SEQ && head - tail <= capacity && 64 <= capacity && capacity <= 67108864)
+        ensure (fun r -> r = nextTail && 0 <= head - r && head - r < head - tail && head - r <= capacity)
+        nextTail
+
+    /// Inline ProofKernel contiguous slice bound guard: 0 <= physOff <= capacity - len.
+    let checkedContiguousSpan (capacity: int) (physOff: int) (len: int) : int =
+        require (capacity >= MIN_CAPACITY_BYTES && 0 <= physOff && 0 <= len && physOff <= capacity - len)
+        ensure (fun r -> r = physOff && 0 <= r && r <= capacity - len)
+        physOff
+
+    /// Castagnoli CRC-32C over 12-byte header followed immediately by payload bytes (zero allocation).
+    let crc32cFrame (data: ReadOnlyView<int>) (hdrOff: int) (payloadOff: int) (payloadLen: int) : int =
+        let n = View.length data
+        if hdrOff < 0 || payloadOff < 0 || payloadLen < 0 || hdrOff + 12 > n || payloadOff > n || payloadLen > n - payloadOff then
+            0
+        else
+            let mutable crc = 0xFFFFFFFF
+            let mutable i = 0
+            while i < 12 do
+                crc <- crc ^^^ (data.[hdrOff + i] &&& 255)
+                let mutable bit = 0
+                while bit < 8 do
+                    let lsb = crc &&& 1
+                    crc <- Bits.shrUnsigned crc 1
+                    if lsb <> 0 then
+                        crc <- crc ^^^ CRC32C_POLY_REFLECTED
+                    bit <- bit + 1
+                i <- i + 1
+            let mutable j = 0
+            while j < payloadLen do
+                crc <- crc ^^^ (data.[payloadOff + j] &&& 255)
+                let mutable bit = 0
+                while bit < 8 do
+                    let lsb = crc &&& 1
+                    crc <- Bits.shrUnsigned crc 1
+                    if lsb <> 0 then
+                        crc <- crc ^^^ CRC32C_POLY_REFLECTED
+                    bit <- bit + 1
+                j <- j + 1
+            (crc ^^^ 0xFFFFFFFF) &&& 0xFFFFFFFF
+
+    let writeU32LeAt (dst: View<int>) (off: int) (v: int) : bool =
+        if off < 0 || off + 4 > View.length dst || v < 0 || v > 4294967295 then
+            false
+        else
+            dst.[off] <- v &&& 255
+            dst.[off + 1] <- (Bits.shrUnsigned v 8) &&& 255
+            dst.[off + 2] <- (Bits.shrUnsigned v 16) &&& 255
+            dst.[off + 3] <- (Bits.shrUnsigned v 24) &&& 255
+            true
+
+    let readU32LeChecked (src: ReadOnlyView<int>) (off: int) : int * bool =
+        if off < 0 || off + 4 > View.length src then
+            (0, false)
+        else
+            let b0 = src.[off]
+            let b1 = src.[off + 1]
+            let b2 = src.[off + 2]
+            let b3 = src.[off + 3]
+            if b0 < 0 || b0 > 255 || b1 < 0 || b1 > 255 || b2 < 0 || b2 > 255 || b3 < 0 || b3 > 255 then
+                (0, false)
+            else
+                (b0 ||| (b1 <<< 8) ||| (b2 <<< 16) ||| (b3 <<< 24), true)
+
+    let initRing (backing: View<int>) (baseAligned64: bool) (capacityBytes: int) : Result<SpscRingHandle, RingError> =
+        match ShmRingLayout.initLayout backing baseAligned64 RingRole.RingRoleSpsc capacityBytes 0 0 with
+        | Error err -> Error err
+        | Ok hdr ->
+            let cap = hdr.CapacityBytes
+            if cap < 64 || cap > MAX_CAPACITY_BYTES then
+                Error RingError.InvalidLayout
+            else
+                let maxFrame = maxFrameBytesForCapacity cap
+                Ok { Header = hdr; CapacityBytes = cap; MaxFrameBytes = maxFrame }
+
+    let attachRing (backing: ReadOnlyView<int>) (baseAligned64: bool) : Result<SpscRingHandle, RingError> =
+        match ShmRingLayout.attachLayout backing baseAligned64 RingRole.RingRoleSpsc with
+        | Error err -> Error err
+        | Ok hdr ->
+            let cap = hdr.CapacityBytes
+            if cap < 64 || cap > MAX_CAPACITY_BYTES then
+                Error RingError.InvalidLayout
+            else
+                let maxFrame = maxFrameBytesForCapacity cap
+                Ok { Header = hdr; CapacityBytes = cap; MaxFrameBytes = maxFrame }
+
+    let usedBytes (ring: SpscRingHandle) (backing: ReadOnlyView<int>) : Result<int, RingError> =
+        let cap = ring.Header.CapacityBytes
+        if cap < 64 || cap > MAX_CAPACITY_BYTES || View.length backing < ring.Header.DataOffset + cap then
+            Error RingError.InvalidLayout
+        else
+            let head = Atomic.Acquire.loadAt backing HEAD_OFFSET
+            let tail = Atomic.Acquire.loadAt backing TAIL_OFFSET
+            if tail < 0 || head < tail || head > SPSC_MAX_SEQ || head - tail > cap then
+                Error RingError.CursorFaulted
+            else
+                let used = checkedUsedBytes head tail cap
+                Ok used
+
+    let freeBytes (ring: SpscRingHandle) (backing: ReadOnlyView<int>) : Result<int, RingError> =
+        let cap = ring.Header.CapacityBytes
+        if cap < 64 || cap > MAX_CAPACITY_BYTES || View.length backing < ring.Header.DataOffset + cap then
+            Error RingError.InvalidLayout
+        else
+            let head = Atomic.Acquire.loadAt backing HEAD_OFFSET
+            let tail = Atomic.Acquire.loadAt backing TAIL_OFFSET
+            if tail < 0 || head < tail || head > SPSC_MAX_SEQ || head - tail > cap then
+                Error RingError.CursorFaulted
+            else
+                let free = checkedFreeBytes head tail cap
+                Ok free
+
+    let tryReserveWrite
+        (ring: SpscRingHandle)
+        (backing: View<int>)
+        (payloadLen: int) : Result<SpscWriteReservation, RingError> =
+        let cap = ring.Header.CapacityBytes
+        let mask = ring.Header.Mask
+        let dataOff = ring.Header.DataOffset
+        if cap < 64 || cap > MAX_CAPACITY_BYTES || mask <> cap - 1 || dataOff < 256 || dataOff > 1048576 || View.length backing < dataOff + cap then
+            Error RingError.InvalidLayout
+        elif payloadLen < 0 || payloadLen > ring.MaxFrameBytes || payloadLen > cap - SPSC_FRAME_HEADER_BYTES then
+            Error RingError.FrameTooLarge
+        elif Atomic.Relaxed.loadAt backing PRODUCER_RESERVED_OFFSET <> 0 then
+            Error RingError.ProducerStalled
+        else
+            let head = Atomic.Relaxed.loadAt backing HEAD_OFFSET
+            let tail = Atomic.Acquire.loadAt backing TAIL_OFFSET
+            if tail < 0 || head < tail || head - tail > cap || head > SPSC_MAX_SEQ - MAX_CAPACITY_BYTES || head > SPSC_MAX_SEQ then
+                Error RingError.CursorFaulted
+            elif (head &&& 15) <> 0 || (tail &&& 15) <> 0 then
+                Error RingError.CursorFaulted
+            else
+                let free = checkedFreeBytes head tail cap
+                let physHead = ShmRingLayout.maskIndex head cap mask
+                let tailSpace = cap - physHead
+                let alignedTotal = align16 (SPSC_FRAME_HEADER_BYTES + payloadLen)
+                if alignedTotal < SPSC_FRAME_HEADER_BYTES || alignedTotal > cap then
+                    Error RingError.FrameTooLarge
+                elif tailSpace >= alignedTotal && physHead <= cap - alignedTotal then
+                    if free < alignedTotal then
+                        Error RingError.RingFull
+                    else
+                        let safeFrameOff = checkedContiguousSpan cap physHead alignedTotal
+                        let absFrameOff = ShmRingLayout.checkedDataSpan dataOff cap safeFrameOff alignedTotal
+                        let payloadOff = absFrameOff + SPSC_FRAME_HEADER_BYTES
+                        let nextHead = checkedPublishNextHead head tail alignedTotal cap
+                        let prevEpoch = Atomic.Relaxed.loadAt backing PRODUCER_EPOCH_OFFSET
+                        let nextEpoch = if prevEpoch < 0 || prevEpoch >= SPSC_MAX_SEQ then 1 else prevEpoch + 1
+                        if payloadOff >= 256 && nextHead >= head && nextEpoch >= 0 then
+                            Atomic.Relaxed.storeAt backing PRODUCER_EPOCH_OFFSET nextEpoch
+                            Atomic.Relaxed.storeAt backing PRODUCER_RESERVED_LEN_OFFSET payloadLen
+                            Atomic.Relaxed.storeAt backing PRODUCER_RESERVED_NEXT_HEAD_OFFSET nextHead
+                            Atomic.Relaxed.storeAt backing PRODUCER_RESERVED_OFFSET 1
+                            Ok {
+                                StartHead = head
+                                NextHead = nextHead
+                                FrameOffset = safeFrameOff
+                                PayloadOffset = payloadOff
+                                PayloadLen = payloadLen
+                                AlignedRecordBytes = alignedTotal
+                                NeedsWrapPad = false
+                                PadOffset = 0
+                                PadBytes = 0
+                                Epoch = nextEpoch
+                            }
+                        else
+                            Error RingError.CursorFaulted
+                else
+                    // Wrap-around path: emit padding marker for tailSpace and place frame contiguously at offset 0.
+                    if tailSpace < SPSC_FRAME_HEADER_BYTES || (tailSpace &&& 15) <> 0 || physHead > cap - tailSpace then
+                        Error RingError.CursorFaulted
+                    elif free < tailSpace + alignedTotal then
+                        Error RingError.RingFull
+                    else
+                        let safePadOff = checkedContiguousSpan cap physHead tailSpace
+                        let safeFrameOff = checkedContiguousSpan cap 0 alignedTotal
+                        let absFrameOff = ShmRingLayout.checkedDataSpan dataOff cap safeFrameOff alignedTotal
+                        let payloadOff = absFrameOff + SPSC_FRAME_HEADER_BYTES
+                        let nextHead = checkedPublishNextHead head tail (tailSpace + alignedTotal) cap
+                        let prevEpoch = Atomic.Relaxed.loadAt backing PRODUCER_EPOCH_OFFSET
+                        let nextEpoch = if prevEpoch < 0 || prevEpoch >= SPSC_MAX_SEQ then 1 else prevEpoch + 1
+                        if payloadOff >= 256 && nextHead >= head && nextEpoch >= 0 then
+                            Atomic.Relaxed.storeAt backing PRODUCER_EPOCH_OFFSET nextEpoch
+                            Atomic.Relaxed.storeAt backing PRODUCER_RESERVED_LEN_OFFSET payloadLen
+                            Atomic.Relaxed.storeAt backing PRODUCER_RESERVED_NEXT_HEAD_OFFSET nextHead
+                            Atomic.Relaxed.storeAt backing PRODUCER_RESERVED_OFFSET 1
+                            Ok {
+                                StartHead = head
+                                NextHead = nextHead
+                                FrameOffset = safeFrameOff
+                                PayloadOffset = payloadOff
+                                PayloadLen = payloadLen
+                                AlignedRecordBytes = alignedTotal
+                                NeedsWrapPad = true
+                                PadOffset = safePadOff
+                                PadBytes = tailSpace
+                                Epoch = nextEpoch
+                            }
+                        else
+                            Error RingError.CursorFaulted
+
+    let commitWrite
+        (ring: SpscRingHandle)
+        (backing: View<int>)
+        (res: SpscWriteReservation) : Result<unit, RingError> =
+        let cap = ring.Header.CapacityBytes
+        let mask = ring.Header.Mask
+        let dataOff = ring.Header.DataOffset
+        if cap < 64 || cap > MAX_CAPACITY_BYTES || mask <> cap - 1 || dataOff < 256 || dataOff > 1048576 || View.length backing < dataOff + cap then
+            Error RingError.InvalidLayout
+        elif Atomic.Relaxed.loadAt backing PRODUCER_RESERVED_OFFSET <> 1
+             || Atomic.Relaxed.loadAt backing PRODUCER_EPOCH_OFFSET <> res.Epoch then
+            Error RingError.ProducerStalled
+        else
+            let head = Atomic.Relaxed.loadAt backing HEAD_OFFSET
+            let tail = Atomic.Acquire.loadAt backing TAIL_OFFSET
+            let storedReservedLen = Atomic.Relaxed.loadAt backing PRODUCER_RESERVED_LEN_OFFSET
+            let storedReservedNextHead = Atomic.Relaxed.loadAt backing PRODUCER_RESERVED_NEXT_HEAD_OFFSET
+            if head <> res.StartHead || tail < 0 || head < tail || head - tail > cap || head > SPSC_MAX_SEQ - MAX_CAPACITY_BYTES || head > SPSC_MAX_SEQ then
+                Error RingError.CursorFaulted
+            elif res.PayloadLen < 0 || res.PayloadLen > ring.MaxFrameBytes || res.PayloadLen > cap - SPSC_FRAME_HEADER_BYTES then
+                Error RingError.InvalidLayout
+            elif res.PayloadLen <> storedReservedLen || res.NextHead <> storedReservedNextHead then
+                // B7: Reject any forged/enlarged reservation whose extent disagrees with Cache Line 1 authority.
+                Error RingError.InvalidLayout
+            else
+                // Authoritatively re-derive reservation geometry from current head and stored PayloadLen (B7).
+                let physHead = ShmRingLayout.maskIndex head cap mask
+                let tailSpace = cap - physHead
+                let expectedRec = align16 (SPSC_FRAME_HEADER_BYTES + res.PayloadLen)
+                let geomOk =
+                    if res.AlignedRecordBytes <> expectedRec || expectedRec > cap then
+                        false
+                    elif res.NeedsWrapPad then
+                        tailSpace < expectedRec
+                        && tailSpace >= SPSC_FRAME_HEADER_BYTES
+                        && (tailSpace &&& 15) = 0
+                        && res.PadOffset = physHead
+                        && res.PadBytes = tailSpace
+                        && res.FrameOffset = 0
+                        && res.PayloadOffset = dataOff + SPSC_FRAME_HEADER_BYTES
+                        && res.NextHead = head + tailSpace + expectedRec
+                        && (head - tail) + tailSpace + expectedRec <= cap
+                    else
+                        tailSpace >= expectedRec
+                        && res.PadOffset = 0
+                        && res.PadBytes = 0
+                        && res.FrameOffset = physHead
+                        && res.PayloadOffset = dataOff + physHead + SPSC_FRAME_HEADER_BYTES
+                        && res.NextHead = head + expectedRec
+                        && (head - tail) + expectedRec <= cap
+                if not geomOk then
+                    Error RingError.InvalidLayout
+                elif Faults.findInvalidOctetInRange (View.asReadOnly backing) res.PayloadOffset res.PayloadLen <> -1 then
+                    Error RingError.CorruptedFrame
+                else
+                    let mutable ok = true
+                    if res.NeedsWrapPad then
+                        let padAbs = dataOff + res.PadOffset
+                        let w1 = writeU32LeAt backing padAbs SPSC_MAGIC_PAD
+                        let w2 = writeU32LeAt backing (padAbs + 4) (res.PadBytes - SPSC_FRAME_HEADER_BYTES)
+                        let w3 = writeU32LeAt backing (padAbs + 8) res.PadBytes
+                        let padCrc = CobsCrcFramer.crc32c (View.asReadOnly backing) padAbs 12
+                        let w4 = writeU32LeAt backing (padAbs + 12) padCrc
+                        if not (w1 && w2 && w3 && w4) then ok <- false
+                    if not ok then
+                        Error RingError.CursorFaulted
+                    else
+                        let frameAbs = dataOff + res.FrameOffset
+                        let f1 = writeU32LeAt backing frameAbs SPSC_MAGIC_DATA
+                        let f2 = writeU32LeAt backing (frameAbs + 4) res.PayloadLen
+                        let f3 = writeU32LeAt backing (frameAbs + 8) res.AlignedRecordBytes
+                        let frameCrc = crc32cFrame (View.asReadOnly backing) frameAbs res.PayloadOffset res.PayloadLen
+                        let f4 = writeU32LeAt backing (frameAbs + 12) frameCrc
+                        if not (f1 && f2 && f3 && f4) then
+                            Error RingError.CursorFaulted
+                        else
+                            let advance = if res.NeedsWrapPad then res.PadBytes + res.AlignedRecordBytes else res.AlignedRecordBytes
+                            if 0 <= tail && tail <= head && head <= SPSC_MAX_SEQ - MAX_CAPACITY_BYTES
+                               && head - tail <= cap && advance >= 16 && (head - tail) + advance <= cap then
+                                let verifiedNextHead = checkedPublishNextHead head tail advance cap
+                                Atomic.Relaxed.storeAt backing PRODUCER_RESERVED_LEN_OFFSET 0
+                                Atomic.Relaxed.storeAt backing PRODUCER_RESERVED_NEXT_HEAD_OFFSET 0
+                                Atomic.Relaxed.storeAt backing PRODUCER_RESERVED_OFFSET 0
+                                Atomic.Release.storeAt backing HEAD_OFFSET verifiedNextHead
+                                Ok ()
+                            else
+                                Error RingError.CursorFaulted
+
+    let abortReservation
+        (ring: SpscRingHandle)
+        (backing: View<int>)
+        (res: SpscWriteReservation) : Result<unit, RingError> =
+        let cap = ring.Header.CapacityBytes
+        if View.length backing < ring.Header.DataOffset + cap then
+            Error RingError.InvalidLayout
+        elif Atomic.Relaxed.loadAt backing PRODUCER_RESERVED_OFFSET <> 1
+             || Atomic.Relaxed.loadAt backing PRODUCER_EPOCH_OFFSET <> res.Epoch then
+            Error RingError.ProducerStalled
+        else
+            Atomic.Relaxed.storeAt backing PRODUCER_RESERVED_LEN_OFFSET 0
+            Atomic.Relaxed.storeAt backing PRODUCER_RESERVED_NEXT_HEAD_OFFSET 0
+            Atomic.Relaxed.storeAt backing PRODUCER_RESERVED_OFFSET 0
+            Ok ()
+
+    let decodeDataFrameAt
+        (ring: SpscRingHandle)
+        (backing: ReadOnlyView<int>)
+        (tail: int)
+        (curTail: int)
+        (head: int)
+        (verifyPayloadCrc: bool) : Result<SpscReadFrame, RingError> =
+        let cap = ring.Header.CapacityBytes
+        let mask = ring.Header.Mask
+        let dataOff = ring.Header.DataOffset
+        if cap < 64 || cap > MAX_CAPACITY_BYTES || mask <> cap - 1 || dataOff < 256 then
+            Error RingError.InvalidLayout
+        elif tail < 0 || curTail < tail || head < curTail || head > SPSC_MAX_SEQ then
+            Error RingError.CursorFaulted
+        elif head - curTail < SPSC_FRAME_HEADER_BYTES then
+            Error RingError.CorruptedFrame
+        else
+            let physTail = ShmRingLayout.maskIndex curTail cap mask
+            let tailSpace = cap - physTail
+            if tailSpace < SPSC_FRAME_HEADER_BYTES then
+                Error RingError.CorruptedFrame
+            else
+                let hdrAbs = dataOff + physTail
+                let (magic, mOk) = readU32LeChecked backing hdrAbs
+                let (payLen, pOk) = readU32LeChecked backing (hdrAbs + 4)
+                let (recBytes, rOk) = readU32LeChecked backing (hdrAbs + 8)
+                let (storedCrc, cOk) = readU32LeChecked backing (hdrAbs + 12)
+                if not (mOk && pOk && rOk && cOk) || magic <> SPSC_MAGIC_DATA then
+                    Error RingError.CorruptedFrame
+                elif payLen < 0 || payLen > ring.MaxFrameBytes || payLen > cap - SPSC_FRAME_HEADER_BYTES then
+                    Error RingError.CorruptedFrame
+                else
+                    let expRec = align16 (SPSC_FRAME_HEADER_BYTES + payLen)
+                    let payAbs = hdrAbs + SPSC_FRAME_HEADER_BYTES
+                    if recBytes <> expRec
+                       || recBytes < SPSC_FRAME_HEADER_BYTES
+                       || recBytes > tailSpace
+                       || recBytes > head - curTail
+                       || payAbs < 256 then
+                        Error RingError.CorruptedFrame
+                    elif verifyPayloadCrc && Faults.findInvalidOctetInRange backing payAbs payLen <> -1 then
+                        Error RingError.CorruptedFrame
+                    else
+                        let crcOk =
+                            if verifyPayloadCrc then
+                                crc32cFrame backing hdrAbs payAbs payLen = storedCrc
+                            else
+                                true
+                        let nextTail = curTail + recBytes
+                        let skippedPad = curTail - tail
+                        if not crcOk || nextTail <= tail || nextTail > head || skippedPad < 0 then
+                            Error RingError.CorruptedFrame
+                        else
+                            Ok {
+                                StartTail = tail
+                                NextTail = nextTail
+                                FrameOffset = physTail
+                                PayloadOffset = payAbs
+                                PayloadLen = payLen
+                                SkippedPadBytes = skippedPad
+                                FrameCrc = storedCrc
+                            }
+
+    let peekHeaderAt
+        (ring: SpscRingHandle)
+        (backing: ReadOnlyView<int>)
+        (tail: int)
+        (head: int)
+        (verifyPayloadCrc: bool) : Result<SpscReadFrame, RingError> =
+        let cap = ring.Header.CapacityBytes
+        let mask = ring.Header.Mask
+        let dataOff = ring.Header.DataOffset
+        if cap < 64 || cap > MAX_CAPACITY_BYTES || mask <> cap - 1 || dataOff < 256 || View.length backing < dataOff + cap then
+            Error RingError.InvalidLayout
+        elif tail < 0 || head < tail || head > SPSC_MAX_SEQ || head - tail > cap then
+            Error RingError.CursorFaulted
+        elif (head &&& 15) <> 0 || (tail &&& 15) <> 0 then
+            Error RingError.CursorFaulted
+        elif head = tail then
+            Error RingError.RingEmpty
+        elif head - tail < SPSC_FRAME_HEADER_BYTES then
+            Error RingError.CorruptedFrame
+        else
+            let physTail = ShmRingLayout.maskIndex tail cap mask
+            let tailSpace = cap - physTail
+            if tailSpace < SPSC_FRAME_HEADER_BYTES then
+                Error RingError.CorruptedFrame
+            else
+                let hdrAbs = dataOff + physTail
+                let (magic, mOk) = readU32LeChecked backing hdrAbs
+                if not mOk then
+                    Error RingError.CorruptedFrame
+                elif magic = SPSC_MAGIC_PAD then
+                    let (payLen, pOk) = readU32LeChecked backing (hdrAbs + 4)
+                    let (recBytes, rOk) = readU32LeChecked backing (hdrAbs + 8)
+                    let (storedCrc, cOk) = readU32LeChecked backing (hdrAbs + 12)
+                    let expPadCrc = CobsCrcFramer.crc32c backing hdrAbs 12
+                    if not (pOk && rOk && cOk)
+                       || recBytes <> tailSpace
+                       || payLen <> recBytes - SPSC_FRAME_HEADER_BYTES
+                       || recBytes <= 0
+                       || recBytes >= head - tail
+                       || storedCrc <> expPadCrc then
+                        Error RingError.CorruptedFrame
+                    else
+                        decodeDataFrameAt ring backing tail (tail + recBytes) head verifyPayloadCrc
+                else
+                    decodeDataFrameAt ring backing tail tail head verifyPayloadCrc
+
+    let tryPeekRead (ring: SpscRingHandle) (backing: ReadOnlyView<int>) : Result<SpscReadFrame, RingError> =
+        let cap = ring.Header.CapacityBytes
+        let dataOff = ring.Header.DataOffset
+        if cap < 64 || cap > MAX_CAPACITY_BYTES || View.length backing < dataOff + cap then
+            Error RingError.InvalidLayout
+        else
+            let tail = Atomic.Relaxed.loadAt backing TAIL_OFFSET
+            let head = Atomic.Acquire.loadAt backing HEAD_OFFSET
+            peekHeaderAt ring backing tail head true
+
+    /// Authoritatively validates `frame` against current `TAIL_OFFSET`, published `HEAD_OFFSET`,
+    /// and the actual frame header at `frame.StartTail` before advancing `TAIL_OFFSET` (B7).
+    let releaseRead (ring: SpscRingHandle) (backing: View<int>) (frame: SpscReadFrame) : Result<unit, RingError> =
+        let cap = ring.Header.CapacityBytes
+        let dataOff = ring.Header.DataOffset
+        if cap < 64 || cap > MAX_CAPACITY_BYTES || View.length backing < dataOff + cap then
+            Error RingError.InvalidLayout
+        else
+            let currentTail = Atomic.Relaxed.loadAt backing TAIL_OFFSET
+            let publishedHead = Atomic.Acquire.loadAt backing HEAD_OFFSET
+            if currentTail < 0 || publishedHead < currentTail || publishedHead > SPSC_MAX_SEQ || publishedHead - currentTail > cap then
+                Error RingError.CursorFaulted
+            elif frame.StartTail <> currentTail
+                 || frame.NextTail <= frame.StartTail
+                 || frame.NextTail > publishedHead
+                 || (frame.NextTail &&& 15) <> 0 then
+                Error RingError.InvalidLayout
+            else
+                match peekHeaderAt ring (View.asReadOnly backing) currentTail publishedHead false with
+                | Error err -> Error err
+                | Ok auth ->
+                    if auth.StartTail <> frame.StartTail
+                       || auth.NextTail <> frame.NextTail
+                       || auth.FrameOffset <> frame.FrameOffset
+                       || auth.PayloadOffset <> frame.PayloadOffset
+                       || auth.PayloadLen <> frame.PayloadLen
+                       || auth.SkippedPadBytes <> frame.SkippedPadBytes
+                       || auth.FrameCrc <> frame.FrameCrc then
+                        Error RingError.InvalidLayout
+                    else
+                        let verifiedTail = checkedReleaseAdvance publishedHead currentTail frame.NextTail cap
+                        Atomic.Release.storeAt backing TAIL_OFFSET verifiedTail
+                        Ok ()
+
+    let trySendBytes
+        (ring: SpscRingHandle)
+        (backing: View<int>)
+        (src: ReadOnlyView<int>)
+        (srcOff: int)
+        (srcLen: int) : Result<unit, RingError> =
+        if srcOff < 0 || srcLen < 0 || srcOff > View.length src || srcLen > View.length src - srcOff then
+            Error RingError.CursorFaulted
+        elif Faults.findInvalidOctetInRange src srcOff srcLen <> -1 then
+            Error RingError.CorruptedFrame
+        else
+            match tryReserveWrite ring backing srcLen with
+            | Error err -> Error err
+            | Ok res ->
+                let mutable i = 0
+                while i < srcLen do
+                    backing.[res.PayloadOffset + i] <- src.[srcOff + i]
+                    i <- i + 1
+                commitWrite ring backing res
+
+    let trySendBytesWithCursor
+        (ring: SpscRingHandle)
+        (backing: View<int>)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor)
+        (len: int) : Result<unit, RingError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error RingError.CursorFaulted, cur)
+        elif len < 0 || len > cur.Limit - cur.Offset || cur.Limit > View.length src then
+            let fc = Faults.fail cur FaultKind.FaultBoundsExceeded
+            (Error RingError.CursorFaulted, fc)
+        else
+            match trySendBytes ring backing src cur.Offset len with
+            | Ok () -> (Ok (), Faults.advance cur len)
+            | Error err -> (Error err, ShmRingLayout.propagateCursorFault cur err)
+
+    /// Zero-copy BAREWire envelope publish directly into the SPSC ring's contiguous reservation slice.
+    let trySendFramed
+        (ring: SpscRingHandle)
+        (backing: View<int>)
+        (envCfg: BareEnvelopeConfig)
+        (kind: int)
+        (correlation: int)
+        (seqNo: int)
+        (payload: ReadOnlyView<int>)
+        (payloadOff: int)
+        (payloadLen: int) : Result<unit, RingError> =
+        if payloadLen < 0 || payloadOff < 0 || payloadOff > View.length payload || payloadLen > View.length payload - payloadOff then
+            Error RingError.CursorFaulted
+        elif payloadLen > envCfg.MaxFrameBytes - BareEnvelopeFramer.headerBytes () then
+            Error RingError.FrameTooLarge
+        else
+            let wireLen = BareEnvelopeFramer.lengthPrefixBytes () + BareEnvelopeFramer.headerBytes () + payloadLen
+            match tryReserveWrite ring backing wireLen with
+            | Error err -> Error err
+            | Ok res ->
+                let dstCur = Faults.createAt res.PayloadOffset (res.PayloadOffset + wireLen)
+                let encCur = BareEnvelopeFramer.encodePlainInto envCfg kind correlation seqNo payload payloadOff payloadLen backing dstCur
+                if Faults.isFaulted encCur || encCur.Offset <> res.PayloadOffset + wireLen then
+                    let _ = abortReservation ring backing res
+                    Error RingError.CursorFaulted
+                else
+                    commitWrite ring backing res
+
+    /// Zero-copy BAREWire envelope receive directly from the SPSC ring into caller-owned staging frameBuf.
+    let tryRecvFramed
+        (ring: SpscRingHandle)
+        (backing: View<int>)
+        (envCfg: BareEnvelopeConfig)
+        (win: ReplayWindow)
+        (peerPk: ReadOnlyView<int>)
+        (frameBuf: View<int>) : Result<BareEnvelopeHeader * ReplayWindow, RingError> =
+        let ro = View.asReadOnly backing
+        match tryPeekRead ring ro with
+        | Error err -> Error err
+        | Ok frame ->
+            let srcCur = Faults.createAt frame.PayloadOffset (frame.PayloadOffset + frame.PayloadLen)
+            let st0 = BareEnvelopeFramer.createDecodeState ()
+            let (outcome, _, nextWin, _) = BareEnvelopeFramer.stepDecode envCfg st0 win peerPk ro srcCur frameBuf
+            match outcome with
+            | BareDecoded hdr ->
+                match releaseRead ring backing frame with
+                | Ok () -> Ok (hdr, nextWin)
+                | Error err -> Error err
+            | BareNeedMore ->
+                Error RingError.CorruptedFrame
+            | BareRejected _ ->
+                Error RingError.CorruptedFrame
