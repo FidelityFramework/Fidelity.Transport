@@ -1,0 +1,520 @@
+///{ Stratum Http/Core: Register-packed BitPacked RespSpan and zero-allocation contiguous HTTP
+     status-line + Date + Content-Length + headers + body formatter (Fidelity.Transport #4, TR-006, TR-019).
+     Cherry-picked from twelve-dollar-server-challenge (`Domain.clef` `RespSpan` + `Http.clef` fast
+     decimal/ASCII writers), integrated with sticky `Cursor.Fault` and zero intermediate string allocations.
+}///
+module Fidelity.Transport.Http.Core.RespSpan
+
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Http.Core.HttpTypes
+open Fidelity.Transport.Http.Core.UtcClock
+
+/// Wire-ready response span inside a TX buffer/slab (42 bits packed into 1 register).
+type RespSpan : struct(layout = BitPacked) = {
+    Off: int
+    Len: int
+    Ok: bool
+}
+    invariant (0 <= Off && Off <= 16777215 && 0 <= Len && Len <= 131071)
+
+// ProofKernel Tier 2 guard: BitPacked RespSpan bounds fit inside [0..16777215] x [0..131071].
+prove tr_respspan_pack_bounds (off: int) (len: int) =
+    require (0 <= off && off <= 16777215 && 0 <= len && len <= 131071)
+    ensure (0 <= off + len && off + len <= 16908286)
+
+// ProofKernel Tier 2 guard: faulted Cursor yields zero-length non-ok span.
+prove tr_respspan_fault_returns_not_ok (faultCode: int) (len: int) =
+    require (faultCode > 0 && 0 <= len && len <= 131071)
+    let spanLen = if faultCode = 0 then len else 0
+    ensure (spanLen = 0)
+
+signature
+    val emptyRespSpan () : RespSpan
+    val okRespSpan (off: int) (len: int) : RespSpan
+    val finishRespSpan (startOff: int) (c: Cursor) : RespSpan
+    val reasonPhrase (code: int) : string
+    val appendByte (dst: int array) (cap: int) (pos: int) (b: int) : int
+    val appendAscii (dst: int array) (cap: int) (pos: int) (s: string) : int
+    val appendInt64 (dst: int array) (cap: int) (pos: int) (v: int) : int
+    val writeByte (dst: View<int>) (c: Cursor) (b: int) : Cursor
+    val writeAscii (dst: View<int>) (c: Cursor) (s: string) : Cursor
+    val writeInt64 (dst: View<int>) (c: Cursor) (v: int) : Cursor
+    val writeStatusLine (dst: View<int>) (c: Cursor) (version: HttpVersion) (statusCode: int) : Cursor
+    val writeHeader (dst: View<int>) (c: Cursor) (name: string) (value: string) : Cursor
+    val writeHeaderSpan (dst: View<int>) (c: Cursor) (src: ReadOnlyView<int>) (span: HttpHeaderSpan) : Cursor
+    val writeDateHeader (dst: View<int>) (c: Cursor) (epochSec: int) (cache: HttpDateCache) : Cursor
+    val writeContentLengthHeader (dst: View<int>) (c: Cursor) (bodyLen: int) : Cursor
+    val writeHeaderEnd (dst: View<int>) (c: Cursor) : Cursor
+    val writeBody (dst: View<int>) (c: Cursor) (body: ReadOnlyView<int>) (bodyOff: int) (bodyLen: int) : Cursor
+    val formatResponse (dst: View<int>) (c: Cursor) (version: HttpVersion) (statusCode: int) (epochSec: int) (dateCache: HttpDateCache) (contentType: string) (extraHeaders: HttpHeader array) (body: ReadOnlyView<int>) (bodyOff: int) (bodyLen: int) : RespSpan * Cursor
+end
+module RespSpan : gradeZero =
+    let emptyRespSpan () : RespSpan =
+        { Off = 0; Len = 0; Ok = false }
+
+    let okRespSpan (off: int) (len: int) : RespSpan =
+        if off >= 0 && off <= 16777215 && len >= 0 && len <= 131071 then
+            { Off = off; Len = len; Ok = true }
+        else
+            { Off = 0; Len = 0; Ok = false }
+
+    let finishRespSpan (startOff: int) (c: Cursor) : RespSpan =
+        if Faults.isFaulted c || startOff < 0 || c.Offset < startOff then
+            emptyRespSpan ()
+        else
+            okRespSpan startOff (c.Offset - startOff)
+
+    let reasonPhrase (code: int) : string =
+        match code with
+        | 100 -> "Continue"
+        | 101 -> "Switching Protocols"
+        | 200 -> "OK"
+        | 201 -> "Created"
+        | 202 -> "Accepted"
+        | 204 -> "No Content"
+        | 206 -> "Partial Content"
+        | 301 -> "Moved Permanently"
+        | 302 -> "Found"
+        | 304 -> "Not Modified"
+        | 307 -> "Temporary Redirect"
+        | 308 -> "Permanent Redirect"
+        | 400 -> "Bad Request"
+        | 401 -> "Unauthorized"
+        | 403 -> "Forbidden"
+        | 404 -> "Not Found"
+        | 405 -> "Method Not Allowed"
+        | 408 -> "Request Timeout"
+        | 409 -> "Conflict"
+        | 411 -> "Length Required"
+        | 413 -> "Content Too Large"
+        | 415 -> "Unsupported Media Type"
+        | 426 -> "Upgrade Required"
+        | 429 -> "Too Many Requests"
+        | 431 -> "Request Header Fields Too Large"
+        | 500 -> "Internal Server Error"
+        | 501 -> "Not Implemented"
+        | 502 -> "Bad Gateway"
+        | 503 -> "Service Unavailable"
+        | 504 -> "Gateway Timeout"
+        | _ -> "Status"
+
+    let int64Digits (u: int) : int =
+        ensure (fun r -> r >= 1)
+        if u < 10 then 1
+        elif u < 100 then 2
+        elif u < 1000 then 3
+        elif u < 10000 then 4
+        elif u < 100000 then 5
+        elif u < 1000000 then 6
+        elif u < 10000000 then 7
+        elif u < 100000000 then 8
+        elif u < 1000000000 then 9
+        elif u < 10000000000 then 10
+        elif u < 100000000000 then 11
+        elif u < 1000000000000 then 12
+        else
+            let mutable x = u
+            let mutable d = 0
+            while x > 0 do
+                d <- d + 1
+                x <- x / 10
+            if d < 1 then 1 else d
+
+    // ---- Fast compact array writers (cherry-picked from twelve-dollar-server-challenge/src/Http.clef) ----
+
+    let appendByte (dst: int array) (cap: int) (pos: int) (b: int) : int =
+        let lim = if cap < dst.Length then cap else dst.Length
+        if pos < 0 || pos >= lim || b < 0 || b > 255 then -1
+        else
+            dst.[pos] <- b
+            pos + 1
+
+    let appendAscii (dst: int array) (cap: int) (pos: int) (s: string) : int =
+        let lim = if cap < dst.Length then cap else dst.Length
+        let n = s.Length
+        if pos < 0 || lim < 0 || pos > lim || n > lim - pos then -1
+        else
+            let mutable i = 0
+            while i < n do
+                dst.[pos + i] <- (int s.[i]) &&& 255
+                i <- i + 1
+            pos + n
+
+    /// Fast decimal formatter: 2 digits per division via exact reciprocal `(rem * 205) >>> 11`, writing backwards.
+    let appendInt64 (dst: int array) (cap: int) (pos: int) (v: int) : int =
+        let lim = if cap < dst.Length then cap else dst.Length
+        if pos < 0 || lim < 0 || pos > lim then -1
+        elif v >= 0 && v < 10 then
+            if pos >= lim then -1
+            else
+                dst.[pos] <- (48 + v) &&& 255
+                pos + 1
+        elif v >= 10 && v < 100 then
+            if 2 > lim - pos then -1
+            else
+                let hi = (v * 205) >>> 11
+                let lo = v - hi * 10
+                dst.[pos] <- (48 + hi) &&& 255
+                dst.[pos + 1] <- (48 + lo) &&& 255
+                pos + 2
+        elif v < 0 then
+            if v = (-9223372036854775807 - 1) then
+                appendAscii dst lim pos "-9223372036854775808"
+            else
+                let p1 = appendByte dst lim pos 45
+                if p1 < 0 then -1
+                else
+                    let u = 0 - v
+                    let n = int64Digits u
+                    if n > lim - p1 then -1
+                    else
+                        let endPos = p1 + n
+                        let mutable cur = u
+                        let mutable w = endPos
+                        while cur >= 100 do
+                            let q = cur / 100
+                            let rem = cur - q * 100
+                            let hi = (rem * 205) >>> 11
+                            let lo = rem - hi * 10
+                            w <- w - 2
+                            dst.[w] <- (48 + hi) &&& 255
+                            dst.[w + 1] <- (48 + lo) &&& 255
+                            cur <- q
+                        if cur >= 10 then
+                            let hi = (cur * 205) >>> 11
+                            let lo = cur - hi * 10
+                            dst.[p1] <- (48 + hi) &&& 255
+                            dst.[p1 + 1] <- (48 + lo) &&& 255
+                        else
+                            dst.[p1] <- (48 + cur) &&& 255
+                        endPos
+        else
+            let n = int64Digits v
+            if n > lim - pos then -1
+            else
+                let endPos = pos + n
+                let mutable u = v
+                let mutable w = endPos
+                while u >= 100 do
+                    let q = u / 100
+                    let rem = u - q * 100
+                    let hi = (rem * 205) >>> 11
+                    let lo = rem - hi * 10
+                    w <- w - 2
+                    dst.[w] <- (48 + hi) &&& 255
+                    dst.[w + 1] <- (48 + lo) &&& 255
+                    u <- q
+                if u >= 10 then
+                    let hi = (u * 205) >>> 11
+                    let lo = u - hi * 10
+                    dst.[pos] <- (48 + hi) &&& 255
+                    dst.[pos + 1] <- (48 + lo) &&& 255
+                else
+                    dst.[pos] <- (48 + u) &&& 255
+                endPos
+
+    // ---- Sticky-Cursor View<int> writers (zero OOB writes, atomic overflow fault) ----
+
+    let writeByte (dst: View<int>) (c: Cursor) (b: int) : Cursor =
+        Faults.writeOctet dst c b
+
+    let writeAscii (dst: View<int>) (c: Cursor) (s: string) : Cursor =
+        if Faults.isFaulted c then
+            c
+        elif c.Limit > View.length dst then
+            Faults.fail c FaultKind.FaultBoundsExceeded
+        else
+            let n = s.Length
+            if n > c.Limit - c.Offset then
+                Faults.fail c FaultKind.FaultBoundsExceeded
+            else
+                let mutable cur = c
+                let mutable i = 0
+                while i < n && Faults.isOk cur do
+                    let ch = int s.[i]
+                    if ch < 0 || ch > 255 then
+                        cur <- Faults.fail cur FaultKind.FaultInvalidOctet
+                    else
+                        cur <- Faults.writeOctet dst cur ch
+                    i <- i + 1
+                cur
+
+    let writeInt64 (dst: View<int>) (c: Cursor) (v: int) : Cursor =
+        if Faults.isFaulted c then
+            c
+        elif c.Limit > View.length dst then
+            Faults.fail c FaultKind.FaultBoundsExceeded
+        elif v = (-9223372036854775807 - 1) then
+            writeAscii dst c "-9223372036854775808"
+        elif v < 0 then
+            let u = 0 - v
+            let n = int64Digits u
+            if n + 1 > c.Limit - c.Offset then
+                Faults.fail c FaultKind.FaultBoundsExceeded
+            else
+                let c1 = Faults.writeOctet dst c 45
+                if Faults.isFaulted c1 then c1
+                else
+                    let startPos = c1.Offset
+                    let endPos = startPos + n
+                    let mutable remVal = u
+                    let mutable w = endPos
+                    while remVal >= 100 do
+                        let q = remVal / 100
+                        let rem = remVal - q * 100
+                        let hi = (rem * 205) >>> 11
+                        let lo = rem - hi * 10
+                        w <- w - 2
+                        dst.[w] <- (48 + hi) &&& 255
+                        dst.[w + 1] <- (48 + lo) &&& 255
+                        remVal <- q
+                    if remVal >= 10 then
+                        let hi = (remVal * 205) >>> 11
+                        let lo = remVal - hi * 10
+                        dst.[startPos] <- (48 + hi) &&& 255
+                        dst.[startPos + 1] <- (48 + lo) &&& 255
+                    else
+                        dst.[startPos] <- (48 + remVal) &&& 255
+                    Faults.advance c1 n
+        else
+            let n = int64Digits v
+            if n > c.Limit - c.Offset then
+                Faults.fail c FaultKind.FaultBoundsExceeded
+            else
+                let startPos = c.Offset
+                let endPos = startPos + n
+                let mutable u = v
+                let mutable w = endPos
+                while u >= 100 do
+                    let q = u / 100
+                    let rem = u - q * 100
+                    let hi = (rem * 205) >>> 11
+                    let lo = rem - hi * 10
+                    w <- w - 2
+                    dst.[w] <- (48 + hi) &&& 255
+                    dst.[w + 1] <- (48 + lo) &&& 255
+                    u <- q
+                if u >= 10 then
+                    let hi = (u * 205) >>> 11
+                    let lo = u - hi * 10
+                    dst.[startPos] <- (48 + hi) &&& 255
+                    dst.[startPos + 1] <- (48 + lo) &&& 255
+                else
+                    dst.[startPos] <- (48 + u) &&& 255
+                Faults.advance c n
+
+    let isValidHeaderNameChar (b: int) : bool =
+        // RFC 9110 token characters (tchar)
+        (b >= 48 && b <= 57)
+        || (b >= 65 && b <= 90)
+        || (b >= 97 && b <= 122)
+        || b = 33 || b = 35 || b = 36 || b = 37 || b = 38 || b = 39 || b = 42
+        || b = 43 || b = 45 || b = 46 || b = 94 || b = 95 || b = 96 || b = 124 || b = 126
+
+    let isValidHeaderValueChar (b: int) : bool =
+        // RFC 9110 field-vchar / SP / HTAB (rejects NUL, CR, LF, CTLs, DEL)
+        b = 9 || (b >= 32 && b <= 126)
+
+    let hasInvalidHeaderName (s: string) : bool =
+        if s.Length = 0 then true
+        else
+            let mutable bad = false
+            let mutable i = 0
+            while i < s.Length && not bad do
+                if not (isValidHeaderNameChar (int s.[i])) then bad <- true
+                i <- i + 1
+            bad
+
+    let hasInvalidHeaderValue (s: string) : bool =
+        let mutable bad = false
+        let mutable i = 0
+        while i < s.Length && not bad do
+            if not (isValidHeaderValueChar (int s.[i])) then bad <- true
+            i <- i + 1
+        bad
+
+    let isHttp1Version (version: HttpVersion) : bool =
+        match version with
+        | Http10 -> true
+        | Http11 -> true
+        | Http20 -> false
+        | Http30 -> false
+
+    let isBodylessStatus (statusCode: int) : bool =
+        (statusCode >= 100 && statusCode <= 199) || statusCode = 204 || statusCode = 205 || statusCode = 304
+
+    let asciiLowerEq (s: string) (lowerLit: string) : bool =
+        if s.Length <> lowerLit.Length then
+            false
+        else
+            let mutable eq = true
+            let mutable i = 0
+            while i < s.Length && eq do
+                let ch = int s.[i]
+                let lo = if ch >= 65 && ch <= 90 then ch + 32 else ch
+                if lo <> int lowerLit.[i] then eq <- false
+                i <- i + 1
+            eq
+
+    let isManagedFramingHeader (name: string) (emitDate: bool) (emitContentType: bool) : bool =
+        asciiLowerEq name "content-length"
+        || asciiLowerEq name "transfer-encoding"
+        || (emitDate && asciiLowerEq name "date")
+        || (emitContentType && asciiLowerEq name "content-type")
+
+    let hasManagedFramingHeader (headers: HttpHeader array) (emitDate: bool) (emitContentType: bool) : bool =
+        let mutable found = false
+        let mutable i = 0
+        while i < headers.Length && not found do
+            if isManagedFramingHeader headers.[i].Name emitDate emitContentType then
+                found <- true
+            i <- i + 1
+        found
+
+    let writeStatusLine (dst: View<int>) (c: Cursor) (version: HttpVersion) (statusCode: int) : Cursor =
+        if Faults.isFaulted c then
+            c
+        elif not (isHttp1Version version) then
+            Faults.fail c FaultKind.FaultProtocolViolation
+        elif statusCode < 100 || statusCode > 599 then
+            Faults.fail c FaultKind.FaultInvalidSyntax
+        else
+            let verStr =
+                match version with
+                | Http10 -> "HTTP/1.0 "
+                | Http11 -> "HTTP/1.1 "
+                | Http20 -> ""
+                | Http30 -> ""
+            let c1 = writeAscii dst c verStr
+            let c2 = writeInt64 dst c1 statusCode
+            let c3 = Faults.writeOctet dst c2 32
+            let c4 = writeAscii dst c3 (reasonPhrase statusCode)
+            let c5 = Faults.writeOctet dst c4 13
+            Faults.writeOctet dst c5 10
+
+    let writeHeader (dst: View<int>) (c: Cursor) (name: string) (value: string) : Cursor =
+        if Faults.isFaulted c then
+            c
+        elif hasInvalidHeaderName name || hasInvalidHeaderValue value then
+            Faults.fail c FaultKind.FaultInvalidSyntax
+        else
+            let need = name.Length + 2 + value.Length + 2
+            if need > c.Limit - c.Offset then
+                Faults.fail c FaultKind.FaultBoundsExceeded
+            else
+                let c1 = writeAscii dst c name
+                let c2 = Faults.writeOctet dst c1 58 // ':'
+                let c3 = Faults.writeOctet dst c2 32 // ' '
+                let c4 = writeAscii dst c3 value
+                let c5 = Faults.writeOctet dst c4 13
+                Faults.writeOctet dst c5 10
+
+    let writeHeaderSpan (dst: View<int>) (c: Cursor) (src: ReadOnlyView<int>) (span: HttpHeaderSpan) : Cursor =
+        if Faults.isFaulted c then
+            c
+        elif span.NameLen <= 0 || span.NameOff > View.length src || span.NameLen > View.length src - span.NameOff then
+            Faults.fail c FaultKind.FaultBoundsExceeded
+        elif span.ValOff > View.length src || span.ValLen > View.length src - span.ValOff then
+            Faults.fail c FaultKind.FaultBoundsExceeded
+        else
+            let mutable bad = false
+            let mutable i = 0
+            while i < span.NameLen && not bad do
+                if not (isValidHeaderNameChar src.[span.NameOff + i]) then bad <- true
+                i <- i + 1
+            i <- 0
+            while i < span.ValLen && not bad do
+                if not (isValidHeaderValueChar src.[span.ValOff + i]) then bad <- true
+                i <- i + 1
+            if bad then
+                Faults.fail c FaultKind.FaultInvalidSyntax
+            else
+                let need = span.NameLen + 2 + span.ValLen + 2
+                if need > c.Limit - c.Offset then
+                    Faults.fail c FaultKind.FaultBoundsExceeded
+                else
+                    let c1 = Faults.writeFrom dst c src span.NameOff span.NameLen
+                    let c2 = Faults.writeOctet dst c1 58
+                    let c3 = Faults.writeOctet dst c2 32
+                    let c4 = Faults.writeFrom dst c3 src span.ValOff span.ValLen
+                    let c5 = Faults.writeOctet dst c4 13
+                    Faults.writeOctet dst c5 10
+
+    let writeDateHeader (dst: View<int>) (c: Cursor) (epochSec: int) (cache: HttpDateCache) : Cursor =
+        if Faults.isFaulted c then
+            c
+        elif 6 + HTTP_DATE_LEN + 2 > c.Limit - c.Offset then
+            Faults.fail c FaultKind.FaultBoundsExceeded
+        else
+            let c1 = writeAscii dst c "Date: "
+            let c2 = UtcClock.writeHttpDateCached epochSec cache dst c1
+            let c3 = Faults.writeOctet dst c2 13
+            Faults.writeOctet dst c3 10
+
+    let writeContentLengthHeader (dst: View<int>) (c: Cursor) (bodyLen: int) : Cursor =
+        if Faults.isFaulted c then
+            c
+        elif bodyLen < 0 then
+            Faults.fail c FaultKind.FaultBoundsExceeded
+        else
+            let need = 16 + int64Digits bodyLen + 2
+            if need > c.Limit - c.Offset then
+                Faults.fail c FaultKind.FaultBoundsExceeded
+            else
+                let c1 = writeAscii dst c "Content-Length: "
+                let c2 = writeInt64 dst c1 bodyLen
+                let c3 = Faults.writeOctet dst c2 13
+                Faults.writeOctet dst c3 10
+
+    let writeHeaderEnd (dst: View<int>) (c: Cursor) : Cursor =
+        if Faults.isFaulted c then
+            c
+        elif 2 > c.Limit - c.Offset then
+            Faults.fail c FaultKind.FaultBoundsExceeded
+        else
+            let c1 = Faults.writeOctet dst c 13
+            Faults.writeOctet dst c1 10
+
+    let writeBody (dst: View<int>) (c: Cursor) (body: ReadOnlyView<int>) (bodyOff: int) (bodyLen: int) : Cursor =
+        Faults.writeFrom dst c body bodyOff bodyLen
+
+    /// Contiguous zero-copy HTTP response formatter writing status line, optional Date,
+    /// optional Content-Type, Content-Length, extra headers, CRLF separator, and body directly
+    /// into `dst` via `Cursor`. On overflow or syntax fault, returns `(emptyRespSpan (), faultedCursor)`
+    /// with sticky `Cursor.Fault` and zero out-of-bounds writes.
+    let formatResponse (dst: View<int>) (c: Cursor) (version: HttpVersion) (statusCode: int) (epochSec: int) (dateCache: HttpDateCache) (contentType: string) (extraHeaders: HttpHeader array) (body: ReadOnlyView<int>) (bodyOff: int) (bodyLen: int) : RespSpan * Cursor =
+        let startOff = c.Offset
+        if Faults.isFaulted c then
+            (emptyRespSpan (), c)
+        elif not (isHttp1Version version) then
+            (emptyRespSpan (), Faults.fail c FaultKind.FaultProtocolViolation)
+        elif statusCode < 100 || statusCode > 599 then
+            (emptyRespSpan (), Faults.fail c FaultKind.FaultInvalidSyntax)
+        elif bodyOff < 0 || bodyLen < 0 || bodyOff > View.length body || bodyLen > View.length body - bodyOff then
+            let fc = Faults.fail c FaultKind.FaultBoundsExceeded
+            (emptyRespSpan (), fc)
+        elif isBodylessStatus statusCode && bodyLen > 0 then
+            (emptyRespSpan (), Faults.fail c FaultKind.FaultProtocolViolation)
+        elif hasManagedFramingHeader extraHeaders (epochSec >= 0) (contentType.Length > 0) then
+            (emptyRespSpan (), Faults.fail c FaultKind.FaultProtocolViolation)
+        else
+            let mutable cur = writeStatusLine dst c version statusCode
+            if epochSec >= 0 then
+                cur <- writeDateHeader dst cur epochSec dateCache
+            if contentType.Length > 0 then
+                cur <- writeHeader dst cur "Content-Type" contentType
+            if not (isBodylessStatus statusCode) then
+                cur <- writeContentLengthHeader dst cur bodyLen
+            let mutable i = 0
+            while i < extraHeaders.Length && Faults.isOk cur do
+                let h = extraHeaders.[i]
+                cur <- writeHeader dst cur h.Name h.Value
+                i <- i + 1
+            cur <- writeHeaderEnd dst cur
+            if bodyLen > 0 then
+                cur <- writeBody dst cur body bodyOff bodyLen
+            let span = finishRespSpan startOff cur
+            if not span.Ok && Faults.isOk cur then
+                (span, Faults.fail cur FaultKind.FaultBoundsExceeded)
+            else
+                (span, cur)

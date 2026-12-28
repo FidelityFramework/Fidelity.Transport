@@ -1,0 +1,192 @@
+///{ Stratum 0: Monotonic Timer/Deadline, Drain lifecycle state machine, and Ariel/DCont
+     cooperative readiness tokens (Fidelity.Transport #2, TR-004, TR-023, TR-025).
+     Pure-NTU Zone A core: zero wall-clock assumptions, zero heap closures, signature-sealed.
+}///
+module Fidelity.Transport.Contracts.Lifecycle
+
+open Fidelity.Transport.Contracts.Faults
+
+/// Monotonic nanosecond deadline value struct (zero wall-clock / UTC drift dependency).
+type DeadlineNs : struct = {
+    TargetNs: int
+    Armed: bool
+}
+    invariant (0 <= TargetNs)
+
+/// Bounded timer wheel registration token (generation-tagged slot, zero raw pointers).
+type TimerWheelToken : struct = {
+    Slot: int
+    Generation: int
+    Deadline: DeadlineNs
+}
+    invariant (0 <= Slot && 0 <= Generation)
+
+/// Monotonic graceful shutdown / drain phases (Open -> Draining -> HalfClosed -> Closed).
+/// Transitions are strictly non-decreasing; Closed can never revert to Open or Draining.
+type DrainPhase =
+    | DrainOpen = 0
+    | DrainDraining = 1
+    | DrainHalfClosed = 2
+    | DrainClosed = 3
+
+/// Graceful drain state with monotonic deadline and active in-flight counter.
+type DrainState : struct = {
+    Phase: DrainPhase
+    InFlight: int
+    Deadline: DeadlineNs
+}
+    invariant (0 <= InFlight)
+
+/// Bitmask readiness interest compatible with poll(2), epoll, kqueue, and io_uring reactors.
+type PollInterest =
+    | PollNone = 0
+    | PollRead = 1
+    | PollWrite = 2
+    | PollReadWrite = 3
+
+/// Cooperative Ariel / DCont readiness state returned by sans-IO protocol step functions.
+type PollState =
+    | PollPending = 0
+    | PollReadyRead = 1
+    | PollReadyWrite = 2
+    | PollReadyBoth = 3
+    | PollTimedOut = 4
+    | PollClosed = 5
+
+/// Opaque generation-tagged wake token for Ariel cooperative dispatch (zero heap closure).
+type WakeHandle : struct = {
+    ActorSlot: int
+    Generation: int
+    Interest: PollInterest
+}
+    invariant (0 <= ActorSlot && 0 <= Generation)
+
+/// Bounded cooperative execution budget handed to a transport turn by Ariel/Prospero.
+type ContinuationBudget : struct = {
+    RemainingOps: int
+    MaxBytesPerTurn: int
+}
+    invariant (0 <= RemainingOps && 0 <= MaxBytesPerTurn)
+
+/// Generic step outcome for sans-IO protocol state machines.
+type StepResult =
+    | StepContinue of PollInterest
+    | StepProgress of int * PollInterest
+    | StepCompleted
+    | StepFailed of TransportError
+
+// ProofKernel Tier 2 guard: Drain phase transitions are strictly monotonic (0 -> 1 -> 2 -> 3).
+prove tr_drain_phase_monotonic (p0: int) (p1: int) =
+    require (0 <= p0 && p0 <= 3 && 0 <= p1 && p1 <= 3 && p0 <= p1)
+    ensure (p1 >= p0 && (p0 <> 3 || p1 = 3))
+
+// ProofKernel Tier 2 guard: Monotonic deadline expiration is sound and non-negative.
+prove tr_deadline_remaining_nonneg (nowNs: int) (targetNs: int) =
+    require (0 <= nowNs && 0 <= targetNs)
+    let rem = if targetNs > nowNs then targetNs - nowNs else 0
+    ensure (rem >= 0 && (nowNs < targetNs || rem = 0))
+
+signature
+    val unarmedDeadline () : DeadlineNs
+    val deadlineAfter (nowNs: int) (deltaNs: int) : Result<DeadlineNs, TransportError>
+    val isExpired (nowNs: int) (d: DeadlineNs) : bool
+    val remainingNs (nowNs: int) (d: DeadlineNs) : int
+    val openDrain () : DrainState
+    val admitWork (ds: DrainState) : Result<DrainState, TransportError>
+    val completeWork (ds: DrainState) : Result<DrainState, TransportError>
+    val beginDrain (ds: DrainState) (deadline: DeadlineNs) : Result<DrainState, TransportError>
+    val enterHalfClosed (ds: DrainState) : Result<DrainState, TransportError>
+    val finishClose (ds: DrainState) : DrainState
+    val transitionDrain (ds: DrainState) (targetPhase: DrainPhase) (deadline: DeadlineNs) : Result<DrainState, TransportError>
+    val isDrained (ds: DrainState) (nowNs: int) : bool
+    val createBudget (maxOps: int) (maxBytes: int) : Result<ContinuationBudget, TransportError>
+    val consumeOp (b: ContinuationBudget) : Result<ContinuationBudget, TransportError>
+    val createWakeHandle (slot: int) (gen: int) (interest: PollInterest) : Result<WakeHandle, TransportError>
+end
+module Lifecycle : gradeZero =
+    let literal MAX_NS = 4611686018427387903
+
+    let unarmedDeadline () : DeadlineNs =
+        { TargetNs = 0; Armed = false }
+
+    let deadlineAfter (nowNs: int) (deltaNs: int) : Result<DeadlineNs, TransportError> =
+        if nowNs < 0 || deltaNs < 0 || nowNs > MAX_NS || deltaNs > MAX_NS - nowNs then
+            Error (ErrFault FaultKind.FaultLengthOverflow)
+        else
+            Ok { TargetNs = nowNs + deltaNs; Armed = true }
+
+    let isExpired (nowNs: int) (d: DeadlineNs) : bool =
+        if not d.Armed then false
+        elif nowNs < 0 then false
+        else nowNs >= d.TargetNs
+
+    let remainingNs (nowNs: int) (d: DeadlineNs) : int =
+        ensure (fun r -> r >= 0)
+        if not d.Armed || nowNs < 0 then 0
+        elif d.TargetNs > nowNs then d.TargetNs - nowNs
+        else 0
+
+    let openDrain () : DrainState =
+        { Phase = DrainPhase.DrainOpen; InFlight = 0; Deadline = unarmedDeadline () }
+
+    let admitWork (ds: DrainState) : Result<DrainState, TransportError> =
+        if ds.Phase <> DrainPhase.DrainOpen then
+            Error ErrInvalidStateTransition
+        elif ds.InFlight >= MAX_NS then
+            Error ErrCapacityExhausted
+        else
+            Ok { Phase = ds.Phase; InFlight = ds.InFlight + 1; Deadline = ds.Deadline }
+
+    let completeWork (ds: DrainState) : Result<DrainState, TransportError> =
+        if ds.InFlight <= 0 then
+            Error ErrInvalidStateTransition
+        else
+            Ok { Phase = ds.Phase; InFlight = ds.InFlight - 1; Deadline = ds.Deadline }
+
+    let beginDrain (ds: DrainState) (deadline: DeadlineNs) : Result<DrainState, TransportError> =
+        if int ds.Phase > int DrainPhase.DrainDraining then
+            Error ErrInvalidStateTransition
+        else
+            Ok { Phase = DrainPhase.DrainDraining; InFlight = ds.InFlight; Deadline = deadline }
+
+    let enterHalfClosed (ds: DrainState) : Result<DrainState, TransportError> =
+        if int ds.Phase > int DrainPhase.DrainHalfClosed then
+            Error ErrInvalidStateTransition
+        else
+            Ok { Phase = DrainPhase.DrainHalfClosed; InFlight = ds.InFlight; Deadline = ds.Deadline }
+
+    let finishClose (ds: DrainState) : DrainState =
+        { Phase = DrainPhase.DrainClosed; InFlight = ds.InFlight; Deadline = ds.Deadline }
+
+    let transitionDrain (ds: DrainState) (targetPhase: DrainPhase) (deadline: DeadlineNs) : Result<DrainState, TransportError> =
+        if int targetPhase < int ds.Phase then
+            Error ErrInvalidStateTransition
+        else
+            let nextDeadline =
+                if targetPhase = DrainPhase.DrainDraining then deadline
+                else ds.Deadline
+            Ok { Phase = targetPhase; InFlight = ds.InFlight; Deadline = nextDeadline }
+
+    let isDrained (ds: DrainState) (nowNs: int) : bool =
+        if ds.Phase = DrainPhase.DrainClosed then true
+        elif ds.Phase = DrainPhase.DrainOpen then false
+        elif ds.InFlight = 0 then true
+        else isExpired nowNs ds.Deadline
+
+    let createBudget (maxOps: int) (maxBytes: int) : Result<ContinuationBudget, TransportError> =
+        if maxOps < 0 || maxBytes < 0 then
+            Error (ErrFault FaultKind.FaultBoundsExceeded)
+        else
+            Ok { RemainingOps = maxOps; MaxBytesPerTurn = maxBytes }
+
+    let consumeOp (b: ContinuationBudget) : Result<ContinuationBudget, TransportError> =
+        if b.RemainingOps <= 0 then
+            Error ErrWouldBlock
+        else
+            Ok { RemainingOps = b.RemainingOps - 1; MaxBytesPerTurn = b.MaxBytesPerTurn }
+
+    let createWakeHandle (slot: int) (gen: int) (interest: PollInterest) : Result<WakeHandle, TransportError> =
+        if slot < 0 || gen < 0 then
+            Error (ErrFault FaultKind.FaultBoundsExceeded)
+        else
+            Ok { ActorSlot = slot; Generation = gen; Interest = interest }

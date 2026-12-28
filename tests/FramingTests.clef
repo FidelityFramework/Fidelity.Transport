@@ -1,0 +1,969 @@
+///{ Executable Pure-NTU test suite for Stratum 1 Framing (Fidelity.Transport #3).
+     Covers:
+       - Positive controls: BareEnvelopeFramer (plain + real ML-DSA-65 PQ auth), CobsCrcFramer
+         (CRC-32C + CRC-16-CCITT KATs, 0x00/0xFF/>254 non-zero runs, 1-byte/3-byte/coalesced chunks),
+         DelimitedFramer (CRLF/LF/NUL/custom sentinel split across chunk boundaries).
+       - Exact-reason negative controls: oversized frame header (FaultLengthOverflow), replayed seqNo
+         (FaultReplayRejected), out-of-window seqNo (FaultReplayRejected), corrupted CRC-32C
+         (FaultChecksumMismatch), invalid COBS zero/code byte (FaultInvalidSyntax), unterminated line
+         past maxLineBytes (FaultLengthOverflow).
+       - Fault-injection controls: single-bit flip in ML-DSA-65 signature tag & payload (fail-closed
+         without advancing ReplayWindow), single-bit flip in COBS+CRC-32C payload (FaultChecksumMismatch),
+         short and overflowing noise bursts followed by 0x00 resynchronizing cleanly in 1 delimiter.
+}///
+module Fidelity.Transport.FramingTests
+
+open BAREWire.Framing
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Framing.DelimitedFramer
+open Fidelity.Transport.Framing.CobsCrcFramer
+open Fidelity.Transport.Framing.BareEnvelopeFramer
+open Fidelity.Cryptography.Random.Drbg
+open Fidelity.Cryptography.Signature.VerifyContracts
+open Fidelity.Cryptography.Signature.MlDsa
+open Fidelity.Cryptography.Signature.FnDsaVerify
+open Fidelity.Cryptography.Signature.FnDsaFixedPoint
+
+let slicesEqual (a: ReadOnlyView<int>) (aOff: int) (b: ReadOnlyView<int>) (bOff: int) (len: int) : bool =
+    if len < 0 || aOff < 0 || bOff < 0 || aOff + len > View.length a || bOff + len > View.length b then
+        false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while i < len && ok do
+            if a.[aOff + i] <> b.[bOff + i] then
+                ok <- false
+            i <- i + 1
+        ok
+
+// =========================================================================
+// 1. DelimitedFramer Tests
+// =========================================================================
+
+let testDelimitedPositiveAndSplit () : int =
+    let mutable fails = 0
+    match DelimitedFramer.crLfConfig 16 with
+    | Error _ -> fails <- fails + 1
+    | Ok cfg ->
+        // Encode two lines: "alpha\r\n" and "be\rta\r\r\n" (tests lone CR and double CR before LF!)
+        let wireBuf : int array = Array.zeroCreate 64
+        let wireV = View.ofArray wireBuf
+        let line1 = String.toBytes "alpha"
+        let line1Ro = View.asReadOnly (View.ofArray line1)
+        let line2 : int array = [ 98; 101; 13; 116; 97; 13 ] // "be\rta\r"
+        let line2Ro = View.asReadOnly (View.ofArray line2)
+        let c1 = DelimitedFramer.encodeLineInto cfg line1Ro 0 line1.Length wireV (Faults.create 64)
+        let c2 = DelimitedFramer.encodeLineInto cfg line2Ro 0 line2.Length wireV c1
+        if Faults.isFaulted c2 then fails <- fails + 1
+
+        // Decode 1 byte at a time (splits right between \r and \n!)
+        let wireRo = View.asReadOnly wireV
+        let outBuf : int array = Array.zeroCreate 16
+        let outV = View.ofArray outBuf
+        let outRo = View.asReadOnly outV
+        let mutable st = DelimitedFramer.createState ()
+        let mutable pos = 0
+        let mutable foundCount = 0
+        while pos < c2.Offset do
+            let chunkCur = Faults.createAt pos (pos + 1)
+            let (outc, stNext, cNext) = DelimitedFramer.stepDecode cfg st wireRo chunkCur outV
+            st <- stNext
+            if Faults.isFaulted cNext then fails <- fails + 1
+            match outc with
+            | DelimNeedMore -> ()
+            | DelimLine n ->
+                foundCount <- foundCount + 1
+                if foundCount = 1 then
+                    if n <> 5 || not (slicesEqual outRo 0 line1Ro 0 5) then fails <- fails + 1
+                elif foundCount = 2 then
+                    if n <> 6 || not (slicesEqual outRo 0 line2Ro 0 6) then fails <- fails + 1
+                else
+                    fails <- fails + 1
+            | DelimFault _ -> fails <- fails + 1
+            pos <- pos + 1
+        if foundCount <> 2 then fails <- fails + 1
+
+    // Test LF, NUL, and custom sentinel (0x1E) coalesced in 3-byte chunks
+    match DelimitedFramer.lfConfig 16, DelimitedFramer.nulConfig 16, DelimitedFramer.octetConfig 0x1E 16 with
+    | Ok lfCfg, Ok nulCfg, Ok octCfg ->
+        let lfData = String.toBytes "hi\nworld\n"
+        let lfRo = View.asReadOnly (View.ofArray lfData)
+        let outLf : int array = Array.zeroCreate 16
+        let outLfV = View.ofArray outLf
+        let mutable st = DelimitedFramer.createState ()
+        let mutable cur = Faults.create lfData.Length
+        let (o1, st1, cur1) = DelimitedFramer.stepDecode lfCfg st lfRo cur outLfV
+        let (o2, st2, cur2) = DelimitedFramer.stepDecode lfCfg st1 lfRo cur1 outLfV
+        match o1, o2 with
+        | DelimLine 2, DelimLine 5 ->
+            if Faults.isFaulted cur2 || cur2.Offset <> lfData.Length || DelimitedFramer.isFaulted st2 then fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        let nulData : int array = [ 65; 66; 0; 67; 0 ]
+        let nulRo = View.asReadOnly (View.ofArray nulData)
+        let (no1, nst1, ncur1) = DelimitedFramer.stepDecode nulCfg (DelimitedFramer.createState ()) nulRo (Faults.create 5) outLfV
+        let (no2, _, ncur2) = DelimitedFramer.stepDecode nulCfg nst1 nulRo ncur1 outLfV
+        match no1, no2 with
+        | DelimLine 2, DelimLine 1 ->
+            if Faults.isFaulted ncur2 || outLf.[0] <> 67 then fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        let octData : int array = [ 1; 2; 3; 0x1E ]
+        let octRo = View.asReadOnly (View.ofArray octData)
+        let (oo1, _, ocur1) = DelimitedFramer.stepDecode octCfg (DelimitedFramer.createState ()) octRo (Faults.create 4) outLfV
+        match oo1 with
+        | DelimLine 3 ->
+            if Faults.isFaulted ocur1 || outLf.[0] <> 1 || outLf.[2] <> 3 then fails <- fails + 1
+        | _ -> fails <- fails + 1
+    | _ -> fails <- fails + 1
+
+    fails
+
+let testDelimitedOverflowNegative () : int =
+    let mutable fails = 0
+    match DelimitedFramer.crLfConfig 4 with
+    | Error _ -> fails <- fails + 1
+    | Ok cfg ->
+        let outBuf : int array = Array.zeroCreate 4
+        let outV = View.ofArray outBuf
+        // Exact boundary 4 bytes + CRLF succeeds
+        let okData = String.toBytes "1234\r\n"
+        let okRo = View.asReadOnly (View.ofArray okData)
+        let (rOk, _, cOk) = DelimitedFramer.stepDecode cfg (DelimitedFramer.createState ()) okRo (Faults.create 6) outV
+        match rOk with
+        | DelimLine 4 -> if Faults.isFaulted cOk then fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        // 5 bytes without delimiter -> exact FaultLengthOverflow, sticky on cursor & state!
+        let badData = String.toBytes "12345\r\n"
+        let badRo = View.asReadOnly (View.ofArray badData)
+        let (rBad, stBad, cBad) = DelimitedFramer.stepDecode cfg (DelimitedFramer.createState ()) badRo (Faults.create 7) outV
+        match rBad with
+        | DelimFault FaultKind.FaultLengthOverflow ->
+            if cBad.Fault <> FaultKind.FaultLengthOverflow || not (DelimitedFramer.isFaulted stBad) then
+                fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        // Subsequent step preserves sticky FaultLengthOverflow
+        let (rSticky, _, cSticky) = DelimitedFramer.stepDecode cfg stBad okRo (Faults.create 6) outV
+        match rSticky with
+        | DelimFault FaultKind.FaultLengthOverflow ->
+            if cSticky.Fault <> FaultKind.FaultLengthOverflow then fails <- fails + 1
+        | _ -> fails <- fails + 1
+    fails
+
+let testDelimitedEmbeddedDelimiterNegative () : int =
+    let mutable fails = 0
+    let makeSentinelDst () : int array =
+        let buf : int array = Array.zeroCreate 32
+        let mutable i = 0
+        while i < 32 do
+            buf.[i] <- 0xAA
+            i <- i + 1
+        buf
+
+    // 1. CRLF mode rejects embedded \r\n without writing to dst
+    match DelimitedFramer.crLfConfig 16 with
+    | Error _ -> fails <- fails + 1
+    | Ok cfg ->
+        let dst = makeSentinelDst ()
+        let dstV = View.ofArray dst
+        let bad = String.toBytes "ab\r\ncd"
+        let badRo = View.asReadOnly (View.ofArray bad)
+        let cBad = DelimitedFramer.encodeLineInto cfg badRo 0 bad.Length dstV (Faults.create 32)
+        if cBad.Fault <> FaultKind.FaultInvalidSyntax || cBad.Offset <> 0 || dst.[0] <> 0xAA then
+            fails <- fails + 1
+
+        // Trailing \r\n inside payload also rejected
+        let badEnd = String.toBytes "abc\r\n"
+        let badEndRo = View.asReadOnly (View.ofArray badEnd)
+        let cEnd = DelimitedFramer.encodeLineInto cfg badEndRo 0 badEnd.Length dstV (Faults.create 32)
+        if cEnd.Fault <> FaultKind.FaultInvalidSyntax || cEnd.Offset <> 0 || dst.[0] <> 0xAA then
+            fails <- fails + 1
+
+        // Clean slice of a buffer whose outside bytes contain \r\n succeeds
+        let cCleanSlice = DelimitedFramer.encodeLineInto cfg badRo 0 2 dstV (Faults.create 32)
+        if Faults.isFaulted cCleanSlice || cCleanSlice.Offset <> 4 then
+            fails <- fails + 1
+
+    // 2. LF mode rejects embedded \n without writing to dst
+    match DelimitedFramer.lfConfig 16 with
+    | Error _ -> fails <- fails + 1
+    | Ok cfg ->
+        let dst = makeSentinelDst ()
+        let dstV = View.ofArray dst
+        let bad = String.toBytes "hi\nthere"
+        let badRo = View.asReadOnly (View.ofArray bad)
+        let cBad = DelimitedFramer.encodeLineInto cfg badRo 0 bad.Length dstV (Faults.create 32)
+        if cBad.Fault <> FaultKind.FaultInvalidSyntax || cBad.Offset <> 0 || dst.[0] <> 0xAA then
+            fails <- fails + 1
+
+    // 3. NUL mode rejects embedded 0x00 without writing to dst
+    match DelimitedFramer.nulConfig 16 with
+    | Error _ -> fails <- fails + 1
+    | Ok cfg ->
+        let dst = makeSentinelDst ()
+        let dstV = View.ofArray dst
+        let bad : int array = [ 65; 0; 66 ]
+        let badRo = View.asReadOnly (View.ofArray bad)
+        let cBad = DelimitedFramer.encodeLineInto cfg badRo 0 bad.Length dstV (Faults.create 32)
+        if cBad.Fault <> FaultKind.FaultInvalidSyntax || cBad.Offset <> 0 || dst.[0] <> 0xAA then
+            fails <- fails + 1
+
+    // 4. Custom sentinel mode (0x1E) rejects embedded 0x1E without writing to dst
+    match DelimitedFramer.octetConfig 0x1E 16 with
+    | Error _ -> fails <- fails + 1
+    | Ok cfg ->
+        let dst = makeSentinelDst ()
+        let dstV = View.ofArray dst
+        let bad : int array = [ 1; 0x1E; 2 ]
+        let badRo = View.asReadOnly (View.ofArray bad)
+        let cBad = DelimitedFramer.encodeLineInto cfg badRo 0 bad.Length dstV (Faults.create 32)
+        if cBad.Fault <> FaultKind.FaultInvalidSyntax || cBad.Offset <> 0 || dst.[0] <> 0xAA then
+            fails <- fails + 1
+    fails
+
+// =========================================================================
+// 2. CobsCrcFramer Tests (KATs, Round-trip, Negatives, Bit-Flip & 1-Delim Resync)
+// =========================================================================
+
+let testCrcKats () : int =
+    let mutable fails = 0
+    let checkBytes = String.toBytes "123456789"
+    let checkRo = View.asReadOnly (View.ofArray checkBytes)
+    let c32 = CobsCrcFramer.crc32c checkRo 0 checkBytes.Length
+    let c16 = CobsCrcFramer.crc16Ccitt checkRo 0 checkBytes.Length
+    if c32 <> 0xE3069283 then fails <- fails + 1
+    if c16 <> 0x29B1 then fails <- fails + 1
+    fails
+
+let verifyCobsRoundTrip (cfg: CobsConfig) (payload: int array) (chunkStep: int) : int =
+    let mutable fails = 0
+    let maxWire = CobsCrcFramer.maxEncodedBytes cfg
+    let wireBuf : int array = Array.zeroCreate maxWire
+    let wireV = View.ofArray wireBuf
+    let payRo = View.asReadOnly (View.ofArray payload)
+    let cEnc = CobsCrcFramer.encodeFrameInto cfg payRo 0 payload.Length wireV (Faults.create maxWire)
+    if Faults.isFaulted cEnc || cEnc.Offset < 2 then
+        fails <- fails + 1
+    else
+        // Zero-free guarantee before final delimiter, and final byte is 0x00!
+        if wireBuf.[cEnc.Offset - 1] <> 0 then fails <- fails + 1
+        let mutable k = 0
+        while k < cEnc.Offset - 1 do
+            if wireBuf.[k] = 0 then fails <- fails + 1
+            k <- k + 1
+
+        // Incremental decode in `chunkStep`-byte chunks
+        let wireRo = View.asReadOnly wireV
+        let outBuf : int array = Array.zeroCreate (CobsCrcFramer.maxRawBytes cfg)
+        let outV = View.ofArray outBuf
+        let outRo = View.asReadOnly outV
+        let mutable st = CobsCrcFramer.createState ()
+        let mutable pos = 0
+        let mutable decoded = false
+        while pos < cEnc.Offset do
+            let endPos = if pos + chunkStep <= cEnc.Offset then pos + chunkStep else cEnc.Offset
+            let cur = Faults.createAt pos endPos
+            let (res, stNext, cNext) = CobsCrcFramer.stepDecode cfg st wireRo cur outV
+            st <- stNext
+            if Faults.isFaulted cNext then fails <- fails + 1
+            match res with
+            | CobsNeedMore -> ()
+            | CobsFrame n ->
+                if decoded || n <> payload.Length || not (slicesEqual outRo 0 payRo 0 payload.Length) then
+                    fails <- fails + 1
+                decoded <- true
+            | CobsRejected _ -> fails <- fails + 1
+            pos <- endPos
+        if not decoded then fails <- fails + 1
+    fails
+
+let testCobsPositiveCases () : int =
+    let mutable fails = 0
+    match CobsCrcFramer.createConfig CrcAlgorithm.Crc32C 600, CobsCrcFramer.createConfig CrcAlgorithm.Crc16Ccitt 600 with
+    | Ok cfg32, Ok cfg16 ->
+        // Empty payload
+        let pEmpty : int array = Array.zeroCreate 0
+        fails <- fails + verifyCobsRoundTrip cfg32 pEmpty 1
+        fails <- fails + verifyCobsRoundTrip cfg16 pEmpty 1
+
+        // Payloads with 0x00 and 0xFF
+        let pZeros : int array = [ 0; 0xFF; 0; 0; 0x11; 0x22; 0xFF; 0 ]
+        fails <- fails + verifyCobsRoundTrip cfg32 pZeros 1
+        fails <- fails + verifyCobsRoundTrip cfg32 pZeros 3
+        fails <- fails + verifyCobsRoundTrip cfg16 pZeros 2
+
+        // Exact 254 non-zero bytes, 255 non-zero bytes, and 300 non-zero bytes (>254 run!)
+        let p254 : int array = Array.zeroCreate 254
+        let mutable i = 0
+        while i < 254 do
+            p254.[i] <- 1 + (i % 254)
+            i <- i + 1
+        fails <- fails + verifyCobsRoundTrip cfg32 p254 3
+
+        let p300 : int array = Array.zeroCreate 300
+        let mutable j = 0
+        while j < 300 do
+            p300.[j] <- 1 + ((j * 7) % 255)
+            j <- j + 1
+        fails <- fails + verifyCobsRoundTrip cfg32 p300 1
+        fails <- fails + verifyCobsRoundTrip cfg32 p300 300
+        fails <- fails + verifyCobsRoundTrip cfg16 p300 7
+
+        // Multi-frame coalesced stream (2 frames back-to-back in one buffer)
+        let coalBuf : int array = Array.zeroCreate 128
+        let coalV = View.ofArray coalBuf
+        let f1 : int array = [ 10; 0; 20 ]
+        let f2 : int array = [ 0xFF; 0xFE; 0x00; 0x01; 0x02 ]
+        let f1Ro = View.asReadOnly (View.ofArray f1)
+        let f2Ro = View.asReadOnly (View.ofArray f2)
+        let c1 = CobsCrcFramer.encodeFrameInto cfg32 f1Ro 0 3 coalV (Faults.create 128)
+        let c2 = CobsCrcFramer.encodeFrameInto cfg32 f2Ro 0 5 coalV c1
+        if Faults.isFaulted c2 then fails <- fails + 1
+        let coalRo = View.asReadOnly coalV
+        let decOut : int array = Array.zeroCreate (CobsCrcFramer.maxRawBytes cfg32)
+        let decV = View.ofArray decOut
+        let decRo = View.asReadOnly decV
+        let (r1, s1, rc1) = CobsCrcFramer.stepDecode cfg32 (CobsCrcFramer.createState ()) coalRo (Faults.create c2.Offset) decV
+        match r1 with
+        | CobsFrame 3 -> if not (slicesEqual decRo 0 f1Ro 0 3) then fails <- fails + 1
+        | _ -> fails <- fails + 1
+        let (r2, _, rc2) = CobsCrcFramer.stepDecode cfg32 s1 coalRo rc1 decV
+        match r2 with
+        | CobsFrame 5 ->
+            if Faults.isFaulted rc2 || rc2.Offset <> c2.Offset || not (slicesEqual decRo 0 f2Ro 0 5) then
+                fails <- fails + 1
+        | _ -> fails <- fails + 1
+    | _ -> fails <- fails + 1
+    fails
+
+let testCobsNegativesAndResync () : int =
+    let mutable fails = 0
+    match CobsCrcFramer.createConfig CrcAlgorithm.Crc32C 32 with
+    | Error _ -> fails <- fails + 1
+    | Ok cfg ->
+        let outBuf : int array = Array.zeroCreate (CobsCrcFramer.maxRawBytes cfg)
+        let outV = View.ofArray outBuf
+        let outRo = View.asReadOnly outV
+
+        // Encode a valid reference frame
+        let goodPay : int array = [ 0x41; 0x42; 0x43; 0x44; 0x00; 0x55; 0x66 ]
+        let goodRo = View.asReadOnly (View.ofArray goodPay)
+        let wire : int array = Array.zeroCreate 64
+        let wireV = View.ofArray wire
+        let cEnc = CobsCrcFramer.encodeFrameInto cfg goodRo 0 goodPay.Length wireV (Faults.create 64)
+        let frameLen = cEnc.Offset
+        if Faults.isFaulted cEnc || frameLen < 12 then fails <- fails + 1
+
+        // 1. Fault-injection: flip 1 bit in payload byte -> exact FaultChecksumMismatch
+        let flipped : int array = Array.zeroCreate frameLen
+        let mutable i = 0
+        while i < frameLen do
+            flipped.[i] <- wire.[i]
+            i <- i + 1
+        // Byte 1 is the first payload octet (0x41 -> 0x40, still non-zero so COBS structure stays valid)
+        flipped.[1] <- flipped.[1] ^^^ 1
+        let flipRo = View.asReadOnly (View.ofArray flipped)
+        let (rFlip, stFlip, cFlip) = CobsCrcFramer.stepDecode cfg (CobsCrcFramer.createState ()) flipRo (Faults.create frameLen) outV
+        match rFlip with
+        | CobsRejected FaultKind.FaultChecksumMismatch ->
+            if cFlip.Fault <> FaultKind.FaultChecksumMismatch || not (CobsCrcFramer.isFaulted stFlip) then
+                fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        // 2. Exact-reason negative: corrupted CRC-32C trailer byte -> FaultChecksumMismatch
+        let badCrc : int array = Array.zeroCreate frameLen
+        let mutable j = 0
+        while j < frameLen do
+            badCrc.[j] <- wire.[j]
+            j <- j + 1
+        // Flip a bit in the last non-zero byte before 0x00 delimiter (inside CRC trailer)
+        let lastBodyIdx = frameLen - 2
+        badCrc.[lastBodyIdx] <- if (badCrc.[lastBodyIdx] ^^^ 2) = 0 then badCrc.[lastBodyIdx] ^^^ 4 else badCrc.[lastBodyIdx] ^^^ 2
+        let badCrcRo = View.asReadOnly (View.ofArray badCrc)
+        let (rBadCrc, _, cBadCrc) = CobsCrcFramer.stepDecode cfg (CobsCrcFramer.createState ()) badCrcRo (Faults.create frameLen) outV
+        match rBadCrc with
+        | CobsRejected FaultKind.FaultChecksumMismatch ->
+            if cBadCrc.Fault <> FaultKind.FaultChecksumMismatch then fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        // 3. Exact-reason negative: invalid COBS zero byte (code says 5 bytes follow, hits 0x00 after 2) -> FaultInvalidSyntax
+        let badCobs : int array = [ 0x06; 0x11; 0x22; 0x00 ]
+        let badCobsRo = View.asReadOnly (View.ofArray badCobs)
+        let (rBadCobs, _, cBadCobs) = CobsCrcFramer.stepDecode cfg (CobsCrcFramer.createState ()) badCobsRo (Faults.create 4) outV
+        match rBadCobs with
+        | CobsRejected FaultKind.FaultInvalidSyntax ->
+            if cBadCobs.Fault <> FaultKind.FaultInvalidSyntax then fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        // 4. Fault-injection: short noise burst + 0x00 + valid frame -> 1-delimiter deterministic resync!
+        let noisePlusValid : int array = Array.zeroCreate (5 + frameLen)
+        noisePlusValid.[0] <- 0xDE
+        noisePlusValid.[1] <- 0xAD
+        noisePlusValid.[2] <- 0xBE
+        noisePlusValid.[3] <- 0xEF
+        noisePlusValid.[4] <- 0x00
+        let mutable m = 0
+        while m < frameLen do
+            noisePlusValid.[5 + m] <- wire.[m]
+            m <- m + 1
+        let npvRo = View.asReadOnly (View.ofArray noisePlusValid)
+        let (rNoise, stNoise, cNoise) = CobsCrcFramer.stepDecode cfg (CobsCrcFramer.createState ()) npvRo (Faults.create noisePlusValid.Length) outV
+        match rNoise with
+        | CobsRejected FaultKind.FaultInvalidSyntax ->
+            if cNoise.Offset <> 5 then fails <- fails + 1
+        | _ -> fails <- fails + 1
+        let stResync = CobsCrcFramer.resumeResync stNoise
+        let curResync = Faults.createAt cNoise.Offset noisePlusValid.Length
+        let (rAfterNoise, _, cAfterNoise) = CobsCrcFramer.stepDecode cfg stResync npvRo curResync outV
+        match rAfterNoise with
+        | CobsFrame n ->
+            if Faults.isFaulted cAfterNoise || n <> goodPay.Length || not (slicesEqual outRo 0 goodRo 0 goodPay.Length) then
+                fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        // 5. Fault-injection: overflowing non-zero noise burst (> maxPayload + trailer) + single 0x00 + valid frame -> 1-delimiter resync!
+        let bigNoiseLen = 60
+        let bigStream : int array = Array.zeroCreate (bigNoiseLen + 1 + frameLen)
+        let mutable q = 0
+        while q < bigNoiseLen do
+            bigStream.[q] <- 0x5A
+            q <- q + 1
+        bigStream.[bigNoiseLen] <- 0x00
+        let mutable r = 0
+        while r < frameLen do
+            bigStream.[bigNoiseLen + 1 + r] <- wire.[r]
+            r <- r + 1
+        let bigRo = View.asReadOnly (View.ofArray bigStream)
+        let (rOvf, stOvf, cOvf) = CobsCrcFramer.stepDecode cfg (CobsCrcFramer.createState ()) bigRo (Faults.create bigStream.Length) outV
+        match rOvf with
+        | CobsRejected FaultKind.FaultLengthOverflow ->
+            if cOvf.Fault <> FaultKind.FaultLengthOverflow || not stOvf.ResyncToDelim then fails <- fails + 1
+        | _ -> fails <- fails + 1
+        let stOvfResync = CobsCrcFramer.resumeResync stOvf
+        let curOvfResync = Faults.createAt cOvf.Offset bigStream.Length
+        let (rOvfRec, _, cOvfRec) = CobsCrcFramer.stepDecode cfg stOvfResync bigRo curOvfResync outV
+        match rOvfRec with
+        | CobsFrame n ->
+            if Faults.isFaulted cOvfRec || n <> goodPay.Length || not (slicesEqual outRo 0 goodRo 0 goodPay.Length) then
+                fails <- fails + 1
+        | _ -> fails <- fails + 1
+    fails
+
+// =========================================================================
+// 3. BareEnvelopeFramer Tests (Plain, Anti-Replay Window, Real ML-DSA-65 PQ Auth)
+// =========================================================================
+
+let testReplayWindowExact () : int =
+    let mutable fails = 0
+    let w0 = BareEnvelopeFramer.createReplayWindow ()
+    // seq 0 rejected
+    match BareEnvelopeFramer.replayWindowAccept w0 0 with
+    | Error FaultKind.FaultReplayRejected -> ()
+    | _ -> fails <- fails + 1
+
+    // seq 1 -> 100 accepted
+    match BareEnvelopeFramer.replayWindowAccept w0 1 with
+    | Error _ -> fails <- fails + 1
+    | Ok w1 ->
+        match BareEnvelopeFramer.replayWindowAccept w1 100 with
+        | Error _ -> fails <- fails + 1
+        | Ok w2 ->
+            // Duplicate 100 rejected
+            match BareEnvelopeFramer.replayWindowAccept w2 100 with
+            | Error FaultKind.FaultReplayRejected -> ()
+            | _ -> fails <- fails + 1
+            // Exact lower edge of 64-entry window: 100 - 63 = 37 accepted (tests bit 63!)
+            match BareEnvelopeFramer.replayWindowAccept w2 37 with
+            | Error _ -> fails <- fails + 1
+            | Ok w3 ->
+                // Duplicate 37 (bit 63 already set!) rejected
+                match BareEnvelopeFramer.replayWindowAccept w3 37 with
+                | Error FaultKind.FaultReplayRejected -> ()
+                | _ -> fails <- fails + 1
+                // Out-of-window old sequence: 100 - 64 = 36 rejected!
+                match BareEnvelopeFramer.replayWindowAccept w3 36 with
+                | Error FaultKind.FaultReplayRejected -> ()
+                | _ -> fails <- fails + 1
+                // Out-of-order unseen inside window: 99 accepted
+                match BareEnvelopeFramer.replayWindowAccept w3 99 with
+                | Error _ -> fails <- fails + 1
+                | Ok w4 ->
+                    // Jump > 64 forward (to 200): old 100 now out-of-window -> rejected
+                    match BareEnvelopeFramer.replayWindowAccept w4 200 with
+                    | Error _ -> fails <- fails + 1
+                    | Ok w5 ->
+                        match BareEnvelopeFramer.replayWindowAccept w5 100 with
+                        | Error FaultKind.FaultReplayRejected -> ()
+                        | _ -> fails <- fails + 1
+    fails
+
+let testBarePlainAndNegatives () : int =
+    let mutable fails = 0
+    match BareEnvelopeFramer.createConfig 128 PqAuthAlgorithm.PqAuthNone true with
+    | Error _ -> fails <- fails + 1
+    | Ok cfg ->
+        let wire : int array = Array.zeroCreate 256
+        let wireV = View.ofArray wire
+        let pay1 = String.toBytes "hello-bare-1"
+        let pay2 = String.toBytes "hello-bare-2"
+        let p1Ro = View.asReadOnly (View.ofArray pay1)
+        let p2Ro = View.asReadOnly (View.ofArray pay2)
+        // Encode two coalesced frames with large 64-bit seqNos
+        let seq1 = 4294967300
+        let seq2 = 4294967301
+        let c1 = BareEnvelopeFramer.encodePlainInto cfg KindAsk 0x12345678 seq1 p1Ro 0 pay1.Length wireV (Faults.create 256)
+        let c2 = BareEnvelopeFramer.encodePlainInto cfg KindReply 0x12345678 seq2 p2Ro 0 pay2.Length wireV c1
+        if Faults.isFaulted c2 then fails <- fails + 1
+
+        // Decode 3 bytes at a time across both coalesced frames
+        let wireRo = View.asReadOnly wireV
+        let emptyPk : int array = Array.zeroCreate 0
+        let emptyPkRo = View.asReadOnly (View.ofArray emptyPk)
+        let staging : int array = Array.zeroCreate (BareEnvelopeFramer.requiredStagingBytes cfg)
+        let stagingV = View.ofArray staging
+        let stagingRo = View.asReadOnly stagingV
+        let mutable st = BareEnvelopeFramer.createDecodeState ()
+        let mutable win = BareEnvelopeFramer.createReplayWindow ()
+        let mutable pos = 0
+        let mutable got = 0
+        while pos < c2.Offset do
+            let endPos = if pos + 3 <= c2.Offset then pos + 3 else c2.Offset
+            let mutable cur = Faults.createAt pos endPos
+            while cur.Offset < cur.Limit && not (Faults.isFaulted cur) do
+                let (outc, stNext, winNext, cNext) = BareEnvelopeFramer.stepDecode cfg st win emptyPkRo wireRo cur stagingV
+                st <- stNext
+                win <- winNext
+                cur <- cNext
+                match outc with
+                | BareNeedMore -> ()
+                | BareDecoded hdr ->
+                    got <- got + 1
+                    if got = 1 then
+                        if hdr.Version <> 1 || hdr.Kind <> KindAsk || hdr.Correlation <> 0x12345678 || hdr.SeqNo <> seq1 || hdr.PayloadLen <> pay1.Length then
+                            fails <- fails + 1
+                        if not (slicesEqual stagingRo hdr.PayloadOffset p1Ro 0 pay1.Length) then fails <- fails + 1
+                    elif got = 2 then
+                        if hdr.Kind <> KindReply || hdr.SeqNo <> seq2 || hdr.PayloadLen <> pay2.Length then
+                            fails <- fails + 1
+                        if not (slicesEqual stagingRo hdr.PayloadOffset p2Ro 0 pay2.Length) then fails <- fails + 1
+                    else
+                        fails <- fails + 1
+                | BareRejected _ -> fails <- fails + 1
+            pos <- endPos
+        if got <> 2 then fails <- fails + 1
+
+        // Exact-reason negative: replay seq1 -> FaultReplayRejected & sticky Cursor.Fault!
+        let (rRep, stRep, _, cRep) = BareEnvelopeFramer.stepDecode cfg st win emptyPkRo wireRo (Faults.create c1.Offset) stagingV
+        match rRep with
+        | BareRejected FaultKind.FaultReplayRejected ->
+            if cRep.Fault <> FaultKind.FaultReplayRejected || not (BareEnvelopeFramer.isFaulted stRep) then
+                fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        // Exact-reason negative: out-of-window old sequence on the wire (HighestSeq=4294967301, old=4294967200, diff=101 >= 64) -> FaultReplayRejected!
+        let oldWire : int array = Array.zeroCreate 128
+        let oldWireV = View.ofArray oldWire
+        let cOldEnc = BareEnvelopeFramer.encodePlainInto cfg KindTell 0 4294967200 p1Ro 0 pay1.Length oldWireV (Faults.create 128)
+        let oldWireRo = View.asReadOnly oldWireV
+        let (rOld, _, _, cOld) = BareEnvelopeFramer.stepDecode cfg (BareEnvelopeFramer.createDecodeState ()) win emptyPkRo oldWireRo (Faults.create cOldEnc.Offset) stagingV
+        match rOld with
+        | BareRejected FaultKind.FaultReplayRejected ->
+            if cOld.Fault <> FaultKind.FaultReplayRejected then fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        // Exact-reason negative: oversized frame header (bodyLen = 129 > MaxFrameBytes 128) -> FaultLengthOverflow!
+        let ovfWire : int array = [ 129; 0; 0; 0; 1; 0; 0; 0 ]
+        let ovfRo = View.asReadOnly (View.ofArray ovfWire)
+        let (rOvf, stOvf, _, cOvf) = BareEnvelopeFramer.stepDecode cfg (BareEnvelopeFramer.createDecodeState ()) (BareEnvelopeFramer.createReplayWindow ()) emptyPkRo ovfRo (Faults.create 8) stagingV
+        match rOvf with
+        | BareRejected FaultKind.FaultLengthOverflow ->
+            if cOvf.Fault <> FaultKind.FaultLengthOverflow || not (BareEnvelopeFramer.isFaulted stOvf) then
+                fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        // Exact-reason negative: version mismatch (ver = 2) -> FaultProtocolViolation!
+        let badVer : int array = Array.zeroCreate c1.Offset
+        let mutable k = 0
+        while k < c1.Offset do
+            badVer.[k] <- wire.[k]
+            k <- k + 1
+        badVer.[4] <- 2
+        let badVerRo = View.asReadOnly (View.ofArray badVer)
+        let (rVer, _, _, cVer) = BareEnvelopeFramer.stepDecode cfg (BareEnvelopeFramer.createDecodeState ()) (BareEnvelopeFramer.createReplayWindow ()) emptyPkRo badVerRo (Faults.create c1.Offset) stagingV
+        match rVer with
+        | BareRejected FaultKind.FaultProtocolViolation ->
+            if cVer.Fault <> FaultKind.FaultProtocolViolation then fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        // Exact-reason negative: encoder rejects seqNo = 0 and seqNo < 0 when EnableReplayWindow = true -> FaultReplayRejected!
+        let guardWire : int array = Array.zeroCreate 128
+        guardWire.[0] <- 0xCC
+        let guardWireV = View.ofArray guardWire
+        let cZeroSeq = BareEnvelopeFramer.encodePlainInto cfg KindAsk 1 0 p1Ro 0 pay1.Length guardWireV (Faults.create 128)
+        if cZeroSeq.Fault <> FaultKind.FaultReplayRejected || cZeroSeq.Offset <> 0 || guardWire.[0] <> 0xCC then
+            fails <- fails + 1
+        let cNegSeq = BareEnvelopeFramer.encodePlainInto cfg KindAsk 1 (-7) p1Ro 0 pay1.Length guardWireV (Faults.create 128)
+        if cNegSeq.Fault <> FaultKind.FaultReplayRejected || cNegSeq.Offset <> 0 || guardWire.[0] <> 0xCC then
+            fails <- fails + 1
+
+        // Exact-reason negative: corrupted BarePhaseBody decoder state (valid ExpectedBodyLen=24, bad PrefixBytes=0) fails closed!
+        let corruptBodySt : BareDecodeState =
+            {
+                Phase = BareDecodePhase.BarePhaseBody
+                PrefixBytes = 0
+                ExpectedBodyLen = 24
+                BodyBytes = 0
+                Fault = FaultKind.FaultNone
+            }
+        let (rCorrupt, stCorrupt, _, cCorrupt) =
+            BareEnvelopeFramer.stepDecode cfg corruptBodySt (BareEnvelopeFramer.createReplayWindow ()) emptyPkRo wireRo (Faults.create c1.Offset) stagingV
+        match rCorrupt with
+        | BareRejected FaultKind.FaultProtocolViolation ->
+            if cCorrupt.Fault <> FaultKind.FaultProtocolViolation || cCorrupt.Offset <> 0 || not (BareEnvelopeFramer.isFaulted stCorrupt) then
+                fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+    // Positive control: seqNo = 0 is permitted when EnableReplayWindow = false
+    match BareEnvelopeFramer.createConfig 128 PqAuthAlgorithm.PqAuthNone false with
+    | Error _ -> fails <- fails + 1
+    | Ok cfgNoReplay ->
+        let pay0 = String.toBytes "seq-zero-ok"
+        let p0Ro = View.asReadOnly (View.ofArray pay0)
+        let w0 : int array = Array.zeroCreate 128
+        let w0V = View.ofArray w0
+        let c0 = BareEnvelopeFramer.encodePlainInto cfgNoReplay KindTell 7 0 p0Ro 0 pay0.Length w0V (Faults.create 128)
+        if Faults.isFaulted c0 then fails <- fails + 1
+        else
+            let emptyPk : int array = Array.zeroCreate 0
+            let emptyPkRo = View.asReadOnly (View.ofArray emptyPk)
+            let staging : int array = Array.zeroCreate (BareEnvelopeFramer.requiredStagingBytes cfgNoReplay)
+            let stagingV = View.ofArray staging
+            let (r0, _, _, cDec0) =
+                BareEnvelopeFramer.stepDecode cfgNoReplay (BareEnvelopeFramer.createDecodeState ()) (BareEnvelopeFramer.createReplayWindow ()) emptyPkRo (View.asReadOnly w0V) (Faults.create c0.Offset) stagingV
+            match r0 with
+            | BareDecoded hdr ->
+                if Faults.isFaulted cDec0 || hdr.SeqNo <> 0 || hdr.PayloadLen <> pay0.Length then
+                    fails <- fails + 1
+            | _ -> fails <- fails + 1
+    fails
+
+let testBareMlDsa65RoundTripAndBitFlip () : int =
+    let mutable fails = 0
+    // Deterministic seed for real FIPS 204 ML-DSA-65 keygen + signing
+    let seed32 : int array = Array.zeroCreate 32
+    let rnd32 : int array = Array.zeroCreate 32
+    let mutable i = 0
+    while i < 32 do
+        seed32.[i] <- (i * 17 + 3) &&& 255
+        rnd32.[i] <- (i * 29 + 7) &&& 255
+        i <- i + 1
+    let pk : int array = Array.zeroCreate 1952
+    let sk : int array = Array.zeroCreate 4032
+    let seedRo = View.asReadOnly (View.ofArray seed32)
+    let rndRo = View.asReadOnly (View.ofArray rnd32)
+    let pkV = View.ofArray pk
+    let skV = View.ofArray sk
+    match MlDsa.keygenInternal MlDsa65Param seedRo pkV skV with
+    | Error _ -> fails <- fails + 1
+    | Ok () ->
+        match BareEnvelopeFramer.createConfig 4096 PqAuthAlgorithm.PqAuthMlDsa65 true with
+        | Error _ -> fails <- fails + 1
+        | Ok cfg ->
+            let pay = String.toBytes "pq-authenticated-barewire-envelope"
+            let payRo = View.asReadOnly (View.ofArray pay)
+            let pkRo = View.asReadOnly pkV
+            let skRo = View.asReadOnly skV
+            let wire : int array = Array.zeroCreate 4200
+            let wireV = View.ofArray wire
+            let cEnc = BareEnvelopeFramer.encodeMlDsa65Into cfg KindControl 42 777 payRo 0 pay.Length skRo rndRo wireV (Faults.create 4200)
+            let expectedTotal = 4 + 24 + pay.Length + 3309
+            if Faults.isFaulted cEnc || cEnc.Offset <> expectedTotal then
+                fails <- fails + 1
+            else
+                let staging : int array = Array.zeroCreate (BareEnvelopeFramer.requiredStagingBytes cfg)
+                let stagingV = View.ofArray staging
+                let stagingRo = View.asReadOnly stagingV
+                let win0 = BareEnvelopeFramer.createReplayWindow ()
+
+                // 1. Fault-injection FIRST: flip 1 bit inside the 3309-byte ML-DSA-65 signature tag!
+                let tamperedSig : int array = Array.zeroCreate expectedTotal
+                let mutable j = 0
+                while j < expectedTotal do
+                    tamperedSig.[j] <- wire.[j]
+                    j <- j + 1
+                let sigBitIdx = 4 + 24 + pay.Length + 100
+                tamperedSig.[sigBitIdx] <- tamperedSig.[sigBitIdx] ^^^ 1
+                let tampRo = View.asReadOnly (View.ofArray tamperedSig)
+                let (rTamp, _, winAfterTamp, cTamp) =
+                    BareEnvelopeFramer.stepDecode cfg (BareEnvelopeFramer.createDecodeState ()) win0 pkRo tampRo (Faults.create expectedTotal) stagingV
+                match rTamp with
+                | BareRejected FaultKind.FaultProtocolViolation ->
+                    // Verify forged frame did NOT advance ReplayWindow!
+                    if cTamp.Fault <> FaultKind.FaultProtocolViolation || winAfterTamp.HighestSeq <> 0 then
+                        fails <- fails + 1
+                | _ -> fails <- fails + 1
+
+                // 2. Fault-injection: flip 1 bit in payload -> ML-DSA-65 verify fails closed!
+                tamperedSig.[sigBitIdx] <- wire.[sigBitIdx]
+                tamperedSig.[4 + 24] <- tamperedSig.[4 + 24] ^^^ 1
+                let tampPayRo = View.asReadOnly (View.ofArray tamperedSig)
+                let (rTampPay, _, _, cTampPay) =
+                    BareEnvelopeFramer.stepDecode cfg (BareEnvelopeFramer.createDecodeState ()) win0 pkRo tampPayRo (Faults.create expectedTotal) stagingV
+                match rTampPay with
+                | BareRejected FaultKind.FaultProtocolViolation ->
+                    if cTampPay.Fault <> FaultKind.FaultProtocolViolation then fails <- fails + 1
+                | _ -> fails <- fails + 1
+
+                // 3. Positive control: decode authentic ML-DSA-65 frame in 137-byte chunks -> succeeds!
+                let wireRo = View.asReadOnly wireV
+                let mutable st = BareEnvelopeFramer.createDecodeState ()
+                let mutable win = winAfterTamp
+                let mutable pos = 0
+                let mutable verified = false
+                while pos < expectedTotal do
+                    let endPos = if pos + 137 <= expectedTotal then pos + 137 else expectedTotal
+                    let cur = Faults.createAt pos endPos
+                    let (outc, stNext, winNext, cNext) = BareEnvelopeFramer.stepDecode cfg st win pkRo wireRo cur stagingV
+                    st <- stNext
+                    win <- winNext
+                    if Faults.isFaulted cNext then fails <- fails + 1
+                    match outc with
+                    | BareNeedMore -> ()
+                    | BareDecoded hdr ->
+                        if hdr.Version <> 1 || hdr.Kind <> KindControl || hdr.AuthAlg <> PqAuthAlgorithm.PqAuthMlDsa65 || hdr.Correlation <> 42 || hdr.SeqNo <> 777 || hdr.PayloadLen <> pay.Length || hdr.AuthTagLen <> 3309 then
+                            fails <- fails + 1
+                        if not (slicesEqual stagingRo hdr.PayloadOffset payRo 0 pay.Length) then
+                            fails <- fails + 1
+                        verified <- true
+                    | BareRejected _ -> fails <- fails + 1
+                    pos <- endPos
+                if not verified || win.HighestSeq <> 777 then fails <- fails + 1
+
+                // 4. Replaying the exact same authentic ML-DSA-65 frame -> FaultReplayRejected!
+                let (rRep, _, _, cRep) = BareEnvelopeFramer.stepDecode cfg st win pkRo wireRo (Faults.create expectedTotal) stagingV
+                match rRep with
+                | BareRejected FaultKind.FaultReplayRejected ->
+                    if cRep.Fault <> FaultKind.FaultReplayRejected then fails <- fails + 1
+                | _ -> fails <- fails + 1
+
+                // 5. Exact-reason negative: encoder rejects unsigned plain frame when policy requires ML-DSA-65 -> FaultProtocolViolation!
+                let plainWire : int array = Array.zeroCreate 128
+                plainWire.[0] <- 0xBB
+                let plainWireV = View.ofArray plainWire
+                let cPlainRej = BareEnvelopeFramer.encodePlainInto cfg KindTell 0 778 payRo 0 pay.Length plainWireV (Faults.create 128)
+                if cPlainRej.Fault <> FaultKind.FaultProtocolViolation || cPlainRej.Offset <> 0 || plainWire.[0] <> 0xBB then
+                    fails <- fails + 1
+
+                // 6. Exact-reason negative: encoder rejects seqNo = 0 under EnableReplayWindow = true -> FaultReplayRejected!
+                let cZeroMl = BareEnvelopeFramer.encodeMlDsa65Into cfg KindControl 42 0 payRo 0 pay.Length skRo rndRo wireV (Faults.create 4200)
+                if cZeroMl.Fault <> FaultKind.FaultReplayRejected || cZeroMl.Offset <> 0 then
+                    fails <- fails + 1
+
+                // 7. Exact-reason negative: decoder also rejects an unsigned plain frame (encoded under a plain policy) when policy requires ML-DSA-65 -> FaultProtocolViolation!
+                match BareEnvelopeFramer.createConfig 4096 PqAuthAlgorithm.PqAuthNone true with
+                | Error _ -> fails <- fails + 1
+                | Ok plainCfg ->
+                    let cPlain = BareEnvelopeFramer.encodePlainInto plainCfg KindTell 0 778 payRo 0 pay.Length plainWireV (Faults.create 128)
+                    if Faults.isFaulted cPlain then
+                        fails <- fails + 1
+                    else
+                        let plainWireRo = View.asReadOnly plainWireV
+                        let (rUnsigned, _, _, cUnsigned) = BareEnvelopeFramer.stepDecode cfg (BareEnvelopeFramer.createDecodeState ()) win pkRo plainWireRo (Faults.create cPlain.Offset) stagingV
+                        match rUnsigned with
+                        | BareRejected FaultKind.FaultProtocolViolation ->
+                            if cUnsigned.Fault <> FaultKind.FaultProtocolViolation then fails <- fails + 1
+                        | _ -> fails <- fails + 1
+    fails
+
+let hexNibbleValue (b: int) : int =
+    if b >= 48 && b <= 57 then b - 48
+    elif b >= 97 && b <= 102 then b - 87
+    elif b >= 65 && b <= 70 then b - 55
+    else 0
+
+let decodeSignedByteHex512 (hex: string) : int array =
+    let bs = String.toBytes hex
+    let out : int array = Array.zeroCreate 512
+    let mutable i = 0
+    while i < 512 && i * 2 + 1 < bs.Length do
+        let hi = hexNibbleValue bs.[i * 2]
+        let lo = hexNibbleValue bs.[i * 2 + 1]
+        out.[i] <- ((hi <<< 4) ||| lo) - 128
+        i <- i + 1
+    out
+
+let testBareFnDsa512RoundTripAndBitFlip () : int =
+    let mutable fails = 0
+    // Pinned oracle-admitted FN-DSA-512 basis (sign_KAT512[1] from fixed-point-fndsa / ePrint 2026/1531).
+    let f = decodeSignedByteHex512 "817d818481837f80867f82817e807e8282847f847b817e817c817d847a7e7f847f8a7f7d897c828581817d8585788a83828681888782867f817f87837e7c857f7f808380838d807f8785867b7f8083838081807c7c857d8384807e8386788082857d7e7d84808786857d7a7d877e7a8180807d88827e7c7e7f80897f87858580817d837d78817e877c837d7a80807e7b848180847e827e7d7f7d7f7b847e7a7c7e7f8180857d7e827f7f807e8086827b817a7f83827f7c8b7c8486817d827f7c82817c887a7f8382867f857d848187837d857e82868081827f807a7f80847682827c7c867b87808382887e837d807f827f7a77827e80867f817d817e7d7f808582847d7e858882827b7c867d8481827d817e80827f828381837f7f7d817d82867c7f7f837d8279777e7582837d7a87817d7d7d8581827f8083817f82858182817e857f807b7e807c8184847e837e807d7d80808188817c76807d787f817e7f7c7d847a818083837f7b89797e7d848081837c7f7b867779808881857b887d817d817e84797f8178838085817880817b80857f7b868379837a8085808081848681847783807a7c807f84847e7e7f7d87867a7c8a7d7e8384817d7c847f838a8d84897d83828788807e837b7a7f80827a8685837e7c7d847e81877a7c828280807d85817b7c7b7f7b808079838181767a767f7f797e7a82848079817d7a8280877f"
+    let g = decodeSignedByteHex512 "8185848281897a837c8485867b8087807f858981787b787f80857c7e7f847e828288847c8b8680827d807e7885797c7b7d7f7d85817f7f7e8977827c867d7b87847e847c7f77857f7e7e82797e8384818287817d7c7f827c817b858983818079837f867e7f847a7d7e7987877f82827d81847f847d7f867d807e7c7f828a86777d847b7d7683817f8082837f827e7e7783807f7f7d847c8384817a81847c7d8080807d8188867d7f807f758481807d7f7d7e7a7c80818582847c8088837e85757a7880807f7e8083877a85867f83847a7d827c8984827c827d7f807c837e7b82817a7c7f7e7f80787b7f80808182827a807f7580878380817e7c7b7c847d8283847e807d817b817b7e7f7a81827c867c7d7c82817e827c807d8280818182877f837b7e7a7f807d817d837f8282857e7b807d8281827e7c80807d81788181858185857a81807d85817b7e84817c867a7e7c838380857d81877f838177828380817d82877e7e868884827b8186828287817d827c7e8285837d7f828680807b7c7e7f85747d7d7e7e8180827a837c807d84777f797c827d87847b7f877d7d85857f8a7e8385808483817d7f807a8083817784857f7c8780877a7b7f7d84807b8481757d7d84848181837a7c82838289817f7e8285857f81837f8382848183847f82807f81807d83867d8282817e79817f7c82808283807e7e7c7d867e827c838082"
+    let bigF = decodeSignedByteHex512 "a58e8176827a925b838d6387a4597e98926489719b6c62a255627ab9835380a99a72748e9d90788f835a9345778376a389999f906c7a756484878c8f60926b67646385558ca8ac6d6d468492768ba15b877a82bf5c95b07b855c996b6b8e97987e8f76877a7e98818681b06884886b767a988a828d977e8354768b9dad7c91818880576a747e908b977e67748b759b8456b2798879ad7b549992827d7c9b768d9d79919069836ba4857e504f6c7d818b757a6fb26aa5678b54456b77a26f819c7960838d454376544e72658a5689598b4e5e856c8e8e975c50829b60656d8e789c93748e7f9867675c988276847072ac8f696755a971a8ae798f70bd8b875f848b4d73908680687f867b879f63809cc66c616d826a5773677a618b917d76736e4ba77564898245704c986a8aa8b07e6d728b8e64a39b8c909398b07d899f53697eac86ad97a198a48a6085756373909ea5782e8e8a7985d07d6d82828b668d8394798a7cad587b9073819169932d8882906b9c7a9399837989c38f7e93ab6f716c95697c48727672a2948b584f5f8da183527b7374928a5b948b5f80947e70637e346d527c678d6c738b77955677909c8780656575627885897887a28a9185808b726d6c987f7b36a097955e76826c76955e806ac48c7f7f7163679c6faa888e959750898e6f80aaac714f8f8d5a58997972799ca9678791887a7ea4757483ac"
+    let bigG = decodeSignedByteHex512 "64517b848b987d6a4e6694ac968e8c82556a5d9c72637aa496956a649784a57a8a50987a847388b17d94ac6d6d747b726db48297686373b0adaab0839e8648505d646d6691ab7c93687557aea07f878b554d8295627c908d8458768c8c71949a557c67906963907c52a08f9c88517d6f579d92846d8b7c59939a676090856d6146829096c99687786976698a6c9f66899f789094a6659a7e9e6b606da188bd75897f69717d8d868d595f57835d84a88da06b8fb9b74d4f7e4f687592959d82836b5c74a473877a6085697f8ca482725c7f8d967c6e8786787f91976ba067582c66705f7970a28c7ab176827a888d669c4f906b5cad69759c8d8c706680b68e969279626a85a4858f96668b79a9976e906f5e6f979ca99f98b7634676a9a35286b86a7b9f8f797a72636fa2a56e7759837a6e997a839583aa7f8f66624e677ca77680b5714da38a986f546e865d8389918477a34577848d80a065a452606b8f52aa91a77299afc065937b487bb8ac88866ba35b7aa0818c8b9091a12994ab6d84a37d5e5a85718e64628f93807b7a5aa088798f96896970adbf5b7ab48e877577857975b387707fb04b85647a8873a8996c857e616365925d79638b79626ea97e7695743d8c77916f8ac56c81957c8a5da690aa998968a45966b86996828c75619a806e9174ad8fbb5b5f6c858174894f5957537b967b937289657e6a6c584a95"
+    match FnDsaFixedPoint.expandAdmittedSecretKey
+            FnDsa512Param
+            (View.asReadOnly (View.ofArray f))
+            (View.asReadOnly (View.ofArray g))
+            (View.asReadOnly (View.ofArray bigF))
+            (View.asReadOnly (View.ofArray bigG)) with
+    | Error _ -> fails <- fails + 1
+    | Ok ek ->
+        let pk : int array = Array.zeroCreate 897
+        let pkV = View.ofArray pk
+        match FnDsaFixedPoint.exportPublicKeyInto ek FnDsaIpdV1 pkV with
+        | Error _ ->
+            FnDsaFixedPoint.zeroizeExpandedKey ek
+            fails <- fails + 1
+        | Ok () ->
+            let ent32 : int array = Array.zeroCreate 32
+            let nonce16 : int array = Array.zeroCreate 16
+            let mutable i = 0
+            while i < 32 do
+                ent32.[i] <- (i * 23 + 11) &&& 255
+                i <- i + 1
+            let mutable j = 0
+            while j < 16 do
+                nonce16.[j] <- (j * 31 + 5) &&& 255
+                j <- j + 1
+            let pers = String.toBytes "Fidelity.Transport.FramingTests.FnDsa512.v1"
+            match Drbg.ctrDrbgInstantiate
+                    true
+                    (View.asReadOnly (View.ofArray ent32))
+                    (View.asReadOnly (View.ofArray nonce16))
+                    (View.asReadOnly (View.ofArray pers))
+                    1024
+                    1024 with
+            | Error _ ->
+                FnDsaFixedPoint.zeroizeExpandedKey ek
+                fails <- fails + 1
+            | Ok drbg ->
+                let scratch = FnDsaFixedPoint.createSignScratch FnDsa512Param
+                match BareEnvelopeFramer.createConfig 2048 PqAuthAlgorithm.PqAuthFnDsa512 true with
+                | Error _ -> fails <- fails + 1
+                | Ok cfg ->
+                    let pay = String.toBytes "fndsa512-authenticated-barewire-envelope"
+                    let payRo = View.asReadOnly (View.ofArray pay)
+                    let pkRo = View.asReadOnly pkV
+                    let wire : int array = Array.zeroCreate 2048
+                    wire.[0] <- 0xDD
+                    let wireV = View.ofArray wire
+
+                    // 1. Encoder policy checks under RequireAuthAlg = PqAuthFnDsa512, EnableReplayWindow = true
+                    let cPlainRej = BareEnvelopeFramer.encodePlainInto cfg KindAsk 99 501 payRo 0 pay.Length wireV (Faults.create 2048)
+                    if cPlainRej.Fault <> FaultKind.FaultProtocolViolation || cPlainRej.Offset <> 0 || wire.[0] <> 0xDD then
+                        fails <- fails + 1
+                    let dummySk : int array = Array.zeroCreate 4032
+                    let dummyRnd : int array = Array.zeroCreate 32
+                    let cWrongAlgMl =
+                        BareEnvelopeFramer.encodeMlDsa65Into
+                            cfg KindAsk 99 501 payRo 0 pay.Length
+                            (View.asReadOnly (View.ofArray dummySk))
+                            (View.asReadOnly (View.ofArray dummyRnd))
+                            wireV (Faults.create 2048)
+                    if cWrongAlgMl.Fault <> FaultKind.FaultProtocolViolation || cWrongAlgMl.Offset <> 0 || wire.[0] <> 0xDD then
+                        fails <- fails + 1
+                    match BareEnvelopeFramer.createConfig 4096 PqAuthAlgorithm.PqAuthMlDsa65 true with
+                    | Error _ -> fails <- fails + 1
+                    | Ok mlCfg ->
+                        let cWrongAlgFn = BareEnvelopeFramer.encodeFnDsa512Into mlCfg KindAsk 99 501 payRo 0 pay.Length ek drbg scratch wireV (Faults.create 2048)
+                        if cWrongAlgFn.Fault <> FaultKind.FaultProtocolViolation || cWrongAlgFn.Offset <> 0 || wire.[0] <> 0xDD then
+                            fails <- fails + 1
+                    let cZeroSeq = BareEnvelopeFramer.encodeFnDsa512Into cfg KindAsk 99 0 payRo 0 pay.Length ek drbg scratch wireV (Faults.create 2048)
+                    if cZeroSeq.Fault <> FaultKind.FaultReplayRejected || cZeroSeq.Offset <> 0 || wire.[0] <> 0xDD then
+                        fails <- fails + 1
+
+                    // 2. Encode real FN-DSA-512 authenticated frame
+                    let cEnc = BareEnvelopeFramer.encodeFnDsa512Into cfg KindAsk 99 501 payRo 0 pay.Length ek drbg scratch wireV (Faults.create 2048)
+                    let expectedTotal = 4 + 24 + pay.Length + 666
+                    if Faults.isFaulted cEnc || cEnc.Offset <> expectedTotal then
+                        fails <- fails + 1
+                    else
+                        let staging : int array = Array.zeroCreate (BareEnvelopeFramer.requiredStagingBytes cfg)
+                        let stagingV = View.ofArray staging
+                        let stagingRo = View.asReadOnly stagingV
+                        let win0 = BareEnvelopeFramer.createReplayWindow ()
+
+                        // 3. Fault-injection: flip 1 bit inside the 666-byte FN-DSA-512 signature tag -> FaultProtocolViolation, replay window untouched!
+                        let tampered : int array = Array.zeroCreate expectedTotal
+                        let mutable k = 0
+                        while k < expectedTotal do
+                            tampered.[k] <- wire.[k]
+                            k <- k + 1
+                        let sigBitIdx = 4 + 24 + pay.Length + 50
+                        tampered.[sigBitIdx] <- tampered.[sigBitIdx] ^^^ 1
+                        let tampRo = View.asReadOnly (View.ofArray tampered)
+                        let (rTamp, _, winAfterTamp, cTamp) =
+                            BareEnvelopeFramer.stepDecode cfg (BareEnvelopeFramer.createDecodeState ()) win0 pkRo tampRo (Faults.create expectedTotal) stagingV
+                        match rTamp with
+                        | BareRejected FaultKind.FaultProtocolViolation ->
+                            if cTamp.Fault <> FaultKind.FaultProtocolViolation || winAfterTamp.HighestSeq <> 0 then
+                                fails <- fails + 1
+                        | _ -> fails <- fails + 1
+
+                        // 4. Fault-injection: flip 1 bit in payload -> FaultProtocolViolation!
+                        tampered.[sigBitIdx] <- wire.[sigBitIdx]
+                        tampered.[4 + 24] <- tampered.[4 + 24] ^^^ 1
+                        let tampPayRo = View.asReadOnly (View.ofArray tampered)
+                        let (rTampPay, _, _, cTampPay) =
+                            BareEnvelopeFramer.stepDecode cfg (BareEnvelopeFramer.createDecodeState ()) win0 pkRo tampPayRo (Faults.create expectedTotal) stagingV
+                        match rTampPay with
+                        | BareRejected FaultKind.FaultProtocolViolation ->
+                            if cTampPay.Fault <> FaultKind.FaultProtocolViolation then fails <- fails + 1
+                        | _ -> fails <- fails + 1
+
+                        // 5. Positive control: chunked decode (53-byte chunks) of authentic FN-DSA-512 frame -> succeeds!
+                        let wireRo = View.asReadOnly wireV
+                        let mutable st = BareEnvelopeFramer.createDecodeState ()
+                        let mutable win = winAfterTamp
+                        let mutable pos = 0
+                        let mutable verified = false
+                        while pos < expectedTotal do
+                            let endPos = if pos + 53 <= expectedTotal then pos + 53 else expectedTotal
+                            let cur = Faults.createAt pos endPos
+                            let (outc, stNext, winNext, cNext) = BareEnvelopeFramer.stepDecode cfg st win pkRo wireRo cur stagingV
+                            st <- stNext
+                            win <- winNext
+                            if Faults.isFaulted cNext then fails <- fails + 1
+                            match outc with
+                            | BareNeedMore -> ()
+                            | BareDecoded hdr ->
+                                if hdr.Version <> 1 || hdr.Kind <> KindAsk || hdr.AuthAlg <> PqAuthAlgorithm.PqAuthFnDsa512 || hdr.Correlation <> 99 || hdr.SeqNo <> 501 || hdr.PayloadLen <> pay.Length || hdr.AuthTagLen <> 666 then
+                                    fails <- fails + 1
+                                if not (slicesEqual stagingRo hdr.PayloadOffset payRo 0 pay.Length) then
+                                    fails <- fails + 1
+                                verified <- true
+                            | BareRejected _ -> fails <- fails + 1
+                            pos <- endPos
+                        if not verified || win.HighestSeq <> 501 then fails <- fails + 1
+
+                        // 6. Replaying authentic FN-DSA-512 frame -> FaultReplayRejected!
+                        let (rRep, _, _, cRep) = BareEnvelopeFramer.stepDecode cfg st win pkRo wireRo (Faults.create expectedTotal) stagingV
+                        match rRep with
+                        | BareRejected FaultKind.FaultReplayRejected ->
+                            if cRep.Fault <> FaultKind.FaultReplayRejected then fails <- fails + 1
+                        | _ -> fails <- fails + 1
+                FnDsaFixedPoint.zeroizeSignScratch scratch
+                Drbg.ctrDrbgZeroize drbg
+                FnDsaFixedPoint.zeroizeExpandedKey ek
+    fails
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let fDelimPos = testDelimitedPositiveAndSplit ()
+    let fDelimNeg = testDelimitedOverflowNegative ()
+    let fDelimEmb = testDelimitedEmbeddedDelimiterNegative ()
+    let fCrcKat = testCrcKats ()
+    let fCobsPos = testCobsPositiveCases ()
+    let fCobsNeg = testCobsNegativesAndResync ()
+    let fReplay = testReplayWindowExact ()
+    let fBarePlain = testBarePlainAndNegatives ()
+    let fBareMl = testBareMlDsa65RoundTripAndBitFlip ()
+    let fBareFn = testBareFnDsa512RoundTripAndBitFlip ()
+    let total = fDelimPos + fDelimNeg + fDelimEmb + fCrcKat + fCobsPos + fCobsNeg + fReplay + fBarePlain + fBareMl + fBareFn
+    if total = 0 then
+        Console.writeln $"FramingTests: ALL PASSED (delim={fDelimPos + fDelimNeg + fDelimEmb} crcKat={fCrcKat} cobs={fCobsPos + fCobsNeg} replay={fReplay} barePlain={fBarePlain} bareMlDsa65={fBareMl} bareFnDsa512={fBareFn})"
+        0
+    else
+        Console.ewriteln $"FramingTests: FAILED (delimPos={fDelimPos} delimNeg={fDelimNeg} delimEmb={fDelimEmb} crcKat={fCrcKat} cobsPos={fCobsPos} cobsNeg={fCobsNeg} replay={fReplay} barePlain={fBarePlain} bareMlDsa65={fBareMl} bareFnDsa512={fBareFn})"
+        1

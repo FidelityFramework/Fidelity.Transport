@@ -1,0 +1,747 @@
+///{ Stratum 1: Pure sans-IO length-prefixed BAREWire envelope framing with monotonic 64-bit
+     sequence numbers, 64-entry sliding-window anti-replay tracker, and post-quantum authentication
+     (ML-DSA-65 FIPS 204 and FN-DSA-512 FIPS 206 IPD over domain-separated SHAKE256-256 digest;
+     Fidelity.Transport #3, TR-004, TR-007, TR-013, TR-022).
+     Zero heap allocations on decode hot path (zero-copy payload offset into caller staging buffer),
+     sticky Cursor.Fault propagation, signature-sealed gradeZero.
+}///
+module Fidelity.Transport.Framing.BareEnvelopeFramer
+
+open BAREWire.Framing
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Cryptography.Hash.Shake
+open Fidelity.Cryptography.Random.Drbg
+open Fidelity.Cryptography.Signature.VerifyContracts
+open Fidelity.Cryptography.Signature.MlDsa
+open Fidelity.Cryptography.Signature.FnDsaVerify
+open Fidelity.Cryptography.Signature.FnDsaFixedPoint
+
+/// Post-quantum authentication tag algorithm slot.
+type PqAuthAlgorithm =
+    | PqAuthNone = 0
+    | PqAuthMlDsa65 = 1
+    | PqAuthFnDsa512 = 2
+
+/// Immutable framing & authentication policy configuration.
+/// Upper bound (64 MiB) prevents integer overflow when computing 4 + MaxFrameBytes.
+type BareEnvelopeConfig : struct = {
+    MaxFrameBytes: int
+    RequireAuthAlg: PqAuthAlgorithm
+    EnableReplayWindow: bool
+}
+    invariant (24 <= MaxFrameBytes && MaxFrameBytes <= 67108864)
+
+/// 64-entry sliding-window anti-replay tracker (RFC 6479 style).
+/// Bit 0 of Bitmap corresponds to HighestSeq; bit d (0 <= d <= 63) corresponds to HighestSeq - d.
+/// Rejects seq <= 0, duplicates, and out-of-window old sequence numbers (HighestSeq - seq >= 64).
+type ReplayWindow : struct = {
+    HighestSeq: int
+    Bitmap: int
+    SeenCount: int
+}
+    invariant (0 <= HighestSeq && 0 <= SeenCount)
+
+/// Incremental decoder phase over a caller-owned staging buffer of size >= 4 + MaxFrameBytes.
+type BareDecodePhase =
+    | BarePhaseLength = 0
+    | BarePhaseBody = 1
+
+/// Incremental sans-IO decoder state.
+type BareDecodeState : struct = {
+    Phase: BareDecodePhase
+    PrefixBytes: int
+    ExpectedBodyLen: int
+    BodyBytes: int
+    Fault: FaultKind
+}
+    invariant (0 <= PrefixBytes && PrefixBytes <= 4 && 0 <= ExpectedBodyLen && 0 <= BodyBytes && (Phase <> BareDecodePhase.BarePhaseLength || PrefixBytes < 4))
+
+/// Zero-copy decoded envelope metadata pointing into caller's staging buffer
+/// at frameBuf.[PayloadOffset .. PayloadOffset + PayloadLen - 1].
+type BareEnvelopeHeader : struct = {
+    Version: int
+    Kind: int
+    AuthAlg: PqAuthAlgorithm
+    Correlation: int
+    SeqNo: int
+    PayloadOffset: int
+    PayloadLen: int
+    AuthTagLen: int
+}
+    invariant (0 <= PayloadOffset && 0 <= PayloadLen && 0 <= AuthTagLen)
+
+/// Outcome of one incremental BAREWire envelope decode step.
+type BareDecodeOutcome =
+    | BareNeedMore
+    | BareDecoded of BareEnvelopeHeader
+    | BareRejected of FaultKind
+
+// ProofKernel Tier 2 guard: envelope body decomposes cleanly into 24-byte header + payload + auth tag.
+prove tr_bare_envelope_body_exact (bodyLen: int) (payloadLen: int) (authTagLen: int) (maxFrame: int) =
+    require (0 <= payloadLen && 0 <= authTagLen && bodyLen <= maxFrame && bodyLen = 24 + payloadLen + authTagLen)
+    ensure (bodyLen >= 24 && payloadLen <= bodyLen - 24 && payloadLen + authTagLen = bodyLen - 24)
+
+// ProofKernel Tier 2 guard: 64-entry replay window difference partition (out-of-window vs in-window bit [0..63]).
+prove tr_replay_window_bounds (highest: int) (seq: int) =
+    require (highest > 0 && seq > 0 && seq <= highest)
+    let diff = highest - seq
+    ensure (diff >= 0 && (diff >= 64 || (0 <= diff && diff <= 63)))
+
+// ProofKernel Tier 2 guard: strictly advancing sequence number stays positive and monotonic.
+prove tr_replay_window_advance (highest: int) (seq: int) =
+    require (highest >= 0 && seq > highest)
+    let diff = seq - highest
+    ensure (diff >= 1 && seq >= 1)
+
+signature
+    val envelopeVersion () : int
+    val lengthPrefixBytes () : int
+    val headerBytes () : int
+    val expectedAuthTagLen (alg: PqAuthAlgorithm) : int
+    val expectedPublicKeyLen (alg: PqAuthAlgorithm) : int
+    val requiredStagingBytes (cfg: BareEnvelopeConfig) : int
+    val createConfig (maxFrameBytes: int) (requireAuthAlg: PqAuthAlgorithm) (enableReplayWindow: bool) : Result<BareEnvelopeConfig, FaultKind>
+    val createReplayWindow () : ReplayWindow
+    val replayWindowCanAccept (win: ReplayWindow) (seqNo: int) : bool
+    val replayWindowAccept (win: ReplayWindow) (seqNo: int) : Result<ReplayWindow, FaultKind>
+    val createDecodeState () : BareDecodeState
+    val isFaulted (st: BareDecodeState) : bool
+    val computeEnvelopeDigest32Into (bodyPrefix: ReadOnlyView<int>) (digestOut32: View<int>) : bool
+    val encodePlainInto
+        (cfg: BareEnvelopeConfig)
+        (kind: int)
+        (correlation: int)
+        (seqNo: int)
+        (payload: ReadOnlyView<int>)
+        (payloadOff: int)
+        (payloadLen: int)
+        (dst: View<int>)
+        (cur: Cursor) : Cursor
+    val encodeMlDsa65Into
+        (cfg: BareEnvelopeConfig)
+        (kind: int)
+        (correlation: int)
+        (seqNo: int)
+        (payload: ReadOnlyView<int>)
+        (payloadOff: int)
+        (payloadLen: int)
+        (sk: ReadOnlyView<int>)
+        (rnd32: ReadOnlyView<int>)
+        (dst: View<int>)
+        (cur: Cursor) : Cursor
+    val encodeFnDsa512Into
+        (cfg: BareEnvelopeConfig)
+        (kind: int)
+        (correlation: int)
+        (seqNo: int)
+        (payload: ReadOnlyView<int>)
+        (payloadOff: int)
+        (payloadLen: int)
+        (ek: FnDsaExpandedKey)
+        (drbg: CtrDrbgState)
+        (scratch: FnDsaSignScratch)
+        (dst: View<int>)
+        (cur: Cursor) : Cursor
+    val stepDecode
+        (cfg: BareEnvelopeConfig)
+        (st: BareDecodeState)
+        (win: ReplayWindow)
+        (peerPk: ReadOnlyView<int>)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor)
+        (frameBuf: View<int>) : BareDecodeOutcome * BareDecodeState * ReplayWindow * Cursor
+end
+module BareEnvelopeFramer : gradeZero =
+    let literal ENVELOPE_VERSION = 1
+    let literal LENGTH_PREFIX_BYTES = 4
+    let literal HEADER_BYTES = 24
+    let literal MAX_ALLOWED_FRAME = 16777216
+    let literal ML_DSA_65_PK_LEN = 1952
+    let literal ML_DSA_65_SIG_LEN = 3309
+    let literal FN_DSA_512_PK_LEN = 897
+    let literal FN_DSA_512_SIG_LEN = 666
+    let literal MAX_U32 = 4294967295
+    let literal MAX_SEQ = 4611686018427387903
+
+    let envelopeVersion () : int = ENVELOPE_VERSION
+    let lengthPrefixBytes () : int = LENGTH_PREFIX_BYTES
+    let headerBytes () : int = HEADER_BYTES
+
+    let expectedAuthTagLen (alg: PqAuthAlgorithm) : int =
+        if alg = PqAuthAlgorithm.PqAuthNone then 0
+        elif alg = PqAuthAlgorithm.PqAuthMlDsa65 then ML_DSA_65_SIG_LEN
+        elif alg = PqAuthAlgorithm.PqAuthFnDsa512 then FN_DSA_512_SIG_LEN
+        else -1
+
+    let expectedPublicKeyLen (alg: PqAuthAlgorithm) : int =
+        if alg = PqAuthAlgorithm.PqAuthNone then 0
+        elif alg = PqAuthAlgorithm.PqAuthMlDsa65 then ML_DSA_65_PK_LEN
+        elif alg = PqAuthAlgorithm.PqAuthFnDsa512 then FN_DSA_512_PK_LEN
+        else -1
+
+    let requiredStagingBytes (cfg: BareEnvelopeConfig) : int =
+        LENGTH_PREFIX_BYTES + cfg.MaxFrameBytes
+
+    let createConfig
+        (maxFrameBytes: int)
+        (requireAuthAlg: PqAuthAlgorithm)
+        (enableReplayWindow: bool) : Result<BareEnvelopeConfig, FaultKind> =
+        if maxFrameBytes < HEADER_BYTES || maxFrameBytes > MAX_ALLOWED_FRAME then
+            Error FaultKind.FaultBoundsExceeded
+        elif expectedAuthTagLen requireAuthAlg < 0 then
+            Error FaultKind.FaultProtocolViolation
+        else
+            Ok {
+                MaxFrameBytes = maxFrameBytes
+                RequireAuthAlg = requireAuthAlg
+                EnableReplayWindow = enableReplayWindow
+            }
+
+    let createReplayWindow () : ReplayWindow =
+        { HighestSeq = 0; Bitmap = 0; SeenCount = 0 }
+
+    let replayWindowCanAccept (win: ReplayWindow) (seqNo: int) : bool =
+        if seqNo <= 0 || seqNo > MAX_SEQ then
+            false
+        elif win.HighestSeq = 0 then
+            true
+        elif seqNo > win.HighestSeq then
+            true
+        else
+            let diff = win.HighestSeq - seqNo
+            if diff >= 64 then
+                false
+            else
+                let seenBit = (Bits.shrUnsigned win.Bitmap diff) &&& 1
+                seenBit = 0
+
+    let replayWindowAccept (win: ReplayWindow) (seqNo: int) : Result<ReplayWindow, FaultKind> =
+        if seqNo <= 0 || seqNo > MAX_SEQ then
+            Error FaultKind.FaultReplayRejected
+        elif win.HighestSeq = 0 then
+            Ok { HighestSeq = seqNo; Bitmap = 1; SeenCount = win.SeenCount + 1 }
+        elif seqNo > win.HighestSeq then
+            let diff = seqNo - win.HighestSeq
+            let nextBitmap =
+                if diff >= 64 then 1
+                else (win.Bitmap <<< diff) ||| 1
+            let nextCount = if win.SeenCount < MAX_SEQ then win.SeenCount + 1 else win.SeenCount
+            Ok { HighestSeq = seqNo; Bitmap = nextBitmap; SeenCount = nextCount }
+        else
+            let diff = win.HighestSeq - seqNo
+            if diff >= 64 then
+                Error FaultKind.FaultReplayRejected
+            else
+                let seenBit = (Bits.shrUnsigned win.Bitmap diff) &&& 1
+                if seenBit <> 0 then
+                    Error FaultKind.FaultReplayRejected
+                else
+                    let mask = 1 <<< diff
+                    let nextCount = if win.SeenCount < MAX_SEQ then win.SeenCount + 1 else win.SeenCount
+                    Ok { HighestSeq = win.HighestSeq; Bitmap = win.Bitmap ||| mask; SeenCount = nextCount }
+
+    let createDecodeState () : BareDecodeState =
+        {
+            Phase = BareDecodePhase.BarePhaseLength
+            PrefixBytes = 0
+            ExpectedBodyLen = 0
+            BodyBytes = 0
+            Fault = FaultKind.FaultNone
+        }
+
+    let isFaulted (st: BareDecodeState) : bool =
+        st.Fault <> FaultKind.FaultNone
+
+    let domainTagBytes () : int array =
+        String.toBytes "Fidelity.Transport.BareEnvelope.v1"
+
+    let computeEnvelopeDigest32Into (bodyPrefix: ReadOnlyView<int>) (digestOut32: View<int>) : bool =
+        if View.length digestOut32 <> 32 || View.length bodyPrefix < HEADER_BYTES then
+            false
+        else
+            let tag = domainTagBytes ()
+            let tagRo = View.asReadOnly (View.ofArray tag)
+            let xof = Shake.openShake256 ()
+            let r1 = Shake.absorbXof xof tagRo
+            let r2 =
+                match r1 with
+                | Ok _ -> Shake.absorbXof xof bodyPrefix
+                | Error e -> Error e
+            let r3 =
+                match r2 with
+                | Ok _ -> Shake.squeezeXofInto xof digestOut32
+                | Error e -> Error e
+            Shake.closeXof xof
+            match r3 with
+            | Ok _ -> true
+            | Error _ -> false
+
+    let writeU64Le (dst: View<int>) (cur: Cursor) (v: int) : Cursor =
+        if v < 0 || v > MAX_SEQ then
+            Faults.fail cur FaultKind.FaultLengthOverflow
+        else
+            let lo = v &&& MAX_U32
+            let hi = (Bits.shrUnsigned v 32) &&& MAX_U32
+            let c1 = Faults.writeU32Le dst cur lo
+            Faults.writeU32Le dst c1 hi
+
+    let readU32LeAt (buf: ReadOnlyView<int>) (off: int) : int =
+        let b0 = buf.[off] &&& 255
+        let b1 = buf.[off + 1] &&& 255
+        let b2 = buf.[off + 2] &&& 255
+        let b3 = buf.[off + 3] &&& 255
+        b0 ||| (b1 <<< 8) ||| (b2 <<< 16) ||| (b3 <<< 24)
+
+    let readU64LeAt (buf: ReadOnlyView<int>) (off: int) : int * bool =
+        let b7 = buf.[off + 7] &&& 255
+        if b7 >= 128 then
+            (0, false)
+        else
+            let lo = readU32LeAt buf off
+            let hi = readU32LeAt buf (off + 4)
+            let v = lo ||| (hi <<< 32)
+            if v < 0 || v > MAX_SEQ then (0, false)
+            else (v, true)
+
+    let decodeAuthAlg (b: int) : PqAuthAlgorithm * bool =
+        if b = 0 then (PqAuthAlgorithm.PqAuthNone, true)
+        elif b = 1 then (PqAuthAlgorithm.PqAuthMlDsa65, true)
+        elif b = 2 then (PqAuthAlgorithm.PqAuthFnDsa512, true)
+        else (PqAuthAlgorithm.PqAuthNone, false)
+
+    let writeEnvelopePrefixAndBody
+        (cfg: BareEnvelopeConfig)
+        (kind: int)
+        (authAlg: PqAuthAlgorithm)
+        (correlation: int)
+        (seqNo: int)
+        (payload: ReadOnlyView<int>)
+        (payloadOff: int)
+        (payloadLen: int)
+        (dst: View<int>)
+        (cur: Cursor) : Cursor =
+        let tagLen = expectedAuthTagLen authAlg
+        if Faults.isFaulted cur then cur
+        elif not (Framing.isValidKind kind) then
+            Faults.fail cur FaultKind.FaultInvalidSyntax
+        elif tagLen < 0 then
+            Faults.fail cur FaultKind.FaultProtocolViolation
+        elif cfg.RequireAuthAlg <> PqAuthAlgorithm.PqAuthNone && authAlg <> cfg.RequireAuthAlg then
+            Faults.fail cur FaultKind.FaultProtocolViolation
+        elif correlation < 0 || correlation > MAX_U32 then
+            Faults.fail cur FaultKind.FaultLengthOverflow
+        elif cfg.EnableReplayWindow && seqNo <= 0 then
+            Faults.fail cur FaultKind.FaultReplayRejected
+        elif seqNo < 0 || seqNo > MAX_SEQ then
+            Faults.fail cur FaultKind.FaultLengthOverflow
+        elif payloadLen < 0 || payloadOff < 0 || payloadOff > View.length payload || payloadLen > View.length payload - payloadOff then
+            Faults.fail cur FaultKind.FaultBoundsExceeded
+        elif payloadLen > cfg.MaxFrameBytes - HEADER_BYTES - tagLen then
+            Faults.fail cur FaultKind.FaultLengthOverflow
+        else
+            let bodyLen = HEADER_BYTES + payloadLen + tagLen
+            if cur.Limit > View.length dst || LENGTH_PREFIX_BYTES + bodyLen > cur.Limit - cur.Offset then
+                Faults.fail cur FaultKind.FaultBoundsExceeded
+            else
+                let c1 = Faults.writeU32Le dst cur bodyLen
+                let c2 = Faults.writeOctet dst c1 ENVELOPE_VERSION
+                let c3 = Faults.writeOctet dst c2 kind
+                let c4 = Faults.writeOctet dst c3 (int authAlg)
+                let c5 = Faults.writeOctet dst c4 0
+                let c6 = Faults.writeU32Le dst c5 correlation
+                let c7 = writeU64Le dst c6 seqNo
+                let c8 = Faults.writeU32Le dst c7 payloadLen
+                let c9 = Faults.writeU32Le dst c8 tagLen
+                Faults.writeFrom dst c9 payload payloadOff payloadLen
+
+    let encodePlainInto
+        (cfg: BareEnvelopeConfig)
+        (kind: int)
+        (correlation: int)
+        (seqNo: int)
+        (payload: ReadOnlyView<int>)
+        (payloadOff: int)
+        (payloadLen: int)
+        (dst: View<int>)
+        (cur: Cursor) : Cursor =
+        writeEnvelopePrefixAndBody cfg kind PqAuthAlgorithm.PqAuthNone correlation seqNo payload payloadOff payloadLen dst cur
+
+    let signAndAppendMlDsa65
+        (dst: View<int>)
+        (bodyStartOff: int)
+        (authPrefixLen: int)
+        (curAfterPayload: Cursor)
+        (sk: ReadOnlyView<int>)
+        (rnd32: ReadOnlyView<int>) : Cursor =
+        let digestBuf : int array = Array.zeroCreate 32
+        let digestV = View.ofArray digestBuf
+        let dstRo = View.asReadOnly dst
+        let prefixSlice = View.slice bodyStartOff (bodyStartOff + authPrefixLen - 1) dstRo
+        if not (computeEnvelopeDigest32Into prefixSlice digestV) then
+            Faults.fail curAfterPayload FaultKind.FaultProtocolViolation
+        else
+            let ctx = domainTagBytes ()
+            let ctxRo = View.asReadOnly (View.ofArray ctx)
+            let digestRo = View.asReadOnly digestV
+            let sigStart = curAfterPayload.Offset
+            let sigEnd = sigStart + ML_DSA_65_SIG_LEN - 1
+            if ML_DSA_65_SIG_LEN > curAfterPayload.Limit - sigStart then
+                Faults.fail curAfterPayload FaultKind.FaultBoundsExceeded
+            else
+                let sigSlice = View.slice sigStart sigEnd dst
+                match MlDsa.signPureInternal MlDsa65Param sk digestRo ctxRo rnd32 sigSlice with
+                | Ok () -> Faults.advance curAfterPayload ML_DSA_65_SIG_LEN
+                | Error _ -> Faults.fail curAfterPayload FaultKind.FaultProtocolViolation
+
+    let encodeMlDsa65Into
+        (cfg: BareEnvelopeConfig)
+        (kind: int)
+        (correlation: int)
+        (seqNo: int)
+        (payload: ReadOnlyView<int>)
+        (payloadOff: int)
+        (payloadLen: int)
+        (sk: ReadOnlyView<int>)
+        (rnd32: ReadOnlyView<int>)
+        (dst: View<int>)
+        (cur: Cursor) : Cursor =
+        let bodyStartOff = cur.Offset + LENGTH_PREFIX_BYTES
+        let c1 = writeEnvelopePrefixAndBody cfg kind PqAuthAlgorithm.PqAuthMlDsa65 correlation seqNo payload payloadOff payloadLen dst cur
+        if Faults.isFaulted c1 then c1
+        else
+            let authPrefixLen = HEADER_BYTES + payloadLen
+            signAndAppendMlDsa65 dst bodyStartOff authPrefixLen c1 sk rnd32
+
+    let signAndAppendFnDsa512
+        (dst: View<int>)
+        (bodyStartOff: int)
+        (authPrefixLen: int)
+        (curAfterPayload: Cursor)
+        (ek: FnDsaExpandedKey)
+        (drbg: CtrDrbgState)
+        (scratch: FnDsaSignScratch) : Cursor =
+        let digestBuf : int array = Array.zeroCreate 32
+        let digestV = View.ofArray digestBuf
+        let dstRo = View.asReadOnly dst
+        let prefixSlice = View.slice bodyStartOff (bodyStartOff + authPrefixLen - 1) dstRo
+        if not (computeEnvelopeDigest32Into prefixSlice digestV) then
+            Faults.fail curAfterPayload FaultKind.FaultProtocolViolation
+        else
+            let ctx = domainTagBytes ()
+            let ctxRo = View.asReadOnly (View.ofArray ctx)
+            let digestRo = View.asReadOnly digestV
+            let sigStart = curAfterPayload.Offset
+            let sigEnd = sigStart + FN_DSA_512_SIG_LEN - 1
+            if FN_DSA_512_SIG_LEN > curAfterPayload.Limit - sigStart then
+                Faults.fail curAfterPayload FaultKind.FaultBoundsExceeded
+            else
+                let sigSlice = View.slice sigStart sigEnd dst
+                match FnDsaFixedPoint.signWithDrbgInto ek FnDsaIpdV1 drbg digestRo ctxRo scratch sigSlice with
+                | Ok () -> Faults.advance curAfterPayload FN_DSA_512_SIG_LEN
+                | Error _ -> Faults.fail curAfterPayload FaultKind.FaultProtocolViolation
+
+    let encodeFnDsa512Into
+        (cfg: BareEnvelopeConfig)
+        (kind: int)
+        (correlation: int)
+        (seqNo: int)
+        (payload: ReadOnlyView<int>)
+        (payloadOff: int)
+        (payloadLen: int)
+        (ek: FnDsaExpandedKey)
+        (drbg: CtrDrbgState)
+        (scratch: FnDsaSignScratch)
+        (dst: View<int>)
+        (cur: Cursor) : Cursor =
+        let bodyStartOff = cur.Offset + LENGTH_PREFIX_BYTES
+        let c1 = writeEnvelopePrefixAndBody cfg kind PqAuthAlgorithm.PqAuthFnDsa512 correlation seqNo payload payloadOff payloadLen dst cur
+        if Faults.isFaulted c1 then c1
+        else
+            let authPrefixLen = HEADER_BYTES + payloadLen
+            signAndAppendFnDsa512 dst bodyStartOff authPrefixLen c1 ek drbg scratch
+
+    let verifyAuthTag
+        (authAlg: PqAuthAlgorithm)
+        (peerPk: ReadOnlyView<int>)
+        (frameRo: ReadOnlyView<int>)
+        (payloadLen: int)
+        (authTagLen: int) : bool =
+        if authAlg = PqAuthAlgorithm.PqAuthNone then
+            authTagLen = 0
+        else
+            let expPk = expectedPublicKeyLen authAlg
+            let expTag = expectedAuthTagLen authAlg
+            if expPk <= 0 || expTag <= 0 || View.length peerPk <> expPk || authTagLen <> expTag then
+                false
+            else
+                let bodyStart = LENGTH_PREFIX_BYTES
+                let authPrefixLen = HEADER_BYTES + payloadLen
+                let prefixSlice = View.slice bodyStart (bodyStart + authPrefixLen - 1) frameRo
+                let digestBuf : int array = Array.zeroCreate 32
+                let digestV = View.ofArray digestBuf
+                if not (computeEnvelopeDigest32Into prefixSlice digestV) then
+                    false
+                else
+                    let ctx = domainTagBytes ()
+                    let ctxRo = View.asReadOnly (View.ofArray ctx)
+                    let digestRo = View.asReadOnly digestV
+                    let sigStart = bodyStart + authPrefixLen
+                    let sigSlice = View.slice sigStart (sigStart + authTagLen - 1) frameRo
+                    if authAlg = PqAuthAlgorithm.PqAuthMlDsa65 then
+                        match MlDsa.verifyPure MlDsa65Param peerPk digestRo ctxRo sigSlice with
+                        | SignatureValid -> true
+                        | _ -> false
+                    elif authAlg = PqAuthAlgorithm.PqAuthFnDsa512 then
+                        match FnDsaVerify.verify FnDsa512Param FnDsaIpdV1 peerPk digestRo ctxRo sigSlice with
+                        | SignatureValid -> true
+                        | _ -> false
+                    else
+                        false
+
+    let makeFaultState (st: BareDecodeState) (reason: FaultKind) : BareDecodeState =
+        if st.Fault <> FaultKind.FaultNone then st
+        else
+            let actual =
+                if reason = FaultKind.FaultNone then FaultKind.FaultProtocolViolation
+                else reason
+            {
+                Phase = st.Phase
+                PrefixBytes = st.PrefixBytes
+                ExpectedBodyLen = st.ExpectedBodyLen
+                BodyBytes = st.BodyBytes
+                Fault = actual
+            }
+
+    let validateCompleteBody
+        (cfg: BareEnvelopeConfig)
+        (win: ReplayWindow)
+        (peerPk: ReadOnlyView<int>)
+        (frameRo: ReadOnlyView<int>)
+        (expectedBodyLen: int) : Result<BareEnvelopeHeader * ReplayWindow, FaultKind> =
+        let bodyStart = LENGTH_PREFIX_BYTES
+        let ver = frameRo.[bodyStart] &&& 255
+        let kind = frameRo.[bodyStart + 1] &&& 255
+        let authAlgByte = frameRo.[bodyStart + 2] &&& 255
+        let flags = frameRo.[bodyStart + 3] &&& 255
+        let (authAlg, algValid) = decodeAuthAlg authAlgByte
+        if ver <> ENVELOPE_VERSION then
+            Error FaultKind.FaultProtocolViolation
+        elif not (Framing.isValidKind kind) then
+            Error FaultKind.FaultInvalidSyntax
+        elif not algValid || flags <> 0 then
+            Error FaultKind.FaultProtocolViolation
+        elif cfg.RequireAuthAlg <> PqAuthAlgorithm.PqAuthNone && authAlg <> cfg.RequireAuthAlg then
+            Error FaultKind.FaultProtocolViolation
+        else
+            let correlation = readU32LeAt frameRo (bodyStart + 4)
+            let (seqNo, seqOk) = readU64LeAt frameRo (bodyStart + 8)
+            let payloadLen = readU32LeAt frameRo (bodyStart + 16)
+            let authTagLen = readU32LeAt frameRo (bodyStart + 20)
+            let expTagLen = expectedAuthTagLen authAlg
+            if not seqOk then
+                Error FaultKind.FaultProtocolViolation
+            elif authTagLen <> expTagLen then
+                Error FaultKind.FaultProtocolViolation
+            elif payloadLen < 0 || payloadLen > expectedBodyLen - HEADER_BYTES || authTagLen > expectedBodyLen - HEADER_BYTES - payloadLen then
+                Error FaultKind.FaultInvalidSyntax
+            elif HEADER_BYTES + payloadLen + authTagLen <> expectedBodyLen then
+                Error FaultKind.FaultInvalidSyntax
+            elif cfg.EnableReplayWindow && not (replayWindowCanAccept win seqNo) then
+                Error FaultKind.FaultReplayRejected
+            elif not (verifyAuthTag authAlg peerPk frameRo payloadLen authTagLen) then
+                Error FaultKind.FaultProtocolViolation
+            else
+                let hdr =
+                    {
+                        Version = ver
+                        Kind = kind
+                        AuthAlg = authAlg
+                        Correlation = correlation
+                        SeqNo = seqNo
+                        PayloadOffset = bodyStart + HEADER_BYTES
+                        PayloadLen = payloadLen
+                        AuthTagLen = authTagLen
+                    }
+                if cfg.EnableReplayWindow then
+                    match replayWindowAccept win seqNo with
+                    | Ok nextWin -> Ok (hdr, nextWin)
+                    | Error fk -> Error fk
+                else
+                    Ok (hdr, win)
+
+    let stepDecode
+        (cfg: BareEnvelopeConfig)
+        (st: BareDecodeState)
+        (win: ReplayWindow)
+        (peerPk: ReadOnlyView<int>)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor)
+        (frameBuf: View<int>) : BareDecodeOutcome * BareDecodeState * ReplayWindow * Cursor =
+        let minStaging = requiredStagingBytes cfg
+        if st.Fault <> FaultKind.FaultNone then
+            (BareRejected st.Fault, st, win, Faults.fail cur st.Fault)
+        elif cfg.MaxFrameBytes < HEADER_BYTES || cfg.MaxFrameBytes > MAX_ALLOWED_FRAME then
+            let fc = Faults.fail cur FaultKind.FaultBoundsExceeded
+            let fst = makeFaultState st FaultKind.FaultBoundsExceeded
+            (BareRejected FaultKind.FaultBoundsExceeded, fst, win, fc)
+        elif Faults.isFaulted cur then
+            let fst = makeFaultState st cur.Fault
+            (BareRejected fst.Fault, fst, win, cur)
+        elif cur.Limit > View.length src || View.length frameBuf < minStaging then
+            let fc = Faults.fail cur FaultKind.FaultBoundsExceeded
+            let fst = makeFaultState st FaultKind.FaultBoundsExceeded
+            (BareRejected FaultKind.FaultBoundsExceeded, fst, win, fc)
+        elif st.Phase = BareDecodePhase.BarePhaseLength && (st.PrefixBytes < 0 || st.PrefixBytes >= LENGTH_PREFIX_BYTES || st.ExpectedBodyLen <> 0 || st.BodyBytes <> 0) then
+            let fc = Faults.fail cur FaultKind.FaultProtocolViolation
+            let fst =
+                {
+                    Phase = BareDecodePhase.BarePhaseLength
+                    PrefixBytes = 0
+                    ExpectedBodyLen = 0
+                    BodyBytes = 0
+                    Fault = FaultKind.FaultProtocolViolation
+                }
+            (BareRejected FaultKind.FaultProtocolViolation, fst, win, fc)
+        elif st.Phase = BareDecodePhase.BarePhaseBody && (st.PrefixBytes <> LENGTH_PREFIX_BYTES || st.ExpectedBodyLen < HEADER_BYTES || st.ExpectedBodyLen > cfg.MaxFrameBytes || st.BodyBytes < 0 || st.BodyBytes >= st.ExpectedBodyLen) then
+            let fc = Faults.fail cur FaultKind.FaultProtocolViolation
+            let fst =
+                {
+                    Phase = BareDecodePhase.BarePhaseLength
+                    PrefixBytes = 0
+                    ExpectedBodyLen = 0
+                    BodyBytes = 0
+                    Fault = FaultKind.FaultProtocolViolation
+                }
+            (BareRejected FaultKind.FaultProtocolViolation, fst, win, fc)
+        elif st.Phase <> BareDecodePhase.BarePhaseLength && st.Phase <> BareDecodePhase.BarePhaseBody then
+            let fc = Faults.fail cur FaultKind.FaultProtocolViolation
+            let fst =
+                {
+                    Phase = BareDecodePhase.BarePhaseLength
+                    PrefixBytes = 0
+                    ExpectedBodyLen = 0
+                    BodyBytes = 0
+                    Fault = FaultKind.FaultProtocolViolation
+                }
+            (BareRejected FaultKind.FaultProtocolViolation, fst, win, fc)
+        else
+            let mutable phase = st.Phase
+            let mutable prefixBytes = st.PrefixBytes
+            let mutable expBodyLen = st.ExpectedBodyLen
+            let mutable bodyBytes = st.BodyBytes
+            let mutable c = cur
+            let mutable finished = false
+            let mutable errKind = FaultKind.FaultNone
+            let mutable decodedOpt = false
+            let mutable decodedHdr =
+                {
+                    Version = 0
+                    Kind = 0
+                    AuthAlg = PqAuthAlgorithm.PqAuthNone
+                    Correlation = 0
+                    SeqNo = 0
+                    PayloadOffset = 0
+                    PayloadLen = 0
+                    AuthTagLen = 0
+                }
+            let mutable nextWin = win
+
+            while (not finished) && c.Offset < c.Limit do
+                if phase = BareDecodePhase.BarePhaseLength then
+                    if prefixBytes < 0 || prefixBytes >= LENGTH_PREFIX_BYTES then
+                        c <- Faults.fail c FaultKind.FaultProtocolViolation
+                        errKind <- FaultKind.FaultProtocolViolation
+                        finished <- true
+                    else
+                        let (b, cNext) = Faults.tryReadOctet src c
+                        if Faults.isFaulted cNext then
+                            c <- cNext
+                            errKind <- cNext.Fault
+                            finished <- true
+                        else
+                            c <- cNext
+                            frameBuf.[prefixBytes] <- b
+                            prefixBytes <- prefixBytes + 1
+                            if prefixBytes = LENGTH_PREFIX_BYTES then
+                                let frameRo = View.asReadOnly frameBuf
+                                let bodyLen = readU32LeAt frameRo 0
+                                if bodyLen > cfg.MaxFrameBytes then
+                                    c <- Faults.fail c FaultKind.FaultLengthOverflow
+                                    errKind <- FaultKind.FaultLengthOverflow
+                                    finished <- true
+                                elif bodyLen < HEADER_BYTES then
+                                    c <- Faults.fail c FaultKind.FaultInvalidSyntax
+                                    errKind <- FaultKind.FaultInvalidSyntax
+                                    finished <- true
+                                else
+                                    expBodyLen <- bodyLen
+                                    bodyBytes <- 0
+                                    phase <- BareDecodePhase.BarePhaseBody
+                else
+                    let need = expBodyLen - bodyBytes
+                    let avail = c.Limit - c.Offset
+                    let take = if need <= avail then need else avail
+                    let cNext = Faults.copyOut src c take frameBuf (LENGTH_PREFIX_BYTES + bodyBytes)
+                    if Faults.isFaulted cNext then
+                        c <- cNext
+                        errKind <- cNext.Fault
+                        finished <- true
+                    else
+                        c <- cNext
+                        bodyBytes <- bodyBytes + take
+                        if bodyBytes = expBodyLen then
+                            let frameRo = View.asReadOnly frameBuf
+                            match validateCompleteBody cfg win peerPk frameRo expBodyLen with
+                            | Ok (hdr, w2) ->
+                                decodedHdr <- hdr
+                                nextWin <- w2
+                                decodedOpt <- true
+                                finished <- true
+                            | Error fk ->
+                                c <- Faults.fail c fk
+                                errKind <- fk
+                                finished <- true
+
+            if errKind <> FaultKind.FaultNone then
+                let fst =
+                    if prefixBytes >= 0 && prefixBytes <= 4 && expBodyLen >= 0 && bodyBytes >= 0 && (phase <> BareDecodePhase.BarePhaseLength || prefixBytes < 4) then
+                        {
+                            Phase = phase
+                            PrefixBytes = prefixBytes
+                            ExpectedBodyLen = expBodyLen
+                            BodyBytes = bodyBytes
+                            Fault = errKind
+                        }
+                    else
+                        {
+                            Phase = BareDecodePhase.BarePhaseLength
+                            PrefixBytes = 0
+                            ExpectedBodyLen = 0
+                            BodyBytes = 0
+                            Fault = errKind
+                        }
+                (BareRejected errKind, fst, win, c)
+            elif decodedOpt then
+                (BareDecoded decodedHdr, createDecodeState (), nextWin, c)
+            else
+                if prefixBytes >= 0 && prefixBytes <= 4 && expBodyLen >= 0 && bodyBytes >= 0 && (phase <> BareDecodePhase.BarePhaseLength || prefixBytes < 4) then
+                    let nst =
+                        {
+                            Phase = phase
+                            PrefixBytes = prefixBytes
+                            ExpectedBodyLen = expBodyLen
+                            BodyBytes = bodyBytes
+                            Fault = FaultKind.FaultNone
+                        }
+                    (BareNeedMore, nst, win, c)
+                else
+                    let fc = Faults.fail c FaultKind.FaultProtocolViolation
+                    let fst =
+                        {
+                            Phase = BareDecodePhase.BarePhaseLength
+                            PrefixBytes = 0
+                            ExpectedBodyLen = 0
+                            BodyBytes = 0
+                            Fault = FaultKind.FaultProtocolViolation
+                        }
+                    (BareRejected FaultKind.FaultProtocolViolation, fst, win, fc)

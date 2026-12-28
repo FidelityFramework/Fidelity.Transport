@@ -1,0 +1,462 @@
+///{ Stratum 1: Pure sans-IO COBS (0x00 delimiter) + CRC-32C (Castagnoli 0x82F63B78) and
+     CRC-16-CCITT (0x1021) packet framing with deterministic 1-delimiter resynchronization
+     (Fidelity.Transport #3, TR-004, TR-007).
+     Zero heap allocations per frame, signature-sealed gradeZero, native CRYPTO-ADL-12 views.
+}///
+module Fidelity.Transport.Framing.CobsCrcFramer
+
+open Fidelity.Transport.Contracts.Faults
+
+/// Integrity trailer algorithm combined with COBS framing.
+type CrcAlgorithm =
+    | Crc32C = 0
+    | Crc16Ccitt = 1
+
+/// Immutable configuration for COBS+CRC encoding and streaming decoding.
+type CobsConfig : struct = {
+    CrcAlg: CrcAlgorithm
+    MaxPayloadBytes: int
+}
+    invariant (0 <= MaxPayloadBytes)
+
+/// Incremental COBS+CRC streaming decoder state over caller-supplied unstuffed buffer.
+/// Caller buffer must have length >= MaxPayloadBytes + crcTrailerBytes CrcAlg.
+type CobsDecodeState : struct = {
+    InFrame: bool
+    BlockRemaining: int
+    ImplicitZero: bool
+    DecodedLen: int
+    ResyncToDelim: bool
+    Fault: FaultKind
+}
+    invariant (0 <= BlockRemaining && BlockRemaining <= 254 && 0 <= DecodedLen)
+
+/// Outcome of one incremental COBS+CRC decode step.
+type CobsDecodeOutcome =
+    | CobsNeedMore
+    | CobsFrame of int
+    | CobsRejected of FaultKind
+
+// ProofKernel Tier 2 guard: COBS code byte [1..255] implies [0..254] literal octets in block.
+prove tr_cobs_code_range (code: int) =
+    require (1 <= code && code <= 255)
+    let dataBytes = code - 1
+    ensure (0 <= dataBytes && dataBytes <= 254)
+
+// ProofKernel Tier 2 guard: decoded frame length >= trailer bytes yields exact non-negative payload length.
+prove tr_cobs_payload_trailer_split (decodedLen: int) (trailerLen: int) =
+    require (trailerLen >= 2 && decodedLen >= trailerLen)
+    let payloadLen = decodedLen - trailerLen
+    ensure (payloadLen >= 0 && payloadLen + trailerLen = decodedLen)
+
+signature
+    val crc32c (data: ReadOnlyView<int>) (off: int) (len: int) : int
+    val crc16Ccitt (data: ReadOnlyView<int>) (off: int) (len: int) : int
+    val crcTrailerBytes (alg: CrcAlgorithm) : int
+    val maxRawBytes (cfg: CobsConfig) : int
+    val maxEncodedBytes (cfg: CobsConfig) : int
+    val createConfig (alg: CrcAlgorithm) (maxPayloadBytes: int) : Result<CobsConfig, FaultKind>
+    val createState () : CobsDecodeState
+    val isFaulted (st: CobsDecodeState) : bool
+    val resumeResync (st: CobsDecodeState) : CobsDecodeState
+    val encodeFrameInto (cfg: CobsConfig) (payload: ReadOnlyView<int>) (payloadOff: int) (payloadLen: int) (dst: View<int>) (cur: Cursor) : Cursor
+    val stepDecode (cfg: CobsConfig) (st: CobsDecodeState) (src: ReadOnlyView<int>) (cur: Cursor) (outBuf: View<int>) : CobsDecodeOutcome * CobsDecodeState * Cursor
+end
+module CobsCrcFramer : gradeZero =
+    // CRC-32C (Castagnoli) reflected polynomial: reverse(0x1EDC6F41) = 0x82F63B78.
+    let literal CRC32C_POLY_REFLECTED = 0x82F63B78
+    // CRC-16/CCITT-FALSE polynomial: 0x1021, init 0xFFFF, xorout 0x0000.
+    let literal CRC16_CCITT_POLY = 0x1021
+    let literal COBS_DELIM = 0
+    let literal MAX_COBS_PAYLOAD = 16777216
+
+    /// Compute CRC-32C (Castagnoli, reflected 0x82F63B78, init 0xFFFFFFFF, xorout 0xFFFFFFFF).
+    /// Check value on ASCII "123456789" is 0xE3069283.
+    let crc32c (data: ReadOnlyView<int>) (off: int) (len: int) : int =
+        let n = View.length data
+        if off < 0 || len < 0 || off > n || len > n - off then
+            0
+        else
+            let mutable crc = 0xFFFFFFFF
+            let mutable i = 0
+            while i < len do
+                crc <- crc ^^^ (data.[off + i] &&& 255)
+                let mutable bit = 0
+                while bit < 8 do
+                    let lsb = crc &&& 1
+                    crc <- Bits.shrUnsigned crc 1
+                    if lsb <> 0 then
+                        crc <- crc ^^^ CRC32C_POLY_REFLECTED
+                    bit <- bit + 1
+                i <- i + 1
+            (crc ^^^ 0xFFFFFFFF) &&& 0xFFFFFFFF
+
+    /// Compute CRC-16-CCITT (CRC-16/CCITT-FALSE: poly 0x1021, init 0xFFFF, non-reflected, xorout 0x0000).
+    /// Check value on ASCII "123456789" is 0x29B1.
+    let crc16Ccitt (data: ReadOnlyView<int>) (off: int) (len: int) : int =
+        let n = View.length data
+        if off < 0 || len < 0 || off > n || len > n - off then
+            0
+        else
+            let mutable crc = 0xFFFF
+            let mutable i = 0
+            while i < len do
+                crc <- crc ^^^ ((data.[off + i] &&& 255) <<< 8)
+                let mutable bit = 0
+                while bit < 8 do
+                    if (crc &&& 0x8000) <> 0 then
+                        crc <- ((crc <<< 1) ^^^ CRC16_CCITT_POLY) &&& 0xFFFF
+                    else
+                        crc <- (crc <<< 1) &&& 0xFFFF
+                    bit <- bit + 1
+                i <- i + 1
+            crc &&& 0xFFFF
+
+    let crcTrailerBytes (alg: CrcAlgorithm) : int =
+        ensure (fun r -> r = 2 || r = 4)
+        if alg = CrcAlgorithm.Crc16Ccitt then 2 else 4
+
+    let maxRawBytes (cfg: CobsConfig) : int =
+        cfg.MaxPayloadBytes + crcTrailerBytes cfg.CrcAlg
+
+    let maxEncodedBytes (cfg: CobsConfig) : int =
+        let raw = maxRawBytes cfg
+        let overhead = (raw / 254) + 2
+        raw + overhead
+
+    let createConfig (alg: CrcAlgorithm) (maxPayloadBytes: int) : Result<CobsConfig, FaultKind> =
+        if maxPayloadBytes < 0 || maxPayloadBytes > MAX_COBS_PAYLOAD then
+            Error FaultKind.FaultBoundsExceeded
+        else
+            Ok { CrcAlg = alg; MaxPayloadBytes = maxPayloadBytes }
+
+    let createState () : CobsDecodeState =
+        {
+            InFrame = false
+            BlockRemaining = 0
+            ImplicitZero = false
+            DecodedLen = 0
+            ResyncToDelim = false
+            Fault = FaultKind.FaultNone
+        }
+
+    let isFaulted (st: CobsDecodeState) : bool =
+        st.Fault <> FaultKind.FaultNone
+
+    /// Clear sticky fault on the decoder state while preserving ResyncToDelim so the next
+    /// delimiter (0x00) deterministically re-aligns frame boundaries after noise or overflow.
+    let resumeResync (st: CobsDecodeState) : CobsDecodeState =
+        if st.ResyncToDelim then
+            {
+                InFrame = false
+                BlockRemaining = 0
+                ImplicitZero = false
+                DecodedLen = 0
+                ResyncToDelim = true
+                Fault = FaultKind.FaultNone
+            }
+        else
+            createState ()
+
+    let rawByteAt
+        (payload: ReadOnlyView<int>)
+        (payloadOff: int)
+        (payloadLen: int)
+        (alg: CrcAlgorithm)
+        (crcVal: int)
+        (idx: int) : int =
+        if idx < payloadLen then
+            payload.[payloadOff + idx] &&& 255
+        else
+            let tIdx = idx - payloadLen
+            if alg = CrcAlgorithm.Crc16Ccitt then
+                if tIdx = 0 then (crcVal >>> 8) &&& 255
+                else crcVal &&& 255
+            else
+                (Bits.shrUnsigned crcVal (tIdx * 8)) &&& 255
+
+    let encodeFrameInto
+        (cfg: CobsConfig)
+        (payload: ReadOnlyView<int>)
+        (payloadOff: int)
+        (payloadLen: int)
+        (dst: View<int>)
+        (cur: Cursor) : Cursor =
+        if Faults.isFaulted cur then cur
+        elif payloadLen < 0 || payloadOff < 0 || payloadOff > View.length payload || payloadLen > View.length payload - payloadOff then
+            Faults.fail cur FaultKind.FaultBoundsExceeded
+        elif payloadLen > cfg.MaxPayloadBytes then
+            Faults.fail cur FaultKind.FaultLengthOverflow
+        elif cur.Limit > View.length dst then
+            Faults.fail cur FaultKind.FaultBoundsExceeded
+        elif Faults.findInvalidOctetInRange payload payloadOff payloadLen <> -1 then
+            Faults.fail cur FaultKind.FaultInvalidOctet
+        else
+            let trailerLen = crcTrailerBytes cfg.CrcAlg
+            let rawLen = payloadLen + trailerLen
+            let crcVal =
+                if cfg.CrcAlg = CrcAlgorithm.Crc16Ccitt then
+                    crc16Ccitt payload payloadOff payloadLen
+                else
+                    crc32c payload payloadOff payloadLen
+            let startOff = cur.Offset
+            if startOff >= cur.Limit then
+                Faults.fail cur FaultKind.FaultBoundsExceeded
+            else
+                let mutable codeIdx = startOff
+                let mutable writeIdx = startOff + 1
+                let mutable code = 1
+                let mutable idx = 0
+                let mutable overflow = false
+
+                while idx < rawLen && not overflow do
+                    let b = rawByteAt payload payloadOff payloadLen cfg.CrcAlg crcVal idx
+                    if code = 0 then
+                        if writeIdx >= cur.Limit then
+                            overflow <- true
+                        else
+                            codeIdx <- writeIdx
+                            writeIdx <- writeIdx + 1
+                            code <- 1
+                    if not overflow then
+                        if b = COBS_DELIM then
+                            dst.[codeIdx] <- code
+                            if writeIdx >= cur.Limit then
+                                overflow <- true
+                            else
+                                codeIdx <- writeIdx
+                                writeIdx <- writeIdx + 1
+                                code <- 1
+                        else
+                            if writeIdx >= cur.Limit then
+                                overflow <- true
+                            else
+                                dst.[writeIdx] <- b
+                                writeIdx <- writeIdx + 1
+                                code <- code + 1
+                                if code = 255 then
+                                    dst.[codeIdx] <- 255
+                                    code <- 0
+                    idx <- idx + 1
+
+                if overflow then
+                    Faults.fail cur FaultKind.FaultBoundsExceeded
+                else
+                    if code > 0 then
+                        dst.[codeIdx] <- code
+                    if writeIdx >= cur.Limit then
+                        Faults.fail cur FaultKind.FaultBoundsExceeded
+                    else
+                        dst.[writeIdx] <- COBS_DELIM
+                        let written = (writeIdx + 1) - startOff
+                        Faults.advance cur written
+
+    let verifyTrailer (alg: CrcAlgorithm) (outBuf: ReadOnlyView<int>) (decodedLen: int) : bool =
+        if alg = CrcAlgorithm.Crc16Ccitt then
+            if decodedLen < 2 then false
+            else
+                let payloadLen = decodedLen - 2
+                let expected = ((outBuf.[payloadLen] &&& 255) <<< 8) ||| (outBuf.[payloadLen + 1] &&& 255)
+                let actual = crc16Ccitt outBuf 0 payloadLen
+                actual = expected
+        else
+            if decodedLen < 4 then false
+            else
+                let payloadLen = decodedLen - 4
+                let b0 = outBuf.[payloadLen] &&& 255
+                let b1 = outBuf.[payloadLen + 1] &&& 255
+                let b2 = outBuf.[payloadLen + 2] &&& 255
+                let b3 = outBuf.[payloadLen + 3] &&& 255
+                let expected = b0 ||| (b1 <<< 8) ||| (b2 <<< 16) ||| (b3 <<< 24)
+                let actual = crc32c outBuf 0 payloadLen
+                actual = expected
+
+    let stepDecode
+        (cfg: CobsConfig)
+        (st: CobsDecodeState)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor)
+        (outBuf: View<int>) : CobsDecodeOutcome * CobsDecodeState * Cursor =
+        let trailerLen = crcTrailerBytes cfg.CrcAlg
+        let maxRaw = cfg.MaxPayloadBytes + trailerLen
+        if st.Fault <> FaultKind.FaultNone then
+            (CobsRejected st.Fault, st, Faults.fail cur st.Fault)
+        elif Faults.isFaulted cur then
+            let fst =
+                {
+                    InFrame = st.InFrame
+                    BlockRemaining = st.BlockRemaining
+                    ImplicitZero = st.ImplicitZero
+                    DecodedLen = st.DecodedLen
+                    ResyncToDelim = st.ResyncToDelim
+                    Fault = cur.Fault
+                }
+            (CobsRejected cur.Fault, fst, cur)
+        elif cur.Limit > View.length src || View.length outBuf < maxRaw || st.DecodedLen > maxRaw then
+            let fc = Faults.fail cur FaultKind.FaultBoundsExceeded
+            let fst =
+                {
+                    InFrame = false
+                    BlockRemaining = 0
+                    ImplicitZero = false
+                    DecodedLen = 0
+                    ResyncToDelim = true
+                    Fault = FaultKind.FaultBoundsExceeded
+                }
+            (CobsRejected FaultKind.FaultBoundsExceeded, fst, fc)
+        else
+            let mutable inFrame = st.InFrame
+            let mutable blockRem = st.BlockRemaining
+            let mutable implicitZero = st.ImplicitZero
+            let mutable decLen = st.DecodedLen
+            let mutable resync = st.ResyncToDelim
+            let mutable c = cur
+            let mutable finished = false
+            let mutable gotFrame = false
+            let mutable payloadLen = 0
+            let mutable errKind = FaultKind.FaultNone
+
+            while (not finished) && c.Offset < c.Limit do
+                let (b, cNext) = Faults.tryReadOctet src c
+                if Faults.isFaulted cNext then
+                    c <- cNext
+                    errKind <- cNext.Fault
+                    resync <- true
+                    finished <- true
+                else
+                    c <- cNext
+                    if resync then
+                        if b = COBS_DELIM then
+                            resync <- false
+                            inFrame <- false
+                            blockRem <- 0
+                            implicitZero <- false
+                            decLen <- 0
+                    elif b = COBS_DELIM then
+                        if not inFrame then
+                            // Idle inter-frame delimiter byte: stay aligned for next frame.
+                            blockRem <- 0
+                            implicitZero <- false
+                            decLen <- 0
+                        elif blockRem > 0 then
+                            // Premature 0x00 inside a COBS data run -> invalid COBS syntax;
+                            // delimiter is already consumed so next call after resumeResync is aligned!
+                            c <- Faults.fail c FaultKind.FaultInvalidSyntax
+                            errKind <- FaultKind.FaultInvalidSyntax
+                            inFrame <- false
+                            blockRem <- 0
+                            implicitZero <- false
+                            decLen <- 0
+                            resync <- false
+                            finished <- true
+                        elif decLen < trailerLen then
+                            c <- Faults.fail c FaultKind.FaultInvalidSyntax
+                            errKind <- FaultKind.FaultInvalidSyntax
+                            inFrame <- false
+                            blockRem <- 0
+                            implicitZero <- false
+                            decLen <- 0
+                            resync <- false
+                            finished <- true
+                        else
+                            let roOut = View.asReadOnly outBuf
+                            if not (verifyTrailer cfg.CrcAlg roOut decLen) then
+                                c <- Faults.fail c FaultKind.FaultChecksumMismatch
+                                errKind <- FaultKind.FaultChecksumMismatch
+                                inFrame <- false
+                                blockRem <- 0
+                                implicitZero <- false
+                                decLen <- 0
+                                resync <- false
+                                finished <- true
+                            else
+                                payloadLen <- decLen - trailerLen
+                                inFrame <- false
+                                blockRem <- 0
+                                implicitZero <- false
+                                decLen <- 0
+                                resync <- false
+                                gotFrame <- true
+                                finished <- true
+                    else
+                        if blockRem = 0 then
+                            // Code byte starting a new COBS block (b in [1..255]).
+                            if inFrame && implicitZero then
+                                if decLen >= maxRaw then
+                                    c <- Faults.fail c FaultKind.FaultLengthOverflow
+                                    errKind <- FaultKind.FaultLengthOverflow
+                                    inFrame <- false
+                                    blockRem <- 0
+                                    implicitZero <- false
+                                    decLen <- 0
+                                    resync <- true
+                                    finished <- true
+                                else
+                                    outBuf.[decLen] <- COBS_DELIM
+                                    decLen <- decLen + 1
+                            if not finished then
+                                inFrame <- true
+                                blockRem <- b - 1
+                                implicitZero <- (b <> 255)
+                        else
+                            if decLen >= maxRaw then
+                                c <- Faults.fail c FaultKind.FaultLengthOverflow
+                                errKind <- FaultKind.FaultLengthOverflow
+                                inFrame <- false
+                                blockRem <- 0
+                                implicitZero <- false
+                                decLen <- 0
+                                resync <- true
+                                finished <- true
+                            else
+                                outBuf.[decLen] <- b
+                                decLen <- decLen + 1
+                                blockRem <- blockRem - 1
+
+            if errKind <> FaultKind.FaultNone then
+                let fst =
+                    if blockRem >= 0 && blockRem <= 254 && decLen >= 0 then
+                        {
+                            InFrame = inFrame
+                            BlockRemaining = blockRem
+                            ImplicitZero = implicitZero
+                            DecodedLen = decLen
+                            ResyncToDelim = resync
+                            Fault = errKind
+                        }
+                    else
+                        {
+                            InFrame = false
+                            BlockRemaining = 0
+                            ImplicitZero = false
+                            DecodedLen = 0
+                            ResyncToDelim = true
+                            Fault = errKind
+                        }
+                (CobsRejected errKind, fst, c)
+            elif gotFrame then
+                (CobsFrame payloadLen, createState (), c)
+            else
+                if blockRem >= 0 && blockRem <= 254 && decLen >= 0 then
+                    let nst =
+                        {
+                            InFrame = inFrame
+                            BlockRemaining = blockRem
+                            ImplicitZero = implicitZero
+                            DecodedLen = decLen
+                            ResyncToDelim = resync
+                            Fault = FaultKind.FaultNone
+                        }
+                    (CobsNeedMore, nst, c)
+                else
+                    let fc = Faults.fail c FaultKind.FaultBoundsExceeded
+                    let fst =
+                        {
+                            InFrame = false
+                            BlockRemaining = 0
+                            ImplicitZero = false
+                            DecodedLen = 0
+                            ResyncToDelim = true
+                            Fault = FaultKind.FaultBoundsExceeded
+                        }
+                    (CobsRejected FaultKind.FaultBoundsExceeded, fst, fc)

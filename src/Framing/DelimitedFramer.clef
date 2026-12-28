@@ -1,0 +1,251 @@
+///{ Stratum 1: Bounded incremental delimited line/token scanner (Fidelity.Transport #3, TR-004, TR-007).
+     Supports CRLF (\r\n), LF (\n), NUL (0x00), or any single-octet sentinel with strict MaxLineBytes
+     cap and sticky Cursor.Fault propagation. Zero heap allocations per frame, signature-sealed gradeZero.
+}///
+module Fidelity.Transport.Framing.DelimitedFramer
+
+open Fidelity.Transport.Contracts.Faults
+
+/// Supported line/token delimiter mode.
+type DelimiterMode =
+    | DelimCrLf = 0
+    | DelimLf = 1
+    | DelimNul = 2
+    | DelimOctet = 3
+
+/// Immutable configuration for a bounded delimited scanner.
+type DelimitedConfig : struct = {
+    Mode: DelimiterMode
+    Sentinel: int
+    MaxLineBytes: int
+}
+    invariant (0 <= MaxLineBytes && 0 <= Sentinel && Sentinel <= 255)
+
+/// Incremental sans-IO scanner state over caller-supplied output buffer.
+type DelimitedState : struct = {
+    BufferedLen: int
+    PendingCr: bool
+    Fault: FaultKind
+}
+    invariant (0 <= BufferedLen)
+
+/// Outcome of one incremental delimited scan step.
+type DelimitedOutcome =
+    | DelimNeedMore
+    | DelimLine of int
+    | DelimFault of FaultKind
+
+// ProofKernel Tier 2 guard: buffered line length never exceeds MaxLineBytes.
+prove tr_delimited_len_bounded (curLen: int) (maxLen: int) =
+    require (0 <= curLen && curLen < maxLen)
+    let nextLen = curLen + 1
+    ensure (0 <= nextLen && nextLen <= maxLen)
+
+signature
+    val crLfConfig (maxLineBytes: int) : Result<DelimitedConfig, FaultKind>
+    val lfConfig (maxLineBytes: int) : Result<DelimitedConfig, FaultKind>
+    val nulConfig (maxLineBytes: int) : Result<DelimitedConfig, FaultKind>
+    val octetConfig (sentinel: int) (maxLineBytes: int) : Result<DelimitedConfig, FaultKind>
+    val createState () : DelimitedState
+    val isFaulted (st: DelimitedState) : bool
+    val stepDecode (cfg: DelimitedConfig) (st: DelimitedState) (src: ReadOnlyView<int>) (cur: Cursor) (outBuf: View<int>) : DelimitedOutcome * DelimitedState * Cursor
+    val encodeLineInto (cfg: DelimitedConfig) (payload: ReadOnlyView<int>) (payloadOff: int) (payloadLen: int) (dst: View<int>) (cur: Cursor) : Cursor
+end
+module DelimitedFramer : gradeZero =
+    let literal OCTET_NUL = 0
+    let literal OCTET_LF = 10
+    let literal OCTET_CR = 13
+
+    let crLfConfig (maxLineBytes: int) : Result<DelimitedConfig, FaultKind> =
+        if maxLineBytes < 0 then Error FaultKind.FaultBoundsExceeded
+        else Ok { Mode = DelimiterMode.DelimCrLf; Sentinel = OCTET_LF; MaxLineBytes = maxLineBytes }
+
+    let lfConfig (maxLineBytes: int) : Result<DelimitedConfig, FaultKind> =
+        if maxLineBytes < 0 then Error FaultKind.FaultBoundsExceeded
+        else Ok { Mode = DelimiterMode.DelimLf; Sentinel = OCTET_LF; MaxLineBytes = maxLineBytes }
+
+    let nulConfig (maxLineBytes: int) : Result<DelimitedConfig, FaultKind> =
+        if maxLineBytes < 0 then Error FaultKind.FaultBoundsExceeded
+        else Ok { Mode = DelimiterMode.DelimNul; Sentinel = OCTET_NUL; MaxLineBytes = maxLineBytes }
+
+    let octetConfig (sentinel: int) (maxLineBytes: int) : Result<DelimitedConfig, FaultKind> =
+        if maxLineBytes < 0 then Error FaultKind.FaultBoundsExceeded
+        elif sentinel < 0 || sentinel > 255 then Error FaultKind.FaultInvalidOctet
+        else Ok { Mode = DelimiterMode.DelimOctet; Sentinel = sentinel; MaxLineBytes = maxLineBytes }
+
+    let createState () : DelimitedState =
+        { BufferedLen = 0; PendingCr = false; Fault = FaultKind.FaultNone }
+
+    let isFaulted (st: DelimitedState) : bool =
+        st.Fault <> FaultKind.FaultNone
+
+    let singleTargetByte (cfg: DelimitedConfig) : int =
+        if cfg.Mode = DelimiterMode.DelimLf then OCTET_LF
+        elif cfg.Mode = DelimiterMode.DelimNul then OCTET_NUL
+        else cfg.Sentinel
+
+    let makeFaultState (st: DelimitedState) (reason: FaultKind) : DelimitedState =
+        if st.Fault <> FaultKind.FaultNone then st
+        else
+            let actual =
+                if reason = FaultKind.FaultNone then FaultKind.FaultProtocolViolation
+                else reason
+            { BufferedLen = st.BufferedLen; PendingCr = st.PendingCr; Fault = actual }
+
+    let stepDecode
+        (cfg: DelimitedConfig)
+        (st: DelimitedState)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor)
+        (outBuf: View<int>) : DelimitedOutcome * DelimitedState * Cursor =
+        if st.Fault <> FaultKind.FaultNone then
+            (DelimFault st.Fault, st, Faults.fail cur st.Fault)
+        elif Faults.isFaulted cur then
+            let fst = makeFaultState st cur.Fault
+            (DelimFault fst.Fault, fst, cur)
+        elif cur.Limit > View.length src || View.length outBuf < cfg.MaxLineBytes || st.BufferedLen > cfg.MaxLineBytes then
+            let fc = Faults.fail cur FaultKind.FaultBoundsExceeded
+            let fst = makeFaultState st FaultKind.FaultBoundsExceeded
+            (DelimFault FaultKind.FaultBoundsExceeded, fst, fc)
+        else
+            let mutable len = st.BufferedLen
+            let mutable pendingCr = st.PendingCr
+            let mutable c = cur
+            let mutable finished = false
+            let mutable foundLine = false
+            let mutable lineLen = 0
+            let mutable errKind = FaultKind.FaultNone
+            let isCrLf = cfg.Mode = DelimiterMode.DelimCrLf
+            let targetByte = singleTargetByte cfg
+
+            while (not finished) && c.Offset < c.Limit do
+                let (b, cNext) = Faults.tryReadOctet src c
+                if Faults.isFaulted cNext then
+                    c <- cNext
+                    errKind <- cNext.Fault
+                    finished <- true
+                else
+                    c <- cNext
+                    if isCrLf then
+                        if pendingCr then
+                            if b = OCTET_LF then
+                                lineLen <- len
+                                len <- 0
+                                pendingCr <- false
+                                foundLine <- true
+                                finished <- true
+                            elif b = OCTET_CR then
+                                if len >= cfg.MaxLineBytes then
+                                    c <- Faults.fail c FaultKind.FaultLengthOverflow
+                                    errKind <- FaultKind.FaultLengthOverflow
+                                    finished <- true
+                                else
+                                    outBuf.[len] <- OCTET_CR
+                                    len <- len + 1
+                                    pendingCr <- true
+                            else
+                                if len >= cfg.MaxLineBytes then
+                                    c <- Faults.fail c FaultKind.FaultLengthOverflow
+                                    errKind <- FaultKind.FaultLengthOverflow
+                                    finished <- true
+                                else
+                                    outBuf.[len] <- OCTET_CR
+                                    len <- len + 1
+                                    pendingCr <- false
+                                    if len >= cfg.MaxLineBytes then
+                                        c <- Faults.fail c FaultKind.FaultLengthOverflow
+                                        errKind <- FaultKind.FaultLengthOverflow
+                                        finished <- true
+                                    else
+                                        outBuf.[len] <- b
+                                        len <- len + 1
+                        else
+                            if b = OCTET_CR then
+                                pendingCr <- true
+                            else
+                                if len >= cfg.MaxLineBytes then
+                                    c <- Faults.fail c FaultKind.FaultLengthOverflow
+                                    errKind <- FaultKind.FaultLengthOverflow
+                                    finished <- true
+                                else
+                                    outBuf.[len] <- b
+                                    len <- len + 1
+                    else
+                        if b = targetByte then
+                            lineLen <- len
+                            len <- 0
+                            pendingCr <- false
+                            foundLine <- true
+                            finished <- true
+                        else
+                            if len >= cfg.MaxLineBytes then
+                                c <- Faults.fail c FaultKind.FaultLengthOverflow
+                                errKind <- FaultKind.FaultLengthOverflow
+                                finished <- true
+                            else
+                                outBuf.[len] <- b
+                                len <- len + 1
+
+            if errKind <> FaultKind.FaultNone then
+                let fst = { BufferedLen = len; PendingCr = pendingCr; Fault = errKind }
+                (DelimFault errKind, fst, c)
+            elif foundLine then
+                let nst = { BufferedLen = 0; PendingCr = false; Fault = FaultKind.FaultNone }
+                (DelimLine lineLen, nst, c)
+            else
+                let nst = { BufferedLen = len; PendingCr = pendingCr; Fault = FaultKind.FaultNone }
+                (DelimNeedMore, nst, c)
+
+    let containsConfiguredDelimiter
+        (cfg: DelimitedConfig)
+        (payload: ReadOnlyView<int>)
+        (payloadOff: int)
+        (payloadLen: int) : bool =
+        let n = View.length payload
+        if payloadOff < 0 || payloadLen < 0 || payloadOff > n || payloadLen > n - payloadOff then
+            false
+        elif cfg.Mode = DelimiterMode.DelimCrLf then
+            let mutable i = 0
+            let mutable found = false
+            while i + 1 < payloadLen && not found do
+                if payload.[payloadOff + i] = OCTET_CR && payload.[payloadOff + i + 1] = OCTET_LF then
+                    found <- true
+                i <- i + 1
+            found
+        else
+            let target = singleTargetByte cfg
+            let mutable i = 0
+            let mutable found = false
+            while i < payloadLen && not found do
+                if payload.[payloadOff + i] = target then
+                    found <- true
+                i <- i + 1
+            found
+
+    let encodeLineInto
+        (cfg: DelimitedConfig)
+        (payload: ReadOnlyView<int>)
+        (payloadOff: int)
+        (payloadLen: int)
+        (dst: View<int>)
+        (cur: Cursor) : Cursor =
+        let delimBytes = if cfg.Mode = DelimiterMode.DelimCrLf then 2 else 1
+        if Faults.isFaulted cur then cur
+        elif payloadLen < 0 || payloadOff < 0 || payloadOff > View.length payload || payloadLen > View.length payload - payloadOff then
+            Faults.fail cur FaultKind.FaultBoundsExceeded
+        elif payloadLen > cfg.MaxLineBytes then
+            Faults.fail cur FaultKind.FaultLengthOverflow
+        elif Faults.findInvalidOctetInRange payload payloadOff payloadLen <> -1 then
+            Faults.fail cur FaultKind.FaultInvalidOctet
+        elif containsConfiguredDelimiter cfg payload payloadOff payloadLen then
+            Faults.fail cur FaultKind.FaultInvalidSyntax
+        elif cur.Limit > View.length dst || delimBytes > cur.Limit - cur.Offset || payloadLen > (cur.Limit - cur.Offset) - delimBytes then
+            Faults.fail cur FaultKind.FaultBoundsExceeded
+        else
+            let c1 = Faults.writeFrom dst cur payload payloadOff payloadLen
+            if Faults.isFaulted c1 then c1
+            elif cfg.Mode = DelimiterMode.DelimCrLf then
+                let c2 = Faults.writeOctet dst c1 OCTET_CR
+                Faults.writeOctet dst c2 OCTET_LF
+            else
+                Faults.writeOctet dst c1 (singleTargetByte cfg)

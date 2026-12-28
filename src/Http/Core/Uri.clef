@@ -1,0 +1,486 @@
+///{ Stratum Http/Core: Pure-NTU RFC 3986 origin-form & absolute-URI bounded slice parser
+     (Fidelity.Transport #4, TR-006, TR-018).
+     Zero heap allocations, zero string slicing, sticky FaultKind on any syntax/traversal/port/octet error.
+     Rejects control characters, NUL bytes, non-ASCII, invalid percent-escapes, percent-encoded NUL,
+     dot-segment path traversal (`..` / `%2e%2e`), backslashes, userinfo (`@`), and invalid ports (< 1 || > 65535).
+}///
+module Fidelity.Transport.Http.Core.Uri
+
+open Fidelity.Transport.Contracts.Faults
+
+/// Classification of a parsed HTTP request-target / URI.
+type UriForm =
+    | UriInvalid = 0
+    | UriOriginForm = 1
+    | UriAbsoluteForm = 2
+
+/// Zero-copy bounded slice descriptors into a caller-supplied URI octet buffer.
+type ParsedUri : struct = {
+    Form: UriForm
+    SchemeOff: int
+    SchemeLen: int
+    HostOff: int
+    HostLen: int
+    Port: int
+    HasPort: bool
+    PathOff: int
+    PathLen: int
+    QueryOff: int
+    QueryLen: int
+    HasQuery: bool
+    Fault: FaultKind
+}
+    invariant (0 <= SchemeOff && 0 <= SchemeLen && 0 <= HostOff && 0 <= HostLen && 0 <= Port && Port <= 65535 && 0 <= PathOff && 0 <= PathLen && 0 <= QueryOff && 0 <= QueryLen)
+
+// ProofKernel Tier 2 guard: explicit HTTP port values strictly lie in [1..65535].
+prove tr_uri_explicit_port_bounds (port: int) =
+    require (1 <= port && port <= 65535)
+    ensure (0 <= port && port <= 65535 && port <> 0)
+
+// ProofKernel Tier 2 guard: parsed URI query slice never exceeds input end.
+prove tr_uri_slice_within_end (off: int) (qPos: int) (endPos: int) =
+    require (0 <= off && off <= qPos && qPos < endPos)
+    let pathLen = qPos - off
+    let queryOff = qPos + 1
+    let queryLen = endPos - queryOff
+    ensure (0 <= pathLen && 0 <= queryOff && 0 <= queryLen && queryOff + queryLen = endPos)
+
+signature
+    val isOk (u: ParsedUri) : bool
+    val failUri (reason: FaultKind) : ParsedUri
+    val parseUri (src: ReadOnlyView<int>) (off: int) (len: int) : ParsedUri
+    val parseUriArray (buf: int array) : ParsedUri
+    val defaultPortForScheme (src: ReadOnlyView<int>) (u: ParsedUri) : int
+    val effectivePort (src: ReadOnlyView<int>) (u: ParsedUri) : int
+end
+module Uri : gradeZero =
+    let failUri (reason: FaultKind) : ParsedUri =
+        let actual =
+            if reason = FaultKind.FaultNone then FaultKind.FaultInvalidSyntax
+            else reason
+        {
+            Form = UriForm.UriInvalid
+            SchemeOff = 0
+            SchemeLen = 0
+            HostOff = 0
+            HostLen = 0
+            Port = 0
+            HasPort = false
+            PathOff = 0
+            PathLen = 0
+            QueryOff = 0
+            QueryLen = 0
+            HasQuery = false
+            Fault = actual
+        }
+
+    let isOk (u: ParsedUri) : bool =
+        u.Fault = FaultKind.FaultNone && u.Form <> UriForm.UriInvalid
+
+    let isAlpha (b: int) : bool =
+        (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+
+    let isDigit (b: int) : bool =
+        b >= 48 && b <= 57
+
+    let isHexDigit (b: int) : bool =
+        (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+
+    let hexVal (b: int) : int =
+        if b >= 48 && b <= 57 then b - 48
+        elif b >= 65 && b <= 70 then b - 55
+        elif b >= 97 && b <= 102 then b - 87
+        else -1
+
+    let isSchemeChar (b: int) : bool =
+        isAlpha b || isDigit b || b = 43 || b = 45 || b = 46 // + - .
+
+    let hasDotBeforeColon (src: ReadOnlyView<int>) (fromIdx: int) (endIdx: int) : bool =
+        let mutable j = fromIdx
+        let mutable foundDot = false
+        while j < endIdx && src.[j] <> 58 && not foundDot do
+            if src.[j] = 46 then foundDot <- true
+            j <- j + 1
+        foundDot
+
+    let isValidIpv4Tail (src: ReadOnlyView<int>) (startIdx: int) (endIdx: int) : bool =
+        let mutable i = startIdx
+        let mutable octets = 0
+        let mutable ok = true
+        while ok && octets < 4 do
+            if i >= endIdx then
+                ok <- false
+            else
+                let dStart = i
+                let mutable acc = 0
+                let mutable dCount = 0
+                while i < endIdx && isDigit src.[i] do
+                    let d = src.[i] - 48
+                    if dCount < 3 then
+                        acc <- acc * 10 + d
+                    dCount <- dCount + 1
+                    i <- i + 1
+                if dCount < 1 || dCount > 3 || acc > 255 then
+                    ok <- false
+                elif dCount > 1 && src.[dStart] = 48 then
+                    ok <- false
+                else
+                    octets <- octets + 1
+                    if octets < 4 then
+                        if i >= endIdx || src.[i] <> 46 then
+                            ok <- false
+                        else
+                            i <- i + 1
+        ok && octets = 4 && i = endIdx
+
+    /// Strict RFC 3986 §3.2.2 / RFC 4291 IPv6 literal validator over `src.[startIdx .. endIdx - 1]`
+    /// (contents inside `[...]`). Enforces 1..4 hex digits per hextet, at most one `::` compression,
+    /// zero `:::` runs, no leading/trailing single `:`, optional valid trailing IPv4address (counting as
+    /// 2 groups), exact 8 groups without `::`, and strictly < 8 groups when `::` is present.
+    let isValidIpv6Literal (src: ReadOnlyView<int>) (startIdx: int) (endIdx: int) : bool =
+        if startIdx < 0 || endIdx <= startIdx || endIdx > View.length src then
+            false
+        else
+            let mutable i = startIdx
+            let mutable groups = 0
+            let mutable hasDoubleColon = false
+            let mutable valid = true
+            if src.[i] = 58 then
+                if i + 1 >= endIdx || src.[i + 1] <> 58 then
+                    valid <- false
+                else
+                    hasDoubleColon <- true
+                    i <- i + 2
+                    if i < endIdx && src.[i] = 58 then
+                        valid <- false
+            while i < endIdx && valid do
+                if hasDotBeforeColon src i endIdx then
+                    if isValidIpv4Tail src i endIdx then
+                        groups <- groups + 2
+                        i <- endIdx
+                    else
+                        valid <- false
+                else
+                    let mutable digits = 0
+                    while i < endIdx && isHexDigit src.[i] do
+                        digits <- digits + 1
+                        i <- i + 1
+                    if digits < 1 || digits > 4 then
+                        valid <- false
+                    else
+                        groups <- groups + 1
+                        if groups > 8 then
+                            valid <- false
+                        elif i < endIdx then
+                            if src.[i] <> 58 then
+                                valid <- false
+                            elif i + 1 >= endIdx then
+                                valid <- false
+                            elif src.[i + 1] = 58 then
+                                if hasDoubleColon then
+                                    valid <- false
+                                else
+                                    hasDoubleColon <- true
+                                    i <- i + 2
+                                    if i < endIdx && src.[i] = 58 then
+                                        valid <- false
+                            else
+                                i <- i + 1
+            valid && (if hasDoubleColon then groups < 8 else groups = 8)
+
+    let isRegNameChar (b: int) : bool =
+        // RFC 3986 unreserved / sub-delims / '%'
+        isAlpha b || isDigit b
+        || b = 45 || b = 46 || b = 95 || b = 126 || b = 37
+        || b = 33 || b = 36 || b = 38 || b = 39 || b = 40 || b = 41
+        || b = 42 || b = 43 || b = 44 || b = 59 || b = 61
+
+    /// Validates all octets in `src.[off .. off+len-1]`:
+    /// rejects invalid octets, CTLs/NUL/SP/DEL/non-ASCII, backslashes, fragments (`#`),
+    /// malformed `%XX` escapes, and percent-encoded NUL (`%00`) or backslash (`%5c`/`%5C`).
+    let validateUriChars (src: ReadOnlyView<int>) (off: int) (len: int) : FaultKind =
+        let endPos = off + len
+        let mutable i = off
+        let mutable fault = FaultKind.FaultNone
+        while i < endPos && fault = FaultKind.FaultNone do
+            let b = src.[i]
+            if b < 0 || b > 255 then
+                fault <- FaultKind.FaultInvalidOctet
+            elif b <= 32 || b >= 127 || b = 92 || b = 35 then
+                // Reject NUL, CTLs, SP, DEL, non-ASCII, '\', '#'
+                fault <- FaultKind.FaultInvalidSyntax
+            elif b = 37 then
+                // '%' must be followed by 2 hex digits
+                if i + 2 >= endPos then
+                    fault <- FaultKind.FaultInvalidSyntax
+                else
+                    let h1 = hexVal src.[i + 1]
+                    let h2 = hexVal src.[i + 2]
+                    if h1 < 0 || h2 < 0 then
+                        fault <- FaultKind.FaultInvalidSyntax
+                    else
+                        let decoded = (h1 <<< 4) ||| h2
+                        if decoded = 0 || decoded = 92 then
+                            fault <- FaultKind.FaultInvalidSyntax
+                        else
+                            i <- i + 2
+            i <- i + 1
+        fault
+
+    /// Checks whether a single path segment `src.[segOff .. segEnd - 1]` is `.` or `..`
+    /// (including percent-encoded `.` = `%2e`/`%2E`), or contains encoded path separator `%2f`/`%2F`.
+    let isTraversalSegment (src: ReadOnlyView<int>) (segOff: int) (segEnd: int) : bool =
+        let mutable i = segOff
+        let mutable dotCount = 0
+        let mutable otherCount = 0
+        let mutable forbidden = false
+        while i < segEnd && not forbidden do
+            let b = src.[i]
+            if b = 46 then
+                dotCount <- dotCount + 1
+                i <- i + 1
+            elif b = 37 && i + 2 < segEnd then
+                let h1 = hexVal src.[i + 1]
+                let h2 = hexVal src.[i + 2]
+                if h1 < 0 || h2 < 0 then
+                    forbidden <- true
+                else
+                    let dec = (h1 <<< 4) ||| h2
+                    if dec = 46 then
+                        dotCount <- dotCount + 1
+                    elif dec = 47 || dec = 92 || dec = 0 then
+                        forbidden <- true
+                    else
+                        otherCount <- otherCount + 1
+                    i <- i + 3
+            else
+                otherCount <- otherCount + 1
+                i <- i + 1
+        forbidden || (otherCount = 0 && dotCount = 2)
+
+    /// Scans all `/`-delimited path segments for `..` / `%2e%2e` traversal or `%2f`/`%5c` smuggling.
+    let hasPathTraversal (src: ReadOnlyView<int>) (pathOff: int) (pathLen: int) : bool =
+        let endPos = pathOff + pathLen
+        let mutable cur = pathOff
+        let mutable bad = false
+        while cur < endPos && not bad do
+            let mutable slash = cur
+            while slash < endPos && src.[slash] <> 47 do
+                slash <- slash + 1
+            if slash > cur then
+                if isTraversalSegment src cur slash then
+                    bad <- true
+            cur <- if slash < endPos then slash + 1 else endPos
+        bad
+
+    let findByte (src: ReadOnlyView<int>) (fromIdx: int) (endPos: int) (target: int) : int =
+        let mutable i = fromIdx
+        let mutable found = -1
+        while i < endPos && found = -1 do
+            if src.[i] = target then found <- i
+            i <- i + 1
+        found
+
+    let parsePort (src: ReadOnlyView<int>) (pOff: int) (pEnd: int) : int =
+        let pLen = pEnd - pOff
+        if pLen < 1 || pLen > 5 then
+            -1
+        else
+            let mutable i = pOff
+            let mutable acc = 0
+            let mutable ok = true
+            while i < pEnd && ok do
+                let d = src.[i] - 48
+                if d < 0 || d > 9 then ok <- false
+                else acc <- acc * 10 + d
+                i <- i + 1
+            if ok && acc >= 1 && acc <= 65535 then acc else -1
+
+    let parseOriginForm (src: ReadOnlyView<int>) (off: int) (len: int) : ParsedUri =
+        let endPos = off + len
+        let q = findByte src off endPos 63 // '?'
+        let pathLen = if q >= 0 then q - off else len
+        let hasQuery = q >= 0
+        let queryOff = if q >= 0 then q + 1 else 0
+        let queryLen = if q >= 0 then endPos - (q + 1) else 0
+        if pathLen < 1 || hasPathTraversal src off pathLen then
+            failUri FaultKind.FaultInvalidSyntax
+        elif off >= 0 && pathLen >= 0 && queryOff >= 0 && queryLen >= 0 then
+            {
+                Form = UriForm.UriOriginForm
+                SchemeOff = 0
+                SchemeLen = 0
+                HostOff = 0
+                HostLen = 0
+                Port = 0
+                HasPort = false
+                PathOff = off
+                PathLen = pathLen
+                QueryOff = queryOff
+                QueryLen = queryLen
+                HasQuery = hasQuery
+                Fault = FaultKind.FaultNone
+            }
+        else
+            failUri FaultKind.FaultBoundsExceeded
+
+    let parseAbsoluteForm (src: ReadOnlyView<int>) (off: int) (len: int) : ParsedUri =
+        let endPos = off + len
+        let mutable i = off + 1
+        while i < endPos && isSchemeChar src.[i] do
+            i <- i + 1
+        let schemeLen = i - off
+        // Must have "://" immediately after scheme
+        if schemeLen < 1 || i + 2 >= endPos || src.[i] <> 58 || src.[i + 1] <> 47 || src.[i + 2] <> 47 then
+            failUri FaultKind.FaultInvalidSyntax
+        else
+            let authStart = i + 3
+            let mutable authEnd = authStart
+            while authEnd < endPos && src.[authEnd] <> 47 && src.[authEnd] <> 63 do
+                authEnd <- authEnd + 1
+            if authEnd <= authStart then
+                failUri FaultKind.FaultInvalidSyntax
+            elif findByte src authStart authEnd 64 >= 0 then
+                // Reject userinfo '@' per RFC 9110 §4.2.4
+                failUri FaultKind.FaultInvalidSyntax
+            else
+                // Parse host (IPv6 bracketed literal or reg-name) and optional :port
+                let mutable hostOff = authStart
+                let mutable hostLen = 0
+                let mutable portVal = 0
+                let mutable hasPort = false
+                let mutable authOk = true
+                if src.[authStart] = 91 then
+                    // IPv6 literal [...]
+                    let closeBr = findByte src (authStart + 1) authEnd 93
+                    if closeBr <= authStart + 1 then
+                        authOk <- false
+                    elif not (isValidIpv6Literal src (authStart + 1) closeBr) then
+                        authOk <- false
+                    else
+                        hostOff <- authStart
+                        hostLen <- (closeBr - authStart) + 1
+                        let afterBr = closeBr + 1
+                        if afterBr < authEnd then
+                            if src.[afterBr] <> 58 then
+                                authOk <- false
+                            else
+                                let pv = parsePort src (afterBr + 1) authEnd
+                                if pv < 1 then authOk <- false
+                                else
+                                    portVal <- pv
+                                    hasPort <- true
+                else
+                    let colon = findByte src authStart authEnd 58
+                    let hEnd = if colon >= 0 then colon else authEnd
+                    if hEnd <= authStart then
+                        authOk <- false
+                    else
+                        let mutable k = authStart
+                        while k < hEnd && authOk do
+                            if not (isRegNameChar src.[k]) then authOk <- false
+                            k <- k + 1
+                        hostOff <- authStart
+                        hostLen <- hEnd - authStart
+                        if colon >= 0 then
+                            let pv = parsePort src (colon + 1) authEnd
+                            if pv < 1 then authOk <- false
+                            else
+                                portVal <- pv
+                                hasPort <- true
+
+                if not authOk || hostLen <= 0 || portVal < 0 || portVal > 65535 then
+                    failUri FaultKind.FaultInvalidSyntax
+                else
+                    let mutable pathOff = authEnd
+                    let mutable pathLen = 0
+                    let mutable queryOff = 0
+                    let mutable queryLen = 0
+                    let mutable hasQuery = false
+                    if authEnd < endPos then
+                        if src.[authEnd] = 63 then
+                            pathOff <- authEnd
+                            pathLen <- 0
+                            queryOff <- authEnd + 1
+                            queryLen <- endPos - (authEnd + 1)
+                            hasQuery <- true
+                        else
+                            let q = findByte src authEnd endPos 63
+                            if q >= 0 then
+                                pathOff <- authEnd
+                                pathLen <- q - authEnd
+                                queryOff <- q + 1
+                                queryLen <- endPos - (q + 1)
+                                hasQuery <- true
+                            else
+                                pathOff <- authEnd
+                                pathLen <- endPos - authEnd
+                    if pathLen > 0 && hasPathTraversal src pathOff pathLen then
+                        failUri FaultKind.FaultInvalidSyntax
+                    elif off >= 0 && schemeLen >= 0 && hostOff >= 0 && hostLen >= 0
+                         && pathOff >= 0 && pathLen >= 0 && queryOff >= 0 && queryLen >= 0 then
+                        {
+                            Form = UriForm.UriAbsoluteForm
+                            SchemeOff = off
+                            SchemeLen = schemeLen
+                            HostOff = hostOff
+                            HostLen = hostLen
+                            Port = portVal
+                            HasPort = hasPort
+                            PathOff = pathOff
+                            PathLen = pathLen
+                            QueryOff = queryOff
+                            QueryLen = queryLen
+                            HasQuery = hasQuery
+                            Fault = FaultKind.FaultNone
+                        }
+                    else
+                        failUri FaultKind.FaultBoundsExceeded
+
+    let parseUri (src: ReadOnlyView<int>) (off: int) (len: int) : ParsedUri =
+        let n = View.length src
+        if off < 0 || len < 0 || off > n || len > n - off then
+            failUri FaultKind.FaultBoundsExceeded
+        elif len = 0 then
+            failUri FaultKind.FaultInvalidSyntax
+        else
+            let charFault = validateUriChars src off len
+            if charFault <> FaultKind.FaultNone then
+                failUri charFault
+            else
+                let first = src.[off]
+                if first = 47 then
+                    parseOriginForm src off len
+                elif isAlpha first then
+                    parseAbsoluteForm src off len
+                else
+                    failUri FaultKind.FaultInvalidSyntax
+
+    let parseUriArray (buf: int array) : ParsedUri =
+        parseUri (View.asReadOnly (View.ofArray buf)) 0 buf.Length
+
+    let lowerEq (src: ReadOnlyView<int>) (off: int) (len: int) (lit: string) : bool =
+        if off < 0 || len < 0 || len <> lit.Length || off > View.length src || len > View.length src - off then
+            false
+        else
+            let mutable eq = true
+            let mutable i = 0
+            while i < len && eq do
+                let b = src.[off + i]
+                let lo = if b >= 65 && b <= 90 then b + 32 else b
+                if lo <> ((int lit.[i]) &&& 255) then eq <- false
+                i <- i + 1
+            eq
+
+    let defaultPortForScheme (src: ReadOnlyView<int>) (u: ParsedUri) : int =
+        if not (isOk u) || u.Form <> UriForm.UriAbsoluteForm then 0
+        elif lowerEq src u.SchemeOff u.SchemeLen "http" then 80
+        elif lowerEq src u.SchemeOff u.SchemeLen "https" then 443
+        elif lowerEq src u.SchemeOff u.SchemeLen "ws" then 80
+        elif lowerEq src u.SchemeOff u.SchemeLen "wss" then 443
+        else 0
+
+    let effectivePort (src: ReadOnlyView<int>) (u: ParsedUri) : int =
+        if not (isOk u) then 0
+        elif u.HasPort then u.Port
+        else defaultPortForScheme src u
