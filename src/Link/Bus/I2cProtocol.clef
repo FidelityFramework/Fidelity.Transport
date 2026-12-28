@@ -1,0 +1,1172 @@
+///{ Stratum 2B: Pure sans-IO I2C protocol state machine aligned with CERN
+     colibri.io/i2c/i2c_controller.vhdl (S_RESET..S_RX_ACK) and NXP UM10204 rev 7.0,
+     extended with 7-bit/10-bit addressing (including UM10204 §3.1.11 direct 10-bit read
+     mandatory Repeated-START sequence), strict open-drain pad and tristate invariants
+     (Fidelity.Platform #10), unambiguous TX/RX ACK phases, clock-stretch interlock,
+     sticky fault containment, and physical low-to-high 9-clock SCL bus-hang recovery
+     (Fidelity.Transport #44, TR-002..TR-005, TR-028).
+     100% Pure-NTU Zone A core: zero OS, MMIO, HDL, or FFI dependencies; signature-sealed gradeZero.
+}///
+module Fidelity.Transport.Link.Bus.I2cProtocol
+
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Link.Bus.GpioProtocol
+
+/// I2C slave address width mode (NXP UM10204 §3.1.10 / §3.1.11).
+type I2cAddrMode =
+    | I2cAddr7Bit = 0
+    | I2cAddr10Bit = 1
+
+/// I2C transfer direction encoded in the address byte LSB (0 = Write, 1 = Read).
+type I2cDirection =
+    | I2cWrite = 0
+    | I2cRead = 1
+
+/// Strict, unambiguous I2C bus typestate separating address byte emission, ACK pending vs
+/// completed TX/RX phases, mandatory 10-bit direct-read Repeated-START, physical 9-clock
+/// bus-hang recovery, and sticky fail-closed fault containment.
+type I2cPhase =
+    | I2cReset = 0
+    | I2cIdle = 1
+    | I2cStart = 2
+    | I2cAddrFirstByteSent = 3
+    | I2cAddrFirstAckPending = 4
+    | I2cAddrSecondByteReady = 5
+    | I2cAddrSecondByteSent = 6
+    | I2cAddrSecondAckPending = 7
+    | I2c10BitReadRStartReady = 8
+    | I2cTxReady = 9
+    | I2cTxAckPending = 10
+    | I2cTxAcked = 11
+    | I2cRxReady = 12
+    | I2cRxAckPending = 13
+    | I2cRxNacked = 14
+    | I2cRepeatedStart = 15
+    | I2cStop = 16
+    | I2cBusRecovery = 17
+    | I2cFaulted = 18
+
+/// Closed I2C protocol error taxonomy (zero native exceptions CCS8300).
+type I2cError =
+    | I2cErrNone = 0
+    | I2cErrReservedAddress = 1
+    | I2cErrInvalidAddress = 2
+    | I2cErrPadNotOpenDrain = 3
+    | I2cErrDataBeforeStartAck = 4
+    | I2cErrInvalidTransition = 5
+    | I2cErrAddressNack = 6
+    | I2cErrDataNack = 7
+    | I2cErrClockStretchTimeout = 8
+    | I2cErrBusHangUnrecovered = 9
+    | I2cErrBufferBounds = 10
+    | I2cErrInvalidConfig = 11
+    | I2cErrClockStretchBlocked = 12
+
+/// Explicit open-drain tristate breakout matching colibri.io scl_o / sda_i / sda_o / sda_en_o
+/// and Fidelity.Platform #10. ProofKernel LIA invariant statically forbids active-high SDA drive:
+/// SdaOutLevel (0/1) + SdaOutEn (0/1) <= 1, guaranteeing not (SdaOut && SdaOutEnable) at all times.
+type I2cTristatePins : struct = {
+    SclDriveLow: bool
+    SdaOut: bool
+    SdaOutEnable: bool
+    SdaOutLevel: int
+    SdaOutEn: int
+}
+    invariant (0 <= SdaOutLevel && SdaOutLevel <= 1 && 0 <= SdaOutEn && SdaOutEn <= 1 && SdaOutLevel + SdaOutEn <= 1)
+
+/// Validated I2C bus configuration requiring verified open-drain SCL and SDA pads.
+type I2cConfig : struct = {
+    ClockHz: int
+    MaxClockStretchTicks: int
+    PadsValidated: bool
+}
+    invariant (1000 <= ClockHz && ClockHz <= 3400000 && 1 <= MaxClockStretchTicks && MaxClockStretchTicks <= 1000000)
+
+/// Pure sans-IO I2C master controller state with verified 9-clock recovery bound,
+/// explicit clock-stretch interlock, and sticky fault containment.
+type I2cControllerState : struct = {
+    Phase: I2cPhase
+    AddrMode: I2cAddrMode
+    TargetAddr: int
+    Dir: I2cDirection
+    AddrAcked: bool
+    AddrSecondByteRequired: bool
+    ReadRStartRequired: bool
+    StretchBlocked: bool
+    ClockStretchTicks: int
+    RecoveryClocks: int
+    RecoverySclLowPhase: bool
+    BytesTransferred: int
+    Pins: I2cTristatePins
+    LastError: I2cError
+    Fault: FaultKind
+}
+    invariant (0 <= TargetAddr && TargetAddr <= 1023 && 0 <= ClockStretchTicks && 0 <= RecoveryClocks && RecoveryClocks <= 9 && 0 <= BytesTransferred)
+
+/// Outcome of one physical SCL half-cycle during NXP UM10204 §3.1.16 9-clock bus-hang recovery.
+type I2cRecoveryOutcome =
+    | RecoveryInProgress of int
+    | RecoveryReleased of int
+    | RecoveryFailedUnrecovered
+
+signature
+    val maxRecoveryClocks () : int
+    val isOpenDrainSafePins (pins: I2cTristatePins) : bool
+    val makeTristatePins (sclDriveLow: bool) (sdaOutLevel: int) (sdaOutEn: int) : I2cTristatePins
+    val isValid7BitAddress (addr: int) : bool
+    val isValid10BitAddress (addr: int) : bool
+    val encode7BitAddrByte (addr: int) (dir: I2cDirection) : int
+    val encode10BitAddrHeader (addr: int) (dir: I2cDirection) : int
+    val encode10BitAddrLow (addr: int) : int
+    val validateI2cPads (sclPad: GpioPinConfig) (sdaPad: GpioPinConfig) : Result<unit, I2cError>
+    val validateI2cPadsChecked (sclPad: GpioPinConfig) (sdaPad: GpioPinConfig) (cur: Cursor) : Result<unit, I2cError> * Cursor
+    val createConfig (clockHz: int) (maxClockStretchTicks: int) (sclPad: GpioPinConfig) (sdaPad: GpioPinConfig) : Result<I2cConfig, I2cError>
+    val createController () : I2cControllerState
+    val resetController (st: I2cControllerState) : I2cControllerState
+    val releaseReset (st: I2cControllerState) : Result<I2cControllerState, I2cError>
+    val issueStart (cfg: I2cConfig) (st: I2cControllerState) (mode: I2cAddrMode) (addr: int) (dir: I2cDirection) : Result<I2cControllerState, I2cError>
+    val issueStart7BitChecked (cfg: I2cConfig) (st: I2cControllerState) (addr: int) (dir: I2cDirection) (cur: Cursor) : I2cControllerState * Cursor
+    val issueStart10BitChecked (cfg: I2cConfig) (st: I2cControllerState) (addr: int) (dir: I2cDirection) (cur: Cursor) : I2cControllerState * Cursor
+    val issueRepeatedStart (cfg: I2cConfig) (st: I2cControllerState) (mode: I2cAddrMode) (addr: int) (dir: I2cDirection) : Result<I2cControllerState, I2cError>
+    val beginAddressPhase (st: I2cControllerState) : Result<int * I2cControllerState, I2cError>
+    val finishAddressByte (st: I2cControllerState) : Result<I2cControllerState, I2cError>
+    val observeAddressAck (st: I2cControllerState) (ackLow: bool) : Result<I2cControllerState, I2cError>
+    val writeByte (st: I2cControllerState) (src: ReadOnlyView<int>) (cur: Cursor) : int * I2cControllerState * Cursor
+    val observeTxAck (st: I2cControllerState) (ackLow: bool) (moreToWrite: bool) : Result<I2cControllerState, I2cError>
+    val readByte (st: I2cControllerState) (wireOctet: int) (dst: View<int>) (cur: Cursor) : I2cControllerState * Cursor
+    val sendRxAck (st: I2cControllerState) (sendAck: bool) : Result<I2cControllerState, I2cError>
+    val observeClockStretch (cfg: I2cConfig) (st: I2cControllerState) (sclObservedHigh: bool) : I2cControllerState
+    val observeClockStretchChecked (cfg: I2cConfig) (st: I2cControllerState) (sclObservedHigh: bool) (cur: Cursor) : I2cControllerState * Cursor
+    val issueStop (st: I2cControllerState) : Result<I2cControllerState, I2cError>
+    val completeStop (st: I2cControllerState) : Result<I2cControllerState, I2cError>
+    val beginBusRecovery (st: I2cControllerState) : I2cControllerState
+    val stepBusRecoveryHalfCycle (cfg: I2cConfig) (st: I2cControllerState) (sclInHigh: bool) (sdaInHigh: bool) : I2cRecoveryOutcome * I2cControllerState
+end
+module I2cProtocol : gradeZero =
+    let literal MIN_CLOCK_HZ = 1000
+    let literal MAX_CLOCK_HZ = 3400000
+    let literal MAX_STRETCH_CAP = 1000000
+    let literal MAX_RECOVERY_CLOCKS = 9
+    let literal MIN_7BIT_ADDR = 8
+    let literal MAX_7BIT_ADDR = 119
+    let literal MAX_10BIT_ADDR = 1023
+    let literal MAX_BYTES_COUNT = 1073741824
+
+    let maxRecoveryClocks () : int = MAX_RECOVERY_CLOCKS
+
+    /// Open-drain tristate predicate: SDA MUST NEVER be driven high actively (not (SdaOut && SdaOutEnable)).
+    let isOpenDrainSafePins (pins: I2cTristatePins) : bool =
+        (not (pins.SdaOut && pins.SdaOutEnable)) && (pins.SdaOutLevel + pins.SdaOutEn <= 1)
+
+    /// ProofKernel-contracted constructor enforcing the strict open-drain invariant on every pin assignment.
+    /// Statically rejects active-high drive (sdaOutLevel = 1 && sdaOutEn = 1) via require + struct invariant.
+    let makeTristatePins (sclDriveLow: bool) (sdaOutLevel: int) (sdaOutEn: int) : I2cTristatePins =
+        require (0 <= sdaOutLevel && sdaOutLevel <= 1 && 0 <= sdaOutEn && sdaOutEn <= 1 && sdaOutLevel + sdaOutEn <= 1)
+        {
+            SclDriveLow = sclDriveLow
+            SdaOut = (sdaOutLevel = 1)
+            SdaOutEnable = (sdaOutEn = 1)
+            SdaOutLevel = sdaOutLevel
+            SdaOutEn = sdaOutEn
+        }
+
+    /// NXP UM10204 rev 7.0 7-bit address check: rejects reserved 0x00..0x07 and 0x78..0x7F.
+    let isValid7BitAddress (addr: int) : bool =
+        ensure (fun ok -> ok = (addr >= 8 && addr <= 119))
+        addr >= MIN_7BIT_ADDR && addr <= MAX_7BIT_ADDR
+
+    /// NXP UM10204 rev 7.0 10-bit address range check: 0x000..0x3FF.
+    let isValid10BitAddress (addr: int) : bool =
+        ensure (fun ok -> ok = (addr >= 0 && addr <= 1023))
+        addr >= 0 && addr <= MAX_10BIT_ADDR
+
+    let encode7BitAddrByte (addr: int) (dir: I2cDirection) : int =
+        require (8 <= addr && addr <= 119)
+        ensure (fun r -> 0 <= r && r <= 255)
+        let rwBit = if dir = I2cDirection.I2cRead then 1 else 0
+        (addr * 2) + rwBit
+
+    let encode10BitAddrHeader (addr: int) (dir: I2cDirection) : int =
+        require (0 <= addr && addr <= 1023)
+        ensure (fun r -> 240 <= r && r <= 247)
+        let top2 = addr / 256
+        let rwBit = if dir = I2cDirection.I2cRead then 1 else 0
+        240 + (top2 * 2) + rwBit
+
+    let encode10BitAddrLow (addr: int) : int =
+        require (0 <= addr && addr <= 1023)
+        ensure (fun r -> 0 <= r && r <= 255)
+        addr &&& 255
+
+    let checkedNextRecoveryPulse (cur: int) : int =
+        require (0 <= cur && cur < MAX_RECOVERY_CLOCKS)
+        ensure (fun r -> 1 <= r && r <= MAX_RECOVERY_CLOCKS && r = cur + 1)
+        cur + 1
+
+    let checkedNextStretchTick (cur: int) (limit: int) : int =
+        require (0 <= cur && cur < limit && 1 <= limit && limit <= MAX_STRETCH_CAP)
+        ensure (fun r -> 1 <= r && r <= limit && r = cur + 1)
+        cur + 1
+
+    let checkedNextByteCount (cur: int) : int =
+        require (0 <= cur)
+        ensure (fun r -> cur <= r && r >= 0)
+        if cur < MAX_BYTES_COUNT then cur + 1 else cur
+
+    let releasedPins () : I2cTristatePins =
+        makeTristatePins false 1 0
+
+    let sclLowReleasedSdaPins () : I2cTristatePins =
+        makeTristatePins true 1 0
+
+    let driveSdaLowPins (sclDriveLow: bool) : I2cTristatePins =
+        makeTristatePins sclDriveLow 0 1
+
+    let validateI2cPads (sclPad: GpioPinConfig) (sdaPad: GpioPinConfig) : Result<unit, I2cError> =
+        if not (GpioProtocol.isOpenDrainPad sclPad) || not (GpioProtocol.isOpenDrainPad sdaPad) then
+            Error I2cError.I2cErrPadNotOpenDrain
+        elif sclPad.Pull = PadPull.PullDown || sdaPad.Pull = PadPull.PullDown then
+            Error I2cError.I2cErrPadNotOpenDrain
+        elif sclPad.PinId = sdaPad.PinId then
+            Error I2cError.I2cErrInvalidConfig
+        else
+            Ok ()
+
+    let validateI2cPadsChecked (sclPad: GpioPinConfig) (sdaPad: GpioPinConfig) (cur: Cursor) : Result<unit, I2cError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error I2cError.I2cErrInvalidConfig, cur)
+        else
+            match validateI2cPads sclPad sdaPad with
+            | Ok () -> (Ok (), cur)
+            | Error e -> (Error e, Faults.fail cur FaultKind.FaultProtocolViolation)
+
+    let createConfig
+        (clockHz: int)
+        (maxClockStretchTicks: int)
+        (sclPad: GpioPinConfig)
+        (sdaPad: GpioPinConfig) : Result<I2cConfig, I2cError> =
+        match validateI2cPads sclPad sdaPad with
+        | Error e -> Error e
+        | Ok () ->
+            if clockHz < MIN_CLOCK_HZ || clockHz > MAX_CLOCK_HZ then
+                Error I2cError.I2cErrInvalidConfig
+            elif maxClockStretchTicks < 1 || maxClockStretchTicks > MAX_STRETCH_CAP then
+                Error I2cError.I2cErrInvalidConfig
+            else
+                Ok {
+                    ClockHz = clockHz
+                    MaxClockStretchTicks = maxClockStretchTicks
+                    PadsValidated = true
+                }
+
+    let createController () : I2cControllerState =
+        {
+            Phase = I2cPhase.I2cReset
+            AddrMode = I2cAddrMode.I2cAddr7Bit
+            TargetAddr = 0
+            Dir = I2cDirection.I2cWrite
+            AddrAcked = false
+            AddrSecondByteRequired = false
+            ReadRStartRequired = false
+            StretchBlocked = false
+            ClockStretchTicks = 0
+            RecoveryClocks = 0
+            RecoverySclLowPhase = false
+            BytesTransferred = 0
+            Pins = releasedPins ()
+            LastError = I2cError.I2cErrNone
+            Fault = FaultKind.FaultNone
+        }
+
+    /// Explicit reset from any state (including I2cFaulted) back into I2cReset.
+    let resetController (_st: I2cControllerState) : I2cControllerState =
+        createController ()
+
+    /// Sticky fault transition: preserves original LastError and Fault if already I2cFaulted.
+    let faultController (st: I2cControllerState) (err: I2cError) (fk: FaultKind) : I2cControllerState =
+        if st.Phase = I2cPhase.I2cFaulted then
+            st
+        else
+            let actualErr = if err = I2cError.I2cErrNone then I2cError.I2cErrInvalidTransition else err
+            let actualFk = if fk = FaultKind.FaultNone then FaultKind.FaultProtocolViolation else fk
+            {
+                Phase = I2cPhase.I2cFaulted
+                AddrMode = st.AddrMode
+                TargetAddr = st.TargetAddr
+                Dir = st.Dir
+                AddrAcked = false
+                AddrSecondByteRequired = false
+                ReadRStartRequired = false
+                StretchBlocked = st.StretchBlocked
+                ClockStretchTicks = st.ClockStretchTicks
+                RecoveryClocks = st.RecoveryClocks
+                RecoverySclLowPhase = false
+                BytesTransferred = st.BytesTransferred
+                Pins = releasedPins ()
+                LastError = actualErr
+                Fault = actualFk
+            }
+
+    let releaseReset (st: I2cControllerState) : Result<I2cControllerState, I2cError> =
+        if st.Phase <> I2cPhase.I2cReset then
+            Error I2cError.I2cErrInvalidTransition
+        else
+            Ok {
+                Phase = I2cPhase.I2cIdle
+                AddrMode = st.AddrMode
+                TargetAddr = 0
+                Dir = I2cDirection.I2cWrite
+                AddrAcked = false
+                AddrSecondByteRequired = false
+                ReadRStartRequired = false
+                StretchBlocked = false
+                ClockStretchTicks = 0
+                RecoveryClocks = 0
+                RecoverySclLowPhase = false
+                BytesTransferred = 0
+                Pins = releasedPins ()
+                LastError = I2cError.I2cErrNone
+                Fault = FaultKind.FaultNone
+            }
+
+    let issueStart
+        (cfg: I2cConfig)
+        (st: I2cControllerState)
+        (mode: I2cAddrMode)
+        (addr: int)
+        (dir: I2cDirection) : Result<I2cControllerState, I2cError> =
+        if not cfg.PadsValidated then
+            Error I2cError.I2cErrPadNotOpenDrain
+        elif st.Phase <> I2cPhase.I2cIdle then
+            Error I2cError.I2cErrInvalidTransition
+        elif mode = I2cAddrMode.I2cAddr7Bit then
+            let valid7 = isValid7BitAddress addr
+            if addr < 0 || addr > 127 then
+                Error I2cError.I2cErrInvalidAddress
+            elif not valid7 || addr < MIN_7BIT_ADDR || addr > MAX_7BIT_ADDR then
+                Error I2cError.I2cErrReservedAddress
+            else
+                Ok {
+                    Phase = I2cPhase.I2cStart
+                    AddrMode = mode
+                    TargetAddr = addr
+                    Dir = dir
+                    AddrAcked = false
+                    AddrSecondByteRequired = false
+                    ReadRStartRequired = false
+                    StretchBlocked = false
+                    ClockStretchTicks = 0
+                    RecoveryClocks = 0
+                    RecoverySclLowPhase = false
+                    BytesTransferred = st.BytesTransferred
+                    Pins = driveSdaLowPins false
+                    LastError = I2cError.I2cErrNone
+                    Fault = FaultKind.FaultNone
+                }
+        elif mode = I2cAddrMode.I2cAddr10Bit then
+            let valid10 = isValid10BitAddress addr
+            if not valid10 || addr < 0 || addr > MAX_10BIT_ADDR then
+                Error I2cError.I2cErrInvalidAddress
+            else
+                let needReadRStart = (dir = I2cDirection.I2cRead)
+                Ok {
+                    Phase = I2cPhase.I2cStart
+                    AddrMode = mode
+                    TargetAddr = addr
+                    Dir = dir
+                    AddrAcked = false
+                    AddrSecondByteRequired = true
+                    ReadRStartRequired = needReadRStart
+                    StretchBlocked = false
+                    ClockStretchTicks = 0
+                    RecoveryClocks = 0
+                    RecoverySclLowPhase = false
+                    BytesTransferred = st.BytesTransferred
+                    Pins = driveSdaLowPins false
+                    LastError = I2cError.I2cErrNone
+                    Fault = FaultKind.FaultNone
+                }
+        else
+            Error I2cError.I2cErrInvalidAddress
+
+    let issueStart7BitChecked
+        (cfg: I2cConfig)
+        (st: I2cControllerState)
+        (addr: int)
+        (dir: I2cDirection)
+        (cur: Cursor) : I2cControllerState * Cursor =
+        if Faults.isFaulted cur then
+            (faultController st I2cError.I2cErrInvalidTransition cur.Fault, cur)
+        else
+            match issueStart cfg st I2cAddrMode.I2cAddr7Bit addr dir with
+            | Ok nst -> (nst, cur)
+            | Error e ->
+                let fst = faultController st e FaultKind.FaultProtocolViolation
+                (fst, Faults.fail cur FaultKind.FaultProtocolViolation)
+
+    let issueStart10BitChecked
+        (cfg: I2cConfig)
+        (st: I2cControllerState)
+        (addr: int)
+        (dir: I2cDirection)
+        (cur: Cursor) : I2cControllerState * Cursor =
+        if Faults.isFaulted cur then
+            (faultController st I2cError.I2cErrInvalidTransition cur.Fault, cur)
+        else
+            match issueStart cfg st I2cAddrMode.I2cAddr10Bit addr dir with
+            | Ok nst -> (nst, cur)
+            | Error e ->
+                let fst = faultController st e FaultKind.FaultProtocolViolation
+                (fst, Faults.fail cur FaultKind.FaultProtocolViolation)
+
+    /// Issue Repeated-START ONLY from completed ACK boundaries (I2cTxAcked, I2cRxNacked,
+    /// I2c10BitReadRStartReady, or zero-byte-after-ACK I2cTxReady) and never while SCL is stretched.
+    let issueRepeatedStart
+        (cfg: I2cConfig)
+        (st: I2cControllerState)
+        (mode: I2cAddrMode)
+        (addr: int)
+        (dir: I2cDirection) : Result<I2cControllerState, I2cError> =
+        if not cfg.PadsValidated then
+            Error I2cError.I2cErrPadNotOpenDrain
+        elif st.StretchBlocked then
+            Error I2cError.I2cErrClockStretchBlocked
+        elif st.Phase <> I2cPhase.I2cTxAcked
+             && st.Phase <> I2cPhase.I2cRxNacked
+             && st.Phase <> I2cPhase.I2c10BitReadRStartReady
+             && st.Phase <> I2cPhase.I2cTxReady then
+            Error I2cError.I2cErrInvalidTransition
+        elif mode = I2cAddrMode.I2cAddr7Bit then
+            let valid7 = isValid7BitAddress addr
+            if addr < 0 || addr > 127 then
+                Error I2cError.I2cErrInvalidAddress
+            elif not valid7 || addr < MIN_7BIT_ADDR || addr > MAX_7BIT_ADDR then
+                Error I2cError.I2cErrReservedAddress
+            else
+                Ok {
+                    Phase = I2cPhase.I2cRepeatedStart
+                    AddrMode = mode
+                    TargetAddr = addr
+                    Dir = dir
+                    AddrAcked = false
+                    AddrSecondByteRequired = false
+                    ReadRStartRequired = false
+                    StretchBlocked = false
+                    ClockStretchTicks = 0
+                    RecoveryClocks = 0
+                    RecoverySclLowPhase = false
+                    BytesTransferred = st.BytesTransferred
+                    Pins = driveSdaLowPins false
+                    LastError = I2cError.I2cErrNone
+                    Fault = FaultKind.FaultNone
+                }
+        elif mode = I2cAddrMode.I2cAddr10Bit then
+            let valid10 = isValid10BitAddress addr
+            if not valid10 || addr < 0 || addr > MAX_10BIT_ADDR then
+                Error I2cError.I2cErrInvalidAddress
+            else
+                // Per NXP UM10204 §3.1.11, a 10-bit read following a 10-bit write-addressing
+                // phase to the same target sends ONLY the 10-bit read header (11110_A9_A8_1).
+                let same10BitRead =
+                    st.AddrMode = I2cAddrMode.I2cAddr10Bit
+                    && st.TargetAddr = addr
+                    && dir = I2cDirection.I2cRead
+                let needSecond = not same10BitRead
+                let needReadRStart = needSecond && (dir = I2cDirection.I2cRead)
+                Ok {
+                    Phase = I2cPhase.I2cRepeatedStart
+                    AddrMode = mode
+                    TargetAddr = addr
+                    Dir = dir
+                    AddrAcked = false
+                    AddrSecondByteRequired = needSecond
+                    ReadRStartRequired = needReadRStart
+                    StretchBlocked = false
+                    ClockStretchTicks = 0
+                    RecoveryClocks = 0
+                    RecoverySclLowPhase = false
+                    BytesTransferred = st.BytesTransferred
+                    Pins = driveSdaLowPins false
+                    LastError = I2cError.I2cErrNone
+                    Fault = FaultKind.FaultNone
+                }
+        else
+            Error I2cError.I2cErrInvalidAddress
+
+    /// Shift out the active address byte strictly once per phase:
+    /// - From I2cStart or I2cRepeatedStart -> emits 7-bit addr+R/W or 10-bit header, moves to I2cAddrFirstByteSent.
+    /// - From I2cAddrSecondByteReady -> emits 10-bit low byte A7..A0, moves to I2cAddrSecondByteSent.
+    /// Rejects duplicate emission and any call while SCL is stretched low.
+    let beginAddressPhase (st: I2cControllerState) : Result<int * I2cControllerState, I2cError> =
+        if st.StretchBlocked then
+            Error I2cError.I2cErrClockStretchBlocked
+        elif st.Phase = I2cPhase.I2cStart || st.Phase = I2cPhase.I2cRepeatedStart then
+            if st.AddrMode = I2cAddrMode.I2cAddr7Bit then
+                let valid7 = isValid7BitAddress st.TargetAddr
+                if not valid7 || st.TargetAddr < MIN_7BIT_ADDR || st.TargetAddr > MAX_7BIT_ADDR then
+                    Error I2cError.I2cErrReservedAddress
+                else
+                    let wireByte = encode7BitAddrByte st.TargetAddr st.Dir
+                    let nst =
+                        {
+                            Phase = I2cPhase.I2cAddrFirstByteSent
+                            AddrMode = st.AddrMode
+                            TargetAddr = st.TargetAddr
+                            Dir = st.Dir
+                            AddrAcked = false
+                            AddrSecondByteRequired = false
+                            ReadRStartRequired = false
+                            StretchBlocked = false
+                            ClockStretchTicks = 0
+                            RecoveryClocks = st.RecoveryClocks
+                            RecoverySclLowPhase = false
+                            BytesTransferred = st.BytesTransferred
+                            Pins = driveSdaLowPins true
+                            LastError = I2cError.I2cErrNone
+                            Fault = FaultKind.FaultNone
+                        }
+                    Ok (wireByte, nst)
+            else
+                // Per UM10204 §3.1.11, whenever a 2nd address byte is required (both 10-bit write
+                // and first leg of direct 10-bit read), the 1st header byte MUST carry W=0.
+                let hdrDir =
+                    if st.AddrSecondByteRequired then I2cDirection.I2cWrite
+                    else st.Dir
+                let wireByte = encode10BitAddrHeader st.TargetAddr hdrDir
+                let nst =
+                    {
+                        Phase = I2cPhase.I2cAddrFirstByteSent
+                        AddrMode = st.AddrMode
+                        TargetAddr = st.TargetAddr
+                        Dir = st.Dir
+                        AddrAcked = false
+                        AddrSecondByteRequired = st.AddrSecondByteRequired
+                        ReadRStartRequired = st.ReadRStartRequired
+                        StretchBlocked = false
+                        ClockStretchTicks = 0
+                        RecoveryClocks = st.RecoveryClocks
+                        RecoverySclLowPhase = false
+                        BytesTransferred = st.BytesTransferred
+                        Pins = driveSdaLowPins true
+                        LastError = I2cError.I2cErrNone
+                        Fault = FaultKind.FaultNone
+                    }
+                Ok (wireByte, nst)
+        elif st.Phase = I2cPhase.I2cAddrSecondByteReady then
+            let wireByte = encode10BitAddrLow st.TargetAddr
+            let nst =
+                {
+                    Phase = I2cPhase.I2cAddrSecondByteSent
+                    AddrMode = st.AddrMode
+                    TargetAddr = st.TargetAddr
+                    Dir = st.Dir
+                    AddrAcked = false
+                    AddrSecondByteRequired = false
+                    ReadRStartRequired = st.ReadRStartRequired
+                    StretchBlocked = false
+                    ClockStretchTicks = 0
+                    RecoveryClocks = st.RecoveryClocks
+                    RecoverySclLowPhase = false
+                    BytesTransferred = st.BytesTransferred
+                    Pins = driveSdaLowPins true
+                    LastError = I2cError.I2cErrNone
+                    Fault = FaultKind.FaultNone
+                }
+            Ok (wireByte, nst)
+        else
+            Error I2cError.I2cErrInvalidTransition
+
+    /// Release SDA and SCL after emitting the address byte to observe slave ACK/NACK.
+    /// Rejects I2cAddrSecondByteReady so the 2nd 10-bit address byte can never be skipped.
+    let finishAddressByte (st: I2cControllerState) : Result<I2cControllerState, I2cError> =
+        if st.StretchBlocked then
+            Error I2cError.I2cErrClockStretchBlocked
+        elif st.Phase = I2cPhase.I2cAddrFirstByteSent then
+            Ok {
+                Phase = I2cPhase.I2cAddrFirstAckPending
+                AddrMode = st.AddrMode
+                TargetAddr = st.TargetAddr
+                Dir = st.Dir
+                AddrAcked = false
+                AddrSecondByteRequired = st.AddrSecondByteRequired
+                ReadRStartRequired = st.ReadRStartRequired
+                StretchBlocked = false
+                ClockStretchTicks = 0
+                RecoveryClocks = st.RecoveryClocks
+                RecoverySclLowPhase = false
+                BytesTransferred = st.BytesTransferred
+                Pins = releasedPins ()
+                LastError = I2cError.I2cErrNone
+                Fault = FaultKind.FaultNone
+            }
+        elif st.Phase = I2cPhase.I2cAddrSecondByteSent then
+            Ok {
+                Phase = I2cPhase.I2cAddrSecondAckPending
+                AddrMode = st.AddrMode
+                TargetAddr = st.TargetAddr
+                Dir = st.Dir
+                AddrAcked = false
+                AddrSecondByteRequired = false
+                ReadRStartRequired = st.ReadRStartRequired
+                StretchBlocked = false
+                ClockStretchTicks = 0
+                RecoveryClocks = st.RecoveryClocks
+                RecoverySclLowPhase = false
+                BytesTransferred = st.BytesTransferred
+                Pins = releasedPins ()
+                LastError = I2cError.I2cErrNone
+                Fault = FaultKind.FaultNone
+            }
+        else
+            Error I2cError.I2cErrInvalidTransition
+
+    /// Observe slave ACK/NACK on the 1st or 2nd address byte.
+    /// For direct 10-bit reads, ACK of the 2nd address byte transitions into I2c10BitReadRStartReady
+    /// (never directly into I2cRxReady), enforcing UM10204 §3.1.11 mandatory Repeated-START + read header.
+    let observeAddressAck (st: I2cControllerState) (ackLow: bool) : Result<I2cControllerState, I2cError> =
+        if st.StretchBlocked then
+            Error I2cError.I2cErrClockStretchBlocked
+        elif st.Phase = I2cPhase.I2cAddrFirstAckPending then
+            if not ackLow then
+                Error I2cError.I2cErrAddressNack
+            elif st.AddrSecondByteRequired then
+                Ok {
+                    Phase = I2cPhase.I2cAddrSecondByteReady
+                    AddrMode = st.AddrMode
+                    TargetAddr = st.TargetAddr
+                    Dir = st.Dir
+                    AddrAcked = false
+                    AddrSecondByteRequired = false
+                    ReadRStartRequired = st.ReadRStartRequired
+                    StretchBlocked = false
+                    ClockStretchTicks = 0
+                    RecoveryClocks = st.RecoveryClocks
+                    RecoverySclLowPhase = false
+                    BytesTransferred = st.BytesTransferred
+                    Pins = driveSdaLowPins true
+                    LastError = I2cError.I2cErrNone
+                    Fault = FaultKind.FaultNone
+                }
+            else
+                let nextPhase = if st.Dir = I2cDirection.I2cWrite then I2cPhase.I2cTxReady else I2cPhase.I2cRxReady
+                let nextPins =
+                    if st.Dir = I2cDirection.I2cWrite then
+                        driveSdaLowPins true
+                    else
+                        releasedPins ()
+                Ok {
+                    Phase = nextPhase
+                    AddrMode = st.AddrMode
+                    TargetAddr = st.TargetAddr
+                    Dir = st.Dir
+                    AddrAcked = true
+                    AddrSecondByteRequired = false
+                    ReadRStartRequired = false
+                    StretchBlocked = false
+                    ClockStretchTicks = 0
+                    RecoveryClocks = st.RecoveryClocks
+                    RecoverySclLowPhase = false
+                    BytesTransferred = st.BytesTransferred
+                    Pins = nextPins
+                    LastError = I2cError.I2cErrNone
+                    Fault = FaultKind.FaultNone
+                }
+        elif st.Phase = I2cPhase.I2cAddrSecondAckPending then
+            if not ackLow then
+                Error I2cError.I2cErrAddressNack
+            elif st.ReadRStartRequired then
+                // Direct 10-bit read: A7..A0 ACKed; MUST issue Repeated-START + 11110_A9_A8_1 before RX.
+                Ok {
+                    Phase = I2cPhase.I2c10BitReadRStartReady
+                    AddrMode = st.AddrMode
+                    TargetAddr = st.TargetAddr
+                    Dir = st.Dir
+                    AddrAcked = false
+                    AddrSecondByteRequired = false
+                    ReadRStartRequired = true
+                    StretchBlocked = false
+                    ClockStretchTicks = 0
+                    RecoveryClocks = st.RecoveryClocks
+                    RecoverySclLowPhase = false
+                    BytesTransferred = st.BytesTransferred
+                    Pins = releasedPins ()
+                    LastError = I2cError.I2cErrNone
+                    Fault = FaultKind.FaultNone
+                }
+            else
+                Ok {
+                    Phase = I2cPhase.I2cTxReady
+                    AddrMode = st.AddrMode
+                    TargetAddr = st.TargetAddr
+                    Dir = st.Dir
+                    AddrAcked = true
+                    AddrSecondByteRequired = false
+                    ReadRStartRequired = false
+                    StretchBlocked = false
+                    ClockStretchTicks = 0
+                    RecoveryClocks = st.RecoveryClocks
+                    RecoverySclLowPhase = false
+                    BytesTransferred = st.BytesTransferred
+                    Pins = driveSdaLowPins true
+                    LastError = I2cError.I2cErrNone
+                    Fault = FaultKind.FaultNone
+                }
+        else
+            Error I2cError.I2cErrInvalidTransition
+
+    let writeByte (st: I2cControllerState) (src: ReadOnlyView<int>) (cur: Cursor) : int * I2cControllerState * Cursor =
+        if st.Phase = I2cPhase.I2cFaulted then
+            (-1, st, Faults.fail cur st.Fault)
+        elif st.StretchBlocked then
+            let fst = faultController st I2cError.I2cErrClockStretchBlocked FaultKind.FaultProtocolViolation
+            (-1, fst, Faults.fail cur FaultKind.FaultProtocolViolation)
+        elif not st.AddrAcked then
+            let fst = faultController st I2cError.I2cErrDataBeforeStartAck FaultKind.FaultProtocolViolation
+            (-1, fst, Faults.fail cur FaultKind.FaultProtocolViolation)
+        elif st.Phase <> I2cPhase.I2cTxReady then
+            let fst = faultController st I2cError.I2cErrInvalidTransition FaultKind.FaultProtocolViolation
+            (-1, fst, Faults.fail cur FaultKind.FaultProtocolViolation)
+        else
+            let (octet, nextCur) = Faults.tryReadOctet src cur
+            if Faults.isFaulted nextCur then
+                let fst = faultController st I2cError.I2cErrBufferBounds nextCur.Fault
+                (-1, fst, nextCur)
+            else
+                let nst =
+                    {
+                        Phase = I2cPhase.I2cTxAckPending
+                        AddrMode = st.AddrMode
+                        TargetAddr = st.TargetAddr
+                        Dir = st.Dir
+                        AddrAcked = true
+                        AddrSecondByteRequired = false
+                        ReadRStartRequired = false
+                        StretchBlocked = false
+                        ClockStretchTicks = 0
+                        RecoveryClocks = st.RecoveryClocks
+                        RecoverySclLowPhase = false
+                        BytesTransferred = st.BytesTransferred
+                        Pins = releasedPins ()
+                        LastError = I2cError.I2cErrNone
+                        Fault = FaultKind.FaultNone
+                    }
+                (octet, nst, nextCur)
+
+    /// Observe slave ACK/NACK for a transmitted byte (ONLY valid from I2cTxAckPending).
+    /// Transitions into I2cTxReady if moreToWrite, or I2cTxAcked (releasing SCL/SDA) if done.
+    let observeTxAck (st: I2cControllerState) (ackLow: bool) (moreToWrite: bool) : Result<I2cControllerState, I2cError> =
+        if st.StretchBlocked then
+            Error I2cError.I2cErrClockStretchBlocked
+        elif st.Phase <> I2cPhase.I2cTxAckPending || not st.AddrAcked then
+            Error I2cError.I2cErrInvalidTransition
+        elif not ackLow then
+            Error I2cError.I2cErrDataNack
+        else
+            let nextBytes = checkedNextByteCount st.BytesTransferred
+            let nextPhase = if moreToWrite then I2cPhase.I2cTxReady else I2cPhase.I2cTxAcked
+            let nextPins =
+                if moreToWrite then driveSdaLowPins true
+                else releasedPins ()
+            Ok {
+                Phase = nextPhase
+                AddrMode = st.AddrMode
+                TargetAddr = st.TargetAddr
+                Dir = st.Dir
+                AddrAcked = true
+                AddrSecondByteRequired = false
+                ReadRStartRequired = false
+                StretchBlocked = false
+                ClockStretchTicks = 0
+                RecoveryClocks = st.RecoveryClocks
+                RecoverySclLowPhase = false
+                BytesTransferred = nextBytes
+                Pins = nextPins
+                LastError = I2cError.I2cErrNone
+                Fault = FaultKind.FaultNone
+            }
+
+    /// Receive one wire octet (ONLY valid from I2cRxReady with AddrAcked = true).
+    /// Releases SDA (SdaOutEnable = false) strictly respecting open-drain signaling.
+    let readByte (st: I2cControllerState) (wireOctet: int) (dst: View<int>) (cur: Cursor) : I2cControllerState * Cursor =
+        if st.Phase = I2cPhase.I2cFaulted then
+            (st, Faults.fail cur st.Fault)
+        elif st.StretchBlocked then
+            let fst = faultController st I2cError.I2cErrClockStretchBlocked FaultKind.FaultProtocolViolation
+            (fst, Faults.fail cur FaultKind.FaultProtocolViolation)
+        elif not st.AddrAcked then
+            let fst = faultController st I2cError.I2cErrDataBeforeStartAck FaultKind.FaultProtocolViolation
+            (fst, Faults.fail cur FaultKind.FaultProtocolViolation)
+        elif st.Phase <> I2cPhase.I2cRxReady then
+            let fst = faultController st I2cError.I2cErrInvalidTransition FaultKind.FaultProtocolViolation
+            (fst, Faults.fail cur FaultKind.FaultProtocolViolation)
+        else
+            let nextCur = Faults.writeOctet dst cur wireOctet
+            if Faults.isFaulted nextCur then
+                let fst = faultController st I2cError.I2cErrBufferBounds nextCur.Fault
+                (fst, nextCur)
+            else
+                let nst =
+                    {
+                        Phase = I2cPhase.I2cRxAckPending
+                        AddrMode = st.AddrMode
+                        TargetAddr = st.TargetAddr
+                        Dir = st.Dir
+                        AddrAcked = true
+                        AddrSecondByteRequired = false
+                        ReadRStartRequired = false
+                        StretchBlocked = false
+                        ClockStretchTicks = 0
+                        RecoveryClocks = st.RecoveryClocks
+                        RecoverySclLowPhase = false
+                        BytesTransferred = st.BytesTransferred
+                        Pins = releasedPins ()
+                        LastError = I2cError.I2cErrNone
+                        Fault = FaultKind.FaultNone
+                    }
+                (nst, nextCur)
+
+    /// Drive master ACK (SDA low) or release SDA high-Z for final-byte NACK (ONLY from I2cRxAckPending).
+    /// Transitions into I2cRxReady if sendAck = true, or I2cRxNacked if sendAck = false.
+    let sendRxAck (st: I2cControllerState) (sendAck: bool) : Result<I2cControllerState, I2cError> =
+        if st.StretchBlocked then
+            Error I2cError.I2cErrClockStretchBlocked
+        elif st.Phase <> I2cPhase.I2cRxAckPending || not st.AddrAcked then
+            Error I2cError.I2cErrInvalidTransition
+        else
+            let nextBytes = checkedNextByteCount st.BytesTransferred
+            let nextPhase = if sendAck then I2cPhase.I2cRxReady else I2cPhase.I2cRxNacked
+            // Master drives SDA low (false, enable=true) for ACK, or releases SDA high-Z (true, enable=false) for NACK.
+            let nextPins =
+                if sendAck then driveSdaLowPins false
+                else releasedPins ()
+            Ok {
+                Phase = nextPhase
+                AddrMode = st.AddrMode
+                TargetAddr = st.TargetAddr
+                Dir = st.Dir
+                AddrAcked = true
+                AddrSecondByteRequired = false
+                ReadRStartRequired = false
+                StretchBlocked = false
+                ClockStretchTicks = 0
+                RecoveryClocks = st.RecoveryClocks
+                RecoverySclLowPhase = false
+                BytesTransferred = nextBytes
+                Pins = nextPins
+                LastError = I2cError.I2cErrNone
+                Fault = FaultKind.FaultNone
+            }
+
+    /// Observe slave SCL clock stretching when the controller has released SCL (Pins.SclDriveLow = false).
+    /// Sets StretchBlocked = true while SCL remains low so transaction transitions fail closed;
+    /// transitions directly into I2cFaulted (I2cErrClockStretchTimeout) once stretchTicks exceed budget.
+    let observeClockStretch (cfg: I2cConfig) (st: I2cControllerState) (sclObservedHigh: bool) : I2cControllerState =
+        if st.Phase = I2cPhase.I2cFaulted then
+            st
+        elif st.Phase = I2cPhase.I2cReset
+             || st.Phase = I2cPhase.I2cIdle
+             || st.Phase = I2cPhase.I2cBusRecovery
+             || st.Pins.SclDriveLow then
+            faultController st I2cError.I2cErrInvalidTransition FaultKind.FaultProtocolViolation
+        elif sclObservedHigh then
+            {
+                Phase = st.Phase
+                AddrMode = st.AddrMode
+                TargetAddr = st.TargetAddr
+                Dir = st.Dir
+                AddrAcked = st.AddrAcked
+                AddrSecondByteRequired = st.AddrSecondByteRequired
+                ReadRStartRequired = st.ReadRStartRequired
+                StretchBlocked = false
+                ClockStretchTicks = 0
+                RecoveryClocks = st.RecoveryClocks
+                RecoverySclLowPhase = false
+                BytesTransferred = st.BytesTransferred
+                Pins = st.Pins
+                LastError = I2cError.I2cErrNone
+                Fault = FaultKind.FaultNone
+            }
+        elif st.ClockStretchTicks >= cfg.MaxClockStretchTicks then
+            {
+                Phase = I2cPhase.I2cFaulted
+                AddrMode = st.AddrMode
+                TargetAddr = st.TargetAddr
+                Dir = st.Dir
+                AddrAcked = false
+                AddrSecondByteRequired = false
+                ReadRStartRequired = false
+                StretchBlocked = true
+                ClockStretchTicks = st.ClockStretchTicks
+                RecoveryClocks = st.RecoveryClocks
+                RecoverySclLowPhase = false
+                BytesTransferred = st.BytesTransferred
+                Pins = releasedPins ()
+                LastError = I2cError.I2cErrClockStretchTimeout
+                Fault = FaultKind.FaultProtocolViolation
+            }
+        else
+            let nextStretch = checkedNextStretchTick st.ClockStretchTicks cfg.MaxClockStretchTicks
+            {
+                Phase = st.Phase
+                AddrMode = st.AddrMode
+                TargetAddr = st.TargetAddr
+                Dir = st.Dir
+                AddrAcked = st.AddrAcked
+                AddrSecondByteRequired = st.AddrSecondByteRequired
+                ReadRStartRequired = st.ReadRStartRequired
+                StretchBlocked = true
+                ClockStretchTicks = nextStretch
+                RecoveryClocks = st.RecoveryClocks
+                RecoverySclLowPhase = false
+                BytesTransferred = st.BytesTransferred
+                Pins = st.Pins
+                LastError = I2cError.I2cErrNone
+                Fault = FaultKind.FaultNone
+            }
+
+    let observeClockStretchChecked
+        (cfg: I2cConfig)
+        (st: I2cControllerState)
+        (sclObservedHigh: bool)
+        (cur: Cursor) : I2cControllerState * Cursor =
+        if Faults.isFaulted cur then
+            (faultController st I2cError.I2cErrInvalidTransition cur.Fault, cur)
+        else
+            let nst = observeClockStretch cfg st sclObservedHigh
+            if nst.Phase = I2cPhase.I2cFaulted then
+                (nst, Faults.fail cur nst.Fault)
+            else
+                (nst, cur)
+
+    /// Issue STOP ONLY from clean protocol boundaries (never from I2cFaulted, pending ACK/NACK
+    /// states, mid-address states, reset/idle/recovery, or while SCL is stretched low).
+    let issueStop (st: I2cControllerState) : Result<I2cControllerState, I2cError> =
+        if st.StretchBlocked then
+            Error I2cError.I2cErrClockStretchBlocked
+        elif st.Phase <> I2cPhase.I2cTxAcked
+             && st.Phase <> I2cPhase.I2cRxNacked
+             && st.Phase <> I2cPhase.I2cTxReady
+             && st.Phase <> I2cPhase.I2c10BitReadRStartReady
+             && st.Phase <> I2cPhase.I2cStart
+             && st.Phase <> I2cPhase.I2cRepeatedStart then
+            Error I2cError.I2cErrInvalidTransition
+        else
+            Ok {
+                Phase = I2cPhase.I2cStop
+                AddrMode = st.AddrMode
+                TargetAddr = st.TargetAddr
+                Dir = st.Dir
+                AddrAcked = false
+                AddrSecondByteRequired = false
+                ReadRStartRequired = false
+                StretchBlocked = false
+                ClockStretchTicks = 0
+                RecoveryClocks = st.RecoveryClocks
+                RecoverySclLowPhase = false
+                BytesTransferred = st.BytesTransferred
+                Pins = driveSdaLowPins false
+                LastError = I2cError.I2cErrNone
+                Fault = FaultKind.FaultNone
+            }
+
+    let completeStop (st: I2cControllerState) : Result<I2cControllerState, I2cError> =
+        if st.StretchBlocked then
+            Error I2cError.I2cErrClockStretchBlocked
+        elif st.Phase <> I2cPhase.I2cStop then
+            Error I2cError.I2cErrInvalidTransition
+        else
+            Ok {
+                Phase = I2cPhase.I2cIdle
+                AddrMode = st.AddrMode
+                TargetAddr = st.TargetAddr
+                Dir = st.Dir
+                AddrAcked = false
+                AddrSecondByteRequired = false
+                ReadRStartRequired = false
+                StretchBlocked = false
+                ClockStretchTicks = 0
+                RecoveryClocks = 0
+                RecoverySclLowPhase = false
+                BytesTransferred = st.BytesTransferred
+                Pins = releasedPins ()
+                LastError = I2cError.I2cErrNone
+                Fault = FaultKind.FaultNone
+            }
+
+    /// Enter deterministic NXP UM10204 §3.1.16 9-clock SCL bus-hang recovery mode.
+    /// Starts in the SCL-low half-cycle with SDA released high-Z so each pulse requires an
+    /// explicit verified SCL low -> released-high transition via stepBusRecoveryHalfCycle.
+    /// Preserves any latched I2cFaulted state verbatim (requires explicit resetController first).
+    let beginBusRecovery (st: I2cControllerState) : I2cControllerState =
+        if st.Phase = I2cPhase.I2cFaulted then
+            st
+        else
+            {
+                Phase = I2cPhase.I2cBusRecovery
+                AddrMode = st.AddrMode
+                TargetAddr = st.TargetAddr
+                Dir = st.Dir
+                AddrAcked = false
+                AddrSecondByteRequired = false
+                ReadRStartRequired = false
+                StretchBlocked = false
+                ClockStretchTicks = 0
+                RecoveryClocks = 0
+                RecoverySclLowPhase = true
+                BytesTransferred = st.BytesTransferred
+                Pins = sclLowReleasedSdaPins ()
+                LastError = I2cError.I2cErrNone
+                Fault = FaultKind.FaultNone
+            }
+
+    /// Advance one physical half-cycle of NXP UM10204 §3.1.16 9-clock SCL bus-hang recovery.
+    /// - Low half-cycle (RecoverySclLowPhase = true): verifies sclInHigh = false while controller
+    ///   drives SCL low, then releases SCL (SclDriveLow = false) without incrementing RecoveryClocks.
+    /// - Released-high half-cycle (RecoverySclLowPhase = false): if sclInHigh = false (SCL stuck low),
+    ///   counts stretch ticks without advancing RecoveryClocks and fails closed with I2cErrClockStretchTimeout
+    ///   on timeout; if sclInHigh = true, counts one verified physical clock pulse (1..9), checks sdaInHigh,
+    ///   releases to I2cStop if SDA is high, or fails closed with I2cErrBusHangUnrecovered after pulse 9.
+    /// - Preserves any existing I2cFaulted state and its original LastError verbatim on subsequent calls.
+    let stepBusRecoveryHalfCycle
+        (cfg: I2cConfig)
+        (st: I2cControllerState)
+        (sclInHigh: bool)
+        (sdaInHigh: bool) : I2cRecoveryOutcome * I2cControllerState =
+        if st.Phase = I2cPhase.I2cFaulted then
+            // Preserve the original fault (e.g. I2cErrBusHangUnrecovered or I2cErrClockStretchTimeout).
+            (RecoveryFailedUnrecovered, st)
+        elif st.Phase <> I2cPhase.I2cBusRecovery then
+            (RecoveryFailedUnrecovered, faultController st I2cError.I2cErrInvalidTransition FaultKind.FaultProtocolViolation)
+        elif st.RecoveryClocks >= MAX_RECOVERY_CLOCKS then
+            (RecoveryFailedUnrecovered, faultController st I2cError.I2cErrBusHangUnrecovered FaultKind.FaultProtocolViolation)
+        elif st.RecoverySclLowPhase then
+            if sclInHigh then
+                // Controller is actively driving SCL low; observing SCL high indicates a wiring/bus fault.
+                (RecoveryFailedUnrecovered, faultController st I2cError.I2cErrInvalidTransition FaultKind.FaultProtocolViolation)
+            else
+                // Complete low half-cycle and release SCL high-Z; pulse is NOT counted until sclInHigh = true.
+                let releaseSt =
+                    {
+                        Phase = I2cPhase.I2cBusRecovery
+                        AddrMode = st.AddrMode
+                        TargetAddr = st.TargetAddr
+                        Dir = st.Dir
+                        AddrAcked = false
+                        AddrSecondByteRequired = false
+                        ReadRStartRequired = false
+                        StretchBlocked = false
+                        ClockStretchTicks = 0
+                        RecoveryClocks = st.RecoveryClocks
+                        RecoverySclLowPhase = false
+                        BytesTransferred = st.BytesTransferred
+                        Pins = releasedPins ()
+                        LastError = I2cError.I2cErrNone
+                        Fault = FaultKind.FaultNone
+                    }
+                (RecoveryInProgress st.RecoveryClocks, releaseSt)
+        else
+            // Released-high half-cycle: SCL MUST physically rise high before counting a clock pulse.
+            if not sclInHigh then
+                if st.ClockStretchTicks >= cfg.MaxClockStretchTicks then
+                    let stuckSclSt =
+                        {
+                            Phase = I2cPhase.I2cFaulted
+                            AddrMode = st.AddrMode
+                            TargetAddr = st.TargetAddr
+                            Dir = st.Dir
+                            AddrAcked = false
+                            AddrSecondByteRequired = false
+                            ReadRStartRequired = false
+                            StretchBlocked = true
+                            ClockStretchTicks = st.ClockStretchTicks
+                            RecoveryClocks = st.RecoveryClocks
+                            RecoverySclLowPhase = false
+                            BytesTransferred = st.BytesTransferred
+                            Pins = releasedPins ()
+                            LastError = I2cError.I2cErrClockStretchTimeout
+                            Fault = FaultKind.FaultProtocolViolation
+                        }
+                    (RecoveryFailedUnrecovered, stuckSclSt)
+                else
+                    let nextStretch = checkedNextStretchTick st.ClockStretchTicks cfg.MaxClockStretchTicks
+                    let waitSclSt =
+                        {
+                            Phase = I2cPhase.I2cBusRecovery
+                            AddrMode = st.AddrMode
+                            TargetAddr = st.TargetAddr
+                            Dir = st.Dir
+                            AddrAcked = false
+                            AddrSecondByteRequired = false
+                            ReadRStartRequired = false
+                            StretchBlocked = true
+                            ClockStretchTicks = nextStretch
+                            RecoveryClocks = st.RecoveryClocks
+                            RecoverySclLowPhase = false
+                            BytesTransferred = st.BytesTransferred
+                            Pins = releasedPins ()
+                            LastError = I2cError.I2cErrNone
+                            Fault = FaultKind.FaultNone
+                        }
+                    (RecoveryInProgress st.RecoveryClocks, waitSclSt)
+            else
+                let pulse = checkedNextRecoveryPulse st.RecoveryClocks
+                if sdaInHigh then
+                    let recoveredSt =
+                        {
+                            Phase = I2cPhase.I2cStop
+                            AddrMode = st.AddrMode
+                            TargetAddr = st.TargetAddr
+                            Dir = st.Dir
+                            AddrAcked = false
+                            AddrSecondByteRequired = false
+                            ReadRStartRequired = false
+                            StretchBlocked = false
+                            ClockStretchTicks = 0
+                            RecoveryClocks = pulse
+                            RecoverySclLowPhase = false
+                            BytesTransferred = st.BytesTransferred
+                            Pins = driveSdaLowPins false
+                            LastError = I2cError.I2cErrNone
+                            Fault = FaultKind.FaultNone
+                        }
+                    (RecoveryReleased pulse, recoveredSt)
+                elif pulse >= MAX_RECOVERY_CLOCKS then
+                    let failedSt =
+                        {
+                            Phase = I2cPhase.I2cFaulted
+                            AddrMode = st.AddrMode
+                            TargetAddr = st.TargetAddr
+                            Dir = st.Dir
+                            AddrAcked = false
+                            AddrSecondByteRequired = false
+                            ReadRStartRequired = false
+                            StretchBlocked = false
+                            ClockStretchTicks = 0
+                            RecoveryClocks = pulse
+                            RecoverySclLowPhase = false
+                            BytesTransferred = st.BytesTransferred
+                            Pins = releasedPins ()
+                            LastError = I2cError.I2cErrBusHangUnrecovered
+                            Fault = FaultKind.FaultProtocolViolation
+                        }
+                    (RecoveryFailedUnrecovered, failedSt)
+                else
+                    let contSt =
+                        {
+                            Phase = I2cPhase.I2cBusRecovery
+                            AddrMode = st.AddrMode
+                            TargetAddr = st.TargetAddr
+                            Dir = st.Dir
+                            AddrAcked = false
+                            AddrSecondByteRequired = false
+                            ReadRStartRequired = false
+                            StretchBlocked = false
+                            ClockStretchTicks = 0
+                            RecoveryClocks = pulse
+                            RecoverySclLowPhase = true
+                            BytesTransferred = st.BytesTransferred
+                            Pins = sclLowReleasedSdaPins ()
+                            LastError = I2cError.I2cErrNone
+                            Fault = FaultKind.FaultNone
+                        }
+                    (RecoveryInProgress pulse, contSt)
