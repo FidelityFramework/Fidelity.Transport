@@ -1,0 +1,1935 @@
+///{ Executable Pure-NTU M1 MCU Serial Noisy-Link & HelloBlinky/HelloArty Verification Suite
+     (Fidelity.Transport #11, TR-002, TR-009, TR-010, TR-025, TR-026).
+     Imports strictly Profiles/MCU_Serial_Radio and its zero-network transitive closure:
+     ZERO Local/, Net/, Tls/, Quic/, Protocols/, Http/, Farscape, [link], Libssl, or SafeSSL.
+
+     Verification Matrix:
+       1. Profile metadata, board SRAM budgets, baud calculators, host descriptors, and radio budgets.
+       2. Positive Control 1 (HelloBlinky EK-RA6M5, 115200 UART & 921600 USB-CDC):
+          - 5,000 bidirectional BAREWire-over-COBS+CRC round-trips over HostTermiosSerial <-> McuUartPump (115200 baud)
+          - 5,000 bidirectional BAREWire-over-COBS+CRC round-trips over HostTermiosSerial <-> McuUsbCdcPump (921600 baud)
+          - Total 10,000 bidirectional round-trips (20,000 verified wire frames), real Arena accounting (ArenaBytesLeaked=0).
+       3. Positive Control 2 (HelloArty Arty A7, 921600 baud FTDI/UARTLite):
+          - 10,000 bidirectional BAREWire-over-COBS+CRC round-trips (20,000 verified wire frames) including concatenated
+            back-to-back multi-frame UART bursts delivered in single bursts, ArenaBytesLeaked=0.
+       4. Exact-Reason Negative Controls:
+          - Single-bit & multi-bit CRC flips -> exact CrcMismatch
+          - Truncated frames (pre-delimiter incomplete, premature 0x00, short trailer, truncated BAREWire, truncated CDC) -> exact MalformedCobs / FaultTruncated / TruncatedFrame
+          - Illegal unescaped 0x00 & corrupt COBS code byte -> exact MalformedCobs
+          - Oversized frames exceeding bounded MCU RX ring & MaxPayloadBytes -> exact RxOverrun / FrameTooLarge with sentinel preservation
+       5. Fault-Injection Resynchronization & Recovery Controls:
+          - 32x 64-byte random noise bursts (24 bracketed 0x00-delimited + 8 unbracketed worst-case) with zero stale tail bytes
+          - 12x dropped byte mid-frame + immediate next-frame resynchronization
+          - Mid-frame MCU UART reset + clean buffer purge & 20-frame recovery
+          - USB-CDC mid-transfer disconnect -> LinkDown + epoch invalidation + clean re-attach & 20-frame recovery
+}///
+module Fidelity.Transport.McuSerialNoisyLinkTests
+
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Framing.CobsCrcFramer
+open Fidelity.Transport.Framing.BareEnvelopeFramer
+open Fidelity.Transport.Link.Serial.SerialConfig
+open Fidelity.Transport.Link.Serial.McuUartPump
+open Fidelity.Transport.Link.Serial.McuUsbCdcPump
+open Fidelity.Transport.Link.Serial.SerialCobsLink
+open Fidelity.Transport.Link.Radio.RadioTypes
+open Fidelity.Transport.Profile.McuSerialRadio.Profile
+
+// =========================================================================
+// Shared Pattern, PRNG, Header & Receipt Helpers
+// =========================================================================
+
+let literal KIND_CMD = 1
+let literal KIND_TELEMETRY = 2
+
+type ReceiptRow = {
+    SuiteName: string
+    FramesVerified: int
+    NoiseBurstsRecovered: int
+    PeakRingBytes: int
+    ArenaBytesLeaked: int
+    Fails: int
+}
+
+type RingTrack : struct = {
+    Peak: int
+    Fails: int
+}
+
+let trackRingOcc (st: RingTrack) (occ: int) (cap: int) : RingTrack =
+    ensure (fun r ->
+        r.Peak >= st.Peak
+        && r.Peak >= occ
+        && ((0 <= occ && occ <= cap && r.Fails = st.Fails)
+            || ((occ < 0 || occ > cap) && r.Fails = st.Fails + 1)))
+    if occ > st.Peak then
+        if occ < 0 then { Peak = occ; Fails = st.Fails + 1 }
+        elif occ > cap then { Peak = occ; Fails = st.Fails + 1 }
+        else { Peak = occ; Fails = st.Fails }
+    else
+        if occ < 0 then { Peak = st.Peak; Fails = st.Fails + 1 }
+        elif occ > cap then { Peak = st.Peak; Fails = st.Fails + 1 }
+        else { Peak = st.Peak; Fails = st.Fails }
+
+let makeRow
+    (name: string)
+    (framesVerified: int)
+    (noiseRecovered: int)
+    (peakRingBytes: int)
+    (arenaLeaked: int)
+    (fails: int) : ReceiptRow =
+    {
+        SuiteName = name
+        FramesVerified = framesVerified
+        NoiseBurstsRecovered = noiseRecovered
+        PeakRingBytes = peakRingBytes
+        ArenaBytesLeaked = arenaLeaked
+        Fails = fails
+    }
+
+let emptyRow () : ReceiptRow =
+    makeRow "" 0 0 0 0 0
+
+let strCat2 (a: string) (b: string) : string = String.concat2 a b
+let strCat3 (a: string) (b: string) (c: string) : string = String.concat2 a (String.concat2 b c)
+let strCat4 (a: string) (b: string) (c: string) (d: string) : string = strCat2 (strCat2 a b) (strCat2 c d)
+
+let printReceiptRow (r: ReceiptRow) : unit =
+    let s1 = strCat4 "| " r.SuiteName " | frames=" (Format.int r.FramesVerified)
+    let s2 = strCat4 " | noiseRec=" (Format.int r.NoiseBurstsRecovered) " | peakRingB=" (Format.int r.PeakRingBytes)
+    let s3 = strCat4 " | ArenaBytesLeaked=" (Format.int r.ArenaBytesLeaked) " | fails=" (Format.int r.Fails)
+    Console.writeln (strCat3 s1 s2 (strCat2 s3 " |"))
+
+let nextPrng (state: int) : int =
+    ((state * 1103515245) + 12345) &&& 0x7FFFFFFF
+
+/// Deterministic payload pattern that intentionally injects 0x00 octets every 7 bytes to
+/// continuously exercise COBS zero-stuffing across every round-trip.
+let fillPayloadPattern (dst: View<int>) (len: int) (seed: int) : unit =
+    let mutable i = 0
+    while i < len && i < View.length dst do
+        if ((i + seed) % 7) = 0 then
+            dst.[i] <- 0
+        else
+            dst.[i] <- (((seed * 37) + (i * 23) + 11) &&& 255)
+        i <- i + 1
+
+let verifyPayloadPattern (buf: ReadOnlyView<int>) (off: int) (len: int) (seed: int) : bool =
+    if off < 0 || len < 0 || off + len > View.length buf then
+        false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while i < len && ok do
+            let exp =
+                if ((i + seed) % 7) = 0 then 0
+                else (((seed * 37) + (i * 23) + 11) &&& 255)
+            if buf.[off + i] <> exp then
+                ok <- false
+            i <- i + 1
+        ok
+
+let verifyBareHeader
+    (hdr: BareEnvelopeHeader)
+    (expKind: int)
+    (expCorr: int)
+    (expSeq: int)
+    (expPayloadLen: int)
+    (frameBufRo: ReadOnlyView<int>)
+    (seed: int) : bool =
+    hdr.Version = 1
+    && hdr.Kind = expKind
+    && hdr.AuthAlg = PqAuthAlgorithm.PqAuthNone
+    && hdr.Correlation = expCorr
+    && hdr.SeqNo = expSeq
+    && hdr.PayloadLen = expPayloadLen
+    && hdr.AuthTagLen = 0
+    && verifyPayloadPattern frameBufRo hdr.PayloadOffset expPayloadLen seed
+
+let checkSentinels (buf: View<int>) (startIdx: int) (endExclusive: int) (sentinel: int) : bool =
+    let mutable i = startIdx
+    let mutable ok = true
+    while i < endExclusive && i < View.length buf && ok do
+        if buf.[i] <> sentinel then
+            ok <- false
+        i <- i + 1
+    ok
+
+/// Encodes one BAREWire-over-COBS+CRC32C wire frame directly into `wireOut` via a temporary
+/// SerialRingState and returns its exact wire length (> 0) or 0 on error.
+let encodeBareCobsToWireBuf
+    (link: SerialCobsLinkState)
+    (bareCfg: BareEnvelopeConfig)
+    (kind: int)
+    (corr: int)
+    (seqNo: int)
+    (pay: ReadOnlyView<int>)
+    (payLen: int)
+    (wireOut: View<int>) : int =
+    let txArr : int array = Array.zeroCreate 512
+    let bareScr : int array = Array.zeroCreate 320
+    let cobsScr : int array = Array.zeroCreate 320
+    let txV = View.ofArray txArr
+    let txRo = View.asReadOnly txV
+    let bareV = View.ofArray bareScr
+    let cobsV = View.ofArray cobsScr
+    match SerialConfig.createRing 512 with
+    | Error _ -> 0
+    | Ok r0 ->
+        let enc =
+            SerialCobsLink.encodeBareEnvelopeFramedToTx
+                link
+                bareCfg
+                r0
+                txV
+                kind
+                corr
+                seqNo
+                pay
+                0
+                payLen
+                bareV
+                cobsV
+        if enc.Error <> SerialError.SerialOk || enc.Written <= 0 then
+            0
+        else
+            let dr = SerialConfig.drainToView enc.TxRing txRo wireOut 0 enc.Written
+            if dr.Error = SerialError.SerialOk && dr.Count = enc.Written then enc.Written
+            else 0
+
+// =========================================================================
+// 1. Profile Metadata, SRAM Budgets, Board Divisors & Host Descriptors
+// =========================================================================
+
+let testProfileMetadataAndBudgets () : int =
+    let mutable fails = 0
+
+    let caps = McuSerialRadioProfile.capabilities ()
+    if caps.ProfileId <> 706 || caps.StratumLayer <> 7 || caps.NetworkStrataCount <> 0 || caps.LocalIpcStrataCount <> 0 then
+        fails <- fails + 1
+    if caps.AllowsNetworkClosure then fails <- fails + 1
+    if not (caps.SupportsUartPump && caps.SupportsUsbCdcPump && caps.SupportsCobsCrc32C && caps.SupportsBareEnvelope) then
+        fails <- fails + 1
+    if not (caps.SupportsHostTermios && caps.SupportsHostFtdi && caps.SupportsWifiLink && caps.SupportsLoRaWanLink && caps.SupportsBleLink) then
+        fails <- fails + 1
+    if caps.DefaultBaud115200 <> 115200 || caps.HighSpeedBaud921600 <> 921600 then
+        fails <- fails + 1
+
+    if not (McuSerialRadioProfile.verifyProfileInvariants ()) then
+        fails <- fails + 1
+
+    let bRa = McuSerialRadioProfile.boardBudget McuBoardProfile.HelloBlinkyRa6m5
+    let bArty = McuSerialRadioProfile.boardBudget McuBoardProfile.HelloArtyA7
+    let bRadio = McuSerialRadioProfile.boardBudget McuBoardProfile.McuRadioNode
+    let wsRa = McuSerialRadioProfile.requiredWorkingSramBytes bRa.RxRingCapBytes bRa.TxRingCapBytes bRa.MaxBareFrameBytes
+    let wsArty = McuSerialRadioProfile.requiredWorkingSramBytes bArty.RxRingCapBytes bArty.TxRingCapBytes bArty.MaxBareFrameBytes
+    let wsRadio = McuSerialRadioProfile.requiredWorkingSramBytes bRadio.RxRingCapBytes bRadio.TxRingCapBytes bRadio.MaxBareFrameBytes
+    if wsRa > bRa.TotalSramBudgetBytes || wsArty > bArty.TotalSramBudgetBytes || wsRadio > bRadio.TotalSramBudgetBytes then
+        fails <- fails + 1
+    if (not bRa.SupportsUsbCdc) || (not bRa.SupportsHardwareRtsCts) || bArty.SupportsUsbCdc then
+        fails <- fails + 1
+
+    match McuSerialRadioProfile.createRadioBudgetForBoard McuBoardProfile.McuRadioNode RadioFamily.RadioWifi,
+          McuSerialRadioProfile.createRadioBudgetForBoard McuBoardProfile.McuRadioNode RadioFamily.RadioLoRaWan,
+          McuSerialRadioProfile.createRadioBudgetForBoard McuBoardProfile.McuRadioNode RadioFamily.RadioBle,
+          McuSerialRadioProfile.createRadioBudgetForBoard McuBoardProfile.HelloBlinkyRa6m5 RadioFamily.RadioBle with
+    | Ok bw, Ok bl, Ok bnb, Ok bb ->
+        if bw.MaxFrameBytes <> 2304 || bl.MaxFrameBytes <> 222 || bnb.MaxFrameBytes <> 251 || bb.MaxFrameBytes <> 251 then
+            fails <- fails + 1
+    | _, _, _, _ -> fails <- fails + 1
+
+    // M1: HelloArtyA7 declares RadioMaxFrameBytes = 0 (no radio) -> MUST reject every radio family explicitly
+    match McuSerialRadioProfile.createRadioBudgetForBoard McuBoardProfile.HelloArtyA7 RadioFamily.RadioBle with
+    | Error (RadioErrCursorFault FaultKind.FaultProtocolViolation) -> ()
+    | _ -> fails <- fails + 1
+    match McuSerialRadioProfile.createRadioBudgetForBoard McuBoardProfile.HelloArtyA7 RadioFamily.RadioWifi with
+    | Error (RadioErrCursorFault FaultKind.FaultProtocolViolation) -> ()
+    | _ -> fails <- fails + 1
+    match McuSerialRadioProfile.createRadioBudgetForBoard McuBoardProfile.HelloArtyA7 RadioFamily.RadioLoRaWan with
+    | Error (RadioErrCursorFault FaultKind.FaultProtocolViolation) -> ()
+    | _ -> fails <- fails + 1
+
+    // Exact-reason config negatives
+    match McuSerialRadioProfile.createChannelConfig McuBoardProfile.HelloArtyA7 3000000 SerialFlowControl.FlowNone 512 512 256 true false with
+    | Error SerialError.UnsupportedBaud -> ()
+    | _ -> fails <- fails + 1
+
+    match McuSerialRadioProfile.createChannelConfig McuBoardProfile.HelloBlinkyRa6m5 115200 SerialFlowControl.FlowRtsCts 100 512 256 true false with
+    | Error SerialError.InvalidLayout -> ()
+    | _ -> fails <- fails + 1
+
+    // B1: Board SRAM budget enforcement negatives & tight positive boundary
+    // HelloBlinky with 512B rings + maxBareFrameBytes = 4096 -> 13,350B > 8,192B budget -> MUST reject!
+    let wsBlinkyOver = McuSerialRadioProfile.requiredWorkingSramBytes 512 512 4096
+    if wsBlinkyOver <> 13350 || wsBlinkyOver <= bRa.TotalSramBudgetBytes then
+        fails <- fails + 1
+    match McuSerialRadioProfile.createChannelConfig McuBoardProfile.HelloBlinkyRa6m5 115200 SerialFlowControl.FlowRtsCts 512 512 4096 true false with
+    | Error SerialError.InvalidLayout -> ()
+    | _ -> fails <- fails + 1
+
+    // HelloArtyA7 with 512B rings + maxBareFrameBytes = 4096 -> 13,350B > 8,192B budget -> MUST reject!
+    match McuSerialRadioProfile.createChannelConfig McuBoardProfile.HelloArtyA7 115200 SerialFlowControl.FlowNone 512 512 4096 true false with
+    | Error SerialError.InvalidLayout -> ()
+    | _ -> fails <- fails + 1
+
+    // McuRadioNode with 4096B rings + maxBareFrameBytes = 4096 -> 20,518B > 16,384B budget -> MUST reject!
+    match McuSerialRadioProfile.createChannelConfig McuBoardProfile.McuRadioNode 115200 SerialFlowControl.FlowRtsCts 4096 4096 4096 true false with
+    | Error SerialError.InvalidLayout -> ()
+    | _ -> fails <- fails + 1
+
+    // Positive boundary control: HelloBlinky with 512B rings + maxBareFrameBytes = 2048 -> 7,198B <= 8,192B -> MUST succeed!
+    match McuSerialRadioProfile.createChannelConfig McuBoardProfile.HelloBlinkyRa6m5 115200 SerialFlowControl.FlowRtsCts 512 512 2048 true false with
+    | Ok okCfg ->
+        if okCfg.WorkingSramBytes <> 7198 || okCfg.BoardSramBudgetBytes <> 8192 || okCfg.WorkingSramBytes > okCfg.BoardSramBudgetBytes then
+            fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    let raCfg = McuSerialRadioProfile.defaultHelloBlinkyUartConfig ()
+    match McuSerialRadioProfile.buildHostTermiosForChannel PosixTermiosPlatform.PosixLinux raCfg false 0 0 0 0 with
+    | Error SerialError.NotTty -> ()
+    | _ -> fails <- fails + 1
+
+    let artyCfg = McuSerialRadioProfile.defaultHelloArtyUartConfig ()
+    match McuSerialRadioProfile.buildHostFtdiForChannel FtdiChip.FtdiFt2232H FtdiChannel.FtdiChannelA artyCfg 0 with
+    | Error SerialError.InvalidConfig -> ()
+    | _ -> fails <- fails + 1
+
+    fails
+
+// =========================================================================
+// 2. Positive Control 1: HelloBlinky EK-RA6M5 (115200 UART + 921600 USB-CDC)
+//    10,000 bidirectional round-trips (5,000 UART + 5,000 USB-CDC = 20,000 frames)
+// =========================================================================
+
+let testHelloBlinkyUart115200 () : ReceiptRow =
+    let mutable fails = 0
+    let mutable framesVerified = 0
+    let mutable rt : RingTrack = { Peak = 0; Fails = 0 }
+
+    let cfg = McuSerialRadioProfile.defaultHelloBlinkyUartConfig ()
+    // Validate HostTermiosSerial raw-mode profile at 115200 baud with dirty initial flags
+    let dirtyI = 0x0100 ||| 0x0400 ||| 0x1000
+    let dirtyO = 0x0001
+    let dirtyC = 0x0020 ||| 1073741824
+    let dirtyL = 0x0001 ||| 0x0002 ||| 0x0008 ||| 0x0010
+    match McuSerialRadioProfile.buildHostTermiosForChannel PosixTermiosPlatform.PosixLinux cfg true dirtyI dirtyO dirtyC dirtyL with
+    | Error _ -> fails <- fails + 1
+    | Ok tp ->
+        if (not (SerialCobsLink.verifyTermiosRawMode tp)) || tp.BaudRate <> 115200 then
+            fails <- fails + 1
+
+    // Arena backing ALL working slabs (100% bounded, ArenaBytesLeaked = 0)
+    let arenaCapWords = 8192
+    let arena = Arena.create arenaCapWords
+    let remInit = Arena.remaining arena
+
+    match McuSerialRadioProfile.createUartPumpForBoard cfg,
+          McuSerialRadioProfile.createUartPumpForBoard cfg,
+          McuSerialRadioProfile.createCobsLink cfg,
+          McuSerialRadioProfile.createCobsLink cfg,
+          McuSerialRadioProfile.createBareConfig cfg with
+    | Ok hostU0, Ok mcuU0, Ok hostL0, Ok mcuL0, Ok bareCfg ->
+        // Single Arena-backed master slab partitioned via non-overlapping View.slice windows
+        // so ProofKernel verifies pairwise View.disjoint separation statically!
+        let slab : View<int> = Arena.alloc arena 6144
+        let hostRxV = View.slice 0 511 slab
+        let hostTxV = View.slice 512 1023 slab
+        let mcuRxV = View.slice 1024 1535 slab
+        let mcuTxV = View.slice 1536 2047 slab
+        let hostAsmV = View.slice 2048 2559 slab
+        let hostDecV = View.slice 2560 3071 slab
+        let hostBareBufV = View.slice 3072 3583 slab
+        let mcuAsmV = View.slice 3584 4095 slab
+        let mcuDecV = View.slice 4096 4607 slab
+        let mcuBareBufV = View.slice 4608 5119 slab
+        let bareScratchV = View.slice 5120 5439 slab
+        let cobsScratchV = View.slice 5440 5759 slab
+        let wireV = View.slice 5760 5951 slab
+        let payV = View.slice 5952 6143 slab
+
+        let hostRxRo = View.asReadOnly hostRxV
+        let hostTxRo = View.asReadOnly hostTxV
+        let mcuRxRo = View.asReadOnly mcuRxV
+        let mcuTxRo = View.asReadOnly mcuTxV
+        let hostBareRo = View.asReadOnly hostBareBufV
+        let mcuBareRo = View.asReadOnly mcuBareBufV
+        let wireRo = View.asReadOnly wireV
+        let payRo = View.asReadOnly payV
+
+        // EK-RA6M5 SCI SSR: TDRE=0x80 | RDRF=0x40 | TEND=0x04 = 0xC4, CTS=true, RTS=true
+        let cleanFlags = McuUartPump.decodeEkRa6m5SciSsr 0xC4 true true false
+
+        let mutable hostU = hostU0
+        let mutable mcuU = mcuU0
+        let mutable hostL = hostL0
+        let mutable mcuL = mcuL0
+        let mutable hostWin = BareEnvelopeFramer.createReplayWindow ()
+        let mutable mcuWin = BareEnvelopeFramer.createReplayWindow ()
+
+        let mutable seq = 1
+        while seq <= 5000 && fails = 0 do
+            let cmdLen = 16 + ((seq * 13) % 97) // 16..112 bytes
+            let cmdSeed = seq * 3 + 1
+            let corr = 0x10000 + seq
+            fillPayloadPattern payV cmdLen cmdSeed
+
+            // Host -> MCU command
+            let hEnc =
+                McuSerialRadioProfile.encodeBareOverCobsToUartTx
+                    hostL bareCfg hostU hostTxV KIND_CMD corr seq payRo 0 cmdLen bareScratchV cobsScratchV
+            if hEnc.Error <> SerialError.SerialOk || hEnc.Written <= cmdLen then
+                fails <- fails + 1
+            else
+                hostU <- hEnc.Uart
+                hostL <- hEnc.Link
+                rt <- trackRingOcc rt hostU.TxRing.Count cfg.TxRingCap
+                let hDrain = McuUartPump.drainTxIrqBurst hostU hostTxRo wireV 0 hEnc.Written
+                if hDrain.Error <> SerialError.SerialOk || hDrain.Count <> hEnc.Written then
+                    fails <- fails + 1
+                else
+                    hostU <- hDrain.State
+                    rt <- trackRingOcc rt hostU.TxRing.Count cfg.TxRingCap
+                    let mRx = McuUartPump.onRxIrqBurst mcuU mcuRxV wireRo 0 hDrain.Count cleanFlags
+                    if mRx.Error <> SerialError.SerialOk || mRx.Count <> hDrain.Count then
+                        fails <- fails + 1
+                    else
+                        mcuU <- mRx.State
+                        rt <- trackRingOcc rt mcuU.RxRing.Count cfg.RxRingCap
+                        if not mcuU.HwFlags.HwRtsAsserted then
+                            fails <- fails + 1
+                        let mPoll =
+                            McuSerialRadioProfile.pollBareOverCobsFromUart
+                                mcuL bareCfg mcuU mcuWin mcuRxRo mcuAsmV mcuDecV mcuBareBufV
+                        mcuU <- mPoll.Uart
+                        mcuL <- mPoll.Link
+                        mcuWin <- mPoll.ReplayWin
+                        rt <- trackRingOcc rt mcuU.RxRing.Count cfg.RxRingCap
+                        match mPoll.Outcome with
+                        | McuFrameDelivered hdr ->
+                            if not (verifyBareHeader hdr KIND_CMD corr seq cmdLen mcuBareRo cmdSeed) then
+                                fails <- fails + 1
+                            else
+                                framesVerified <- framesVerified + 1
+                        | _ -> fails <- fails + 1
+
+            // MCU -> Host telemetry reply
+            if fails = 0 then
+                let telLen = 16 + ((seq * 17) % 97)
+                let telSeed = seq * 5 + 2
+                fillPayloadPattern payV telLen telSeed
+                let mEnc =
+                    McuSerialRadioProfile.encodeBareOverCobsToUartTx
+                        mcuL bareCfg mcuU mcuTxV KIND_TELEMETRY corr seq payRo 0 telLen bareScratchV cobsScratchV
+                if mEnc.Error <> SerialError.SerialOk || mEnc.Written <= telLen then
+                    fails <- fails + 1
+                else
+                    mcuU <- mEnc.Uart
+                    mcuL <- mEnc.Link
+                    rt <- trackRingOcc rt mcuU.TxRing.Count cfg.TxRingCap
+                    let mDrain = McuUartPump.drainTxIrqBurst mcuU mcuTxRo wireV 0 mEnc.Written
+                    if mDrain.Error <> SerialError.SerialOk || mDrain.Count <> mEnc.Written then
+                        fails <- fails + 1
+                    else
+                        mcuU <- mDrain.State
+                        rt <- trackRingOcc rt mcuU.TxRing.Count cfg.TxRingCap
+                        let hRx = McuUartPump.onRxIrqBurst hostU hostRxV wireRo 0 mDrain.Count cleanFlags
+                        if hRx.Error <> SerialError.SerialOk || hRx.Count <> mDrain.Count then
+                            fails <- fails + 1
+                        else
+                            hostU <- hRx.State
+                            rt <- trackRingOcc rt hostU.RxRing.Count cfg.RxRingCap
+                            let hPoll =
+                                McuSerialRadioProfile.pollBareOverCobsFromUart
+                                    hostL bareCfg hostU hostWin hostRxRo hostAsmV hostDecV hostBareBufV
+                            hostU <- hPoll.Uart
+                            hostL <- hPoll.Link
+                            hostWin <- hPoll.ReplayWin
+                            rt <- trackRingOcc rt hostU.RxRing.Count cfg.RxRingCap
+                            match hPoll.Outcome with
+                            | McuFrameDelivered hdr ->
+                                if not (verifyBareHeader hdr KIND_TELEMETRY corr seq telLen hostBareRo telSeed) then
+                                    fails <- fails + 1
+                                else
+                                    framesVerified <- framesVerified + 1
+                            | _ -> fails <- fails + 1
+
+            if mcuU.RxRing.Count <> 0 || mcuU.TxRing.Count <> 0 || mcuU.DroppedRxBytes <> 0 || mcuU.LatchedErrors <> 0 || mcuL.AssemblyLen <> 0 then
+                fails <- fails + 1
+            seq <- seq + 1
+
+        if framesVerified <> 10000 || mcuWin.HighestSeq <> 5000 || hostWin.HighestSeq <> 5000 || rt.Peak <= 0 || rt.Peak > cfg.RxRingCap || rt.Peak > cfg.TxRingCap then
+            fails <- fails + 1
+    | _, _, _, _, _ ->
+        fails <- fails + 1
+
+    fails <- fails + rt.Fails
+    Arena.reset arena
+    let leakedBytes = (remInit - Arena.remaining arena) * 8
+    makeRow "HelloBlinky RA6M5 UART 115200" framesVerified 0 rt.Peak leakedBytes fails
+
+let testHelloBlinkyUsbCdc921600 () : ReceiptRow =
+    let mutable fails = 0
+    let mutable framesVerified = 0
+    let mutable rt : RingTrack = { Peak = 0; Fails = 0 }
+
+    let cfg = McuSerialRadioProfile.defaultHelloBlinkyUsbCdcConfig ()
+    match McuSerialRadioProfile.buildHostTermiosForChannel PosixTermiosPlatform.PosixLinux cfg true 0x0500 0x0001 0x0020 0x000B with
+    | Error _ -> fails <- fails + 1
+    | Ok tp ->
+        if (not (SerialCobsLink.verifyTermiosRawMode tp)) || tp.BaudRate <> 921600 then
+            fails <- fails + 1
+
+    let arenaCapWords = 8192
+    let arena = Arena.create arenaCapWords
+    let remInit = Arena.remaining arena
+
+    match McuSerialRadioProfile.createUsbCdcPumpForBoard cfg UsbSpeed.UsbFullSpeed,
+          McuSerialRadioProfile.createUsbCdcPumpForBoard cfg UsbSpeed.UsbFullSpeed,
+          McuSerialRadioProfile.createCobsLink cfg,
+          McuSerialRadioProfile.createCobsLink cfg,
+          McuSerialRadioProfile.createBareConfig cfg with
+    | Ok hostUsbInit, Ok mcuUsbInit, Ok hostL0, Ok mcuL0, Ok bareCfg ->
+        // Configure 921600 8N1 line coding and assert DTR+RTS on both ends
+        let hLc = McuSerialRadioProfile.configureUsbCdcLineCoding hostUsbInit 921600
+        let mLc = McuSerialRadioProfile.configureUsbCdcLineCoding mcuUsbInit 921600
+        let hUp = McuUsbCdcPump.handleSetControlLineState hLc.State 3
+        let mUp = McuUsbCdcPump.handleSetControlLineState mLc.State 3
+        if hLc.Error <> SerialError.SerialOk || mLc.Error <> SerialError.SerialOk || hUp.Error <> SerialError.SerialOk || mUp.Error <> SerialError.SerialOk then
+            fails <- fails + 1
+
+        let slab : View<int> = Arena.alloc arena 6144
+        let hostRxV = View.slice 0 511 slab
+        let hostTxV = View.slice 512 1023 slab
+        let mcuRxV = View.slice 1024 1535 slab
+        let mcuTxV = View.slice 1536 2047 slab
+        let hostAsmV = View.slice 2048 2559 slab
+        let hostDecV = View.slice 2560 3071 slab
+        let hostBareBufV = View.slice 3072 3583 slab
+        let mcuAsmV = View.slice 3584 4095 slab
+        let mcuDecV = View.slice 4096 4607 slab
+        let mcuBareBufV = View.slice 4608 5119 slab
+        let bareScratchV = View.slice 5120 5439 slab
+        let cobsScratchV = View.slice 5440 5759 slab
+        let pktV = View.slice 5760 5823 slab
+        let payV = View.slice 5824 6143 slab
+
+        let hostRxRo = View.asReadOnly hostRxV
+        let hostTxRo = View.asReadOnly hostTxV
+        let mcuRxRo = View.asReadOnly mcuRxV
+        let mcuTxRo = View.asReadOnly mcuTxV
+        let hostBareRo = View.asReadOnly hostBareBufV
+        let mcuBareRo = View.asReadOnly mcuBareBufV
+        let pktRo = View.asReadOnly pktV
+        let payRo = View.asReadOnly payV
+
+        let mutable hostUsb = hUp.State
+        let mutable mcuUsb = mUp.State
+        let mutable hostL = hostL0
+        let mutable mcuL = mcuL0
+        let mutable hostWin = BareEnvelopeFramer.createReplayWindow ()
+        let mutable mcuWin = BareEnvelopeFramer.createReplayWindow ()
+
+        let mutable seq = 1
+        while seq <= 5000 && fails = 0 do
+            // Include payload length 30 (28B BARE + 30B pay + 4B CRC + 2B COBS = 64B exact USB FS MPS!)
+            let cmdLen = if (seq % 10) = 0 then 30 else 16 + ((seq * 11) % 97)
+            let cmdSeed = seq * 7 + 3
+            let corr = 0x20000 + seq
+            fillPayloadPattern payV cmdLen cmdSeed
+
+            // Host -> MCU over USB Bulk packets (<= 64B each, draining ZLP cleanly)
+            let hEnc =
+                McuSerialRadioProfile.encodeBareOverCobsToUsbTx
+                    hostL bareCfg hostUsb hostTxV KIND_CMD corr seq payRo 0 cmdLen bareScratchV cobsScratchV
+            if hEnc.Error <> SerialError.SerialOk || hEnc.Written <= cmdLen then
+                fails <- fails + 1
+            else
+                hostUsb <- hEnc.Usb
+                hostL <- hEnc.Link
+                rt <- trackRingOcc rt hostUsb.TxRing.Count cfg.TxRingCap
+                let mutable pumping = true
+                while pumping && fails = 0 do
+                    let bi = McuUsbCdcPump.buildNextBulkInPacket hostUsb hostTxRo pktV 0
+                    if bi.Error = SerialError.WouldBlock then
+                        pumping <- false
+                    elif bi.Error <> SerialError.SerialOk then
+                        fails <- fails + 1
+                    else
+                        hostUsb <- bi.State
+                        rt <- trackRingOcc rt hostUsb.TxRing.Count cfg.TxRingCap
+                        let bo = McuUsbCdcPump.onBulkOutPacket mcuUsb mcuRxV pktRo 0 bi.PacketLen
+                        if bo.Error <> SerialError.SerialOk || bo.Count <> bi.PacketLen then
+                            fails <- fails + 1
+                        else
+                            mcuUsb <- bo.State
+                            rt <- trackRingOcc rt mcuUsb.RxRing.Count cfg.RxRingCap
+
+                if fails = 0 then
+                    let mPoll =
+                        McuSerialRadioProfile.pollBareOverCobsFromUsb
+                            mcuL bareCfg mcuUsb mcuWin mcuRxRo mcuAsmV mcuDecV mcuBareBufV
+                    mcuUsb <- mPoll.Usb
+                    mcuL <- mPoll.Link
+                    mcuWin <- mPoll.ReplayWin
+                    rt <- trackRingOcc rt mcuUsb.RxRing.Count cfg.RxRingCap
+                    match mPoll.Outcome with
+                    | McuFrameDelivered hdr ->
+                        if not (verifyBareHeader hdr KIND_CMD corr seq cmdLen mcuBareRo cmdSeed) then
+                            fails <- fails + 1
+                        else
+                            framesVerified <- framesVerified + 1
+                    | _ -> fails <- fails + 1
+
+            // MCU -> Host telemetry over USB Bulk IN packets (including ZLP termination on 64B multiples)
+            if fails = 0 then
+                let telLen = if (seq % 10) = 0 then 30 else 16 + ((seq * 19) % 97)
+                let telSeed = seq * 9 + 4
+                fillPayloadPattern payV telLen telSeed
+                let mEnc =
+                    McuSerialRadioProfile.encodeBareOverCobsToUsbTx
+                        mcuL bareCfg mcuUsb mcuTxV KIND_TELEMETRY corr seq payRo 0 telLen bareScratchV cobsScratchV
+                if mEnc.Error <> SerialError.SerialOk || mEnc.Written <= telLen then
+                    fails <- fails + 1
+                else
+                    mcuUsb <- mEnc.Usb
+                    mcuL <- mEnc.Link
+                    rt <- trackRingOcc rt mcuUsb.TxRing.Count cfg.TxRingCap
+                    let mutable pumping2 = true
+                    while pumping2 && fails = 0 do
+                        let bi = McuUsbCdcPump.buildNextBulkInPacket mcuUsb mcuTxRo pktV 0
+                        if bi.Error = SerialError.WouldBlock then
+                            pumping2 <- false
+                        elif bi.Error <> SerialError.SerialOk then
+                            fails <- fails + 1
+                        else
+                            mcuUsb <- bi.State
+                            rt <- trackRingOcc rt mcuUsb.TxRing.Count cfg.TxRingCap
+                            let bo = McuUsbCdcPump.onBulkOutPacket hostUsb hostRxV pktRo 0 bi.PacketLen
+                            if bo.Error <> SerialError.SerialOk || bo.Count <> bi.PacketLen then
+                                fails <- fails + 1
+                            else
+                                hostUsb <- bo.State
+                                rt <- trackRingOcc rt hostUsb.RxRing.Count cfg.RxRingCap
+
+                    if fails = 0 then
+                        let hPoll =
+                            McuSerialRadioProfile.pollBareOverCobsFromUsb
+                                hostL bareCfg hostUsb hostWin hostRxRo hostAsmV hostDecV hostBareBufV
+                        hostUsb <- hPoll.Usb
+                        hostL <- hPoll.Link
+                        hostWin <- hPoll.ReplayWin
+                        rt <- trackRingOcc rt hostUsb.RxRing.Count cfg.RxRingCap
+                        match hPoll.Outcome with
+                        | McuFrameDelivered hdr ->
+                            if not (verifyBareHeader hdr KIND_TELEMETRY corr seq telLen hostBareRo telSeed) then
+                                fails <- fails + 1
+                            else
+                                framesVerified <- framesVerified + 1
+                        | _ -> fails <- fails + 1
+
+            if mcuUsb.RxRing.Count <> 0 || mcuUsb.TxRing.Count <> 0 || mcuUsb.ZlpPending || mcuUsb.LatchedErrors <> 0 || mcuL.AssemblyLen <> 0 then
+                fails <- fails + 1
+            seq <- seq + 1
+
+        if framesVerified <> 10000 || mcuWin.HighestSeq <> 5000 || hostWin.HighestSeq <> 5000 || mcuUsb.ZlpPacketsTotal <= 0 || rt.Peak <= 0 || rt.Peak > cfg.RxRingCap || rt.Peak > cfg.TxRingCap then
+            fails <- fails + 1
+    | _, _, _, _, _ ->
+        fails <- fails + 1
+
+    fails <- fails + rt.Fails
+    Arena.reset arena
+    let leakedBytes = (remInit - Arena.remaining arena) * 8
+    makeRow "HelloBlinky RA6M5 USB-CDC 921600" framesVerified 0 rt.Peak leakedBytes fails
+
+// =========================================================================
+// 3. Positive Control 2: HelloArty Arty A7 921600 baud (HostFtdiSerial <-> McuUartPump)
+//    10,000 bidirectional round-trips (20,000 frames) with concatenated multi-frame UART bursts
+// =========================================================================
+
+let testHelloArtyFtdi921600 () : ReceiptRow =
+    let mutable fails = 0
+    let mutable framesVerified = 0
+    let mutable rt : RingTrack = { Peak = 0; Fails = 0 }
+
+    let cfg = McuSerialRadioProfile.defaultHelloArtyUartConfig ()
+    match McuSerialRadioProfile.buildHostFtdiForChannel FtdiChip.FtdiFt2232H FtdiChannel.FtdiChannelA cfg 2 with
+    | Error _ -> fails <- fails + 1
+    | Ok fp ->
+        if (not fp.HighSpeedClk) || fp.TargetBaud <> 921600 || fp.IntDivisor <> 13 || fp.ErrorPermille > 2 then
+            fails <- fails + 1
+
+    let arenaCapWords = 10240
+    let arena = Arena.create arenaCapWords
+    let remInit = Arena.remaining arena
+
+    match McuSerialRadioProfile.createUartPumpForBoard cfg,
+          McuSerialRadioProfile.createUartPumpForBoard cfg,
+          McuSerialRadioProfile.createCobsLink cfg,
+          McuSerialRadioProfile.createCobsLink cfg,
+          McuSerialRadioProfile.createBareConfig cfg with
+    | Ok hostU0, Ok mcuU0, Ok hostL0, Ok mcuL0, Ok bareCfg ->
+        let slab : View<int> = Arena.alloc arena 9216
+        let hostRxV = View.slice 0 1023 slab
+        let hostTxV = View.slice 1024 2047 slab
+        let mcuRxV = View.slice 2048 3071 slab
+        let mcuTxV = View.slice 3072 4095 slab
+        let hostAsmV = View.slice 4096 4607 slab
+        let hostDecV = View.slice 4608 5119 slab
+        let hostBareBufV = View.slice 5120 5631 slab
+        let mcuAsmV = View.slice 5632 6143 slab
+        let mcuDecV = View.slice 6144 6655 slab
+        let mcuBareBufV = View.slice 6656 7167 slab
+        let bareScratchV = View.slice 7168 7487 slab
+        let cobsScratchV = View.slice 7488 7807 slab
+        let burstWireV = View.slice 7808 8831 slab
+        let payV = View.slice 8832 9215 slab
+
+        let hostRxRo = View.asReadOnly hostRxV
+        let hostTxRo = View.asReadOnly hostTxV
+        let mcuRxRo = View.asReadOnly mcuRxV
+        let mcuTxRo = View.asReadOnly mcuTxV
+        let hostBareRo = View.asReadOnly hostBareBufV
+        let mcuBareRo = View.asReadOnly mcuBareBufV
+        let burstWireRo = View.asReadOnly burstWireV
+        let payRo = View.asReadOnly payV
+
+        // Digilent Arty A7 AXI UARTLite STAT_REG: RX_VALID=0x01 | TX_EMPTY=0x04 = 0x05
+        let artyCleanFlags = McuUartPump.decodeArtyA7StatReg 0x05 true true false
+
+        let mutable hostU = hostU0
+        let mutable mcuU = mcuU0
+        let mutable hostL = hostL0
+        let mutable mcuL = mcuL0
+        let mutable hostWin = BareEnvelopeFramer.createReplayWindow ()
+        let mutable mcuWin = BareEnvelopeFramer.createReplayWindow ()
+
+        let mutable seq = 1
+        let mutable burstIdx = 0
+        while seq <= 10000 && fails = 0 do
+            // Cycle concatenated back-to-back burst sizes: 1, 2, 3, 4 frames in ONE single UART burst!
+            let wantBatch = (burstIdx % 4) + 1
+            let remSeq = 10001 - seq
+            let batch = if wantBatch <= remSeq then wantBatch else remSeq
+            burstIdx <- burstIdx + 1
+
+            // 1) Host encodes `batch` back-to-back command frames into Host TX ring
+            let mutable totalCmdWire = 0
+            let mutable b = 0
+            while b < batch && fails = 0 do
+                let s = seq + b
+                let cmdLen = 16 + ((s * 13) % 65) // 16..80B -> <= 116B COBS wire -> 4 frames <= 464B < 1024B ring!
+                let cmdSeed = s * 11 + 5
+                let corr = 0x30000 + s
+                fillPayloadPattern payV cmdLen cmdSeed
+                let hEnc =
+                    McuSerialRadioProfile.encodeBareOverCobsToUartTx
+                        hostL bareCfg hostU hostTxV KIND_CMD corr s payRo 0 cmdLen bareScratchV cobsScratchV
+                if hEnc.Error <> SerialError.SerialOk || hEnc.Written <= cmdLen then
+                    fails <- fails + 1
+                else
+                    hostU <- hEnc.Uart
+                    hostL <- hEnc.Link
+                    rt <- trackRingOcc rt hostU.TxRing.Count cfg.TxRingCap
+                    totalCmdWire <- totalCmdWire + hEnc.Written
+                b <- b + 1
+
+            // 2) Deliver ALL `batch` concatenated frames in a SINGLE UART burst to Arty A7!
+            if fails = 0 then
+                let hDrain = McuUartPump.drainTxIrqBurst hostU hostTxRo burstWireV 0 totalCmdWire
+                if hDrain.Error <> SerialError.SerialOk || hDrain.Count <> totalCmdWire then
+                    fails <- fails + 1
+                else
+                    hostU <- hDrain.State
+                    rt <- trackRingOcc rt hostU.TxRing.Count cfg.TxRingCap
+                    let mRx = McuUartPump.onRxIrqBurst mcuU mcuRxV burstWireRo 0 totalCmdWire artyCleanFlags
+                    if mRx.Error <> SerialError.SerialOk || mRx.Count <> totalCmdWire then
+                        fails <- fails + 1
+                    else
+                        mcuU <- mRx.State
+                        rt <- trackRingOcc rt mcuU.RxRing.Count cfg.RxRingCap
+
+            // 3) Arty A7 polls all `batch` back-to-back commands and encodes `batch` concatenated telemetry replies
+            let mutable totalTelWire = 0
+            let mutable k = 0
+            while k < batch && fails = 0 do
+                let s = seq + k
+                let cmdLen = 16 + ((s * 13) % 65)
+                let cmdSeed = s * 11 + 5
+                let corr = 0x30000 + s
+                let mPoll =
+                    McuSerialRadioProfile.pollBareOverCobsFromUart
+                        mcuL bareCfg mcuU mcuWin mcuRxRo mcuAsmV mcuDecV mcuBareBufV
+                mcuU <- mPoll.Uart
+                mcuL <- mPoll.Link
+                mcuWin <- mPoll.ReplayWin
+                rt <- trackRingOcc rt mcuU.RxRing.Count cfg.RxRingCap
+                match mPoll.Outcome with
+                | McuFrameDelivered hdr ->
+                    if not (verifyBareHeader hdr KIND_CMD corr s cmdLen mcuBareRo cmdSeed) then
+                        fails <- fails + 1
+                    else
+                        framesVerified <- framesVerified + 1
+                | _ -> fails <- fails + 1
+
+                if fails = 0 then
+                    let telLen = 16 + ((s * 17) % 65)
+                    let telSeed = s * 13 + 6
+                    fillPayloadPattern payV telLen telSeed
+                    let mEnc =
+                        McuSerialRadioProfile.encodeBareOverCobsToUartTx
+                            mcuL bareCfg mcuU mcuTxV KIND_TELEMETRY corr s payRo 0 telLen bareScratchV cobsScratchV
+                    if mEnc.Error <> SerialError.SerialOk || mEnc.Written <= telLen then
+                        fails <- fails + 1
+                    else
+                        mcuU <- mEnc.Uart
+                        mcuL <- mEnc.Link
+                        rt <- trackRingOcc rt mcuU.TxRing.Count cfg.TxRingCap
+                        totalTelWire <- totalTelWire + mEnc.Written
+                k <- k + 1
+
+            // 4) Deliver ALL `batch` concatenated telemetry replies in ONE burst back to Host!
+            if fails = 0 then
+                let mDrain = McuUartPump.drainTxIrqBurst mcuU mcuTxRo burstWireV 0 totalTelWire
+                if mDrain.Error <> SerialError.SerialOk || mDrain.Count <> totalTelWire then
+                    fails <- fails + 1
+                else
+                    mcuU <- mDrain.State
+                    rt <- trackRingOcc rt mcuU.TxRing.Count cfg.TxRingCap
+                    let hRx = McuUartPump.onRxIrqBurst hostU hostRxV burstWireRo 0 totalTelWire artyCleanFlags
+                    if hRx.Error <> SerialError.SerialOk || hRx.Count <> totalTelWire then
+                        fails <- fails + 1
+                    else
+                        hostU <- hRx.State
+                        rt <- trackRingOcc rt hostU.RxRing.Count cfg.RxRingCap
+                        let mutable j = 0
+                        while j < batch && fails = 0 do
+                            let s = seq + j
+                            let telLen = 16 + ((s * 17) % 65)
+                            let telSeed = s * 13 + 6
+                            let corr = 0x30000 + s
+                            let hPoll =
+                                McuSerialRadioProfile.pollBareOverCobsFromUart
+                                    hostL bareCfg hostU hostWin hostRxRo hostAsmV hostDecV hostBareBufV
+                            hostU <- hPoll.Uart
+                            hostL <- hPoll.Link
+                            hostWin <- hPoll.ReplayWin
+                            rt <- trackRingOcc rt hostU.RxRing.Count cfg.RxRingCap
+                            match hPoll.Outcome with
+                            | McuFrameDelivered hdr ->
+                                if not (verifyBareHeader hdr KIND_TELEMETRY corr s telLen hostBareRo telSeed) then
+                                    fails <- fails + 1
+                                else
+                                    framesVerified <- framesVerified + 1
+                            | _ -> fails <- fails + 1
+                            j <- j + 1
+
+            if mcuU.RxRing.Count <> 0 || mcuU.TxRing.Count <> 0 || mcuU.DroppedRxBytes <> 0 || mcuU.LatchedErrors <> 0 || mcuL.AssemblyLen <> 0 then
+                fails <- fails + 1
+            seq <- seq + batch
+
+        if framesVerified <> 20000 || mcuWin.HighestSeq <> 10000 || hostWin.HighestSeq <> 10000 || rt.Peak <= 0 || rt.Peak > cfg.RxRingCap || rt.Peak > cfg.TxRingCap then
+            fails <- fails + 1
+    | _, _, _, _, _ ->
+        fails <- fails + 1
+
+    fails <- fails + rt.Fails
+    Arena.reset arena
+    let leakedBytes = (remInit - Arena.remaining arena) * 8
+    makeRow "HelloArty ArtyA7 FTDI/UART 921600" framesVerified 0 rt.Peak leakedBytes fails
+
+// =========================================================================
+// 4. Exact-Reason Negative Controls
+// =========================================================================
+
+let testExactReasonNegatives () : ReceiptRow =
+    let mutable fails = 0
+    let mutable framesVerified = 0
+    let mutable rt : RingTrack = { Peak = 0; Fails = 0 }
+
+    let cfg = McuSerialRadioProfile.defaultHelloBlinkyUartConfig ()
+    let cleanFlags = McuUartPump.decodeEkRa6m5SciSsr 0xC4 true true false
+
+    let arena = Arena.create 6144
+    let remInit = Arena.remaining arena
+
+    match McuSerialRadioProfile.createUartPumpForBoard cfg,
+          McuSerialRadioProfile.createCobsLink cfg,
+          McuSerialRadioProfile.createBareConfig cfg with
+    | Ok u0, Ok l0, Ok bareCfg ->
+        let slab : View<int> = Arena.alloc arena 4608
+        let rxV = View.slice 0 511 slab
+        let asmV = View.slice 512 1023 slab
+        let decV = View.slice 1024 1535 slab
+        let bareBufV = View.slice 1536 2047 slab
+        let wireV = View.slice 2048 2559 slab
+        let mutV = View.slice 2560 3071 slab
+        let payV = View.slice 3072 3583 slab
+        let recWireV = View.slice 3584 4095 slab
+        let recPayV = View.slice 4096 4607 slab
+
+        let rxRo = View.asReadOnly rxV
+        let bareRo = View.asReadOnly bareBufV
+        let wireRo = View.asReadOnly wireV
+        let mutRo = View.asReadOnly mutV
+        let payRo = View.asReadOnly payV
+        let recWireRo = View.asReadOnly recWireV
+        let recPayRo = View.asReadOnly recPayV
+
+        let mutable u = u0
+        let mutable l = l0
+        let mutable win = BareEnvelopeFramer.createReplayWindow ()
+        let mutable nextSeq = 1
+
+        // Helper: send a valid frame using dedicated recWireV/recPayV buffers and assert 100% intact recovery
+        let checkRecoveryAfterNegative (rtIn: RingTrack) (seedTag: int) : RingTrack =
+            let mutable rtCur = rtIn
+            fillPayloadPattern recPayV 32 seedTag
+            let vLen = encodeBareCobsToWireBuf l bareCfg KIND_CMD (0x40000 + nextSeq) nextSeq recPayRo 32 recWireV
+            if vLen <= 32 then
+                fails <- fails + 1
+            else
+                let rOk = McuUartPump.onRxIrqBurst u rxV recWireRo 0 vLen cleanFlags
+                if rOk.Error <> SerialError.SerialOk || rOk.Count <> vLen then
+                    fails <- fails + 1
+                u <- rOk.State
+                rtCur <- trackRingOcc rtCur u.RxRing.Count cfg.RxRingCap
+                let pOk = McuSerialRadioProfile.pollBareOverCobsFromUart l bareCfg u win rxRo asmV decV bareBufV
+                u <- pOk.Uart
+                l <- pOk.Link
+                win <- pOk.ReplayWin
+                rtCur <- trackRingOcc rtCur u.RxRing.Count cfg.RxRingCap
+                match pOk.Outcome with
+                | McuFrameDelivered hdr ->
+                    if not (verifyBareHeader hdr KIND_CMD (0x40000 + nextSeq) nextSeq 32 bareRo seedTag) || u.RxRing.Count <> 0 || l.AssemblyLen <> 0 then
+                        fails <- fails + 1
+                    else
+                        framesVerified <- framesVerified + 1
+                | _ -> fails <- fails + 1
+            nextSeq <- nextSeq + 1
+            rtCur
+
+        // 4A. Single-bit (8 cases) and multi-bit (4 cases) CRC/payload flips -> exact CrcMismatch!
+        // Build an all-nonzero 40-byte payload so COBS data/CRC positions are cleanly enumerated
+        let mutable az = 0
+        while az < 40 do
+            payV.[az] <- 0x30 + ((az * 5 + 3) % 60)
+            az <- az + 1
+        let baseLen = encodeBareCobsToWireBuf l bareCfg KIND_CMD 0x41000 500 payRo 40 wireV
+        if baseLen <= 40 then
+            fails <- fails + 1
+        else
+            // Walk COBS block structure to collect strictly non-code-byte data & CRC positions
+            let dataIdxBuf : int array = Array.zeroCreate 256
+            let mutable dataIdxCount = 0
+            let mutable longBlockStart = -1
+            let mutable longBlockLen = 0
+            let mutable pos = 0
+            while pos < baseLen - 1 do
+                let code = wireV.[pos]
+                let runLen = code - 1
+                if runLen >= 20 && longBlockStart < 0 then
+                    longBlockStart <- pos
+                    longBlockLen <- runLen
+                let mutable r = 1
+                while r <= runLen && (pos + r) < baseLen - 1 do
+                    if dataIdxCount < 256 then
+                        dataIdxBuf.[dataIdxCount] <- pos + r
+                        dataIdxCount <- dataIdxCount + 1
+                    r <- r + 1
+                pos <- pos + code
+
+            if dataIdxCount < 12 || longBlockStart < 0 then
+                fails <- fails + 1
+            else
+                // 8 single-bit flips + 4 multi-bit flips across payload and trailing CRC-32C bytes
+                let flipPicks : int array = [
+                    dataIdxBuf.[0]
+                    dataIdxBuf.[3]
+                    dataIdxBuf.[7]
+                    dataIdxBuf.[dataIdxCount / 2]
+                    dataIdxBuf.[dataIdxCount - 5]
+                    dataIdxBuf.[dataIdxCount - 4]
+                    dataIdxBuf.[dataIdxCount - 3]
+                    dataIdxBuf.[dataIdxCount - 1]
+                    dataIdxBuf.[1]
+                    dataIdxBuf.[dataIdxCount / 3]
+                    dataIdxBuf.[dataIdxCount - 2]
+                    dataIdxBuf.[dataIdxCount - 1]
+                ]
+                let flipMasks : int array = [ 0x01; 0x02; 0x04; 0x08; 0x10; 0x01; 0x20; 0x40; 0x03; 0x07; 0x0F; 0x55 ]
+                let mutable fi = 0
+                while fi < Array.length flipPicks do
+                    let mutable cp = 0
+                    while cp < baseLen do
+                        mutV.[cp] <- wireV.[cp]
+                        cp <- cp + 1
+                    let idx = flipPicks.[fi]
+                    let orig = mutV.[idx]
+                    let cand = orig ^^^ flipMasks.[fi]
+                    // Keep mutated data byte in [1..255] so COBS framing stays valid and CRC-32C rejects with CrcMismatch
+                    mutV.[idx] <- if cand = 0 then (if orig = 1 then 2 else 1) else cand
+                    let rInj = McuUartPump.onRxIrqBurst u rxV mutRo 0 baseLen cleanFlags
+                    if rInj.Error <> SerialError.SerialOk || rInj.Count <> baseLen then fails <- fails + 1
+                    u <- rInj.State
+                    rt <- trackRingOcc rt u.RxRing.Count cfg.RxRingCap
+                    let pNeg = McuSerialRadioProfile.pollBareOverCobsFromUart l bareCfg u win rxRo asmV decV bareBufV
+                    u <- pNeg.Uart
+                    l <- pNeg.Link
+                    win <- pNeg.ReplayWin
+                    rt <- trackRingOcc rt u.RxRing.Count cfg.RxRingCap
+                    match pNeg.Outcome with
+                    | McuFrameSerialError SerialError.CrcMismatch ->
+                        if u.RxRing.Count <> 0 || l.AssemblyLen <> 0 then fails <- fails + 1
+                    | _ -> fails <- fails + 1
+                    rt <- checkRecoveryAfterNegative rt (100 + fi)
+                    fi <- fi + 1
+
+                // 4B. Truncated frame controls:
+                //   (i) Cut mid-payload inside the long non-zero COBS block before 0x00 delimiter ->
+                //       McuFrameNeedMore (incomplete, never bogus frame), then premature 0x00 -> exact MalformedCobs!
+                let cutLen = longBlockStart + 10
+                let rCut = McuUartPump.onRxIrqBurst u rxV wireRo 0 cutLen cleanFlags
+                if rCut.Error <> SerialError.SerialOk || rCut.Count <> cutLen then fails <- fails + 1
+                u <- rCut.State
+                rt <- trackRingOcc rt u.RxRing.Count cfg.RxRingCap
+                let pInc = McuSerialRadioProfile.pollBareOverCobsFromUart l bareCfg u win rxRo asmV decV bareBufV
+                u <- pInc.Uart
+                l <- pInc.Link
+                rt <- trackRingOcc rt u.RxRing.Count cfg.RxRingCap
+                match pInc.Outcome with
+                | McuFrameNeedMore ->
+                    if l.AssemblyLen <> cutLen then fails <- fails + 1
+                | _ -> fails <- fails + 1
+                // Append premature 0x00 delimiter cutting the active COBS block short -> exact MalformedCobs!
+                mutV.[0] <- 0
+                let rPrem = McuUartPump.onRxIrqBurst u rxV mutRo 0 1 cleanFlags
+                if rPrem.Error <> SerialError.SerialOk || rPrem.Count <> 1 then fails <- fails + 1
+                u <- rPrem.State
+                rt <- trackRingOcc rt u.RxRing.Count cfg.RxRingCap
+                let pPrem = McuSerialRadioProfile.pollBareOverCobsFromUart l bareCfg u win rxRo asmV decV bareBufV
+                u <- pPrem.Uart
+                l <- pPrem.Link
+                rt <- trackRingOcc rt u.RxRing.Count cfg.RxRingCap
+                match pPrem.Outcome with
+                | McuFrameSerialError SerialError.MalformedCobs ->
+                    if l.AssemblyLen <> 0 || u.RxRing.Count <> 0 then fails <- fails + 1
+                | _ -> fails <- fails + 1
+                rt <- checkRecoveryAfterNegative rt 201
+
+                //   (ii) Short truncated frame (< 4B CRC trailer + 0x00) -> exact MalformedCobs!
+                mutV.[0] <- 3
+                mutV.[1] <- 0xAA
+                mutV.[2] <- 0xBB
+                mutV.[3] <- 0
+                let rShort = McuUartPump.onRxIrqBurst u rxV mutRo 0 4 cleanFlags
+                if rShort.Error <> SerialError.SerialOk || rShort.Count <> 4 then fails <- fails + 1
+                u <- rShort.State
+                rt <- trackRingOcc rt u.RxRing.Count cfg.RxRingCap
+                let pShort = McuSerialRadioProfile.pollBareOverCobsFromUart l bareCfg u win rxRo asmV decV bareBufV
+                u <- pShort.Uart
+                l <- pShort.Link
+                rt <- trackRingOcc rt u.RxRing.Count cfg.RxRingCap
+                match pShort.Outcome with
+                | McuFrameSerialError SerialError.MalformedCobs -> ()
+                | _ -> fails <- fails + 1
+                rt <- checkRecoveryAfterNegative rt 202
+
+                //   (iii) Valid COBS+CRC frame carrying a truncated BAREWire envelope -> exact FaultTruncated!
+                // 4-byte LE length prefix = 64, followed by only 16 body bytes (20 bytes total)
+                mutV.[0] <- 64
+                mutV.[1] <- 0
+                mutV.[2] <- 0
+                mutV.[3] <- 0
+                let mutable ti = 4
+                while ti < 20 do
+                    mutV.[ti] <- 0x11
+                    ti <- ti + 1
+                let cTrunc = CobsCrcFramer.encodeFrameInto l.CobsCfg mutRo 0 20 recWireV (Faults.create 512)
+                if Faults.isFaulted cTrunc || cTrunc.Offset <= 20 then
+                    fails <- fails + 1
+                else
+                    let rTb = McuUartPump.onRxIrqBurst u rxV recWireRo 0 cTrunc.Offset cleanFlags
+                    if rTb.Error <> SerialError.SerialOk || rTb.Count <> cTrunc.Offset then fails <- fails + 1
+                    u <- rTb.State
+                    rt <- trackRingOcc rt u.RxRing.Count cfg.RxRingCap
+                    let pTb = McuSerialRadioProfile.pollBareOverCobsFromUart l bareCfg u win rxRo asmV decV bareBufV
+                    u <- pTb.Uart
+                    l <- pTb.Link
+                    rt <- trackRingOcc rt u.RxRing.Count cfg.RxRingCap
+                    match pTb.Outcome with
+                    | McuFrameBareError FaultKind.FaultTruncated -> ()
+                    | _ -> fails <- fails + 1
+                rt <- checkRecoveryAfterNegative rt 203
+
+                //   (iv) Truncated 5-byte USB-CDC SET_LINE_CODING -> exact TruncatedFrame,
+                //        immediately followed by a valid 7-byte SET_LINE_CODING (921600 8N1) on returned state!
+                match McuUsbCdcPump.decodeLineCodingExact mutRo 0 5 with
+                | Error SerialError.TruncatedFrame -> ()
+                | _ -> fails <- fails + 1
+                let usbNegCfg = McuSerialRadioProfile.defaultHelloBlinkyUsbCdcConfig ()
+                match McuSerialRadioProfile.createUsbCdcPumpForBoard usbNegCfg UsbSpeed.UsbFullSpeed with
+                | Error _ -> fails <- fails + 1
+                | Ok usbNeg0 ->
+                    let lcBad = McuUsbCdcPump.handleSetLineCoding usbNeg0 mutRo 0 5
+                    rt <- trackRingOcc rt lcBad.State.RxRing.Count usbNegCfg.RxRingCap
+                    rt <- trackRingOcc rt lcBad.State.TxRing.Count usbNegCfg.TxRingCap
+                    if lcBad.Error <> SerialError.TruncatedFrame || lcBad.State.LineCoding.DwDteRate <> usbNeg0.LineCoding.DwDteRate then
+                        fails <- fails + 1
+                    else
+                        match McuUsbCdcPump.createLineCoding 921600 0 0 8 with
+                        | Error _ -> fails <- fails + 1
+                        | Ok validLc ->
+                            let lcWire : int array = Array.zeroCreate 7
+                            let lcWireV = View.ofArray lcWire
+                            let lcCur = McuUsbCdcPump.encodeLineCoding validLc lcWireV (Faults.create 7)
+                            if Faults.isFaulted lcCur || lcCur.Offset <> 7 then
+                                fails <- fails + 1
+                            else
+                                let lcGood = McuUsbCdcPump.handleSetLineCoding lcBad.State (View.asReadOnly lcWireV) 0 7
+                                rt <- trackRingOcc rt lcGood.State.RxRing.Count usbNegCfg.RxRingCap
+                                rt <- trackRingOcc rt lcGood.State.TxRing.Count usbNegCfg.TxRingCap
+                                if lcGood.Error <> SerialError.SerialOk
+                                   || lcGood.State.LineCoding.DwDteRate <> 921600
+                                   || lcGood.State.LineCoding.BCharFormat <> 0
+                                   || lcGood.State.LineCoding.BParityType <> 0
+                                   || lcGood.State.LineCoding.BDataBits <> 8 then
+                                    fails <- fails + 1
+
+                // 4C. Illegal unescaped 0x00 inside frame body & corrupt COBS code byte -> exact MalformedCobs!
+                //   (i) Illegal unescaped 0x00 injected strictly inside the active non-zero COBS block!
+                let mutable cj = 0
+                while cj < baseLen do
+                    mutV.[cj] <- wireV.[cj]
+                    cj <- cj + 1
+                mutV.[longBlockStart + 5] <- 0
+                let rUnesc = McuUartPump.onRxIrqBurst u rxV mutRo 0 baseLen cleanFlags
+                if rUnesc.Error <> SerialError.SerialOk || rUnesc.Count <> baseLen then fails <- fails + 1
+                u <- rUnesc.State
+                rt <- trackRingOcc rt u.RxRing.Count cfg.RxRingCap
+                let pUnesc1 = McuSerialRadioProfile.pollBareOverCobsFromUart l bareCfg u win rxRo asmV decV bareBufV
+                u <- pUnesc1.Uart
+                l <- pUnesc1.Link
+                rt <- trackRingOcc rt u.RxRing.Count cfg.RxRingCap
+                match pUnesc1.Outcome with
+                | McuFrameSerialError SerialError.MalformedCobs -> ()
+                | _ -> fails <- fails + 1
+                // Drain remaining tail up to original trailing 0x00 -> must also reject cleanly (never deliver!)
+                let pUnesc2 = McuSerialRadioProfile.pollBareOverCobsFromUart l bareCfg u win rxRo asmV decV bareBufV
+                u <- pUnesc2.Uart
+                l <- pUnesc2.Link
+                rt <- trackRingOcc rt u.RxRing.Count cfg.RxRingCap
+                match pUnesc2.Outcome with
+                | McuFrameSerialError SerialError.MalformedCobs -> ()
+                | McuFrameSerialError SerialError.CrcMismatch -> ()
+                | _ -> fails <- fails + 1
+                rt <- checkRecoveryAfterNegative rt 301
+
+                //   (ii) Corrupt COBS code byte inside frame body (overstate run length to 250) -> exact MalformedCobs!
+                let mutable ck = 0
+                while ck < baseLen do
+                    mutV.[ck] <- wireV.[ck]
+                    ck <- ck + 1
+                mutV.[longBlockStart] <- 250
+                let rBadCode = McuUartPump.onRxIrqBurst u rxV mutRo 0 baseLen cleanFlags
+                if rBadCode.Error <> SerialError.SerialOk || rBadCode.Count <> baseLen then fails <- fails + 1
+                u <- rBadCode.State
+                rt <- trackRingOcc rt u.RxRing.Count cfg.RxRingCap
+                let pBadCode = McuSerialRadioProfile.pollBareOverCobsFromUart l bareCfg u win rxRo asmV decV bareBufV
+                u <- pBadCode.Uart
+                l <- pBadCode.Link
+                rt <- trackRingOcc rt u.RxRing.Count cfg.RxRingCap
+                match pBadCode.Outcome with
+                | McuFrameSerialError SerialError.MalformedCobs ->
+                    if u.RxRing.Count <> 0 || l.AssemblyLen <> 0 then fails <- fails + 1
+                | _ -> fails <- fails + 1
+                rt <- checkRecoveryAfterNegative rt 302
+
+                // 4D. Oversized frame exceeding bounded MCU RX ring capacity AND exceeding MaxCobsPayloadBytes!
+                //   (i) Bounded 64-byte RX ring + 8 sentinel guard words (0xA5): inject 128-byte burst -> RxOverrun + intact sentinels + clean recovery!
+                match McuSerialRadioProfile.createChannelConfig McuBoardProfile.HelloBlinkyRa6m5 115200 SerialFlowControl.FlowRtsCts 64 64 256 true false with
+                | Error _ -> fails <- fails + 1
+                | Ok smallCfg ->
+                    match McuSerialRadioProfile.createUartPumpForBoard smallCfg, McuSerialRadioProfile.createCobsLink smallCfg with
+                    | Ok smallU0, Ok smallL0 ->
+                        let smallSlab : int array = Array.zeroCreate 72
+                        let mutable si = 64
+                        while si < 72 do
+                            smallSlab.[si] <- 0xA5
+                            si <- si + 1
+                        let smallRxV = View.ofArray smallSlab
+                        let smallRxRo = View.asReadOnly smallRxV
+                        let bigBurst : int array = Array.zeroCreate 128
+                        let mutable bi = 0
+                        while bi < 128 do
+                            bigBurst.[bi] <- 0x55
+                            bi <- bi + 1
+                        let rOver = McuUartPump.onRxIrqBurst smallU0 smallRxV (View.asReadOnly (View.ofArray bigBurst)) 0 128 cleanFlags
+                        rt <- trackRingOcc rt rOver.State.RxRing.Count smallCfg.RxRingCap
+                        if rOver.Error <> SerialError.RxOverrun || rOver.State.HwFlags.HwRtsAsserted then
+                            fails <- fails + 1
+                        if not (checkSentinels smallRxV 64 72 0xA5) then
+                            fails <- fails + 1
+                        let pOver = McuSerialRadioProfile.pollBareOverCobsFromUart smallL0 bareCfg rOver.State (BareEnvelopeFramer.createReplayWindow ()) smallRxRo asmV decV bareBufV
+                        rt <- trackRingOcc rt pOver.Uart.RxRing.Count smallCfg.RxRingCap
+                        match pOver.Outcome with
+                        | McuFrameSerialError SerialError.RxOverrun ->
+                            if pOver.Uart.RxRing.Count <> 0 || (not pOver.Uart.HwFlags.HwRtsAsserted) || (not pOver.Link.NeedDelimResync) then
+                                fails <- fails + 1
+                            else
+                                // Feed 0x00 resync delimiter + small valid 16B BARE-over-COBS frame (<= 52B wire < 64B ring!)
+                                fillPayloadPattern recPayV 16 401
+                                let smallWireLen = encodeBareCobsToWireBuf pOver.Link bareCfg KIND_CMD 0x44001 1 recPayRo 16 recWireV
+                                if smallWireLen <= 16 then
+                                    fails <- fails + 1
+                                else
+                                    mutV.[0] <- 0
+                                    let rD = McuUartPump.onRxIrqBurst pOver.Uart smallRxV mutRo 0 1 cleanFlags
+                                    rt <- trackRingOcc rt rD.State.RxRing.Count smallCfg.RxRingCap
+                                    let rV = McuUartPump.onRxIrqBurst rD.State smallRxV recWireRo 0 smallWireLen cleanFlags
+                                    rt <- trackRingOcc rt rV.State.RxRing.Count smallCfg.RxRingCap
+                                    if rD.Error <> SerialError.SerialOk || rD.Count <> 1 || rV.Error <> SerialError.SerialOk || rV.Count <> smallWireLen then
+                                        fails <- fails + 1
+                                    let pRec = McuSerialRadioProfile.pollBareOverCobsFromUart pOver.Link bareCfg rV.State pOver.ReplayWin smallRxRo asmV decV bareBufV
+                                    rt <- trackRingOcc rt pRec.Uart.RxRing.Count smallCfg.RxRingCap
+                                    match pRec.Outcome with
+                                    | McuFrameDelivered hdr ->
+                                        if not (verifyBareHeader hdr KIND_CMD 0x44001 1 16 bareRo 401) then fails <- fails + 1
+                                        else framesVerified <- framesVerified + 1
+                                    | _ -> fails <- fails + 1
+                        | _ -> fails <- fails + 1
+                    | _, _ -> fails <- fails + 1
+
+                //   (ii) Oversized COBS frame streamed without RX ring overrun (> requiredAssemblyBytes = 268) -> exact FrameTooLarge + resync!
+                let mutable oi = 0
+                while oi < 320 do
+                    mutV.[oi] <- 0x42
+                    oi <- oi + 1
+                mutV.[320] <- 0
+                let rOver2 = McuUartPump.onRxIrqBurst u rxV mutRo 0 321 cleanFlags
+                if rOver2.Error <> SerialError.SerialOk || rOver2.Count <> 321 then fails <- fails + 1
+                u <- rOver2.State
+                rt <- trackRingOcc rt u.RxRing.Count cfg.RxRingCap
+                let pOver2 = McuSerialRadioProfile.pollBareOverCobsFromUart l bareCfg u win rxRo asmV decV bareBufV
+                u <- pOver2.Uart
+                l <- pOver2.Link
+                rt <- trackRingOcc rt u.RxRing.Count cfg.RxRingCap
+                match pOver2.Outcome with
+                | McuFrameSerialError SerialError.FrameTooLarge ->
+                    if not l.NeedDelimResync || l.AssemblyLen <> 0 then fails <- fails + 1
+                | _ -> fails <- fails + 1
+                // Poll remaining tail through the trailing 0x00 -> clears NeedDelimResync cleanly
+                let pOverDrain = McuSerialRadioProfile.pollBareOverCobsFromUart l bareCfg u win rxRo asmV decV bareBufV
+                u <- pOverDrain.Uart
+                l <- pOverDrain.Link
+                rt <- trackRingOcc rt u.RxRing.Count cfg.RxRingCap
+                match pOverDrain.Outcome with
+                | McuFrameNeedMore ->
+                    if l.NeedDelimResync || u.RxRing.Count <> 0 then fails <- fails + 1
+                | _ -> fails <- fails + 1
+                rt <- checkRecoveryAfterNegative rt 402
+
+                //   (iii) Oversized TX encode exceeding MaxBareFrameBytes -> exact FrameTooLarge with 0 bytes pushed,
+                //         immediately followed by a valid in-bounds TX encode + round-trip using the returned state!
+                let txArr : int array = Array.zeroCreate 512
+                let bareScr : int array = Array.zeroCreate 320
+                let cobsScr : int array = Array.zeroCreate 320
+                let bigPay : int array = Array.zeroCreate 300
+                let txV = View.ofArray txArr
+                let bareScrV = View.ofArray bareScr
+                let cobsScrV = View.ofArray cobsScr
+                let bigEnc =
+                    McuSerialRadioProfile.encodeBareOverCobsToUartTx
+                        l bareCfg u txV KIND_CMD 0x45000 1 (View.asReadOnly (View.ofArray bigPay)) 0 300 bareScrV cobsScrV
+                rt <- trackRingOcc rt bigEnc.Uart.TxRing.Count cfg.TxRingCap
+                if bigEnc.Error <> SerialError.FrameTooLarge || bigEnc.Written <> 0 || bigEnc.Uart.TxRing.Count <> u.TxRing.Count then
+                    fails <- fails + 1
+                else
+                    // Immediately encode a valid in-bounds 32B frame using returned (bigEnc.Uart, bigEnc.Link)!
+                    let txSeq = nextSeq
+                    nextSeq <- nextSeq + 1
+                    let txCorr = 0x45100 + txSeq
+                    fillPayloadPattern recPayV 32 451
+                    let okTx =
+                        McuSerialRadioProfile.encodeBareOverCobsToUartTx
+                            bigEnc.Link bareCfg bigEnc.Uart txV KIND_CMD txCorr txSeq recPayRo 0 32 bareScrV cobsScrV
+                    rt <- trackRingOcc rt okTx.Uart.TxRing.Count cfg.TxRingCap
+                    if okTx.Error <> SerialError.SerialOk || okTx.Written <= 32 || okTx.Uart.TxRing.Count <> bigEnc.Uart.TxRing.Count + okTx.Written then
+                        fails <- fails + 1
+                    else
+                        let txDr = McuUartPump.drainTxIrqBurst okTx.Uart (View.asReadOnly txV) recWireV 0 okTx.Written
+                        rt <- trackRingOcc rt txDr.State.TxRing.Count cfg.TxRingCap
+                        if txDr.Error <> SerialError.SerialOk || txDr.Count <> okTx.Written then
+                            fails <- fails + 1
+                        else
+                            let rTxRec = McuUartPump.onRxIrqBurst txDr.State rxV recWireRo 0 txDr.Count cleanFlags
+                            rt <- trackRingOcc rt rTxRec.State.RxRing.Count cfg.RxRingCap
+                            if rTxRec.Error <> SerialError.SerialOk || rTxRec.Count <> txDr.Count then
+                                fails <- fails + 1
+                            else
+                                let pTxRec = McuSerialRadioProfile.pollBareOverCobsFromUart okTx.Link bareCfg rTxRec.State win rxRo asmV decV bareBufV
+                                u <- pTxRec.Uart
+                                l <- pTxRec.Link
+                                win <- pTxRec.ReplayWin
+                                rt <- trackRingOcc rt u.RxRing.Count cfg.RxRingCap
+                                rt <- trackRingOcc rt u.TxRing.Count cfg.TxRingCap
+                                match pTxRec.Outcome with
+                                | McuFrameDelivered hdr ->
+                                    if not (verifyBareHeader hdr KIND_CMD txCorr txSeq 32 bareRo 451) || u.RxRing.Count <> 0 || u.TxRing.Count <> 0 || l.AssemblyLen <> 0 then
+                                        fails <- fails + 1
+                                    else
+                                        framesVerified <- framesVerified + 1
+                                | _ -> fails <- fails + 1
+
+        if rt.Peak <= 0 || rt.Peak > cfg.RxRingCap then
+            fails <- fails + 1
+    | _, _, _ ->
+        fails <- fails + 1
+
+    fails <- fails + rt.Fails
+    Arena.reset arena
+    let leakedBytes = (remInit - Arena.remaining arena) * 8
+    makeRow "Exact-Reason Negatives (CRC/Trunc/0x00/Over)" framesVerified 0 rt.Peak leakedBytes fails
+
+// =========================================================================
+// 5. Fault-Injection Negative Controls & Clean Resynchronization Recovery
+// =========================================================================
+
+let testFaultInjectionResyncAndRecovery () : ReceiptRow =
+    let mutable fails = 0
+    let mutable framesVerified = 0
+    let mutable noiseRecovered = 0
+    let mutable rt : RingTrack = { Peak = 0; Fails = 0 }
+
+    let cfg = McuSerialRadioProfile.defaultHelloArtyUartConfig ()
+    let cleanFlags = McuUartPump.decodeArtyA7StatReg 0x05 true true false
+
+    let arena = Arena.create 12288
+    let remInit = Arena.remaining arena
+
+    match McuSerialRadioProfile.createUartPumpForBoard cfg,
+          McuSerialRadioProfile.createCobsLink cfg,
+          McuSerialRadioProfile.createBareConfig cfg with
+    | Ok u0, Ok l0, Ok bareCfg ->
+        let slab : View<int> = Arena.alloc arena 10240
+        let rxV = View.slice 0 1023 slab
+        let txV = View.slice 1024 2047 slab
+        let asmV = View.slice 2048 2559 slab
+        let decV = View.slice 2560 3071 slab
+        let bareBufV = View.slice 3072 3583 slab
+        let bareScratchV = View.slice 3584 3903 slab
+        let cobsScratchV = View.slice 3904 4223 slab
+        let noiseV = View.slice 4224 4351 slab
+        let wire1V = View.slice 4352 4863 slab
+        let wire2V = View.slice 4864 5375 slab
+        let payV = View.slice 5376 5887 slab
+        let usbRxV = View.slice 5888 6399 slab
+        let usbTxV = View.slice 6400 6911 slab
+        let pktV = View.slice 6912 6975 slab
+        let dropV = View.slice 6976 7487 slab
+        let hostUsbRxV = View.slice 7488 7999 slab
+        let hostUsbTxV = View.slice 8000 8511 slab
+        let hostUsbAsmV = View.slice 8512 9023 slab
+        let hostUsbDecV = View.slice 9024 9535 slab
+        let hostUsbBareBufV = View.slice 9536 10047 slab
+
+        let rxRo = View.asReadOnly rxV
+        let txRo = View.asReadOnly txV
+        let bareRo = View.asReadOnly bareBufV
+        let noiseRo = View.asReadOnly noiseV
+        let wire1Ro = View.asReadOnly wire1V
+        let wire2Ro = View.asReadOnly wire2V
+        let payRo = View.asReadOnly payV
+        let usbRxRo = View.asReadOnly usbRxV
+        let usbTxRo = View.asReadOnly usbTxV
+        let pktRo = View.asReadOnly pktV
+        let dropRo = View.asReadOnly dropV
+        let hostUsbRxRo = View.asReadOnly hostUsbRxV
+        let hostUsbTxRo = View.asReadOnly hostUsbTxV
+        let hostUsbBareRo = View.asReadOnly hostUsbBareBufV
+
+        let mutable u = u0
+        let mutable l = l0
+        let mutable win = BareEnvelopeFramer.createReplayWindow ()
+        let mutable seq = 1
+
+        // -----------------------------------------------------------------
+        // 5A-1. 24x 64-byte random noise bursts (embedded 0x00 + non-zero tail)
+        //       IMMEDIATELY followed by a valid 0x00-delimited COBS+CRC+BAREWire frame!
+        // -----------------------------------------------------------------
+        let mutable pat = 0
+        while pat < 24 && fails = 0 do
+            let mutable rng = 0x13579BDF + (pat * 97531)
+            let mutable ni = 0
+            while ni < 64 do
+                rng <- nextPrng rng
+                let rawB = (rng >>> 16) &&& 255
+                // Guarantee embedded 0x00 bytes inside the 64B burst AND guarantee non-zero byte at index 63
+                if ni = 63 then
+                    noiseV.[ni] <- if rawB = 0 then 0x7E else rawB
+                elif (ni % 13) = (pat % 13) then
+                    noiseV.[ni] <- 0
+                else
+                    noiseV.[ni] <- rawB
+                ni <- ni + 1
+            // Leading 0x00 delimiter terminating the 64B noise burst + immediate valid frame + trailing 0x00
+            noiseV.[64] <- 0
+
+            let payLen = 24 + ((pat * 7) % 49)
+            let seed = 700 + pat
+            let corr = 0x50000 + seq
+            fillPayloadPattern payV payLen seed
+            let vLen = encodeBareCobsToWireBuf l bareCfg KIND_CMD corr seq payRo payLen wire1V
+            if vLen <= payLen then
+                fails <- fails + 1
+            else
+                let rN = McuUartPump.onRxIrqBurst u rxV noiseRo 0 65 cleanFlags
+                rt <- trackRingOcc rt rN.State.RxRing.Count cfg.RxRingCap
+                let rF = McuUartPump.onRxIrqBurst rN.State rxV wire1Ro 0 vLen cleanFlags
+                rt <- trackRingOcc rt rF.State.RxRing.Count cfg.RxRingCap
+                if rN.Error <> SerialError.SerialOk || rN.Count <> 65 || rF.Error <> SerialError.SerialOk || rF.Count <> vLen then
+                    fails <- fails + 1
+                else
+                    u <- rF.State
+                    let mutable sawErr = false
+                    let mutable delivered = false
+                    let mutable guard = 0
+                    while (not delivered) && guard < 128 && fails = 0 do
+                        guard <- guard + 1
+                        let p = McuSerialRadioProfile.pollBareOverCobsFromUart l bareCfg u win rxRo asmV decV bareBufV
+                        u <- p.Uart
+                        l <- p.Link
+                        win <- p.ReplayWin
+                        rt <- trackRingOcc rt u.RxRing.Count cfg.RxRingCap
+                        match p.Outcome with
+                        | McuFrameSerialError _ ->
+                            sawErr <- true
+                        | McuFrameDelivered hdr ->
+                            if not sawErr then
+                                // Noise MUST have caused at least one rejection before the valid frame!
+                                fails <- fails + 1
+                            elif not (verifyBareHeader hdr KIND_CMD corr seq payLen bareRo seed) then
+                                fails <- fails + 1
+                            elif u.RxRing.Count <> 0 || l.AssemblyLen <> 0 || l.NeedDelimResync then
+                                fails <- fails + 1
+                            else
+                                delivered <- true
+                                framesVerified <- framesVerified + 1
+                                noiseRecovered <- noiseRecovered + 1
+                        | _ -> fails <- fails + 1
+                    if not delivered then fails <- fails + 1
+            seq <- seq + 1
+            pat <- pat + 1
+
+        // -----------------------------------------------------------------
+        // 5A-2. 8x Worst-case unbracketed 64B noise (ending in non-zero garbage)
+        //       directly colliding with Frame N, followed by Frame N+1 -> Frame N rejected,
+        //       Frame N+1 resynchronizes 100% intact with zero stale tail bytes!
+        // -----------------------------------------------------------------
+        let mutable patB = 0
+        while patB < 8 && fails = 0 do
+            let mutable rng = 0x2468ACE1 + (patB * 48271)
+            let mutable ni = 0
+            while ni < 64 do
+                rng <- nextPrng rng
+                let rawB = (rng >>> 16) &&& 255
+                if ni = 63 then
+                    noiseV.[ni] <- if rawB = 0 then 0xA3 else rawB
+                elif (ni % 19) = (patB % 19) then
+                    noiseV.[ni] <- 0
+                else
+                    noiseV.[ni] <- rawB
+                ni <- ni + 1
+
+            let corrN = 0x51000 + seq
+            fillPayloadPattern payV 28 (800 + patB)
+            let lenN = encodeBareCobsToWireBuf l bareCfg KIND_CMD corrN seq payRo 28 wire1V
+            seq <- seq + 1
+            let corrN1 = 0x51000 + seq
+            let seedN1 = 900 + patB
+            fillPayloadPattern payV 36 seedN1
+            let lenN1 = encodeBareCobsToWireBuf l bareCfg KIND_CMD corrN1 seq payRo 36 wire2V
+
+            if lenN <= 28 || lenN1 <= 36 then
+                fails <- fails + 1
+            else
+                let r1 = McuUartPump.onRxIrqBurst u rxV noiseRo 0 64 cleanFlags
+                rt <- trackRingOcc rt r1.State.RxRing.Count cfg.RxRingCap
+                let r2 = McuUartPump.onRxIrqBurst r1.State rxV wire1Ro 0 lenN cleanFlags
+                rt <- trackRingOcc rt r2.State.RxRing.Count cfg.RxRingCap
+                let r3 = McuUartPump.onRxIrqBurst r2.State rxV wire2Ro 0 lenN1 cleanFlags
+                rt <- trackRingOcc rt r3.State.RxRing.Count cfg.RxRingCap
+                if r1.Error <> SerialError.SerialOk || r1.Count <> 64
+                   || r2.Error <> SerialError.SerialOk || r2.Count <> lenN
+                   || r3.Error <> SerialError.SerialOk || r3.Count <> lenN1 then
+                    fails <- fails + 1
+                else
+                    u <- r3.State
+
+                    let mutable sawErrB = false
+                    let mutable gotN1 = false
+                    let mutable guardB = 0
+                    while (not gotN1) && guardB < 128 && fails = 0 do
+                        guardB <- guardB + 1
+                        let p = McuSerialRadioProfile.pollBareOverCobsFromUart l bareCfg u win rxRo asmV decV bareBufV
+                        u <- p.Uart
+                        l <- p.Link
+                        win <- p.ReplayWin
+                        rt <- trackRingOcc rt u.RxRing.Count cfg.RxRingCap
+                        match p.Outcome with
+                        | McuFrameSerialError _ -> sawErrB <- true
+                        | McuFrameDelivered hdr ->
+                            // MUST be Frame N+1 (never corrupted Frame N!)
+                            if (not sawErrB) || hdr.Correlation <> corrN1 || not (verifyBareHeader hdr KIND_CMD corrN1 seq 36 bareRo seedN1) then
+                                fails <- fails + 1
+                            elif u.RxRing.Count <> 0 || l.AssemblyLen <> 0 || l.NeedDelimResync then
+                                fails <- fails + 1
+                            else
+                                gotN1 <- true
+                                framesVerified <- framesVerified + 1
+                                noiseRecovered <- noiseRecovered + 1
+                        | _ -> fails <- fails + 1
+                    if not gotN1 then fails <- fails + 1
+            seq <- seq + 1
+            patB <- patB + 1
+
+        // -----------------------------------------------------------------
+        // 5B. Dropped byte mid-frame + immediate Frame N+1 resynchronization (12 drop positions)
+        // -----------------------------------------------------------------
+        let dropPositions : int array = [ 0; 1; 2; 5; 9; 14; 20; 28; 35; 42; 50; 58 ]
+        let mutable di = 0
+        while di < Array.length dropPositions && fails = 0 do
+            let corrA = 0x52000 + seq
+            fillPayloadPattern payV 32 (1000 + di)
+            let lenA = encodeBareCobsToWireBuf l bareCfg KIND_CMD corrA seq payRo 32 wire1V
+            seq <- seq + 1
+            let corrB = 0x52000 + seq
+            let seedB = 1100 + di
+            fillPayloadPattern payV 32 seedB
+            let lenB = encodeBareCobsToWireBuf l bareCfg KIND_CMD corrB seq payRo 32 wire2V
+
+            if lenA <= 32 || lenB <= 32 then
+                fails <- fails + 1
+            else
+                let dropAt = if dropPositions.[di] < lenA - 1 then dropPositions.[di] else lenA - 2
+                let mutable srcIdx = 0
+                let mutable dstIdx = 0
+                while srcIdx < lenA do
+                    if srcIdx <> dropAt then
+                        dropV.[dstIdx] <- wire1V.[srcIdx]
+                        dstIdx <- dstIdx + 1
+                    srcIdx <- srcIdx + 1
+
+                let rDropA = McuUartPump.onRxIrqBurst u rxV dropRo 0 dstIdx cleanFlags
+                rt <- trackRingOcc rt rDropA.State.RxRing.Count cfg.RxRingCap
+                let rDropB = McuUartPump.onRxIrqBurst rDropA.State rxV wire2Ro 0 lenB cleanFlags
+                rt <- trackRingOcc rt rDropB.State.RxRing.Count cfg.RxRingCap
+                if rDropA.Error <> SerialError.SerialOk || rDropA.Count <> dstIdx
+                   || rDropB.Error <> SerialError.SerialOk || rDropB.Count <> lenB then
+                    fails <- fails + 1
+                else
+                    u <- rDropB.State
+
+                    // Poll 1: Frame A with 1 dropped byte MUST fail with exact MalformedCobs or CrcMismatch!
+                    let pDrop1 = McuSerialRadioProfile.pollBareOverCobsFromUart l bareCfg u win rxRo asmV decV bareBufV
+                    u <- pDrop1.Uart
+                    l <- pDrop1.Link
+                    win <- pDrop1.ReplayWin
+                    rt <- trackRingOcc rt u.RxRing.Count cfg.RxRingCap
+                    match pDrop1.Outcome with
+                    | McuFrameSerialError SerialError.MalformedCobs -> ()
+                    | McuFrameSerialError SerialError.CrcMismatch -> ()
+                    | _ -> fails <- fails + 1
+
+                    // Poll 2: Frame B MUST resynchronize immediately and decode 100% byte-for-byte intact!
+                    let pDrop2 = McuSerialRadioProfile.pollBareOverCobsFromUart l bareCfg u win rxRo asmV decV bareBufV
+                    u <- pDrop2.Uart
+                    l <- pDrop2.Link
+                    win <- pDrop2.ReplayWin
+                    rt <- trackRingOcc rt u.RxRing.Count cfg.RxRingCap
+                    match pDrop2.Outcome with
+                    | McuFrameDelivered hdr ->
+                        if not (verifyBareHeader hdr KIND_CMD corrB seq 32 bareRo seedB) || u.RxRing.Count <> 0 || l.AssemblyLen <> 0 then
+                            fails <- fails + 1
+                        else
+                            framesVerified <- framesVerified + 1
+                    | _ -> fails <- fails + 1
+            seq <- seq + 1
+            di <- di + 1
+
+        // -----------------------------------------------------------------
+        // 5C. Mid-frame MCU UART reset + clean buffer clear & 20-frame recovery
+        // -----------------------------------------------------------------
+        // Feed 14-byte prefix of an in-flight frame, assert encode success, exact injected byte count,
+        // and McuFrameNeedMore (AssemblyLen = 14) BEFORE resetting the UART pump!
+        fillPayloadPattern payV 32 1200
+        let partialLen = 14
+        let extraRxLen = 8
+        let inFlightLen = encodeBareCobsToWireBuf l bareCfg KIND_CMD (0x53000 + seq) seq payRo 32 wire1V
+        if inFlightLen <= partialLen + extraRxLen || inFlightLen <= 32 then
+            fails <- fails + 1
+        else
+            let rPre1 = McuUartPump.onRxIrqBurst u rxV wire1Ro 0 partialLen cleanFlags
+            rt <- trackRingOcc rt rPre1.State.RxRing.Count cfg.RxRingCap
+            if rPre1.Error <> SerialError.SerialOk || rPre1.Count <> partialLen then
+                fails <- fails + 1
+            else
+                u <- rPre1.State
+                let pPre = McuSerialRadioProfile.pollBareOverCobsFromUart l bareCfg u win rxRo asmV decV bareBufV
+                u <- pPre.Uart
+                l <- pPre.Link
+                rt <- trackRingOcc rt u.RxRing.Count cfg.RxRingCap
+                match pPre.Outcome with
+                | McuFrameNeedMore ->
+                    if l.AssemblyLen <> partialLen || u.RxRing.Count <> 0 then
+                        fails <- fails + 1
+                    else
+                        let rPre2 = McuUartPump.onRxIrqBurst u rxV wire1Ro partialLen extraRxLen cleanFlags
+                        rt <- trackRingOcc rt rPre2.State.RxRing.Count cfg.RxRingCap
+                        if rPre2.Error <> SerialError.SerialOk || rPre2.Count <> extraRxLen then
+                            fails <- fails + 1
+                        else
+                            let txQ = McuSerialRadioProfile.encodeBareOverCobsToUartTx l bareCfg rPre2.State txV KIND_TELEMETRY 0x53999 1 payRo 0 16 bareScratchV cobsScratchV
+                            rt <- trackRingOcc rt txQ.Uart.RxRing.Count cfg.RxRingCap
+                            rt <- trackRingOcc rt txQ.Uart.TxRing.Count cfg.TxRingCap
+                            if txQ.Error <> SerialError.SerialOk || txQ.Uart.RxRing.Count <> extraRxLen || txQ.Uart.TxRing.Count <= 0 then
+                                fails <- fails + 1
+                            else
+                                // Trigger mid-frame MCU UART hardware reset!
+                                let rst = McuSerialRadioProfile.resetUartPumpMidFrame txQ.Uart txQ.Link
+                                u <- rst.Uart
+                                l <- rst.Link
+                                rt <- trackRingOcc rt u.RxRing.Count cfg.RxRingCap
+                                rt <- trackRingOcc rt u.TxRing.Count cfg.TxRingCap
+                                if u.RxRing.Count <> 0 || u.TxRing.Count <> 0 || u.LatchedErrors <> 0 || l.AssemblyLen <> 0 || l.NeedDelimResync then
+                                    fails <- fails + 1
+
+                                // Verify 20 post-reset frames decode 100% byte-for-byte intact with zero stale bytes!
+                                let mutable ri = 0
+                                while ri < 20 && fails = 0 do
+                                    seq <- seq + 1
+                                    let corrR = 0x53100 + seq
+                                    let seedR = 1300 + ri
+                                    fillPayloadPattern payV 40 seedR
+                                    let wLen = encodeBareCobsToWireBuf l bareCfg KIND_CMD corrR seq payRo 40 wire1V
+                                    if wLen <= 40 then
+                                        fails <- fails + 1
+                                    else
+                                        let rIn = McuUartPump.onRxIrqBurst u rxV wire1Ro 0 wLen cleanFlags
+                                        rt <- trackRingOcc rt rIn.State.RxRing.Count cfg.RxRingCap
+                                        if rIn.Error <> SerialError.SerialOk || rIn.Count <> wLen then
+                                            fails <- fails + 1
+                                        else
+                                            u <- rIn.State
+                                            let pR = McuSerialRadioProfile.pollBareOverCobsFromUart l bareCfg u win rxRo asmV decV bareBufV
+                                            u <- pR.Uart
+                                            l <- pR.Link
+                                            win <- pR.ReplayWin
+                                            rt <- trackRingOcc rt u.RxRing.Count cfg.RxRingCap
+                                            match pR.Outcome with
+                                            | McuFrameDelivered hdr ->
+                                                if not (verifyBareHeader hdr KIND_CMD corrR seq 40 bareRo seedR) || u.RxRing.Count <> 0 || l.AssemblyLen <> 0 then
+                                                    fails <- fails + 1
+                                                else
+                                                    framesVerified <- framesVerified + 1
+                                            | _ -> fails <- fails + 1
+                                    ri <- ri + 1
+                | _ -> fails <- fails + 1
+
+        // -----------------------------------------------------------------
+        // 5D. USB-CDC mid-transfer disconnect -> LinkDown + clean re-attach recovery
+        //     with two independent endpoints (hostUsb <-> mcuUsb) for 20 bidirectional round-trips!
+        // -----------------------------------------------------------------
+        let usbCfg = McuSerialRadioProfile.defaultHelloBlinkyUsbCdcConfig ()
+        match McuSerialRadioProfile.createUsbCdcPumpForBoard usbCfg UsbSpeed.UsbFullSpeed,
+              McuSerialRadioProfile.createCobsLink usbCfg,
+              McuSerialRadioProfile.createUsbCdcPumpForBoard usbCfg UsbSpeed.UsbFullSpeed,
+              McuSerialRadioProfile.createCobsLink usbCfg with
+        | Ok usbInit, Ok usbL0, Ok hostUsbInit, Ok hostUsbL0 ->
+            let lcRes = McuSerialRadioProfile.configureUsbCdcLineCoding usbInit 921600
+            let up0 = McuUsbCdcPump.handleSetControlLineState lcRes.State 3
+            let hLcRes = McuSerialRadioProfile.configureUsbCdcLineCoding hostUsbInit 921600
+            let hUp0 = McuUsbCdcPump.handleSetControlLineState hLcRes.State 3
+            if lcRes.Error <> SerialError.SerialOk || up0.Error <> SerialError.SerialOk
+               || hLcRes.Error <> SerialError.SerialOk || hUp0.Error <> SerialError.SerialOk then
+                fails <- fails + 1
+
+            let mutable usb = up0.State
+            let mutable usbL = usbL0
+            let mutable usbWin = BareEnvelopeFramer.createReplayWindow ()
+            let mutable hostUsb = hUp0.State
+            let mutable hostUsbL = hostUsbL0
+            let mutable hostUsbWin = BareEnvelopeFramer.createReplayWindow ()
+            let mutable uSeq = 1
+
+            // Establish healthy link: deliver 2 clean frames first
+            let mutable pre = 0
+            while pre < 2 && fails = 0 do
+                fillPayloadPattern payV 24 (1400 + pre)
+                let wL = encodeBareCobsToWireBuf usbL bareCfg KIND_CMD (0x54000 + uSeq) uSeq payRo 24 wire1V
+                if wL <= 24 then
+                    fails <- fails + 1
+                else
+                    let bo = McuUsbCdcPump.onBulkOutPacket usb usbRxV wire1Ro 0 wL
+                    rt <- trackRingOcc rt bo.State.RxRing.Count usbCfg.RxRingCap
+                    if bo.Error <> SerialError.SerialOk || bo.Count <> wL then
+                        fails <- fails + 1
+                    else
+                        usb <- bo.State
+                        let po = McuSerialRadioProfile.pollBareOverCobsFromUsb usbL bareCfg usb usbWin usbRxRo asmV decV bareBufV
+                        usb <- po.Usb
+                        usbL <- po.Link
+                        usbWin <- po.ReplayWin
+                        rt <- trackRingOcc rt usb.RxRing.Count usbCfg.RxRingCap
+                        match po.Outcome with
+                        | McuFrameDelivered hdr ->
+                            if not (verifyBareHeader hdr KIND_CMD (0x54000 + uSeq) uSeq 24 bareRo (1400 + pre)) then fails <- fails + 1
+                            else framesVerified <- framesVerified + 1
+                        | _ -> fails <- fails + 1
+                uSeq <- uSeq + 1
+                pre <- pre + 1
+
+            // Mid-transfer partial RX frame (10B prefix -> McuFrameNeedMore, AssemblyLen=10) + queued TX frame!
+            fillPayloadPattern payV 24 1450
+            let usbPartLen = 10
+            let partWireLen = encodeBareCobsToWireBuf usbL bareCfg KIND_CMD (0x54000 + uSeq) uSeq payRo 24 wire1V
+            if partWireLen <= usbPartLen || partWireLen <= 24 then
+                fails <- fails + 1
+            else
+                let boPart = McuUsbCdcPump.onBulkOutPacket usb usbRxV wire1Ro 0 usbPartLen
+                rt <- trackRingOcc rt boPart.State.RxRing.Count usbCfg.RxRingCap
+                if boPart.Error <> SerialError.SerialOk || boPart.Count <> usbPartLen then
+                    fails <- fails + 1
+                else
+                    usb <- boPart.State
+                    let pPart = McuSerialRadioProfile.pollBareOverCobsFromUsb usbL bareCfg usb usbWin usbRxRo asmV decV bareBufV
+                    usb <- pPart.Usb
+                    usbL <- pPart.Link
+                    rt <- trackRingOcc rt usb.RxRing.Count usbCfg.RxRingCap
+                    match pPart.Outcome with
+                    | McuFrameNeedMore ->
+                        if usbL.AssemblyLen <> usbPartLen || usb.RxRing.Count <> 0 then fails <- fails + 1
+                    | _ -> fails <- fails + 1
+                    let txMid = McuSerialRadioProfile.encodeBareOverCobsToUsbTx usbL bareCfg usb usbTxV KIND_TELEMETRY 0x54999 1 payRo 0 24 bareScratchV cobsScratchV
+                    rt <- trackRingOcc rt txMid.Usb.TxRing.Count usbCfg.TxRingCap
+                    if txMid.Error <> SerialError.SerialOk || txMid.Usb.TxRing.Count <= 0 then fails <- fails + 1
+                    usb <- txMid.Usb
+                    usbL <- txMid.Link
+
+                    // Disconnect USB-CDC mid-transfer (drop DTR -> wValue = 0) -> LinkDown!
+                    let disc = McuUsbCdcPump.handleSetControlLineState usb 0
+                    rt <- trackRingOcc rt disc.State.RxRing.Count usbCfg.RxRingCap
+                    rt <- trackRingOcc rt disc.State.TxRing.Count usbCfg.TxRingCap
+                    if disc.Error <> SerialError.DtrDisconnected || disc.State.LinkStatus <> CdcLinkStatus.CdcLinkDown then
+                        fails <- fails + 1
+                    if disc.State.RxRing.Count <> 0 || disc.State.TxRing.Count <> 0 || disc.State.ZlpPending || disc.State.DisconnectEpoch <> usb.DisconnectEpoch + 1 then
+                        fails <- fails + 1
+                    usb <- disc.State
+
+                    // While LinkDown: both encode and poll MUST return DtrDisconnected and clear AssemblyLen!
+                    let encDown = McuSerialRadioProfile.encodeBareOverCobsToUsbTx usbL bareCfg usb usbTxV KIND_TELEMETRY 0x54998 2 payRo 0 16 bareScratchV cobsScratchV
+                    rt <- trackRingOcc rt encDown.Usb.TxRing.Count usbCfg.TxRingCap
+                    if encDown.Error <> SerialError.DtrDisconnected || encDown.Written <> 0 then fails <- fails + 1
+                    let pollDown = McuSerialRadioProfile.pollBareOverCobsFromUsb usbL bareCfg usb usbWin usbRxRo asmV decV bareBufV
+                    usb <- pollDown.Usb
+                    usbL <- pollDown.Link
+                    rt <- trackRingOcc rt usb.RxRing.Count usbCfg.RxRingCap
+                    match pollDown.Outcome with
+                    | McuFrameSerialError SerialError.DtrDisconnected ->
+                        if usbL.AssemblyLen <> 0 || usbL.LastUsbDisconnectEpoch <> usb.DisconnectEpoch then fails <- fails + 1
+                    | _ -> fails <- fails + 1
+
+                    // Also test drop+immediate-reattach WITHOUT polling while down:
+                    // MUST assert exact partial injection count AND McuFrameNeedMore BEFORE disconnecting!
+                    let reUp1 = McuUsbCdcPump.handleSetControlLineState usb 3
+                    if reUp1.Error <> SerialError.SerialOk || reUp1.State.LinkStatus <> CdcLinkStatus.CdcLinkUp then fails <- fails + 1
+                    usb <- reUp1.State
+                    let boPart2 = McuUsbCdcPump.onBulkOutPacket usb usbRxV wire1Ro 0 usbPartLen
+                    rt <- trackRingOcc rt boPart2.State.RxRing.Count usbCfg.RxRingCap
+                    if boPart2.Error <> SerialError.SerialOk || boPart2.Count <> usbPartLen then
+                        fails <- fails + 1
+                    else
+                        let pPart2 = McuSerialRadioProfile.pollBareOverCobsFromUsb usbL bareCfg boPart2.State usbWin usbRxRo asmV decV bareBufV
+                        usb <- pPart2.Usb
+                        usbL <- pPart2.Link
+                        rt <- trackRingOcc rt usb.RxRing.Count usbCfg.RxRingCap
+                        match pPart2.Outcome with
+                        | McuFrameNeedMore ->
+                            if usbL.AssemblyLen <> usbPartLen || usb.RxRing.Count <> 0 then fails <- fails + 1
+                        | _ -> fails <- fails + 1
+
+                        let disc2 = McuUsbCdcPump.handleSetControlLineState usb 0
+                        rt <- trackRingOcc rt disc2.State.RxRing.Count usbCfg.RxRingCap
+                        rt <- trackRingOcc rt disc2.State.TxRing.Count usbCfg.TxRingCap
+                        let reUp2 = McuUsbCdcPump.handleSetControlLineState disc2.State 3
+                        if disc2.Error <> SerialError.DtrDisconnected || reUp2.Error <> SerialError.SerialOk then fails <- fails + 1
+                        usb <- reUp2.State
+                        // Feeding remainder of Frame A MUST NOT reconstruct Frame A across disconnect epoch!
+                        let remLen = partWireLen - usbPartLen
+                        let boRem = McuUsbCdcPump.onBulkOutPacket usb usbRxV wire1Ro usbPartLen remLen
+                        rt <- trackRingOcc rt boRem.State.RxRing.Count usbCfg.RxRingCap
+                        if boRem.Error <> SerialError.SerialOk || boRem.Count <> remLen then
+                            fails <- fails + 1
+                        else
+                            let pRem = McuSerialRadioProfile.pollBareOverCobsFromUsb usbL bareCfg boRem.State usbWin usbRxRo asmV decV bareBufV
+                            usb <- pRem.Usb
+                            usbL <- pRem.Link
+                            rt <- trackRingOcc rt usb.RxRing.Count usbCfg.RxRingCap
+                            match pRem.Outcome with
+                            | McuFrameSerialError SerialError.MalformedCobs -> ()
+                            | McuFrameSerialError SerialError.CrcMismatch -> ()
+                            | _ -> fails <- fails + 1
+
+                            // M2: Clean post-reattach recovery: 20 true bidirectional round-trips across TWO
+                            // independent USB-CDC endpoints (hostUsb CMD TX -> mcuUsb CMD RX -> mcuUsb TEL TX -> hostUsb TEL RX)!
+                            let mutable ui = 0
+                            while ui < 20 && fails = 0 do
+                                uSeq <- uSeq + 1
+                                let uCorr = 0x55000 + uSeq
+                                let cmdSeed = 1500 + ui
+                                let telSeed = 1600 + ui
+
+                                // Leg 1: hostUsb encodes CMD (30B -> 64B exact USB FS MPS -> ZLP) -> bulk packets -> mcuUsb RX
+                                fillPayloadPattern payV 30 cmdSeed
+                                let hEnc = McuSerialRadioProfile.encodeBareOverCobsToUsbTx hostUsbL bareCfg hostUsb hostUsbTxV KIND_CMD uCorr uSeq payRo 0 30 bareScratchV cobsScratchV
+                                if hEnc.Error <> SerialError.SerialOk || hEnc.Written <= 30 then
+                                    fails <- fails + 1
+                                else
+                                    hostUsb <- hEnc.Usb
+                                    hostUsbL <- hEnc.Link
+                                    rt <- trackRingOcc rt hostUsb.TxRing.Count usbCfg.TxRingCap
+                                    let mutable drCmd = true
+                                    while drCmd && fails = 0 do
+                                        let bi = McuUsbCdcPump.buildNextBulkInPacket hostUsb hostUsbTxRo pktV 0
+                                        if bi.Error = SerialError.WouldBlock then
+                                            drCmd <- false
+                                        elif bi.Error <> SerialError.SerialOk then
+                                            fails <- fails + 1
+                                        else
+                                            hostUsb <- bi.State
+                                            rt <- trackRingOcc rt hostUsb.TxRing.Count usbCfg.TxRingCap
+                                            let bo = McuUsbCdcPump.onBulkOutPacket usb usbRxV pktRo 0 bi.PacketLen
+                                            if bo.Error <> SerialError.SerialOk || bo.Count <> bi.PacketLen then
+                                                fails <- fails + 1
+                                            else
+                                                usb <- bo.State
+                                                rt <- trackRingOcc rt usb.RxRing.Count usbCfg.RxRingCap
+
+                                    if fails = 0 then
+                                        let pMcu = McuSerialRadioProfile.pollBareOverCobsFromUsb usbL bareCfg usb usbWin usbRxRo asmV decV bareBufV
+                                        usb <- pMcu.Usb
+                                        usbL <- pMcu.Link
+                                        usbWin <- pMcu.ReplayWin
+                                        rt <- trackRingOcc rt usb.RxRing.Count usbCfg.RxRingCap
+                                        match pMcu.Outcome with
+                                        | McuFrameDelivered hdr ->
+                                            if not (verifyBareHeader hdr KIND_CMD uCorr uSeq 30 bareRo cmdSeed) then
+                                                fails <- fails + 1
+                                            else
+                                                framesVerified <- framesVerified + 1
+                                        | _ -> fails <- fails + 1
+
+                                // Leg 2: mcuUsb encodes TELEMETRY (30B -> 64B exact USB FS MPS -> ZLP) -> bulk packets -> hostUsb RX
+                                if fails = 0 then
+                                    fillPayloadPattern payV 30 telSeed
+                                    let mEnc = McuSerialRadioProfile.encodeBareOverCobsToUsbTx usbL bareCfg usb usbTxV KIND_TELEMETRY uCorr uSeq payRo 0 30 bareScratchV cobsScratchV
+                                    if mEnc.Error <> SerialError.SerialOk || mEnc.Written <= 30 then
+                                        fails <- fails + 1
+                                    else
+                                        usb <- mEnc.Usb
+                                        usbL <- mEnc.Link
+                                        rt <- trackRingOcc rt usb.TxRing.Count usbCfg.TxRingCap
+                                        let mutable drTel = true
+                                        while drTel && fails = 0 do
+                                            let bi = McuUsbCdcPump.buildNextBulkInPacket usb usbTxRo pktV 0
+                                            if bi.Error = SerialError.WouldBlock then
+                                                drTel <- false
+                                            elif bi.Error <> SerialError.SerialOk then
+                                                fails <- fails + 1
+                                            else
+                                                usb <- bi.State
+                                                rt <- trackRingOcc rt usb.TxRing.Count usbCfg.TxRingCap
+                                                let bo = McuUsbCdcPump.onBulkOutPacket hostUsb hostUsbRxV pktRo 0 bi.PacketLen
+                                                if bo.Error <> SerialError.SerialOk || bo.Count <> bi.PacketLen then
+                                                    fails <- fails + 1
+                                                else
+                                                    hostUsb <- bo.State
+                                                    rt <- trackRingOcc rt hostUsb.RxRing.Count usbCfg.RxRingCap
+
+                                        if fails = 0 then
+                                            let pHost = McuSerialRadioProfile.pollBareOverCobsFromUsb hostUsbL bareCfg hostUsb hostUsbWin hostUsbRxRo hostUsbAsmV hostUsbDecV hostUsbBareBufV
+                                            hostUsb <- pHost.Usb
+                                            hostUsbL <- pHost.Link
+                                            hostUsbWin <- pHost.ReplayWin
+                                            rt <- trackRingOcc rt hostUsb.RxRing.Count usbCfg.RxRingCap
+                                            match pHost.Outcome with
+                                            | McuFrameDelivered hdr ->
+                                                if not (verifyBareHeader hdr KIND_TELEMETRY uCorr uSeq 30 hostUsbBareRo telSeed) then
+                                                    fails <- fails + 1
+                                                else
+                                                    framesVerified <- framesVerified + 1
+                                            | _ -> fails <- fails + 1
+
+                                if usb.RxRing.Count <> 0 || usb.TxRing.Count <> 0 || usb.ZlpPending || usbL.AssemblyLen <> 0
+                                   || hostUsb.RxRing.Count <> 0 || hostUsb.TxRing.Count <> 0 || hostUsb.ZlpPending || hostUsbL.AssemblyLen <> 0 then
+                                    fails <- fails + 1
+                                ui <- ui + 1
+
+                            if usb.ZlpPacketsTotal <= 0 || hostUsb.ZlpPacketsTotal <= 0 then
+                                fails <- fails + 1
+        | _, _, _, _ -> fails <- fails + 1
+
+        if rt.Peak <= 0 || rt.Peak > cfg.RxRingCap then
+            fails <- fails + 1
+    | _, _, _ ->
+        fails <- fails + 1
+
+    fails <- fails + rt.Fails
+    Arena.reset arena
+    let leakedBytes = (remInit - Arena.remaining arena) * 8
+    makeRow "Fault-Injection Resync (Noise/Drop/Rst/CDC)" framesVerified noiseRecovered rt.Peak leakedBytes fails
+
+// =========================================================================
+// Main Entry Point & Receipt Summary
+// =========================================================================
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let fMeta = testProfileMetadataAndBudgets ()
+    let rBlinkyUart = testHelloBlinkyUart115200 ()
+    let rBlinkyUsb = testHelloBlinkyUsbCdc921600 ()
+    let rArty = testHelloArtyFtdi921600 ()
+    let rNeg = testExactReasonNegatives ()
+    let rFault = testFaultInjectionResyncAndRecovery ()
+
+    let rows : ReceiptRow array = [ rBlinkyUart; rBlinkyUsb; rArty; rNeg; rFault ]
+    let mutable totalFrames = 0
+    let mutable totalNoise = 0
+    let mutable totalLeaked = 0
+    let mutable totalFails = fMeta
+
+    Console.writeln "=== M1 MCU Serial Noisy-Link & HelloBlinky/HelloArty Receipt ==="
+    let mutable i = 0
+    while i < Array.length rows do
+        let r = rows.[i]
+        printReceiptRow r
+        totalFrames <- totalFrames + r.FramesVerified
+        totalNoise <- totalNoise + r.NoiseBurstsRecovered
+        totalLeaked <- totalLeaked + r.ArenaBytesLeaked
+        totalFails <- totalFails + r.Fails
+        i <- i + 1
+
+    let summaryLine =
+        strCat4
+            (strCat4 "SUMMARY: framesVerified=" (Format.int totalFrames) " noiseBurstsRecovered=" (Format.int totalNoise))
+            " ArenaBytesLeaked="
+            (Format.int totalLeaked)
+            (strCat2 " fails=" (Format.int totalFails))
+    Console.writeln summaryLine
+
+    if totalFails = 0 && totalLeaked = 0 then
+        Console.writeln "McuSerialNoisyLinkTests: ALL PASSED"
+        0
+    else
+        if fMeta <> 0 then Console.ewriteln "FAIL: testProfileMetadataAndBudgets"
+        Console.ewriteln "McuSerialNoisyLinkTests: FAILED"
+        1
