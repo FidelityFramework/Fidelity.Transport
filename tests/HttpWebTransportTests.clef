@@ -1,0 +1,1526 @@
+///{ Executable Pure-NTU test suite for Stratum 6 Fidelity.Transport.Http.WebTransport
+     (Fidelity.Transport #38, TR-002, TR-003, TR-004, TR-005, TR-013, TR-017, TR-020, TR-024, TR-025).
+     Covers:
+     - Positive controls:
+       1. Live Http/Http3 role-aware SETTINGS (conforming client without 0x08 + server with 0x08,
+          draft-07 common mode & 200/201 2xx Extended CONNECT responses, Origin verified),
+          multiplexing concurrent bidi (0x41), uni (0x54), and scatter/gather zero-copy RFC 9297
+          Quarter Stream ID datagrams (`PayloadCopyCount = 0`).
+       2. Live WtMoqBridge end-to-end MOQT draft-10: client opens bidi control stream with
+          `0x41 + SessionId` once (`openLocalControlStream`), server replies UNPREFIXED
+          (`encodeControlReply`), server opens outgoing subgroup uni stream (`openLocalSubgroupStream`)
+          registered in cascade mux table, plus RFC 9297 datagram object delivery with 0 copies.
+       3. Live WtBareWireChannel round-trip over a bound WebTransport bidi stream (including
+          initiator decoding responder's unprefixed reply on bound StreamId) and RFC 9297 datagram,
+          cross-stream anti-rebinding, unified cross-carrier anti-replay, and sequence exhaustion.
+       4. DRAIN_WEBTRANSPORT_SESSION (0x78ae), unknown extension capsules including > 65,536-byte
+          complete and bounded incremental chunked skipping (RFC 9297 §3.2), and
+          CLOSE_WEBTRANSPORT_SESSION (0x2843) with valid multi-byte RFC 3629 UTF-8 reason.
+     - Exact-reason negative controls:
+       5. Role-aware SETTINGS failures (missing server 0x08, missing 0x33, missing WT, mutually
+          disjoint draft versions -> WtIncompatibleSettings), non-2xx CONNECT responses (403/404/500).
+       6. Missing/disallowed Origin -> 403; bad pseudo-headers -> 400; non-client-bidi CONNECT
+          stream ID, wrong-direction stream ID, and connection-wide stream-ID collision (sessions
+          4 and 12 active -> bidi stream 12 carrying session 4) -> exact H3_ID_ERROR (0x0108).
+       7. Unknown/closed SessionId on 0x41 bidi, 0x54 uni, and RFC 9297 datagram -> WT_SESSION_GONE.
+       8. Malformed UTF-8 CLOSE capsule (exact wire vector `68 43 05 00 00 00 00 FF`, overlongs,
+          surrogates, > U+10FFFF) rejected on both encode and decode with H3_MESSAGE_ERROR + sticky
+          FaultInvalidSyntax; oversized/truncated CLOSE & non-zero DRAIN; truncated datagram varint.
+     - Fault-injection negative controls:
+       9. Abrupt parent Extended CONNECT closure on POPULATED session (`ActiveBidiStreams = 2`,
+          `ActiveUniStreams = 2`, `ActiveSubgroups = 2`, `ActiveSubscriptions = 2`,
+          `ActiveOwnedShares = 6`): verifies genuine `onSubgroupStreamResetChecked`, Boyland share
+          reclamation (`ReleasedShareHandles = 6`, `RemainingOwnedShares = 0`), `RemainingMoqSubgroups = 0`,
+          0 leaked table slots, post-close WT_SESSION_GONE, retired CONNECT ID non-reuse, and
+          multi-session isolation.
+}///
+module Fidelity.Transport.HttpWebTransportTests
+
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Framing.BareEnvelopeFramer
+open Fidelity.Transport.Net.Tls.Contracts.TlsContracts
+open Fidelity.Transport.Quic.Contracts.QuicVarInt
+open Fidelity.Transport.Quic.Contracts.QuicTypes
+open Fidelity.Transport.Protocols.Moq.MoqTypes
+open Fidelity.Transport.Protocols.Moq.MoqWireCodec
+open Fidelity.Transport.Protocols.Moq.MoqControlStateMachine
+open Fidelity.Transport.Protocols.Moq.MoqDataMapper
+open Fidelity.Transport.Http.Core.HttpTypes
+open Fidelity.Transport.Http.Http3.H3Types
+open Fidelity.Transport.Http.Http3.H3Connection
+open Fidelity.Transport.Http.WebTransport.WtTypes
+open Fidelity.Transport.Http.WebTransport.WtSessionCodec
+open Fidelity.Transport.Http.WebTransport.WtStreamAndDatagramMux
+open Fidelity.Transport.Http.WebTransport.WtMoqBridge
+open Fidelity.Transport.Http.WebTransport.WtBareWireChannel
+
+let checkCond (cond: bool) (label: string) (fails: int) : int =
+    if cond then fails
+    else
+        Console.ewriteln ("FAIL: " + label)
+        fails + 1
+
+let makeView (vals: int array) : ReadOnlyView<int> =
+    View.asReadOnly (View.ofArray vals)
+
+let sliceMatches (src: ReadOnlyView<int>) (off: int) (len: int) (expected: int array) : bool =
+    let n = Array.length expected
+    if len <> n || off < 0 || off + n > View.length src then
+        false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while i < n && ok do
+            if src.[off + i] <> expected.[i] then
+                ok <- false
+            i <- i + 1
+        ok
+
+let makeSid (raw: int) : QuicStreamId =
+    match QuicTypes.streamIdFromInt raw with
+    | Ok sid -> sid
+    | Error _ ->
+        match QuicTypes.streamIdFromInt 0 with
+        | Ok z -> z
+        | Error _ -> { Value = 0 }
+
+let makeDefaultDgramGuard (peerMaxDgram: int) (localMaxDgram: int) : QuicDatagramGuard =
+    let basePeer = QuicTypes.defaultTransportParams ()
+    let peerTp : QuicTransportParams = { basePeer with MaxDatagramFrameSize = peerMaxDgram }
+    let baseLocal = QuicTypes.defaultTransportParams ()
+    let localTp : QuicTransportParams = { baseLocal with MaxDatagramFrameSize = localMaxDgram }
+    match QuicTypes.makeDatagramGuard peerTp localTp 1280 48 with
+    | Ok g -> g
+    | Error _ ->
+        {
+            PeerMaxDatagramFrameSize = 1200
+            PeerMaxUdpPayloadSize = 1200
+            PathMtu = 1200
+            FramingOverhead = 48
+            LocalMaxDatagramFrameSize = 1200
+        }
+
+/// Test-only wire-assembly helper simulating NIC/QUIC scatter-gather transmit for MoQ datagrams.
+let gatherZeroCopyFrame
+    (wireDst: View<int>)
+    (wireCur: Cursor)
+    (hdrSrc: ReadOnlyView<int>)
+    (payloadSrc: ReadOnlyView<int>)
+    (frame: MoqZeroCopyFrame) : Cursor =
+    let c1 = Faults.writeFrom wireDst wireCur hdrSrc frame.HeaderOff frame.HeaderLen
+    if frame.PayloadView.Len > 0 then
+        Faults.writeFrom wireDst c1 payloadSrc frame.PayloadView.Offset frame.PayloadView.Len
+    else
+        c1
+
+/// Test-only wire-assembly helper simulating NIC/QUIC scatter-gather transmit for generic WT datagrams.
+let gatherWtDatagramScatterFrame
+    (wireDst: View<int>)
+    (wireCur: Cursor)
+    (hdrSrc: ReadOnlyView<int>)
+    (payloadSrc: ReadOnlyView<int>)
+    (frame: WtDatagramScatterFrame) : Cursor =
+    let c1 = Faults.writeFrom wireDst wireCur hdrSrc frame.HeaderOffset frame.HeaderLen
+    if frame.PayloadSlice.Len > 0 then
+        Faults.writeFrom wireDst c1 payloadSrc frame.PayloadSlice.Offset frame.PayloadSlice.Len
+    else
+        c1
+
+let buildTwoPartNamespace (dst: View<int>) (partA: int array) (partB: int array) : MoqNamespaceSpan * int =
+    let c0 = Faults.create (View.length dst)
+    let vA = makeView partA
+    let vB = makeView partB
+    let spA : MoqByteSpan = { Offset = 0; Len = Array.length partA }
+    let spB : MoqByteSpan = { Offset = 0; Len = Array.length partB }
+    match MoqWireCodec.encodeNamespaceTuple dst c0 vA spA with
+    | (Ok c1, _) ->
+        match MoqWireCodec.encodeNamespaceTuple dst c1 vB spB with
+        | (Ok c2, _) ->
+            let ro = View.asReadOnly dst
+            match MoqWireCodec.buildNamespaceSpan ro 2 0 c2.Offset with
+            | Ok ns -> (ns, c2.Offset)
+            | Error _ -> ({ TupleCount = 1; WireOffset = 0; WireLen = 0; KeyHash = 0 }, 0)
+        | (Error _, _) -> ({ TupleCount = 1; WireOffset = 0; WireLen = 0; KeyHash = 0 }, 0)
+    | (Error _, _) -> ({ TupleCount = 1; WireOffset = 0; WireLen = 0; KeyHash = 0 }, 0)
+
+let writeSliceBytes (dst: View<int>) (off: int) (bytes: int array) : MoqByteSpan =
+    let n = Array.length bytes
+    let safeOff = if off < 0 then 0 else off
+    let safeLen = if n < 0 then 0 else n
+    let mutable i = 0
+    while i < safeLen && safeOff + i < View.length dst do
+        dst.[safeOff + i] <- bytes.[i]
+        i <- i + 1
+    let sp : MoqByteSpan = { Offset = safeOff; Len = safeLen }
+    sp
+
+/// Positive Control 1: Full Http/Http3 role-aware SETTINGS (conforming client without 0x08 +
+/// server with 0x08) + Extended CONNECT (Origin verified, 200 & 201 2xx responses) +
+/// concurrent bidi (0x41), uni (0x54), and scatter/gather zero-copy RFC 9297 datagrams.
+let testH3NegotiationAndStreamDatagramMux () : int =
+    let mutable fails = 0
+
+    // Verify wire constants match draft-ietf-webtrans-http3 / RFC 9220 / RFC 9297 / RFC 9114
+    fails <- checkCond (WT_SETTINGS_ENABLE_CONNECT_PROTOCOL = 0x08) "SETTINGS_ENABLE_CONNECT_PROTOCOL = 0x08" fails
+    fails <- checkCond (WT_SETTINGS_H3_DATAGRAM = 0x33) "SETTINGS_H3_DATAGRAM = 0x33" fails
+    fails <- checkCond (WT_SETTINGS_ENABLE_WEBTRANSPORT = 0x2b603742) "SETTINGS_ENABLE_WEBTRANSPORT = 0x2b603742" fails
+    fails <- checkCond (SETTINGS_WEBTRANSPORT_MAX_SESSIONS = 0xc671706a) "SETTINGS_WEBTRANSPORT_MAX_SESSIONS = 0xc671706a" fails
+    fails <- checkCond (WT_BIDI_SIGNAL = 0x41) "WT_BIDI_SIGNAL = 0x41" fails
+    fails <- checkCond (WT_UNI_STREAM_TYPE = 0x54) "WT_UNI_STREAM_TYPE = 0x54" fails
+    fails <- checkCond (CAPSULE_CLOSE_WEBTRANSPORT_SESSION = 0x2843) "CAPSULE_CLOSE = 0x2843" fails
+    fails <- checkCond (CAPSULE_DRAIN_WEBTRANSPORT_SESSION = 0x78ae) "CAPSULE_DRAIN = 0x78ae" fails
+    fails <- checkCond (WT_SESSION_GONE = 0x170d7b68) "WT_SESSION_GONE = 0x170d7b68" fails
+    fails <- checkCond (WT_BUFFERED_STREAM_REJECTED = 0x3994bd84) "WT_BUFFERED_STREAM_REJECTED = 0x3994bd84" fails
+    fails <- checkCond (WT_H3_ID_ERROR = 0x0108) "WT_H3_ID_ERROR = 0x0108" fails
+    fails <- checkCond (WT_H3_MESSAGE_ERROR = 0x010e) "WT_H3_MESSAGE_ERROR = 0x010e" fails
+    fails <- checkCond (WT_H3_DATAGRAM_ERROR = 0x33) "WT_H3_DATAGRAM_ERROR = 0x33" fails
+
+    // Conforming RFC 9220 client does NOT advertise SETTINGS_ENABLE_CONNECT_PROTOCOL (0x08 = false);
+    // server advertises 0x08 = true with maxSessions = 8, client with maxSessions = 4 -> min = 4.
+    match WtSessionCodec.makeWebTransportClientH3Settings 4,
+          WtSessionCodec.makeWebTransportServerH3Settings 8 with
+    | Ok cliSettings, Ok srvSettings ->
+        fails <- checkCond (not cliSettings.EnableConnectProtocol && srvSettings.EnableConnectProtocol) "conforming client omits 0x08 while server advertises 0x08" fails
+        let cliCfg = QuicTypes.defaultConnectionConfig QuicRole.QuicRoleClient (QuicTypes.singleAlpnList TlsAlpn.AlpnH3)
+        let srvCfg = QuicTypes.defaultConnectionConfig QuicRole.QuicRoleServer (QuicTypes.singleAlpnList TlsAlpn.AlpnH3)
+        match H3Connection.createWithConfig cliCfg cliSettings, H3Connection.createWithConfig srvCfg srvSettings with
+        | Ok cli0, Ok srv0 ->
+            // Exchange H3 Control streams + SETTINGS frames
+            let cliCtrlBuf : int array = Array.zeroCreate 512
+            let srvCtrlBuf : int array = Array.zeroCreate 512
+            let cliCtrlV = View.ofArray cliCtrlBuf
+            let srvCtrlV = View.ofArray srvCtrlBuf
+            match H3Connection.emitInitialControlStream cli0 cliCtrlV (Faults.create 512),
+                  H3Connection.emitInitialControlStream srv0 srvCtrlV (Faults.create 512) with
+            | Ok (cli1, cliCtrlSid, cliCtrlEnd), Ok (srv1, srvCtrlSid, srvCtrlEnd) ->
+                let cliCtrlRo = View.asReadOnly cliCtrlV
+                let srvCtrlRo = View.asReadOnly srvCtrlV
+                match H3Connection.onUniStreamOpen srv1 cliCtrlSid cliCtrlRo (Faults.create cliCtrlEnd.Offset) with
+                | Ok (_, srv2, cSrvAfterType) ->
+                    match H3Connection.onControlFrame srv2 cliCtrlRo cSrvAfterType with
+                    | Ok (H3EventSettingsReceived _, srv3, _) ->
+                        match H3Connection.onUniStreamOpen cli1 srvCtrlSid srvCtrlRo (Faults.create srvCtrlEnd.Offset) with
+                        | Ok (_, cli2, cCliAfterType) ->
+                            match H3Connection.onControlFrame cli2 srvCtrlRo cCliAfterType with
+                            | Ok (H3EventSettingsReceived _, cli3, _) ->
+                                // Verify BOTH sides report WebTransport ready in draft-07 mode with min(4, 8) = 4
+                                match WtSessionCodec.verifyH3ConnectionReady cli3, WtSessionCodec.verifyH3ConnectionReady srv3 with
+                                | Ok cliNeg, Ok srvNeg ->
+                                    fails <- checkCond (cliNeg.Mode = WtNegotiationMode.WtModeDraft07MaxSessions && cliNeg.MaxSessions = 4) "client negotiated draft-07 MaxSessions = 4 without sending 0x08" fails
+                                    fails <- checkCond (srvNeg.Mode = WtNegotiationMode.WtModeDraft07MaxSessions && srvNeg.MaxSessions = 4) "server negotiated draft-07 MaxSessions = 4 with client omitting 0x08" fails
+
+                                    // Also test draft-02 legacy common mode and 201 Created response (RFC 9220 / WT §3.3)
+                                    let legacyCli : H3Settings = {
+                                        QpackMaxTableCapacity = 4096; MaxFieldSectionSize = 65536; QpackBlockedStreams = 16
+                                        EnableConnectProtocol = false; EnableH3Datagram = true; EnableWebTransport = true; WebTransportMaxSessions = 0
+                                    }
+                                    let legacySrv : H3Settings = {
+                                        QpackMaxTableCapacity = 4096; MaxFieldSectionSize = 65536; QpackBlockedStreams = 16
+                                        EnableConnectProtocol = true; EnableH3Datagram = true; EnableWebTransport = true; WebTransportMaxSessions = 0
+                                    }
+                                    match WtSessionCodec.validateNegotiatedSettingsForRole WtEndpointRole.WtRoleClient legacyCli legacySrv true,
+                                          WtSessionCodec.validateNegotiatedSettingsForRole WtEndpointRole.WtRoleServer legacySrv legacyCli true with
+                                    | Ok negC, Ok negS ->
+                                        fails <- checkCond (negC.Mode = WtNegotiationMode.WtModeDraft02Legacy && negS.Mode = WtNegotiationMode.WtModeDraft02Legacy) "common draft-02 legacy mode succeeds" fails
+                                    | _ -> fails <- checkCond false "common draft-02 legacy mode should succeed" fails
+
+                                    match WtSessionCodec.acceptClientConnectResponse (makeSid 4) cliSettings srvSettings true 201 with
+                                    | Ok sess201 ->
+                                        fails <- checkCond (sess201.SessionId = 4 && sess201.State = WtSessionState.WtSessionOpen) "201 Created Extended CONNECT response accepted" fails
+                                    | Error _ -> fails <- checkCond false "201 Created Extended CONNECT response must succeed" fails
+
+                                    // Client opens request stream for Extended CONNECT
+                                    match H3Connection.openRequestStream cli3 with
+                                    | Ok (connectSid, cli4) ->
+                                        let reqHdrs = WtSessionCodec.buildConnectRequestHeaders "relay.braidpoint.dev" "/moq/v1" "https://app.braidpoint.dev"
+                                        let qEncBuf : int array = Array.zeroCreate 512
+                                        let reqWireBuf : int array = Array.zeroCreate 1024
+                                        match H3Connection.encodeRequestHeaders cli4 connectSid reqHdrs false false (View.ofArray qEncBuf) (Faults.create 512) (View.ofArray reqWireBuf) (Faults.create 1024) with
+                                        | Ok (cli5, _, reqEnd) ->
+                                            let srvArena : int array = Array.zeroCreate 2048
+                                            let srvDecOut : int array = Array.zeroCreate 256
+                                            let reqRo = makeView reqWireBuf
+                                            match H3Connection.onRequestStreamFrame srv3 connectSid reqRo (Faults.create reqEnd.Offset) false (View.ofArray srvArena) (View.ofArray srvDecOut) (Faults.create 256) with
+                                            | Ok (H3EventHeadersReceived (recvSid, parsedReq, isFin), srv4, _, _) ->
+                                                fails <- checkCond (recvSid.Value = connectSid.Value && not isFin && parsedReq.IsExtendedConnect) "server decoded Extended CONNECT headers" fails
+                                                let allowed : string array = [ "https://app.braidpoint.dev"; "https://edge.braidpoint.dev" ]
+                                                match WtSessionCodec.openSessionFromH3Parsed srv4 recvSid (makeView srvArena) parsedReq allowed with
+                                                | Ok srvSess ->
+                                                    fails <- checkCond (srvSess.SessionId = connectSid.Value && srvSess.QuarterStreamId = connectSid.Value / 4 && srvSess.State = WtSessionState.WtSessionOpen) "server WtSession established" fails
+                                                    let respHdrs = WtSessionCodec.buildConnectResponseHeaders WT_HTTP_STATUS_OK
+                                                    let respEncBuf : int array = Array.zeroCreate 256
+                                                    let respWireBuf : int array = Array.zeroCreate 512
+                                                    match H3Connection.encodeResponseHeaders srv4 connectSid respHdrs false false (View.ofArray respEncBuf) (Faults.create 256) (View.ofArray respWireBuf) (Faults.create 512) with
+                                                    | Ok (_, _, respEnd) ->
+                                                        let cliArena : int array = Array.zeroCreate 1024
+                                                        let cliDecOut : int array = Array.zeroCreate 256
+                                                        match H3Connection.onRequestStreamFrame cli5 connectSid (makeView respWireBuf) (Faults.create respEnd.Offset) false (View.ofArray cliArena) (View.ofArray cliDecOut) (Faults.create 256) with
+                                                        | Ok (H3EventHeadersReceived (_, parsedResp, _), cli6, _, _) ->
+                                                            fails <- checkCond (parsedResp.IsResponse && parsedResp.StatusCode = 200) "client decoded 200 OK for Extended CONNECT" fails
+                                                            match WtSessionCodec.acceptClientConnectResponse connectSid cli6.LocalSettings cli6.PeerSettings cli6.PeerSettingsReceived parsedResp.StatusCode with
+                                                            | Ok cliSess ->
+                                                                fails <- checkCond (cliSess.SessionId = srvSess.SessionId && cliSess.State = WtSessionState.WtSessionOpen) "client WtSession matches server" fails
+                                                                match WtStreamAndDatagramMux.createMux 4 with
+                                                                | Ok mux0 ->
+                                                                    match WtStreamAndDatagramMux.registerSession mux0 srvSess with
+                                                                    | Ok mux1 ->
+                                                                        // 1) Bidi stream 0x41 + SessionId + payload (0 copies)
+                                                                        let bidiWire : int array = Array.zeroCreate 64
+                                                                        let bidiV = View.ofArray bidiWire
+                                                                        let bidiPay : int array = [ 0x11; 0x22; 0x33; 0x44; 0x55 ]
+                                                                        match WtStreamAndDatagramMux.encodeBidiStreamPrefix srvSess.SessionId bidiV (Faults.create 64) with
+                                                                        | (Ok cB1, _) ->
+                                                                            let cB2 = Faults.writeFrom bidiV cB1 (makeView bidiPay) 0 5
+                                                                            let bidiRo = View.asReadOnly bidiV
+                                                                            match WtStreamAndDatagramMux.acceptBidiStream mux1 (makeSid 4) bidiRo (Faults.create cB2.Offset) with
+                                                                            | (Ok (bSlice, mux2), cAfterBidi) ->
+                                                                                fails <- checkCond (bSlice.SessionId = srvSess.SessionId && bSlice.StreamId = 4 && bSlice.Dir = WtStreamDir.WtStreamBidi) "bidi stream slice identity" fails
+                                                                                fails <- checkCond (bSlice.PayloadOffset = cB1.Offset && bSlice.PayloadLen = 5 && cAfterBidi.Offset = cB1.Offset) "bidi zero-copy offset exact" fails
+                                                                                fails <- checkCond (sliceMatches bidiRo bSlice.PayloadOffset bSlice.PayloadLen bidiPay) "bidi zero-copy payload bytes match" fails
+
+                                                                                // 2) Uni stream 0x54 + SessionId + payload (0 copies)
+                                                                                let uniWire : int array = Array.zeroCreate 64
+                                                                                let uniV = View.ofArray uniWire
+                                                                                let uniPay : int array = [ 0xAA; 0xBB; 0xCC; 0xDD ]
+                                                                                match WtStreamAndDatagramMux.encodeUniStreamPrefix srvSess.SessionId uniV (Faults.create 64) with
+                                                                                | (Ok cU1, _) ->
+                                                                                    let cU2 = Faults.writeFrom uniV cU1 (makeView uniPay) 0 4
+                                                                                    let uniRo = View.asReadOnly uniV
+                                                                                    match WtStreamAndDatagramMux.acceptUniStream mux2 (makeSid 6) uniRo (Faults.create cU2.Offset) with
+                                                                                    | (Ok (uSlice, mux3), cAfterUni) ->
+                                                                                        fails <- checkCond (uSlice.SessionId = srvSess.SessionId && uSlice.StreamId = 6 && uSlice.Dir = WtStreamDir.WtStreamUni) "uni stream slice identity" fails
+                                                                                        fails <- checkCond (uSlice.PayloadOffset = cU1.Offset && uSlice.PayloadLen = 4 && cAfterUni.Offset = cU1.Offset) "uni zero-copy offset exact" fails
+                                                                                        fails <- checkCond (sliceMatches uniRo uSlice.PayloadOffset uSlice.PayloadLen uniPay) "uni zero-copy payload bytes match" fails
+                                                                                        fails <- checkCond (WtStreamAndDatagramMux.activeChildStreamCount mux3 = 2) "2 concurrent child streams active" fails
+
+                                                                                        // 3) Zero-copy scatter/gather generic RFC 9297 Quarter Stream ID datagram (PayloadCopyCount = 0)
+                                                                                        let dgHdrBuf : int array = Array.zeroCreate 32
+                                                                                        let dgHdrV = View.ofArray dgHdrBuf
+                                                                                        let dgPay : int array = [ 0x71; 0x72; 0x73; 0x74; 0x75; 0x76 ]
+                                                                                        let dgPayRo = makeView dgPay
+                                                                                        match WtStreamAndDatagramMux.encodeDatagramPrefixInto mux3 srvSess.SessionId dgPayRo 0 6 dgHdrV (Faults.create 32) with
+                                                                                        | (Ok (scatterFrame, cHdrEnd), _) ->
+                                                                                            fails <- checkCond (scatterFrame.PayloadCopyCount = 0) "generic datagram scatter/gather PayloadCopyCount = 0" fails
+                                                                                            fails <- checkCond (scatterFrame.HeaderOffset = 0 && scatterFrame.HeaderLen = cHdrEnd.Offset && scatterFrame.PayloadSlice.Offset = 0 && scatterFrame.PayloadSlice.Len = 6) "generic datagram scatter/gather header and payload slice exact" fails
+                                                                                            // Test-only NIC scatter-gather assembly for wire demux verification
+                                                                                            let dgWire : int array = Array.zeroCreate 64
+                                                                                            let dgWireV = View.ofArray dgWire
+                                                                                            let cWireEnd = gatherWtDatagramScatterFrame dgWireV (Faults.create 64) (View.asReadOnly dgHdrV) dgPayRo scatterFrame
+                                                                                            let dgRo = View.asReadOnly dgWireV
+                                                                                            let (dgRes, _, cAfterDg) = WtStreamAndDatagramMux.demuxDatagram mux3 dgRo (Faults.create cWireEnd.Offset)
+                                                                                            match dgRes with
+                                                                                            | Ok dSlice ->
+                                                                                                fails <- checkCond (dSlice.SessionId = srvSess.SessionId && dSlice.QuarterStreamId = srvSess.QuarterStreamId) "datagram Quarter Stream ID matched" fails
+                                                                                                fails <- checkCond (dSlice.PayloadOffset = cAfterDg.Offset && dSlice.PayloadLen = 6) "datagram zero-copy slice exact" fails
+                                                                                                fails <- checkCond (sliceMatches dgRo dSlice.PayloadOffset dSlice.PayloadLen dgPay) "datagram zero-copy payload bytes match" fails
+                                                                                            | Error _ -> fails <- checkCond false "demuxDatagram ok" fails
+                                                                                        | (Error _, _) -> fails <- checkCond false "encodeDatagramPrefixInto ok" fails
+                                                                                    | (Error _, _) -> fails <- checkCond false "acceptUniStream ok" fails
+                                                                                | (Error _, _) -> fails <- checkCond false "encodeUniStreamPrefix ok" fails
+                                                                            | (Error _, _) -> fails <- checkCond false "acceptBidiStream ok" fails
+                                                                        | (Error _, _) -> fails <- checkCond false "encodeBidiStreamPrefix ok" fails
+                                                                    | Error _ -> fails <- checkCond false "registerSession ok" fails
+                                                                | Error _ -> fails <- checkCond false "createMux ok" fails
+                                                            | Error _ -> fails <- checkCond false "acceptClientConnectResponse ok" fails
+                                                        | _ -> fails <- checkCond false "client onRequestStreamFrame 200 OK" fails
+                                                    | Error _ -> fails <- checkCond false "server encodeResponseHeaders 200" fails
+                                                | Error _ -> fails <- checkCond false "openSessionFromH3Parsed ok" fails
+                                            | _ -> fails <- checkCond false "server onRequestStreamFrame Extended CONNECT" fails
+                                        | Error _ -> fails <- checkCond false "client encodeRequestHeaders Extended CONNECT" fails
+                                    | Error _ -> fails <- checkCond false "client openRequestStream" fails
+                                | _ -> fails <- checkCond false "verifyH3ConnectionReady both sides" fails
+                            | _ -> fails <- checkCond false "client onControlFrame SETTINGS" fails
+                        | _ -> fails <- checkCond false "client onUniStreamOpen server control" fails
+                    | _ -> fails <- checkCond false "server onControlFrame SETTINGS" fails
+                | _ -> fails <- checkCond false "server onUniStreamOpen client control" fails
+            | _ -> fails <- checkCond false "emitInitialControlStream both sides" fails
+        | _ -> fails <- checkCond false "H3Connection.createWithConfig both sides" fails
+    | _ -> fails <- checkCond false "makeWebTransportClientH3Settings / makeWebTransportServerH3Settings" fails
+    fails
+
+/// Positive Control 2: Live WtMoqBridge end-to-end MOQT draft-10
+/// - Initiator (client) opens bidi control stream ONCE with `openLocalControlStream` (`0x41 + SessionId`).
+/// - Responder (server) replies on the SAME bidi stream WITHOUT a second `0x41 + SessionId` prefix
+///   via `encodeControlReply` (`SERVER_SETUP`, `ANNOUNCE_OK`, `SUBSCRIBE_OK`).
+/// - Publisher (server) opens outgoing subgroup uni stream via `openLocalSubgroupStream`, registering
+///   it in server cascade mux table; teardown closes both incoming and outgoing subgroup streams.
+let testWtMoqBridgeEndToEnd () : int =
+    let mutable fails = 0
+    match WtSessionCodec.makeWebTransportClientH3Settings 4,
+          WtSessionCodec.makeWebTransportServerH3Settings 4 with
+    | Ok cliS, Ok srvS ->
+        let connectSid = makeSid 8 // QuarterStreamId = 2
+        let hdrs = WtSessionCodec.buildConnectRequestHeaders "relay.braidpoint.dev" "/moq" "https://browser.braidpoint.dev"
+        let allowed : string array = [ "https://browser.braidpoint.dev" ]
+        match WtSessionCodec.openSession connectSid srvS cliS true hdrs allowed,
+              WtSessionCodec.acceptClientConnectResponse connectSid cliS srvS true 200,
+              WtStreamAndDatagramMux.createMux 4,
+              WtStreamAndDatagramMux.createMux 4 with
+        | Ok srvSess, Ok cliSess, Ok srvMux0, Ok cliMux0 ->
+            match WtStreamAndDatagramMux.registerSession srvMux0 srvSess,
+                  WtStreamAndDatagramMux.registerSession cliMux0 cliSess with
+            | Ok srvMux1, Ok cliMux1 ->
+                match WtMoqBridge.createBridge srvMux1 srvSess.SessionId MoqEndpointRole.MoqEndpointServer MoqRole.MoqRolePubSub 16,
+                      WtMoqBridge.createBridge cliMux1 cliSess.SessionId MoqEndpointRole.MoqEndpointClient MoqRole.MoqRolePubSub 16 with
+                | Ok srvBr0, Ok cliBr0 ->
+                    let ctrlWire : int array = Array.zeroCreate 2048
+                    let ctrlV = View.ofArray ctrlWire
+                    let auxBuf : int array = Array.zeroCreate 512
+                    let auxV = View.ofArray auxBuf
+                    let (ns, nsLen) = buildTwoPartNamespace auxV (String.toBytes "braidpoint") (String.toBytes "live")
+                    let trackStreamName = writeSliceBytes auxV nsLen (String.toBytes "video-h264")
+                    let trackDgramName = writeSliceBytes auxV (nsLen + trackStreamName.Len) (String.toBytes "audio-opus")
+                    let auxRo = View.asReadOnly auxV
+
+                    let cSetup : MoqClientSetupMsg = {
+                        VersionCount = 1
+                        Version0 = MOQT_DRAFT_10
+                        Version1 = 0
+                        Version2 = 0
+                        Version3 = 0
+                        HasPath = false
+                        Path = MoqTypes.emptySpan ()
+                        HasMaxSubscribeId = true
+                        MaxSubscribeId = 16
+                    }
+                    // Client opens bidi control stream 12 ONCE (registers in client mux + writes 0x41 || SessionId)
+                    match WtMoqBridge.beginClientSetup cliBr0 cSetup with
+                    | Ok cliBr1 ->
+                        match WtMoqBridge.openLocalControlStream cliBr1 (makeSid 12) ctrlV (Faults.create 2048) with
+                        | (Ok (cliBr2, cCtrlPrefix), _) ->
+                            fails <- checkCond (cliBr2.ControlStreamId = 12 && WtStreamAndDatagramMux.hasChildStream cliBr2.Mux 8 12) "client registered locally opened bidi control stream 12" fails
+                            match WtMoqBridge.encodeControlReply cliBr2 auxRo (MsgClientSetup cSetup) ctrlV cCtrlPrefix with
+                            | (Ok cAfterClientSetup, _) ->
+                                let ctrlRo = View.asReadOnly ctrlV
+                                // Server accepts peer-initiated bidi stream 12 and decodes CLIENT_SETUP
+                                match WtMoqBridge.bindControlBidiStream srvBr0 (makeSid 12) ctrlRo (Faults.create cAfterClientSetup.Offset) with
+                                | (Ok (_, srvBr1), cSrvCtrl0) ->
+                                    let (resCS, srvBr2, cSrvCtrl1) = WtMoqBridge.stepControlFrame srvBr1 ctrlRo cSrvCtrl0 false
+                                    match resCS with
+                                    | Ok (MsgClientSetup decCS) ->
+                                        fails <- checkCond (decCS.Version0 = MOQT_DRAFT_10 && srvBr2.MoqControl.Phase = MoqSessionPhase.MoqSessionEstablished) "server MoQ established via WT bidi stream" fails
+                                        fails <- checkCond (cSrvCtrl1.Offset = cAfterClientSetup.Offset) "server consumed exact CLIENT_SETUP bytes" fails
+
+                                        // Server sends UNPREFIXED SERVER_SETUP reply on the SAME bidi stream 12 (NO 0x41 + SessionId prefix!)
+                                        let srvCtrlBuf : int array = Array.zeroCreate 1024
+                                        let srvCtrlV = View.ofArray srvCtrlBuf
+                                        let sSetup : MoqServerSetupMsg = { SelectedVersion = MOQT_DRAFT_10; HasMaxSubscribeId = true; MaxSubscribeId = 16 }
+                                        let refSetupBuf : int array = Array.zeroCreate 256
+                                        let refSetupLen =
+                                            match MoqWireCodec.encodeControlMessage (View.ofArray refSetupBuf) (Faults.create 256) auxRo (MsgServerSetup sSetup) with
+                                            | (Ok cRef, _) -> cRef.Offset
+                                            | (Error _, _) -> -1
+                                        match WtMoqBridge.encodeControlReply srvBr2 auxRo (MsgServerSetup sSetup) srvCtrlV (Faults.create 1024) with
+                                        | (Ok cS1, _) ->
+                                            fails <- checkCond (refSetupLen > 0 && cS1.Offset = refSetupLen) "server SERVER_SETUP reply carries ZERO WT prefix bytes (exact raw MoQ frame length)" fails
+                                            let srvCtrlRo = View.asReadOnly srvCtrlV
+                                            // Client decodes UNPREFIXED SERVER_SETUP directly on its already-bound control stream 12!
+                                            let (resSS, cliBr3, cCliSS) = WtMoqBridge.stepControlFrame cliBr2 srvCtrlRo (Faults.create cS1.Offset) false
+                                            match resSS with
+                                            | Ok (MsgServerSetup decSS) ->
+                                                fails <- checkCond (decSS.SelectedVersion = MOQT_DRAFT_10 && cliBr3.MoqControl.Phase = MoqSessionPhase.MoqSessionEstablished && cCliSS.Offset = cS1.Offset) "client decoded unprefixed SERVER_SETUP reply directly" fails
+
+                                                // ANNOUNCE -> UNPREFIXED ANNOUNCE_OK
+                                                let annMsg : MoqAnnounceMsg = { Namespace = ns }
+                                                match WtMoqBridge.registerOutgoingAnnounce cliBr3 annMsg with
+                                                | Ok cliBr4 ->
+                                                    let annWire : int array = Array.zeroCreate 512
+                                                    let annV = View.ofArray annWire
+                                                    match WtMoqBridge.encodeControlReply cliBr4 auxRo (MsgAnnounce annMsg) annV (Faults.create 512) with
+                                                    | (Ok cAnnEnd, _) ->
+                                                        let (resAnn, srvBr3, _) = WtMoqBridge.stepControlFrame srvBr2 (View.asReadOnly annV) (Faults.create cAnnEnd.Offset) false
+                                                        match resAnn with
+                                                        | Ok (MsgAnnounce _) ->
+                                                            match WtMoqBridge.onSendAnnounceOk srvBr3 ns with
+                                                            | Ok srvBr4 ->
+                                                                let annOkWire : int array = Array.zeroCreate 512
+                                                                let annOkV = View.ofArray annOkWire
+                                                                match WtMoqBridge.encodeControlReply srvBr4 auxRo (MsgAnnounceOk { Namespace = ns }) annOkV (Faults.create 512) with
+                                                                | (Ok cAnnOkEnd, _) ->
+                                                                    let (resAnnOk, cliBr5, _) = WtMoqBridge.stepControlFrame cliBr4 (View.asReadOnly annOkV) (Faults.create cAnnOkEnd.Offset) false
+                                                                    match resAnnOk with
+                                                                    | Ok (MsgAnnounceOk _) ->
+                                                                        // SUBSCRIBE track 10 (subgroup uni stream) & track 20 (RFC 9297 datagram)
+                                                                        let sub1 : MoqSubscribeMsg = {
+                                                                            SubscribeId = 0
+                                                                            TrackAlias = 10
+                                                                            Namespace = ns
+                                                                            TrackName = trackStreamName
+                                                                            TrackNameHash = MoqTypes.computeSpanHash auxRo trackStreamName.Offset trackStreamName.Len
+                                                                            SubscriberPriority = 16
+                                                                            GroupOrder = GroupOrder.GroupOrderAscending
+                                                                            FilterType = FilterType.FilterLatestObject
+                                                                            StartGroup = 0
+                                                                            StartObject = 0
+                                                                            EndGroup = 0
+                                                                        }
+                                                                        let sub2 : MoqSubscribeMsg = {
+                                                                            SubscribeId = 2
+                                                                            TrackAlias = 20
+                                                                            Namespace = ns
+                                                                            TrackName = trackDgramName
+                                                                            TrackNameHash = MoqTypes.computeSpanHash auxRo trackDgramName.Offset trackDgramName.Len
+                                                                            SubscriberPriority = 8
+                                                                            GroupOrder = GroupOrder.GroupOrderAscending
+                                                                            FilterType = FilterType.FilterLatestObject
+                                                                            StartGroup = 0
+                                                                            StartObject = 0
+                                                                            EndGroup = 0
+                                                                        }
+                                                                        match WtMoqBridge.registerOutgoingSubscribe cliBr5 sub1 with
+                                                                        | Ok cliBr6 ->
+                                                                            match WtMoqBridge.registerOutgoingSubscribe cliBr6 sub2 with
+                                                                            | Ok cliBr7 ->
+                                                                                let subWire : int array = Array.zeroCreate 1024
+                                                                                let subV = View.ofArray subWire
+                                                                                match WtMoqBridge.encodeControlReply cliBr7 auxRo (MsgSubscribe sub1) subV (Faults.create 1024) with
+                                                                                | (Ok cSub1, _) ->
+                                                                                    match WtMoqBridge.encodeControlReply cliBr7 auxRo (MsgSubscribe sub2) subV cSub1 with
+                                                                                    | (Ok cSub2, _) ->
+                                                                                        let subRo = View.asReadOnly subV
+                                                                                        let (rSub1, srvBr5, cSRec1) = WtMoqBridge.stepControlFrame srvBr4 subRo (Faults.create cSub2.Offset) false
+                                                                                        let (rSub2, srvBr6, _) = WtMoqBridge.stepControlFrame srvBr5 subRo cSRec1 false
+                                                                                        match rSub1, rSub2 with
+                                                                                        | Ok (MsgSubscribe _), Ok (MsgSubscribe _) ->
+                                                                                            let ok1 : MoqSubscribeOkMsg = { SubscribeId = 0; ExpiresMs = 0; GroupOrder = GroupOrder.GroupOrderAscending; ContentExists = false; LargestGroupId = 0; LargestObjectId = 0 }
+                                                                                            let ok2 : MoqSubscribeOkMsg = { SubscribeId = 2; ExpiresMs = 0; GroupOrder = GroupOrder.GroupOrderAscending; ContentExists = false; LargestGroupId = 0; LargestObjectId = 0 }
+                                                                                            match WtMoqBridge.onSendSubscribeOk srvBr6 ok1 with
+                                                                                            | Ok srvBr7 ->
+                                                                                                match WtMoqBridge.onSendSubscribeOk srvBr7 ok2 with
+                                                                                                | Ok srvBr8 ->
+                                                                                                    let subOkWire : int array = Array.zeroCreate 512
+                                                                                                    let subOkV = View.ofArray subOkWire
+                                                                                                    match WtMoqBridge.encodeControlReply srvBr8 auxRo (MsgSubscribeOk ok1) subOkV (Faults.create 512) with
+                                                                                                    | (Ok cOk1, _) ->
+                                                                                                        match WtMoqBridge.encodeControlReply srvBr8 auxRo (MsgSubscribeOk ok2) subOkV cOk1 with
+                                                                                                        | (Ok cOk2, _) ->
+                                                                                                            let subOkRo = View.asReadOnly subOkV
+                                                                                                            let (rcOk1, cliBr8, cCOk1) = WtMoqBridge.stepControlFrame cliBr7 subOkRo (Faults.create cOk2.Offset) false
+                                                                                                            let (rcOk2, cliBr9, _) = WtMoqBridge.stepControlFrame cliBr8 subOkRo cCOk1 false
+                                                                                                            match rcOk1, rcOk2 with
+                                                                                                            | Ok (MsgSubscribeOk _), Ok (MsgSubscribeOk _) ->
+                                                                                                                // A) Server opens OUTGOING subgroup uni-stream 15 via openLocalSubgroupStream (registers in srvBr.Mux!)
+                                                                                                                let sgHdr : MoqSubgroupHeader = { TrackAlias = 10; GroupId = 1; SubgroupId = 0; PublisherPriority = 64 }
+                                                                                                                let mediaPay : int array = [ 0xDE; 0xAD; 0xBE; 0xEF; 0x42; 0x99 ]
+                                                                                                                let mediaRo = makeView mediaPay
+                                                                                                                let objHdrScratch : int array = Array.zeroCreate 128
+                                                                                                                let objHdrV = View.ofArray objHdrScratch
+                                                                                                                let sgObj : MoqStreamObject = {
+                                                                                                                    ObjectId = 0
+                                                                                                                    ExtensionHeaders = MoqTypes.emptySpan ()
+                                                                                                                    Status = ObjectStatus.ObjStatusNormal
+                                                                                                                    Payload = { Offset = 0; Len = 6 }
+                                                                                                                }
+                                                                                                                let uniWire : int array = Array.zeroCreate 256
+                                                                                                                let uniV = View.ofArray uniWire
+                                                                                                                match WtMoqBridge.openLocalSubgroupStream srvBr8 (makeSid 15) sgHdr uniV (Faults.create 256),
+                                                                                                                      MoqWireCodec.encodeSubgroupObjectHeaderInto objHdrV (Faults.create 128) mediaRo sgObj with
+                                                                                                                | (Ok (srvBr9, cUniOpen), _), (Ok zcObj, _) ->
+                                                                                                                    fails <- checkCond (WtStreamAndDatagramMux.hasChildStream srvBr9.Mux 8 15 && WtStreamAndDatagramMux.activeChildStreamCount srvBr9.Mux = 2) "server registered outgoing subgroup uni stream 15 in cascade mux" fails
+                                                                                                                    let cUniFull = gatherZeroCopyFrame uniV cUniOpen (View.asReadOnly objHdrV) mediaRo zcObj
+                                                                                                                    let uniRo = View.asReadOnly uniV
+                                                                                                                    let (rOpen, cliBr10, cAfterSgHdr) = WtMoqBridge.openIncomingSubgroupUniStream cliBr9 (makeSid 15) uniRo (Faults.create cUniFull.Offset)
+                                                                                                                    match rOpen with
+                                                                                                                    | Ok decHdr ->
+                                                                                                                        fails <- checkCond (decHdr.TrackAlias = 10 && decHdr.GroupId = 1 && decHdr.SubgroupId = 0) "WT uni -> MoQ SUBGROUP_HEADER decoded" fails
+                                                                                                                        let (rObj, cliBr11, cAfterObj) = WtMoqBridge.decodeNextSubgroupObject cliBr10 (makeSid 15) uniRo cAfterSgHdr
+                                                                                                                        match rObj with
+                                                                                                                        | Ok recvObj ->
+                                                                                                                            fails <- checkCond (recvObj.TrackAlias = 10 && recvObj.GroupId = 1 && recvObj.ObjectId = 0 && recvObj.Mode = DeliveryMode.DeliveryStreamPerSubgroup) "WT uni -> MoQ object metadata exact" fails
+                                                                                                                            fails <- checkCond (cAfterObj.Offset = cUniFull.Offset && recvObj.Payload.Len = 6) "WT uni -> MoQ object zero-copy span exact" fails
+                                                                                                                            fails <- checkCond (sliceMatches uniRo recvObj.Payload.Offset recvObj.Payload.Len mediaPay) "WT uni -> MoQ payload in-place zero-copy match" fails
+                                                                                                                            fails <- checkCond (cliBr11.ZeroCopyPayloadBytes = 6) "ZeroCopyPayloadBytes = 6 after subgroup object" fails
+
+                                                                                                                            // B) RFC 9297 Quarter Stream ID datagram -> MoQ OBJECT_DATAGRAM (TrackAlias = 20, 0 payload copies)
+                                                                                                                            let guard = makeDefaultDgramGuard 1200 1200
+                                                                                                                            let dgPay : int array = [ 0xCA; 0xFE; 0xBA; 0xBE; 0x01; 0x02; 0x03 ]
+                                                                                                                            let dgPayRo = makeView dgPay
+                                                                                                                            let moqDg : MoqObjectDatagram = {
+                                                                                                                                TrackAlias = 20
+                                                                                                                                GroupId = 2
+                                                                                                                                ObjectId = 5
+                                                                                                                                PublisherPriority = 32
+                                                                                                                                ExtensionHeaders = MoqTypes.emptySpan ()
+                                                                                                                                IsStatusOnly = false
+                                                                                                                                Status = ObjectStatus.ObjStatusNormal
+                                                                                                                                Payload = { Offset = 0; Len = 7 }
+                                                                                                                            }
+                                                                                                                            let dgHdrBuf : int array = Array.zeroCreate 128
+                                                                                                                            let dgHdrV = View.ofArray dgHdrBuf
+                                                                                                                            match WtMoqBridge.encodeMoqDatagramHeaderInto srvBr9 guard dgHdrV (Faults.create 128) dgPayRo moqDg with
+                                                                                                                            | (Ok zcDg, _) ->
+                                                                                                                                let dgWire : int array = Array.zeroCreate 256
+                                                                                                                                let dgWireV = View.ofArray dgWire
+                                                                                                                                let cDgFull = gatherZeroCopyFrame dgWireV (Faults.create 256) (View.asReadOnly dgHdrV) dgPayRo zcDg
+                                                                                                                                fails <- checkCond (dgWire.[0] = 2) "RFC 9297 Quarter Stream ID = 8 / 4 = 2 on wire" fails
+                                                                                                                                let dgWireRo = View.asReadOnly dgWireV
+                                                                                                                                let (rDgObj, cliBr12, cAfterDgObj) = WtMoqBridge.receiveMoqDatagram cliBr11 guard dgWireRo (Faults.create cDgFull.Offset)
+                                                                                                                                match rDgObj with
+                                                                                                                                | Ok recvDg ->
+                                                                                                                                    fails <- checkCond (recvDg.TrackAlias = 20 && recvDg.GroupId = 2 && recvDg.ObjectId = 5 && recvDg.Mode = DeliveryMode.DeliveryDatagram) "WT datagram -> MoQ OBJECT_DATAGRAM metadata exact" fails
+                                                                                                                                    fails <- checkCond (cAfterDgObj.Offset = cDgFull.Offset && recvDg.Payload.Len = 7) "WT datagram -> MoQ zero-copy span exact" fails
+                                                                                                                                    fails <- checkCond (sliceMatches dgWireRo recvDg.Payload.Offset recvDg.Payload.Len dgPay) "WT datagram -> MoQ payload in-place zero-copy match" fails
+                                                                                                                                    fails <- checkCond (cliBr12.ZeroCopyPayloadBytes = 13) "ZeroCopyPayloadBytes = 13 after datagram object" fails
+
+                                                                                                                                                                   // B8 Codex exact counterexample + open outgoing subgroup cascade (single linear session):
+                                                                                                                                    // Open a second outgoing subgroup stream 19 so we test BOTH independent close of stream 15
+                                                                                                                                    // via WtStreamAndDatagramMux.closeChildStream + WtMoqBridge.updateMux AND cascade teardown
+                                                                                                                                    // of still-open outgoing subgroup stream 19 + control stream 12!
+                                                                                                                                    let srvInitialShares = WtMoqBridge.activeOwnedShareCount srvBr9
+                                                                                                                                    fails <- checkCond (srvInitialShares = 5 && WtMoqBridge.activeFractionSum srvBr9 = 5 * WT_BOYLAND_SHARE_UNIT && WtMoqBridge.ownerRemainingFraction srvBr9 = WT_BOYLAND_FRAC_FULL - 5 * WT_BOYLAND_SHARE_UNIT) "server holds 5 Boyland shares (81920 frac) on srvBr9 (ctrl + outSg15 + 2 subs + 1 ann)" fails
+                                                                                                                                    let uniWire19 : int array = Array.zeroCreate 128
+                                                                                                                                    let sgHdr19 : MoqSubgroupHeader = { TrackAlias = 10; GroupId = 2; SubgroupId = 0; PublisherPriority = 64 }
+                                                                                                                                    match WtMoqBridge.openLocalSubgroupStream srvBr9 (makeSid 19) sgHdr19 (View.ofArray uniWire19) (Faults.create 128) with
+                                                                                                                                    | (Ok (srvBr9b, _), _) ->
+                                                                                                                                        let srvOwnerBefore15 = WtMoqBridge.ownerRemainingFraction srvBr9b
+                                                                                                                                        fails <- checkCond (WtMoqBridge.activeOwnedShareCount srvBr9b = 6 && WtMoqBridge.activeFractionSum srvBr9b = 6 * WT_BOYLAND_SHARE_UNIT && srvOwnerBefore15 = WT_BOYLAND_FRAC_FULL - 6 * WT_BOYLAND_SHARE_UNIT) "opening outgoing subgroup stream 19 takes 6th Boyland share (98304 frac active)" fails
+                                                                                                                                        let srvMuxClosed15 = WtStreamAndDatagramMux.closeChildStream srvBr9b.Mux (makeSid 15)
+                                                                                                                                        fails <- checkCond (not (WtStreamAndDatagramMux.hasChildStream srvMuxClosed15 8 15) && WtStreamAndDatagramMux.isStreamIdInUse srvMuxClosed15 15 && WtStreamAndDatagramMux.hasChildStream srvMuxClosed15 8 19) "independent closeChildStream removes stream 15, retires its ID, and keeps stream 19 active" fails
+                                                                                                                                        let srvBrAfter15 = WtMoqBridge.updateMux srvBr9b srvMuxClosed15
+                                                                                                                                        fails <- checkCond (WtMoqBridge.activeOwnedShareCount srvBrAfter15 = 5 && WtMoqBridge.countOccupiedShareSlots srvBrAfter15 = 5 && WtMoqBridge.ownerRemainingFraction srvBrAfter15 = srvOwnerBefore15 + WT_BOYLAND_SHARE_UNIT && WtMoqBridge.activeFractionSum srvBrAfter15 = 5 * WT_BOYLAND_SHARE_UNIT) "B8 counterexample: updateMux immediately reconciles stream 15 Boyland share (ActiveOwnedShares 6->5, OwnerRemaining+=16384)" fails
+                                                                                                                                        let srvTdAfter15 = WtMoqBridge.onConnectStreamClosed srvBrAfter15
+                                                                                                                                        fails <- checkCond (srvTdAfter15.TeardownSucceeded && srvTdAfter15.TeardownCode = 1 && srvTdAfter15.TerminatedWtChildStreams = 2 && srvTdAfter15.ReleasedShareHandles = 5 && srvTdAfter15.RemainingOwnedShares = 0 && srvTdAfter15.OwnerRemainingAfter = WT_BOYLAND_FRAC_FULL && srvTdAfter15.ActiveFractionSumAfter = 0 && srvTdAfter15.RemainingChildStreams = 0 && WtMoqBridge.ownerRemainingFraction srvTdAfter15.Bridge = WT_BOYLAND_FRAC_FULL && WtMoqBridge.activeFractionSum srvTdAfter15.Bridge = 0) "B8 counterexample: parent teardown closes remaining ctrl+outSg19 and achieves full 1.0 Boyland reconvergence (1048576)" fails
+                                                                                                                                        let mutable relFracSumAfter15 = 0
+                                                                                                                                        let mutable allTokensValid15 = true
+                                                                                                                                        let mutable ri15 = 0
+                                                                                                                                        while ri15 < srvTdAfter15.ReleasedShareHandles do
+                                                                                                                                            if srvTdAfter15.ReleasedShareTokens.[ri15] < 1 || srvTdAfter15.ReleasedShareFractions.[ri15] <> WT_BOYLAND_SHARE_UNIT then
+                                                                                                                                                allTokensValid15 <- false
+                                                                                                                                            relFracSumAfter15 <- relFracSumAfter15 + srvTdAfter15.ReleasedShareFractions.[ri15]
+                                                                                                                                            ri15 <- ri15 + 1
+                                                                                                                                        fails <- checkCond (allTokensValid15 && relFracSumAfter15 = 5 * WT_BOYLAND_SHARE_UNIT) "B8 counterexample: ReleasedShareTokens/ReleasedShareFractions expose all 5 remaining shares (81920 frac)" fails
+
+                                                                                                                                        // Also verify WtMoqBridge.closeChildStream directly on client incoming subgroup stream 15 (cliBr12)
+                                                                                                                                        let cliSharesBefore = WtMoqBridge.activeOwnedShareCount cliBr12
+                                                                                                                                        let cliOwnerBefore = WtMoqBridge.ownerRemainingFraction cliBr12
+                                                                                                                                        let cliBrDirectClose15 = WtMoqBridge.closeChildStream cliBr12 (makeSid 15)
+                                                                                                                                        fails <- checkCond (WtMoqBridge.activeOwnedShareCount cliBrDirectClose15 = cliSharesBefore - 1 && WtMoqBridge.ownerRemainingFraction cliBrDirectClose15 = cliOwnerBefore + WT_BOYLAND_SHARE_UNIT && MoqDataMapper.activeSubgroupCount cliBrDirectClose15.MoqData = 0 && WtStreamAndDatagramMux.isStreamIdInUse cliBrDirectClose15.Mux 15) "WtMoqBridge.closeChildStream closes incoming subgroup 15, resets MoqData, retires ID, and reclaims Boyland share immediately" fails
+                                                                                                                                        let cliTdDirect15 = WtMoqBridge.onConnectStreamClosed cliBrDirectClose15
+                                                                                                                                        fails <- checkCond (cliTdDirect15.TeardownSucceeded && cliTdDirect15.TeardownCode = 1 && cliTdDirect15.RemainingOwnedShares = 0 && cliTdDirect15.OwnerRemainingAfter = WT_BOYLAND_FRAC_FULL && cliTdDirect15.ActiveFractionSumAfter = 0) "client parent teardown after WtMoqBridge.closeChildStream reconverges to 1048576" fails
+                                                                                                                                    | _ -> fails <- checkCond false "openLocalSubgroupStream 19 for B8 test" fails
+                                                                                                                                | Error _ -> fails <- checkCond false "receiveMoqDatagram ok" fails
+                                                                                                                            | (Error _, _) -> fails <- checkCond false "encodeMoqDatagramHeaderInto ok" fails
+                                                                                                                        | Error _ -> fails <- checkCond false "decodeNextSubgroupObject ok" fails
+                                                                                                                    | Error _ -> fails <- checkCond false "openIncomingSubgroupUniStream ok" fails
+                                                                                                                | _ -> fails <- checkCond false "openLocalSubgroupStream & object header" fails
+                                                                                                            | _ -> fails <- checkCond false "client step SUBSCRIBE_OK x2" fails
+                                                                                                        | _ -> fails <- checkCond false "encode SUBSCRIBE_OK 2" fails
+                                                                                                    | _ -> fails <- checkCond false "encode SUBSCRIBE_OK 1" fails
+                                                                                                | Error _ -> fails <- checkCond false "server onSendSubscribeOk 2" fails
+                                                                                            | Error _ -> fails <- checkCond false "server onSendSubscribeOk 1" fails
+                                                                                        | _ -> fails <- checkCond false "server step SUBSCRIBE x2" fails
+                                                                                    | _ -> fails <- checkCond false "encode SUBSCRIBE 2" fails
+                                                                                | _ -> fails <- checkCond false "encode SUBSCRIBE 1" fails
+                                                                            | Error _ -> fails <- checkCond false "registerOutgoingSubscribe 2" fails
+                                                                        | Error _ -> fails <- checkCond false "registerOutgoingSubscribe 1" fails
+                                                                    | _ -> fails <- checkCond false "client step ANNOUNCE_OK" fails
+                                                                | _ -> fails <- checkCond false "encode ANNOUNCE_OK" fails
+                                                            | Error _ -> fails <- checkCond false "server onSendAnnounceOk" fails
+                                                        | _ -> fails <- checkCond false "server step ANNOUNCE" fails
+                                                    | _ -> fails <- checkCond false "encode ANNOUNCE" fails
+                                                | Error _ -> fails <- checkCond false "registerOutgoingAnnounce" fails
+                                            | _ -> fails <- checkCond false "client step unprefixed SERVER_SETUP" fails
+                                        | _ -> fails <- checkCond false "server encodeControlReply SERVER_SETUP" fails
+                                    | _ -> fails <- checkCond false "server step CLIENT_SETUP" fails
+                                | _ -> fails <- checkCond false "server bindControlBidiStream" fails
+                            | _ -> fails <- checkCond false "client encodeControlReply CLIENT_SETUP" fails
+                        | _ -> fails <- checkCond false "client openLocalControlStream" fails
+                    | Error _ -> fails <- checkCond false "beginClientSetup" fails
+                | _ -> fails <- checkCond false "createBridge both sides" fails
+            | _ -> fails <- checkCond false "registerSession both sides" fails
+        | _ -> fails <- checkCond false "openSession / acceptClientConnectResponse / createMux" fails
+    | _ -> fails <- checkCond false "moq bridge settings" fails
+    fails
+
+/// Positive Control 3 & B5/M2 Controls: Live WtBareWireChannel round-trip over bound bidi stream
+/// (including initiator decoding responder's unprefixed reply on bound StreamId) and RFC 9297 datagram,
+/// plus cross-stream anti-rebinding, cross-carrier replay rejection, and sequence exhaustion.
+let testWtBareWireChannelRoundTrip () : int =
+    let mutable fails = 0
+    match WtSessionCodec.makeWebTransportServerH3Settings 4,
+          WtSessionCodec.makeWebTransportClientH3Settings 4,
+          BareEnvelopeFramer.createConfig 1024 PqAuthAlgorithm.PqAuthNone true,
+          WtStreamAndDatagramMux.createMux 4,
+          WtStreamAndDatagramMux.createMux 4 with
+    | Ok srvS, Ok cliS, Ok cfg, Ok txMux0, Ok rxMux0 ->
+        let connectSid = makeSid 4 // QuarterStreamId = 1
+        let hdrs = WtSessionCodec.buildConnectRequestHeaders "edge.braidpoint.dev" "/rpc" "https://conclave.braidpoint.dev"
+        let allowed : string array = [ "https://conclave.braidpoint.dev" ]
+        match WtSessionCodec.openSession connectSid srvS cliS true hdrs allowed with
+        | Ok sess ->
+            match WtStreamAndDatagramMux.registerSession txMux0 sess,
+                  WtStreamAndDatagramMux.registerSession rxMux0 sess with
+            | Ok txMux1, Ok rxMux1 ->
+                match WtBareWireChannel.createChannel txMux1 sess.SessionId cfg,
+                      WtBareWireChannel.createChannel rxMux1 sess.SessionId cfg with
+                | Ok tx0, Ok rx0 ->
+                    let emptyPk : int array = Array.zeroCreate 0
+                    let emptyPkRo = makeView emptyPk
+                    let frameBuf : int array = Array.zeroCreate (BareEnvelopeFramer.requiredStagingBytes cfg)
+                    let frameV = View.ofArray frameBuf
+                    let rpcStreamId = makeSid 16
+
+                    // 1) Initiator opens bidi stream 16, binds tx1.StreamId = 16, registers in txMux, sends msg1 + msg2
+                    let wire : int array = Array.zeroCreate 512
+                    let wireV = View.ofArray wire
+                    let msg1 : int array = [ 0x01; 0x02; 0x03; 0x04; 0x05 ]
+                    let msg2 : int array = [ 0x0A; 0x0B; 0x0C ]
+                    match WtBareWireChannel.encodeBidiStreamOpenAndPlainEnvelope txMux1 tx0 rpcStreamId 2 1001 (makeView msg1) 0 5 wireV (Faults.create 512) with
+                    | (Ok (txMux2, tx1, cW1), _) ->
+                        fails <- checkCond (tx1.StreamId = 16 && WtStreamAndDatagramMux.hasChildStream txMux2 4 16) "initiator bound StreamId=16 and registered in txMux" fails
+                        match WtBareWireChannel.encodeBidiStreamPlainEnvelope tx1 3 1002 (makeView msg2) 0 3 wireV cW1 with
+                        | (Ok (tx2, cW2), _) ->
+                            fails <- checkCond (tx2.NextSendSeq = 3 && tx2.MessagesSent = 2) "BAREWire bidi sender seq/count advanced" fails
+                            let wireRo = View.asReadOnly wireV
+                            match WtBareWireChannel.acceptBidiStreamAndStepDecode rxMux1 rx0 rpcStreamId emptyPkRo wireRo (Faults.create cW2.Offset) frameV with
+                            | (Ok (BareDecoded hdr1, rxMux2, rx1), cR1) ->
+                                fails <- checkCond (rx1.StreamId = 16 && hdr1.Kind = 2 && hdr1.Correlation = 1001 && hdr1.SeqNo = 1 && hdr1.PayloadLen = 5) "BAREWire bidi msg1 header exact" fails
+                                fails <- checkCond (sliceMatches (View.asReadOnly frameV) hdr1.PayloadOffset hdr1.PayloadLen msg1) "BAREWire bidi msg1 payload exact" fails
+
+                                // Anti-rebinding negative control 1: accepting a DIFFERENT stream (20) on already-bound rx1 MUST fail with WtH3IdError
+                                match WtBareWireChannel.acceptBidiStreamAndStepDecode rxMux2 rx1 (makeSid 20) emptyPkRo wireRo (Faults.create cW2.Offset) frameV with
+                                | (Error WtH3IdError, cRebindErr) ->
+                                    fails <- checkCond (Faults.isFaulted cRebindErr) "re-accepting different stream on bound channel rejected with WtH3IdError + sticky fault" fails
+                                | _ -> fails <- checkCond false "re-accepting different stream on bound channel must return WtH3IdError" fails
+
+                                // Anti-rebinding negative control 2: stepBidiStreamDecode with wrong stream ID (20) MUST fail with WtH3IdError
+                                match WtBareWireChannel.stepBidiStreamDecode rx1 (makeSid 20) emptyPkRo wireRo cR1 frameV with
+                                | (Error WtH3IdError, cWrongSid) ->
+                                    fails <- checkCond (Faults.isFaulted cWrongSid) "stepBidiStreamDecode on mismatched StreamId rejected with WtH3IdError + sticky fault" fails
+                                | _ -> fails <- checkCond false "stepBidiStreamDecode on mismatched StreamId must return WtH3IdError" fails
+
+                                // Step msg2 on the bound stream 16
+                                match WtBareWireChannel.stepBidiStreamDecode rx1 rpcStreamId emptyPkRo wireRo cR1 frameV with
+                                | (Ok (BareDecoded hdr2, rx2), cR2) ->
+                                    fails <- checkCond (hdr2.Kind = 3 && hdr2.Correlation = 1002 && hdr2.SeqNo = 2 && hdr2.PayloadLen = 3 && cR2.Offset = cW2.Offset) "BAREWire bidi msg2 header exact" fails
+                                    fails <- checkCond (sliceMatches (View.asReadOnly frameV) hdr2.PayloadOffset hdr2.PayloadLen msg2) "BAREWire bidi msg2 payload exact" fails
+                                    fails <- checkCond (rx2.MessagesReceived = 2) "BAREWire bidi receiver count = 2" fails
+
+                                    // 1b) Responder sends UNPREFIXED reply on bound stream 16; initiator decodes reply directly!
+                                    let replyWire : int array = Array.zeroCreate 256
+                                    let replyV = View.ofArray replyWire
+                                    let replyPay : int array = [ 0x91; 0x92; 0x93; 0x94 ]
+                                    match WtBareWireChannel.encodeBidiStreamPlainEnvelope rx2 3 1001 (makeView replyPay) 0 4 replyV (Faults.create 256) with
+                                    | (Ok (rx2AfterReply, cRepEnd), _) ->
+                                        fails <- checkCond (not (replyWire.[0] = 0x40 && replyWire.[1] = 0x41)) "responder BAREWire reply has NO second 0x41 prefix" fails
+                                        match WtBareWireChannel.stepBidiStreamDecode tx2 rpcStreamId emptyPkRo (View.asReadOnly replyV) (Faults.create cRepEnd.Offset) frameV with
+                                        | (Ok (BareDecoded repHdr, tx2AfterReply), cInitEnd) ->
+                                            fails <- checkCond (repHdr.Kind = 3 && repHdr.Correlation = 1001 && repHdr.SeqNo = 1 && cInitEnd.Offset = cRepEnd.Offset) "initiator decoded responder unprefixed reply on bound StreamId=16" fails
+                                            fails <- checkCond (sliceMatches (View.asReadOnly frameV) repHdr.PayloadOffset repHdr.PayloadLen replyPay && tx2AfterReply.MessagesReceived = 1) "initiator reply payload exact" fails
+
+                                            // 2) Cross-carrier replay negative control: take msg1 plain envelope bytes (SeqNo = 1, already seen on stream!)
+                                            //    and replay inside an RFC 9297 Quarter Stream ID datagram -> MUST be rejected as FaultReplayRejected!
+                                            let prefixLen = 3 // 0x41 as 2-byte QUIC varint (0x40 0x41) + SessionId 4 (0x04)
+                                            let msg1EnvLen = cW1.Offset - prefixLen
+                                            let crossCarrierBuf : int array = Array.zeroCreate 256
+                                            let ccV = View.ofArray crossCarrierBuf
+                                            match WtStreamAndDatagramMux.encodeDatagramPrefix sess.SessionId ccV (Faults.create 256) with
+                                            | (Ok cCc1, _) ->
+                                                let cCc2 = Faults.writeFrom ccV cCc1 wireRo prefixLen msg1EnvLen
+                                                match WtBareWireChannel.decodeDatagramEnvelope rxMux2 rx2AfterReply emptyPkRo (View.asReadOnly ccV) (Faults.create cCc2.Offset) frameV with
+                                                | (Error (WtBareWireError FaultKind.FaultReplayRejected), cCcFault) ->
+                                                    fails <- checkCond (cCcFault.Fault = FaultKind.FaultReplayRejected) "cross-carrier replay (stream envelope replayed on datagram) rejected with FaultReplayRejected" fails
+                                                | _ -> fails <- checkCond false "cross-carrier replay of stream envelope over datagram must be rejected" fails
+                                            | _ -> fails <- checkCond false "encodeDatagramPrefix for cross-carrier replay test" fails
+
+                                            // 3) RFC 9297 Quarter Stream ID datagram round-trip + same-carrier replay rejection
+                                            let dgWire : int array = Array.zeroCreate 256
+                                            let dgV = View.ofArray dgWire
+                                            let dgMsg : int array = [ 0x55; 0x66; 0x77; 0x88 ]
+                                            match WtBareWireChannel.encodeDatagramPlainEnvelope txMux2 tx2AfterReply 4 2026 (makeView dgMsg) 0 4 dgV (Faults.create 256) with
+                                            | (Ok (tx3, cD1), _) ->
+                                                fails <- checkCond (dgWire.[0] = 1 && tx3.MessagesSent = 3) "BAREWire datagram Quarter Stream ID = 1" fails
+                                                let dgRo = View.asReadOnly dgV
+                                                match WtBareWireChannel.decodeDatagramEnvelope rxMux2 rx2AfterReply emptyPkRo dgRo (Faults.create cD1.Offset) frameV with
+                                                | (Ok (dgHdr, rxMux3, rx3), cD2) ->
+                                                    fails <- checkCond (dgHdr.Kind = 4 && dgHdr.Correlation = 2026 && dgHdr.SeqNo = 3 && dgHdr.PayloadLen = 4 && cD2.Offset = cD1.Offset) "BAREWire datagram header exact" fails
+                                                    fails <- checkCond (sliceMatches (View.asReadOnly frameV) dgHdr.PayloadOffset dgHdr.PayloadLen dgMsg) "BAREWire datagram payload exact" fails
+                                                    fails <- checkCond (rx3.MessagesReceived = 3) "BAREWire datagram receiver count = 3" fails
+                                                    match WtBareWireChannel.decodeDatagramEnvelope rxMux3 rx3 emptyPkRo dgRo (Faults.create cD1.Offset) frameV with
+                                                    | (Error (WtBareWireError FaultKind.FaultReplayRejected), cRepFault) ->
+                                                        fails <- checkCond (cRepFault.Fault = FaultKind.FaultReplayRejected) "BAREWire datagram replay rejected with sticky fault" fails
+                                                    | _ -> fails <- checkCond false "BAREWire datagram replay should fail with FaultReplayRejected" fails
+                                                | _ -> fails <- checkCond false "BAREWire decodeDatagramEnvelope ok" fails
+                                            | _ -> fails <- checkCond false "BAREWire encodeDatagramPlainEnvelope ok" fails
+                                        | _ -> fails <- checkCond false "initiator stepBidiStreamDecode reply ok" fails
+                                    | _ -> fails <- checkCond false "responder encodeBidiStreamPlainEnvelope reply ok" fails
+                                | _ -> fails <- checkCond false "BAREWire stepBidiStreamDecode msg2 ok" fails
+                            | _ -> fails <- checkCond false "BAREWire acceptBidiStreamAndStepDecode msg1 ok" fails
+                        | _ -> fails <- checkCond false "BAREWire encodeBidiStreamPlainEnvelope msg2 ok" fails
+                    | _ -> fails <- checkCond false "BAREWire encodeBidiStreamOpenAndPlainEnvelope msg1 ok" fails
+
+                    // 4) M2 Negative Control: Sequence exhaustion (NextSendSeq >= 2147483647 -> WtSequenceExhausted, never reused!)
+                    match WtBareWireChannel.createChannelAtSeq txMux1 sess.SessionId cfg (WT_MAX_BARE_SEQ - 1) with
+                    | Ok nearMax0 ->
+                        let exBuf : int array = Array.zeroCreate 256
+                        let exV = View.ofArray exBuf
+                        let exPay : int array = [ 0x42 ]
+                        match WtBareWireChannel.encodeBidiStreamOpenAndPlainEnvelope txMux1 nearMax0 (makeSid 24) 1 77 (makeView exPay) 0 1 exV (Faults.create 256) with
+                        | (Ok (exMux1, nearMax1, _), _) ->
+                            fails <- checkCond (nearMax1.NextSendSeq = WT_MAX_BARE_SEQ) "channel reached WT_MAX_BARE_SEQ (2147483647)" fails
+                            match WtBareWireChannel.encodeBidiStreamPlainEnvelope nearMax1 1 78 (makeView exPay) 0 1 exV (Faults.create 256) with
+                            | (Error WtSequenceExhausted, cEx1) ->
+                                fails <- checkCond (Faults.isFaulted cEx1) "stream send at WT_MAX_BARE_SEQ returns WtSequenceExhausted" fails
+                            | _ -> fails <- checkCond false "stream send at WT_MAX_BARE_SEQ must return WtSequenceExhausted" fails
+                            match WtBareWireChannel.encodeDatagramPlainEnvelope exMux1 nearMax1 1 79 (makeView exPay) 0 1 exV (Faults.create 256) with
+                            | (Error WtSequenceExhausted, cEx2) ->
+                                fails <- checkCond (Faults.isFaulted cEx2) "datagram send at WT_MAX_BARE_SEQ returns WtSequenceExhausted" fails
+                            | _ -> fails <- checkCond false "datagram send at WT_MAX_BARE_SEQ must return WtSequenceExhausted" fails
+                        | _ -> fails <- checkCond false "send at WT_MAX_BARE_SEQ - 1 should succeed" fails
+                    | Error _ -> fails <- checkCond false "createChannelAtSeq(WT_MAX_BARE_SEQ - 1)" fails
+                | _ -> fails <- checkCond false "WtBareWireChannel.createChannel both sides" fails
+            | _ -> fails <- checkCond false "registerSession for BAREWire test" fails
+        | Error _ -> fails <- checkCond false "openSession for BAREWire test" fails
+    | _ -> fails <- checkCond false "setup for BAREWire test" fails
+    fails
+
+/// Positive Control 4 & M1/B1 Controls: DRAIN_WEBTRANSPORT_SESSION, unknown extension capsule
+/// skipping (including > 65,536-byte complete AND bounded incremental chunked skipping per RFC 9297 §3.2),
+/// and CLOSE_WEBTRANSPORT_SESSION with valid multi-byte RFC 3629 UTF-8 reason.
+let testCapsuleRoundTrips () : int =
+    let mutable fails = 0
+    match WtSessionCodec.makeWebTransportServerH3Settings 2,
+          WtSessionCodec.makeWebTransportClientH3Settings 2 with
+    | Ok srvS, Ok cliS ->
+        let hdrs = WtSessionCodec.buildConnectRequestHeaders "h.example" "/wt" "https://o.example"
+        let allowed : string array = [ "https://o.example" ]
+        match WtSessionCodec.openSession (makeSid 0) srvS cliS true hdrs allowed with
+        | Error _ -> fails <- checkCond false "capsule openSession" fails
+        | Ok sess0 ->
+            let buf : int array = Array.zeroCreate 256
+            let v = View.ofArray buf
+            let extPay : int array = [ 0x01; 0x02; 0x03; 0x04 ]
+            // Valid multi-byte RFC 3629 UTF-8: "ok:" (ASCII) + "é" (C3 A9) + "€" (E2 82 AC) + "🚀" (F0 9F 9A 80)
+            let utf8Reason : int array = [ 0x6F; 0x6B; 0x3A; 0xC3; 0xA9; 0xE2; 0x82; 0xAC; 0xF0; 0x9F; 0x9A; 0x80 ]
+            fails <- checkCond (WtSessionCodec.isValidUtf8 (makeView utf8Reason) 0 (Array.length utf8Reason)) "valid 1/2/3/4-byte UTF-8 reason passes isValidUtf8" fails
+            match WtSessionCodec.encodeDrainSessionCapsule v (Faults.create 256) with
+            | (Ok c1, _) ->
+                match WtSessionCodec.encodeUnknownCapsule 0x9999 (makeView extPay) 0 4 v c1 with
+                | (Ok c2, _) ->
+                    match WtSessionCodec.encodeCloseSessionCapsule 0x12345678 (makeView utf8Reason) 0 (Array.length utf8Reason) v c2 with
+                    | (Ok c3, _) ->
+                        let ro = View.asReadOnly v
+                        match WtSessionCodec.decodeCapsule ro (Faults.create c3.Offset) with
+                        | (Ok CapsuleDrainSession, d1) ->
+                            match WtSessionCodec.applyCapsuleToSession sess0 CapsuleDrainSession with
+                            | Ok sess1 ->
+                                fails <- checkCond (sess1.State = WtSessionState.WtSessionDraining) "DRAIN transitions Open -> Draining" fails
+                                match WtSessionCodec.decodeCapsule ro d1 with
+                                | (Ok (CapsuleUnknown (uType, uSlice)), d2) ->
+                                    fails <- checkCond (uType = 0x9999 && sliceMatches ro uSlice.Offset uSlice.Len extPay) "unknown capsule skipped with exact zero-copy slice" fails
+                                    match WtSessionCodec.applyCapsuleToSession sess1 (CapsuleUnknown (uType, uSlice)) with
+                                    | Ok sess2 ->
+                                        fails <- checkCond (sess2.State = WtSessionState.WtSessionDraining) "unknown capsule preserves Draining state" fails
+                                        match WtSessionCodec.decodeCapsule ro d2 with
+                                        | (Ok (CapsuleCloseSession (code, rSlice)), d3) ->
+                                            fails <- checkCond (code = 0x12345678 && d3.Offset = c3.Offset) "CLOSE capsule error code & cursor exact" fails
+                                            fails <- checkCond (sliceMatches ro rSlice.Offset rSlice.Len utf8Reason) "CLOSE capsule multi-byte UTF-8 reason zero-copy match" fails
+                                            match WtSessionCodec.applyCapsuleToSession sess2 (CapsuleCloseSession (code, rSlice)) with
+                                            | Ok sess3 ->
+                                                fails <- checkCond (sess3.State = WtSessionState.WtSessionClosed && sess3.CloseErrorCode = 0x12345678 && sess3.HasCloseCapsule) "CLOSE transitions to WtSessionClosed" fails
+                                            | Error _ -> fails <- checkCond false "apply CLOSE capsule" fails
+                                        | _ -> fails <- checkCond false "decode CLOSE capsule" fails
+                                    | Error _ -> fails <- checkCond false "apply unknown capsule" fails
+                                | _ -> fails <- checkCond false "decode unknown capsule" fails
+                            | Error _ -> fails <- checkCond false "apply DRAIN capsule" fails
+                        | _ -> fails <- checkCond false "decode DRAIN capsule" fails
+                    | _ -> fails <- checkCond false "encode CLOSE capsule" fails
+                | _ -> fails <- checkCond false "encode unknown capsule" fails
+            | _ -> fails <- checkCond false "encode DRAIN capsule" fails
+
+            // M1 Positive Control 1: Complete unknown capsule > 65,536 bytes (70,000 bytes) skipped cleanly
+            let bigLen = 70000
+            let bigPay : int array = Array.zeroCreate bigLen
+            let bigWire : int array = Array.zeroCreate (bigLen + 32)
+            let bigV = View.ofArray bigWire
+            match WtSessionCodec.encodeUnknownCapsule 0x7777 (makeView bigPay) 0 bigLen bigV (Faults.create (bigLen + 32)) with
+            | (Ok cBigEnd, _) ->
+                match WtSessionCodec.decodeCapsule (View.asReadOnly bigV) (Faults.create cBigEnd.Offset) with
+                | (Ok (CapsuleUnknown (uType, uSlice)), dBigEnd) ->
+                    fails <- checkCond (uType = 0x7777 && uSlice.Len = bigLen && dBigEnd.Offset = cBigEnd.Offset) "complete >65536-byte unknown capsule (70,000 B) skipped cleanly" fails
+                | _ -> fails <- checkCond false "complete 70,000-byte unknown capsule should decode cleanly" fails
+            | _ -> fails <- checkCond false "encode 70,000-byte unknown capsule" fails
+
+            // M1 Positive Control 2: Bounded incremental chunked skip of a 100,000-byte unknown capsule
+            // arriving in 3 chunks (40,000 + 40,000 + 20,000) followed immediately by DRAIN_WEBTRANSPORT_SESSION!
+            let chunk1 : int array = Array.zeroCreate 40016
+            let ch1V = View.ofArray chunk1
+            let cH1 = QuicVarInt.encodeVarIntInto ch1V (Faults.create 40016) 0x8888
+            let cH2 = QuicVarInt.encodeVarIntInto ch1V cH1 100000
+            let chunk1TotalLen = cH2.Offset + 40000
+            match WtSessionCodec.decodeCapsuleOrBeginSkip (View.asReadOnly ch1V) (Faults.create chunk1TotalLen) with
+            | (Ok (CapsuleSkipping st1), dSt1) ->
+                fails <- checkCond (st1.CapsuleType = 0x8888 && st1.TotalLen = 100000 && st1.RemainingBytes = 60000 && dSt1.Offset = chunk1TotalLen) "incremental skip chunk 1 consumed 40,000/100,000 B" fails
+                let chunk2 : int array = Array.zeroCreate 40000
+                match WtSessionCodec.stepSkipUnknownCapsule st1 (makeView chunk2) (Faults.create 40000) with
+                | (Ok (CapsuleSkipping st2), dSt2) ->
+                    fails <- checkCond (st2.RemainingBytes = 20000 && dSt2.Offset = 40000) "incremental skip chunk 2 consumed 80,000/100,000 B" fails
+                    // Chunk 3 holds remaining 20,000 bytes + trailing DRAIN_WEBTRANSPORT_SESSION capsule
+                    let chunk3 : int array = Array.zeroCreate 20016
+                    let ch3V = View.ofArray chunk3
+                    let cTrailStart = Faults.advance (Faults.create 20016) 20000
+                    match WtSessionCodec.encodeDrainSessionCapsule ch3V cTrailStart with
+                    | (Ok cTrailEnd, _) ->
+                        let ch3Ro = View.asReadOnly ch3V
+                        match WtSessionCodec.stepSkipUnknownCapsule st2 ch3Ro (Faults.create cTrailEnd.Offset) with
+                        | (Ok (CapsuleComplete (CapsuleUnknownSkipped (uType, totalSkipped))), dSt3) ->
+                            fails <- checkCond (uType = 0x8888 && totalSkipped = 100000 && dSt3.Offset = 20000) "incremental skip chunk 3 completed exact 100,000 B" fails
+                            // Decode trailing DRAIN capsule seamlessly from dSt3!
+                            match WtSessionCodec.decodeCapsule ch3Ro dSt3 with
+                            | (Ok CapsuleDrainSession, dTrailEnd) ->
+                                fails <- checkCond (dTrailEnd.Offset = cTrailEnd.Offset) "decoded trailing DRAIN capsule seamlessly after 100,000 B unknown skip" fails
+                            | _ -> fails <- checkCond false "trailing DRAIN capsule after 100,000 B unknown skip" fails
+                        | _ -> fails <- checkCond false "incremental skip chunk 3 completion" fails
+                    | _ -> fails <- checkCond false "encode trailing DRAIN capsule" fails
+                | _ -> fails <- checkCond false "incremental skip chunk 2" fails
+            | _ -> fails <- checkCond false "decodeCapsuleOrBeginSkip 100,000 B unknown capsule" fails
+    | _ -> fails <- checkCond false "capsule settings" fails
+    fails
+
+/// Exact-Reason Negative Controls (B1 UTF-8, B3 Stream-ID Collision & H3_ID_ERROR, B4 Role-Aware
+/// SETTINGS & Incompatible Drafts & Non-2xx, Origin 403, Unknown Session WT_SESSION_GONE,
+/// Malformed/Oversized Capsules H3_MESSAGE_ERROR, Truncated Varints sticky Cursor.Fault).
+let testExactReasonNegativeControls () : int =
+    let mutable fails = 0
+    match WtSessionCodec.makeWebTransportServerH3Settings 4,
+          WtSessionCodec.makeWebTransportClientH3Settings 4 with
+    | Ok srvGood, Ok cliGood ->
+        let validSid = makeSid 4
+        let validHdrs = WtSessionCodec.buildConnectRequestHeaders "relay.braidpoint.dev" "/wt" "https://allowed.example"
+        let allowed : string array = [ "https://allowed.example" ]
+
+        // 1. Role-aware SETTINGS: server missing SETTINGS_ENABLE_CONNECT_PROTOCOL (0x08) -> WtMissingConnectProtocol
+        let srvNoConnect : H3Settings = {
+            QpackMaxTableCapacity = 4096; MaxFieldSectionSize = 65536; QpackBlockedStreams = 16
+            EnableConnectProtocol = false; EnableH3Datagram = true; EnableWebTransport = true; WebTransportMaxSessions = 4
+        }
+        match WtSessionCodec.openSession validSid srvNoConnect cliGood true validHdrs allowed with
+        | Error WtMissingConnectProtocol -> ()
+        | _ -> fails <- checkCond false "server missing 0x08 -> WtMissingConnectProtocol" fails
+        match WtSessionCodec.acceptClientConnectResponse validSid cliGood srvNoConnect true 200 with
+        | Error WtMissingConnectProtocol -> ()
+        | _ -> fails <- checkCond false "client seeing server without 0x08 -> WtMissingConnectProtocol" fails
+
+        // 2. Missing SETTINGS_H3_DATAGRAM -> WtMissingH3Datagram
+        let noDgram : H3Settings = {
+            QpackMaxTableCapacity = 4096; MaxFieldSectionSize = 65536; QpackBlockedStreams = 16
+            EnableConnectProtocol = false; EnableH3Datagram = false; EnableWebTransport = true; WebTransportMaxSessions = 4
+        }
+        match WtSessionCodec.openSession validSid srvGood noDgram true validHdrs allowed with
+        | Error WtMissingH3Datagram -> ()
+        | _ -> fails <- checkCond false "missing SETTINGS_H3_DATAGRAM -> WtMissingH3Datagram" fails
+
+        // 3. Missing WebTransport setting -> WtMissingWebTransportSetting
+        let noWt : H3Settings = {
+            QpackMaxTableCapacity = 4096; MaxFieldSectionSize = 65536; QpackBlockedStreams = 16
+            EnableConnectProtocol = false; EnableH3Datagram = true; EnableWebTransport = false; WebTransportMaxSessions = 0
+        }
+        match WtSessionCodec.openSession validSid srvGood noWt true validHdrs allowed with
+        | Error WtMissingWebTransportSetting -> ()
+        | _ -> fails <- checkCond false "missing WebTransport setting -> WtMissingWebTransportSetting" fails
+
+        // 4. B4: Mutually disjoint WebTransport draft settings (client ONLY draft-02 EnableWebTransport,
+        //    server ONLY draft-07 MaxSessions) -> WtIncompatibleSettings!
+        let onlyDraft02 : H3Settings = {
+            QpackMaxTableCapacity = 4096; MaxFieldSectionSize = 65536; QpackBlockedStreams = 16
+            EnableConnectProtocol = false; EnableH3Datagram = true; EnableWebTransport = true; WebTransportMaxSessions = 0
+        }
+        let onlyDraft07 : H3Settings = {
+            QpackMaxTableCapacity = 4096; MaxFieldSectionSize = 65536; QpackBlockedStreams = 16
+            EnableConnectProtocol = true; EnableH3Datagram = true; EnableWebTransport = false; WebTransportMaxSessions = 4
+        }
+        match WtSessionCodec.validateNegotiatedSettingsForRole WtEndpointRole.WtRoleClient onlyDraft02 onlyDraft07 true,
+              WtSessionCodec.validateNegotiatedSettingsForRole WtEndpointRole.WtRoleServer onlyDraft07 onlyDraft02 true with
+        | Error WtIncompatibleSettings, Error WtIncompatibleSettings -> ()
+        | _ -> fails <- checkCond false "disjoint draft-02 vs draft-07 settings must return WtIncompatibleSettings" fails
+
+        // 4b. Non-2xx Extended CONNECT responses rejected (403 -> WtForbiddenOrigin, 404/500 -> WtH3MessageError)
+        match WtSessionCodec.acceptClientConnectResponse validSid cliGood srvGood true 403 with
+        | Error WtForbiddenOrigin -> ()
+        | _ -> fails <- checkCond false "403 CONNECT response -> WtForbiddenOrigin" fails
+        match WtSessionCodec.acceptClientConnectResponse validSid cliGood srvGood true 404 with
+        | Error WtH3MessageError -> ()
+        | _ -> fails <- checkCond false "404 CONNECT response -> WtH3MessageError" fails
+        match WtSessionCodec.acceptClientConnectResponse validSid cliGood srvGood true 500 with
+        | Error WtH3MessageError -> ()
+        | _ -> fails <- checkCond false "500 CONNECT response -> WtH3MessageError" fails
+
+        // 5. Disallowed & missing Origin -> exact 403 Forbidden (WtForbiddenOrigin)
+        let badOriginHdrs = WtSessionCodec.buildConnectRequestHeaders "relay.braidpoint.dev" "/wt" "https://evil.example"
+        match WtSessionCodec.openSession validSid srvGood cliGood true badOriginHdrs allowed with
+        | Error WtForbiddenOrigin ->
+            fails <- checkCond (WtTypes.wtErrorHttpStatus WtForbiddenOrigin = 403) "WtForbiddenOrigin maps to HTTP 403" fails
+        | _ -> fails <- checkCond false "disallowed Origin -> WtForbiddenOrigin (403)" fails
+
+        let noOriginHdrs : HttpHeader array = [
+            { Name = ":method"; Value = "CONNECT" }
+            { Name = ":protocol"; Value = "webtransport" }
+            { Name = ":scheme"; Value = "https" }
+            { Name = ":authority"; Value = "relay.braidpoint.dev" }
+            { Name = ":path"; Value = "/wt" }
+        ]
+        match WtSessionCodec.openSession validSid srvGood cliGood true noOriginHdrs allowed with
+        | Error WtForbiddenOrigin -> ()
+        | _ -> fails <- checkCond false "missing Origin -> WtForbiddenOrigin (403)" fails
+
+        // 6. Invalid Extended CONNECT pseudo-header -> exact 400 Bad Request
+        let badProtoHdrs : HttpHeader array = [
+            { Name = ":method"; Value = "CONNECT" }
+            { Name = ":protocol"; Value = "websocket" }
+            { Name = ":scheme"; Value = "https" }
+            { Name = ":authority"; Value = "relay.braidpoint.dev" }
+            { Name = ":path"; Value = "/wt" }
+            { Name = "origin"; Value = "https://allowed.example" }
+        ]
+        match WtSessionCodec.openSession validSid srvGood cliGood true badProtoHdrs allowed with
+        | Error WtBadRequest ->
+            fails <- checkCond (WtTypes.wtErrorHttpStatus WtBadRequest = 400) "WtBadRequest maps to HTTP 400" fails
+        | _ -> fails <- checkCond false "wrong :protocol -> WtBadRequest (400)" fails
+
+        // 7. B3: Invalid non-client-bidi CONNECT stream ID (1=server-bidi, 2=client-uni, 3=server-uni) -> exact H3_ID_ERROR (0x0108)
+        match WtSessionCodec.openSession (makeSid 1) srvGood cliGood true validHdrs allowed with
+        | Error WtH3IdError -> fails <- checkCond (WtTypes.wtErrorWireCode WtH3IdError = WT_H3_ID_ERROR) "non-client-bidi sid=1 -> H3_ID_ERROR (0x0108)" fails
+        | _ -> fails <- checkCond false "server-bidi CONNECT streamId=1 -> WtH3IdError" fails
+        match WtSessionCodec.openSession (makeSid 2) srvGood cliGood true validHdrs allowed with
+        | Error WtH3IdError -> ()
+        | _ -> fails <- checkCond false "client-uni CONNECT streamId=2 -> WtH3IdError" fails
+        match WtSessionCodec.openSession (makeSid 3) srvGood cliGood true validHdrs allowed with
+        | Error WtH3IdError -> ()
+        | _ -> fails <- checkCond false "server-uni CONNECT streamId=3 -> WtH3IdError" fails
+
+        // 8. B3: Connection-wide stream-ID uniqueness + Codex exact counterexample:
+        //    Sessions 4 and 12 active -> accepting bidi stream 12 carrying session ID 4 MUST fail with
+        //    WtH3IdError WITHOUT corrupting session 12!
+        match WtSessionCodec.openSession (makeSid 4) srvGood cliGood true validHdrs allowed,
+              WtSessionCodec.openSession (makeSid 12) srvGood cliGood true validHdrs allowed,
+              WtStreamAndDatagramMux.createMux 4 with
+        | Ok sess4, Ok sess12, Ok colMux0 ->
+            match WtStreamAndDatagramMux.registerSession colMux0 sess4 with
+            | Ok colMux1 ->
+                match WtStreamAndDatagramMux.registerSession colMux1 sess12 with
+                | Ok colMux2 ->
+                    let p4 : int array = Array.zeroCreate 16
+                    let p4V = View.ofArray p4
+                    match WtStreamAndDatagramMux.encodeBidiStreamPrefix 4 p4V (Faults.create 16) with
+                    | (Ok cP4, _) ->
+                        match WtStreamAndDatagramMux.acceptBidiStream colMux2 (makeSid 12) (View.asReadOnly p4V) (Faults.create cP4.Offset) with
+                        | (Error WtH3IdError, cColFault) ->
+                            fails <- checkCond (Faults.isFaulted cColFault && WtStreamAndDatagramMux.hasOpenSession colMux2 12) "B3 counterexample: bidi stream 12 under session 4 rejected with H3_ID_ERROR without corrupting session 12" fails
+                            // Closing session 4 must NOT report stream 12 as terminated and must preserve session 12
+                            let cas4 = WtStreamAndDatagramMux.closeSessionAndCascade colMux2 4
+                            fails <- checkCond (cas4.TerminatedChildCount = 0 && cas4.RemainingSessions = 1 && WtStreamAndDatagramMux.hasOpenSession cas4.Mux 12) "closing session 4 leaves session 12 completely intact" fails
+                            // Reusing retired CONNECT stream ID 4 as a new child stream under session 12 MUST also fail with WtH3IdError
+                            let p12 : int array = Array.zeroCreate 16
+                            let p12V = View.ofArray p12
+                            match WtStreamAndDatagramMux.encodeBidiStreamPrefix 12 p12V (Faults.create 16) with
+                            | (Ok cP12, _) ->
+                                match WtStreamAndDatagramMux.acceptBidiStream cas4.Mux (makeSid 4) (View.asReadOnly p12V) (Faults.create cP12.Offset) with
+                                | (Error WtH3IdError, _) -> ()
+                                | _ -> fails <- checkCond false "reusing closed CONNECT stream ID 4 as child stream must return WtH3IdError" fails
+                            | _ -> fails <- checkCond false "encodeBidiStreamPrefix 12 for retired check" fails
+                        | _ -> fails <- checkCond false "B3 counterexample: bidi stream 12 colliding with session 12 must return WtH3IdError" fails
+                    | _ -> fails <- checkCond false "encodeBidiStreamPrefix 4" fails
+
+                    // Also: registering a session whose ID collides with an existing child stream (20) -> WtH3IdError
+                    // AND B3 regression (a): closing child stream 20 via closeChildStream permanently retires ID 20!
+                    let p4Child : int array = Array.zeroCreate 16
+                    let p4CV = View.ofArray p4Child
+                    match WtStreamAndDatagramMux.encodeBidiStreamPrefix 4 p4CV (Faults.create 16) with
+                    | (Ok cP4c, _) ->
+                        match WtStreamAndDatagramMux.acceptBidiStream colMux2 (makeSid 20) (View.asReadOnly p4CV) (Faults.create cP4c.Offset) with
+                        | (Ok (_, colMuxWithChild20), _) ->
+                            match WtSessionCodec.openSession (makeSid 20) srvGood cliGood true validHdrs allowed with
+                            | Ok sess20 ->
+                                match WtStreamAndDatagramMux.registerSession colMuxWithChild20 sess20 with
+                                | Error WtH3IdError -> ()
+                                | _ -> fails <- checkCond false "registering session 20 colliding with active child stream 20 must return WtH3IdError" fails
+
+                                // B3 regression (a): closeChildStream on stream 20, then try to accept stream 20 again -> WtH3IdError!
+                                let colMuxClosed20 = WtStreamAndDatagramMux.closeChildStream colMuxWithChild20 (makeSid 20)
+                                fails <- checkCond (not (WtStreamAndDatagramMux.hasChildStream colMuxClosed20 4 20) && WtStreamAndDatagramMux.isStreamIdInUse colMuxClosed20 20 && WtStreamAndDatagramMux.retiredStreamCount colMuxClosed20 = 1) "B3(a): closeChildStream permanently retires child stream ID 20" fails
+                                match WtStreamAndDatagramMux.acceptBidiStream colMuxClosed20 (makeSid 20) (View.asReadOnly p4CV) (Faults.create cP4c.Offset) with
+                                | (Error WtH3IdError, cReuse20) ->
+                                    fails <- checkCond (Faults.isFaulted cReuse20) "B3(a): re-accepting closed child stream 20 fails with WtH3IdError + sticky fault" fails
+                                | _ -> fails <- checkCond false "B3(a): re-accepting closed child stream 20 must fail with WtH3IdError" fails
+                                let locScratch20 : int array = Array.zeroCreate 16
+                                match WtStreamAndDatagramMux.openLocalBidiStream colMuxClosed20 4 (makeSid 20) (View.ofArray locScratch20) (Faults.create 16) with
+                                | (Error WtH3IdError, _) -> ()
+                                | _ -> fails <- checkCond false "B3(a): re-opening closed child stream 20 locally must fail with WtH3IdError" fails
+                                match WtStreamAndDatagramMux.registerSession colMuxClosed20 sess20 with
+                                | Error WtH3IdError -> ()
+                                | _ -> fails <- checkCond false "B3(a): registering CONNECT session 20 after child 20 closed must fail with WtH3IdError" fails
+
+                                // Also verify cascaded child stream ID 24 is retired on closeSessionAndCascade
+                                match WtStreamAndDatagramMux.acceptBidiStream colMuxClosed20 (makeSid 24) (View.asReadOnly p4CV) (Faults.create cP4c.Offset) with
+                                | (Ok (_, colMuxWithChild24), _) ->
+                                    let cas4With24 = WtStreamAndDatagramMux.closeSessionAndCascade colMuxWithChild24 4
+                                    fails <- checkCond (cas4With24.TerminatedChildCount = 1 && WtStreamAndDatagramMux.isStreamIdInUse cas4With24.Mux 4 && WtStreamAndDatagramMux.isStreamIdInUse cas4With24.Mux 24 && WtStreamAndDatagramMux.retiredStreamCount cas4With24.Mux = 3) "B3(a): closeSessionAndCascade retires both CONNECT 4 and cascaded child 24" fails
+                                    let p12Reuse24 : int array = Array.zeroCreate 16
+                                    let p12R24V = View.ofArray p12Reuse24
+                                    match WtStreamAndDatagramMux.encodeBidiStreamPrefix 12 p12R24V (Faults.create 16) with
+                                    | (Ok cP12R24, _) ->
+                                        match WtStreamAndDatagramMux.acceptBidiStream cas4With24.Mux (makeSid 24) (View.asReadOnly p12R24V) (Faults.create cP12R24.Offset) with
+                                        | (Error WtH3IdError, _) -> ()
+                                        | _ -> fails <- checkCond false "B3(a): reusing cascaded child stream 24 under session 12 must fail with WtH3IdError" fails
+                                    | _ -> fails <- checkCond false "encodeBidiStreamPrefix 12 for cascaded child 24 check" fails
+                                | _ -> fails <- checkCond false "acceptBidiStream 24 for cascade retire check" fails
+                            | Error _ -> fails <- checkCond false "openSession 20" fails
+                        | _ -> fails <- checkCond false "acceptBidiStream 20" fails
+                    | _ -> fails <- checkCond false "encodeBidiStreamPrefix 4 for child 20" fails
+                | Error _ -> fails <- checkCond false "registerSession 12" fails
+            | Error _ -> fails <- checkCond false "registerSession 4" fails
+        | _ -> fails <- checkCond false "B3 collision setup" fails
+
+        // 8b. B3 regression (b): Fail-closed retirement-table capacity (WT_MAX_RETIRED_STREAM_IDS = 128).
+        //     Sequentially open and close 128 distinct CONNECT sessions -> verify 129th fails closed with
+        //     Error WtCapacityExceeded AND every previously closed CONNECT ID (0..508, including #128!) is
+        //     still rejected with Error WtH3IdError on reuse!
+        match WtStreamAndDatagramMux.createMux 4 with
+        | Error _ -> fails <- checkCond false "B3(b) createMux" fails
+        | Ok satMuxInit ->
+            let mutable satMux = satMuxInit
+            let mutable satLoopOk = true
+            let mutable k = 0
+            while k < WT_MAX_RETIRED_STREAM_IDS && satLoopOk do
+                let sidVal = k * 4
+                match WtSessionCodec.openSession (makeSid sidVal) srvGood cliGood true validHdrs allowed with
+                | Ok sk ->
+                    match WtStreamAndDatagramMux.registerSession satMux sk with
+                    | Ok mReg ->
+                        // On the 128th (final) active session (127 retired + 1 active = 128), opening a fresh
+                        // child stream MUST fail closed with WtCapacityExceeded before mutating dst!
+                        if k = WT_MAX_RETIRED_STREAM_IDS - 1 then
+                            let capChildBuf : int array = Array.zeroCreate 16
+                            let freshChildSid = (WT_MAX_RETIRED_STREAM_IDS + 2) * 4
+                            match WtStreamAndDatagramMux.openLocalBidiStream mReg sidVal (makeSid freshChildSid) (View.ofArray capChildBuf) (Faults.create 16) with
+                            | (Error WtCapacityExceeded, cCapUnchanged) ->
+                                fails <- checkCond (cCapUnchanged.Offset = 0) "B3(b): child open at reserved retirement ceiling fails closed with WtCapacityExceeded without advancing cursor" fails
+                            | _ -> fails <- checkCond false "B3(b): child open at reserved retirement ceiling must fail closed with WtCapacityExceeded" fails
+                        let casK = WtStreamAndDatagramMux.closeSessionAndCascade mReg sidVal
+                        if not casK.SessionFound || casK.RemainingSessions <> 0 || casK.RetiredStreamCount <> k + 1 then
+                            satLoopOk <- false
+                        satMux <- casK.Mux
+                    | Error _ -> satLoopOk <- false
+                | Error _ -> satLoopOk <- false
+                k <- k + 1
+            fails <- checkCond (satLoopOk && WtStreamAndDatagramMux.retiredStreamCount satMux = WT_MAX_RETIRED_STREAM_IDS && WtStreamAndDatagramMux.activeSessionCount satMux = 0) "B3(b): sequentially opened and closed 128 distinct CONNECT sessions (RetiredStreamCount = 128)" fails
+
+            // 129th distinct CONNECT session (sid = 512) MUST fail closed with Error WtCapacityExceeded!
+            match WtSessionCodec.openSession (makeSid (WT_MAX_RETIRED_STREAM_IDS * 4)) srvGood cliGood true validHdrs allowed with
+            | Ok sess129 ->
+                match WtStreamAndDatagramMux.registerSession satMux sess129 with
+                | Error WtCapacityExceeded -> ()
+                | _ -> fails <- checkCond false "B3(b): 129th session open at retirement capacity must fail closed with Error WtCapacityExceeded" fails
+            | Error _ -> fails <- checkCond false "B3(b): openSession 129th" fails
+
+            // EVERY SINGLE previously closed CONNECT ID (0, 4, ..., 508 — including the 128th!) MUST still be rejected as WtH3IdError!
+            let mutable allRetiredRejected = true
+            let mutable rk = 0
+            while rk < WT_MAX_RETIRED_STREAM_IDS do
+                let prevSid = rk * 4
+                if not (WtStreamAndDatagramMux.isStreamIdInUse satMux prevSid) then
+                    allRetiredRejected <- false
+                match WtSessionCodec.openSession (makeSid prevSid) srvGood cliGood true validHdrs allowed with
+                | Ok prevSess ->
+                    match WtStreamAndDatagramMux.registerSession satMux prevSess with
+                    | Error WtH3IdError -> ()
+                    | _ -> allRetiredRejected <- false
+                | Error _ -> allRetiredRejected <- false
+                rk <- rk + 1
+            fails <- checkCond allRetiredRejected "B3(b): all 128 previously closed CONNECT IDs (including #128 = 508) rejected with WtH3IdError on reuse" fails
+
+        // 9. Unknown SessionId on 0x41 bidi, 0x54 uni, RFC 9297 datagram -> WT_SESSION_GONE;
+        //    direction mismatch & invalid wire session ID -> H3_ID_ERROR
+        match WtStreamAndDatagramMux.createMux 4 with
+        | Error _ -> fails <- checkCond false "neg createMux" fails
+        | Ok emptyMux ->
+            let bBuf : int array = Array.zeroCreate 32
+            let bV = View.ofArray bBuf
+            match WtStreamAndDatagramMux.encodeBidiStreamPrefix 12 bV (Faults.create 32) with
+            | (Ok cB, _) ->
+                match WtStreamAndDatagramMux.acceptBidiStream emptyMux (makeSid 16) (View.asReadOnly bV) (Faults.create cB.Offset) with
+                | (Error WtSessionGone, _) ->
+                    fails <- checkCond (WtTypes.wtErrorWireCode WtSessionGone = WT_SESSION_GONE) "unknown bidi session -> WT_SESSION_GONE" fails
+                | _ -> fails <- checkCond false "unknown bidi session should return WtSessionGone" fails
+                // Direction mismatch: 0x41 on uni stream ID 18 -> WtH3IdError + sticky fault
+                match WtStreamAndDatagramMux.acceptBidiStream emptyMux (makeSid 18) (View.asReadOnly bV) (Faults.create cB.Offset) with
+                | (Error WtH3IdError, cDirFault) ->
+                    fails <- checkCond (Faults.isFaulted cDirFault) "0x41 on uni stream sets WtH3IdError + sticky fault" fails
+                | _ -> fails <- checkCond false "0x41 on uni stream -> WtH3IdError" fails
+            | _ -> fails <- checkCond false "encodeBidiStreamPrefix 12" fails
+
+            // Non-client-bidi session ID on wire (`0x40 0x41 0x05` = varint 0x41 || varint 5) -> WtH3IdError + sticky fault
+            let badWireSess : int array = [ 0x40; 0x41; 0x05 ]
+            match WtStreamAndDatagramMux.acceptBidiStream emptyMux (makeSid 16) (makeView badWireSess) (Faults.create 3) with
+            | (Error WtH3IdError, cBadSid) ->
+                fails <- checkCond (Faults.isFaulted cBadSid) "non-client-bidi wire SessionId=5 -> WtH3IdError + sticky fault" fails
+            | _ -> fails <- checkCond false "non-client-bidi wire SessionId=5 must return WtH3IdError" fails
+
+            let uBuf : int array = Array.zeroCreate 32
+            let uV = View.ofArray uBuf
+            match WtStreamAndDatagramMux.encodeUniStreamPrefix 12 uV (Faults.create 32) with
+            | (Ok cU, _) ->
+                match WtStreamAndDatagramMux.acceptUniStream emptyMux (makeSid 18) (View.asReadOnly uV) (Faults.create cU.Offset) with
+                | (Error WtSessionGone, _) -> ()
+                | _ -> fails <- checkCond false "unknown uni session -> WtSessionGone" fails
+            | _ -> fails <- checkCond false "encodeUniStreamPrefix 12" fails
+
+            let dBuf : int array = Array.zeroCreate 32
+            let dV = View.ofArray dBuf
+            match WtStreamAndDatagramMux.encodeDatagramPrefix 12 dV (Faults.create 32) with
+            | (Ok cD, _) ->
+                let (dRes, muxAfterDrop, _) = WtStreamAndDatagramMux.demuxDatagram emptyMux (View.asReadOnly dV) (Faults.create cD.Offset)
+                match dRes with
+                | Error WtSessionGone ->
+                    fails <- checkCond (WtStreamAndDatagramMux.droppedDatagramCount muxAfterDrop = 1) "unknown datagram increments DroppedDatagramCount" fails
+                | _ -> fails <- checkCond false "unknown datagram -> WtSessionGone" fails
+            | _ -> fails <- checkCond false "encodeDatagramPrefix 12" fails
+
+            let truncDg : int array = [ 0x80 ]
+            let (truncRes, _, cTrunc) = WtStreamAndDatagramMux.demuxDatagram emptyMux (makeView truncDg) (Faults.create 1)
+            match truncRes with
+            | Error WtH3DatagramError ->
+                fails <- checkCond (cTrunc.Fault = FaultKind.FaultTruncated) "truncated datagram varint sets sticky FaultTruncated" fails
+                let (stickyRes, _, cSticky) = WtStreamAndDatagramMux.demuxDatagram emptyMux (makeView truncDg) cTrunc
+                match stickyRes with
+                | Error (WtCursorFault FaultKind.FaultTruncated) ->
+                    fails <- checkCond (cSticky.Fault = FaultKind.FaultTruncated && cSticky.Offset = cTrunc.Offset) "sticky fault preserved on subsequent datagram demux" fails
+                | _ -> fails <- checkCond false "sticky fault must persist on subsequent call" fails
+            | _ -> fails <- checkCond false "truncated datagram varint -> WtH3DatagramError" fails
+
+        // 10. B1: Strict RFC 3629 UTF-8 validation in CLOSE_WEBTRANSPORT_SESSION on BOTH encode & decode!
+        // 10a: Exact Codex wire vector `68 43 05 00 00 00 00 FF` -> WtH3MessageError + sticky FaultInvalidSyntax
+        let codexBadUtf8Wire : int array = [ 0x68; 0x43; 0x05; 0x00; 0x00; 0x00; 0x00; 0xFF ]
+        match WtSessionCodec.decodeCapsule (makeView codexBadUtf8Wire) (Faults.create 8) with
+        | (Error WtH3MessageError, cUtf8Err) ->
+            fails <- checkCond (cUtf8Err.Fault = FaultKind.FaultInvalidSyntax) "Codex vector 68 43 05 00 00 00 00 FF -> WtH3MessageError + sticky FaultInvalidSyntax" fails
+            // Confirm sticky fault propagates on subsequent decode
+            match WtSessionCodec.decodeCapsule (makeView codexBadUtf8Wire) cUtf8Err with
+            | (Error (WtCursorFault FaultKind.FaultInvalidSyntax), cStick) ->
+                fails <- checkCond (cStick.Fault = FaultKind.FaultInvalidSyntax) "sticky FaultInvalidSyntax persists after invalid UTF-8 CLOSE" fails
+            | _ -> fails <- checkCond false "sticky FaultInvalidSyntax must persist" fails
+        | _ -> fails <- checkCond false "Codex vector 68 43 05 00 00 00 00 FF must be rejected with WtH3MessageError" fails
+
+        // 10b: Encode-side rejection of invalid UTF-8 (0xFF, overlong 2-byte C0 AF, surrogate ED A0 80, >U+10FFFF F4 90 80 80, truncated E2 82)
+        let encScratch : int array = Array.zeroCreate 64
+        let encV = View.ofArray encScratch
+        let badByteFF : int array = [ 0xFF ]
+        let badOverlong : int array = [ 0xC0; 0xAF ]
+        let badSurrogate : int array = [ 0xED; 0xA0; 0x80 ]
+        let badAboveMax : int array = [ 0xF4; 0x90; 0x80; 0x80 ]
+        let badTruncUtf8 : int array = [ 0xE2; 0x82 ]
+        match WtSessionCodec.encodeCloseSessionCapsule 0 (makeView badByteFF) 0 1 encV (Faults.create 64) with
+        | (Error WtH3MessageError, cE1) -> fails <- checkCond (cE1.Fault = FaultKind.FaultInvalidSyntax) "encode CLOSE 0xFF -> FaultInvalidSyntax" fails
+        | _ -> fails <- checkCond false "encode CLOSE 0xFF must fail" fails
+        match WtSessionCodec.encodeCloseSessionCapsule 0 (makeView badOverlong) 0 2 encV (Faults.create 64) with
+        | (Error WtH3MessageError, cE2) -> fails <- checkCond (cE2.Fault = FaultKind.FaultInvalidSyntax) "encode CLOSE overlong C0 AF -> FaultInvalidSyntax" fails
+        | _ -> fails <- checkCond false "encode CLOSE overlong C0 AF must fail" fails
+        match WtSessionCodec.encodeCloseSessionCapsule 0 (makeView badSurrogate) 0 3 encV (Faults.create 64) with
+        | (Error WtH3MessageError, cE3) -> fails <- checkCond (cE3.Fault = FaultKind.FaultInvalidSyntax) "encode CLOSE surrogate ED A0 80 -> FaultInvalidSyntax" fails
+        | _ -> fails <- checkCond false "encode CLOSE surrogate ED A0 80 must fail" fails
+        match WtSessionCodec.encodeCloseSessionCapsule 0 (makeView badAboveMax) 0 4 encV (Faults.create 64) with
+        | (Error WtH3MessageError, cE4) -> fails <- checkCond (cE4.Fault = FaultKind.FaultInvalidSyntax) "encode CLOSE >U+10FFFF F4 90 80 80 -> FaultInvalidSyntax" fails
+        | _ -> fails <- checkCond false "encode CLOSE >U+10FFFF must fail" fails
+        match WtSessionCodec.encodeCloseSessionCapsule 0 (makeView badTruncUtf8) 0 2 encV (Faults.create 64) with
+        | (Error WtH3MessageError, cE5) -> fails <- checkCond (cE5.Fault = FaultKind.FaultInvalidSyntax) "encode CLOSE truncated E2 82 -> FaultInvalidSyntax" fails
+        | _ -> fails <- checkCond false "encode CLOSE truncated E2 82 must fail" fails
+
+        // 10c: Decode-side rejection of UTF-16 surrogate in CLOSE capsule
+        let wireSurrogate : int array = [ 0x68; 0x43; 0x07; 0x00; 0x00; 0x00; 0x01; 0xED; 0xA0; 0x80 ]
+        match WtSessionCodec.decodeCapsule (makeView wireSurrogate) (Faults.create 10) with
+        | (Error WtH3MessageError, cSurErr) ->
+            fails <- checkCond (cSurErr.Fault = FaultKind.FaultInvalidSyntax) "decode CLOSE surrogate ED A0 80 -> WtH3MessageError + FaultInvalidSyntax" fails
+        | _ -> fails <- checkCond false "decode CLOSE surrogate must fail" fails
+
+        // 11. Malformed / oversized / truncated CLOSE_WEBTRANSPORT_SESSION & non-zero DRAIN_WEBTRANSPORT_SESSION
+        let badCloseShort : int array = Array.zeroCreate 16
+        let bcsV = View.ofArray badCloseShort
+        let cS1 = QuicVarInt.encodeVarIntInto bcsV (Faults.create 16) CAPSULE_CLOSE_WEBTRANSPORT_SESSION
+        let cS2 = QuicVarInt.encodeVarIntInto bcsV cS1 2
+        let cS3 = Faults.writeU16Be bcsV cS2 0x1122
+        match WtSessionCodec.decodeCapsule (View.asReadOnly bcsV) (Faults.create cS3.Offset) with
+        | (Error WtH3MessageError, cErr) ->
+            fails <- checkCond (cErr.Fault = FaultKind.FaultInvalidSyntax) "CLOSE length < 4 -> H3_MESSAGE_ERROR + FaultInvalidSyntax" fails
+        | _ -> fails <- checkCond false "CLOSE length < 4 should fail with WtH3MessageError" fails
+
+        let badCloseHuge : int array = Array.zeroCreate 16
+        let bchV = View.ofArray badCloseHuge
+        let cH1 = QuicVarInt.encodeVarIntInto bchV (Faults.create 16) CAPSULE_CLOSE_WEBTRANSPORT_SESSION
+        let cH2 = QuicVarInt.encodeVarIntInto bchV cH1 (4 + WT_MAX_CLOSE_REASON_BYTES + 1)
+        match WtSessionCodec.decodeCapsule (View.asReadOnly bchV) (Faults.create cH2.Offset) with
+        | (Error WtH3MessageError, cErr) ->
+            fails <- checkCond (cErr.Fault = FaultKind.FaultLengthOverflow) "CLOSE length > 1028 -> H3_MESSAGE_ERROR + FaultLengthOverflow" fails
+        | _ -> fails <- checkCond false "CLOSE length > 1028 should fail with WtH3MessageError" fails
+
+        let badCloseTrunc : int array = Array.zeroCreate 32
+        let bctV = View.ofArray badCloseTrunc
+        let cT1 = QuicVarInt.encodeVarIntInto bctV (Faults.create 32) CAPSULE_CLOSE_WEBTRANSPORT_SESSION
+        let cT2 = QuicVarInt.encodeVarIntInto bctV cT1 10
+        let cT3 = Faults.writeU32Be bctV cT2 0x00000001
+        match WtSessionCodec.decodeCapsule (View.asReadOnly bctV) (Faults.create cT3.Offset) with
+        | (Error WtH3MessageError, cErr) ->
+            fails <- checkCond (cErr.Fault = FaultKind.FaultTruncated) "CLOSE truncated payload -> H3_MESSAGE_ERROR + FaultTruncated" fails
+        | _ -> fails <- checkCond false "CLOSE truncated payload should fail with WtH3MessageError" fails
+
+        let badDrain : int array = Array.zeroCreate 16
+        let bdV = View.ofArray badDrain
+        let cD1 = QuicVarInt.encodeVarIntInto bdV (Faults.create 16) CAPSULE_DRAIN_WEBTRANSPORT_SESSION
+        let cD2 = QuicVarInt.encodeVarIntInto bdV cD1 1
+        let cD3 = Faults.writeOctet bdV cD2 0x00
+        match WtSessionCodec.decodeCapsule (View.asReadOnly bdV) (Faults.create cD3.Offset) with
+        | (Error WtH3MessageError, cErr) ->
+            fails <- checkCond (cErr.Fault = FaultKind.FaultInvalidSyntax) "DRAIN non-zero length -> H3_MESSAGE_ERROR + FaultInvalidSyntax" fails
+        | _ -> fails <- checkCond false "DRAIN non-zero length should fail with WtH3MessageError" fails
+    | _ -> fails <- checkCond false "neg settings baseline" fails
+    fails
+
+/// Fault-Injection Negative Control (B8 non-vacuous populated-session teardown + Boyland share reclamation):
+/// Abrupt parent Extended CONNECT stream closure with POPULATED session state (2 bidi + 2 uni child streams,
+/// 2 bridged MoQ subgroup streams, 2 subscriptions, 1 announcement, 6 tracked Boyland share handles).
+/// Verifies genuine onSubgroupStreamResetChecked, zero fresh-object substitution, exact share handle
+/// reclamation (ReleasedShareHandles = 6, RemainingOwnedShares = 0), zero leaked slots, post-close
+/// WT_SESSION_GONE, and multi-session isolation.
+let testFaultInjectionParentConnectClosureCascade () : int =
+    let mutable fails = 0
+    match WtSessionCodec.makeWebTransportServerH3Settings 4,
+          WtSessionCodec.makeWebTransportClientH3Settings 4 with
+    | Ok srvS, Ok cliS ->
+        let sessSid = makeSid 8 // QuarterStreamId = 2
+        let hdrs = WtSessionCodec.buildConnectRequestHeaders "relay.braidpoint.dev" "/moq" "https://app.braidpoint.dev"
+        let allowed : string array = [ "https://app.braidpoint.dev" ]
+        match WtSessionCodec.openSession sessSid srvS cliS true hdrs allowed,
+              WtStreamAndDatagramMux.createMux 4 with
+        | Ok sess, Ok mux0 ->
+            match WtStreamAndDatagramMux.registerSession mux0 sess with
+            | Ok mux1 ->
+                match WtMoqBridge.createBridge mux1 sess.SessionId MoqEndpointRole.MoqEndpointServer MoqRole.MoqRolePubSub 16 with
+                | Ok br0 ->
+                    let auxBuf : int array = Array.zeroCreate 512
+                    let auxV = View.ofArray auxBuf
+                    let (ns, nsLen) = buildTwoPartNamespace auxV (String.toBytes "relay") (String.toBytes "cam")
+                    let tn1 = writeSliceBytes auxV nsLen (String.toBytes "track-a")
+                    let tn2 = writeSliceBytes auxV (nsLen + tn1.Len) (String.toBytes "track-b")
+                    let auxRo = View.asReadOnly auxV
+
+                    let ctrlWire : int array = Array.zeroCreate 1024
+                    let ctrlV = View.ofArray ctrlWire
+                    let cSetup : MoqClientSetupMsg = {
+                        VersionCount = 1; Version0 = MOQT_DRAFT_10; Version1 = 0; Version2 = 0; Version3 = 0
+                        HasPath = false; Path = MoqTypes.emptySpan (); HasMaxSubscribeId = true; MaxSubscribeId = 16
+                    }
+                    let subA : MoqSubscribeMsg = {
+                        SubscribeId = 0; TrackAlias = 101; Namespace = ns; TrackName = tn1
+                        TrackNameHash = MoqTypes.computeSpanHash auxRo tn1.Offset tn1.Len
+                        SubscriberPriority = 10; GroupOrder = GroupOrder.GroupOrderAscending
+                        FilterType = FilterType.FilterLatestObject; StartGroup = 0; StartObject = 0; EndGroup = 0
+                    }
+                    let subB : MoqSubscribeMsg = {
+                        SubscribeId = 2; TrackAlias = 102; Namespace = ns; TrackName = tn2
+                        TrackNameHash = MoqTypes.computeSpanHash auxRo tn2.Offset tn2.Len
+                        SubscriberPriority = 20; GroupOrder = GroupOrder.GroupOrderAscending
+                        FilterType = FilterType.FilterLatestObject; StartGroup = 0; StartObject = 0; EndGroup = 0
+                    }
+                    match WtMoqBridge.encodeControlStreamPrefix br0 ctrlV (Faults.create 1024) with
+                    | (Ok c0, _) ->
+                        match MoqWireCodec.encodeControlMessage ctrlV c0 auxRo (MsgClientSetup cSetup) with
+                        | (Ok c1, _) ->
+                            match MoqWireCodec.encodeControlMessage ctrlV c1 auxRo (MsgAnnounce { Namespace = ns }) with
+                            | (Ok c2, _) ->
+                                match MoqWireCodec.encodeControlMessage ctrlV c2 auxRo (MsgSubscribe subA) with
+                                | (Ok c3, _) ->
+                                    match MoqWireCodec.encodeControlMessage ctrlV c3 auxRo (MsgSubscribe subB) with
+                                    | (Ok c4, _) ->
+                                        let ctrlRo = View.asReadOnly ctrlV
+                                        match WtMoqBridge.bindControlBidiStream br0 (makeSid 12) ctrlRo (Faults.create c4.Offset) with
+                                        | (Ok (_, br1), cc0) ->
+                                            // B7: explicitly match EVERY control-frame step (zero discarded results!)
+                                            match WtMoqBridge.stepControlFrame br1 ctrlRo cc0 false with
+                                            | (Ok (MsgClientSetup _), br2, cc1) ->
+                                                match WtMoqBridge.stepControlFrame br2 ctrlRo cc1 false with
+                                                | (Ok (MsgAnnounce _), br3, cc2) ->
+                                                    match WtMoqBridge.stepControlFrame br3 ctrlRo cc2 false with
+                                                    | (Ok (MsgSubscribe _), br4, cc3) ->
+                                                        match WtMoqBridge.stepControlFrame br4 ctrlRo cc3 false with
+                                                        | (Ok (MsgSubscribe _), br5, cc4) ->
+                                                            fails <- checkCond (cc4.Offset = c4.Offset) "all 4 MoQ control frames consumed cleanly" fails
+
+                                                            // 2. Open an additional non-MoQ bidi child stream (streamId 16) directly on br5.Mux
+                                                            let extraBidi : int array = Array.zeroCreate 32
+                                                            let ebV = View.ofArray extraBidi
+                                                            match WtStreamAndDatagramMux.encodeBidiStreamPrefix sess.SessionId ebV (Faults.create 32) with
+                                                            | (Ok cEb, _) ->
+                                                                match WtStreamAndDatagramMux.acceptBidiStream br5.Mux (makeSid 16) (View.asReadOnly ebV) (Faults.create cEb.Offset) with
+                                                                | (Ok (_, muxWithExtraBidi), _) ->
+                                                                    let br5b = WtMoqBridge.updateMux br5 muxWithExtraBidi
+
+                                                                    // 3. Open 2 concurrent bridged MoQ Subgroup uni streams (streamId 18 for alias 101, streamId 22 for alias 102)
+                                                                    let sg1Buf : int array = Array.zeroCreate 64
+                                                                    let sg2Buf : int array = Array.zeroCreate 64
+                                                                    let sg1V = View.ofArray sg1Buf
+                                                                    let sg2V = View.ofArray sg2Buf
+                                                                    let hdr1 : MoqSubgroupHeader = { TrackAlias = 101; GroupId = 1; SubgroupId = 0; PublisherPriority = 10 }
+                                                                    let hdr2 : MoqSubgroupHeader = { TrackAlias = 102; GroupId = 1; SubgroupId = 1; PublisherPriority = 20 }
+                                                                    match WtMoqBridge.encodeSubgroupStreamOpenHeader br5b hdr1 sg1V (Faults.create 64),
+                                                                          WtMoqBridge.encodeSubgroupStreamOpenHeader br5b hdr2 sg2V (Faults.create 64) with
+                                                                    | (Ok cSg1, _), (Ok cSg2, _) ->
+                                                                        let (rSg1, br6, _) = WtMoqBridge.openIncomingSubgroupUniStream br5b (makeSid 18) (View.asReadOnly sg1V) (Faults.create cSg1.Offset)
+                                                                        let (rSg2, br7, _) = WtMoqBridge.openIncomingSubgroupUniStream br6 (makeSid 22) (View.asReadOnly sg2V) (Faults.create cSg2.Offset)
+                                                                        match rSg1, rSg2 with
+                                                                        | Ok _, Ok _ ->
+                                                                            // B8: Verify POPULATED session state BEFORE teardown via live lookupSession!
+                                                                            match WtStreamAndDatagramMux.lookupSession br7.Mux sess.SessionId with
+                                                                            | Ok liveSess ->
+                                                                                fails <- checkCond (liveSess.ActiveBidiStreams = 2 && liveSess.ActiveUniStreams = 2) "pre-teardown live WtSession POPULATED: ActiveBidiStreams=2, ActiveUniStreams=2" fails
+                                                                                fails <- checkCond (WtStreamAndDatagramMux.muxSessionChildCount br7.Mux sess.SessionId = 4) "pre-teardown muxSessionChildCount = 4" fails
+                                                                                fails <- checkCond (WtStreamAndDatagramMux.activeSessionCount br7.Mux = 1) "pre-teardown ActiveSessions = 1" fails
+                                                                                fails <- checkCond (WtStreamAndDatagramMux.activeChildStreamCount br7.Mux = 4) "pre-teardown ActiveChildStreams = 4" fails
+                                                                                fails <- checkCond (MoqDataMapper.activeSubgroupCount br7.MoqData = 2) "pre-teardown MoQ active subgroups = 2" fails
+                                                                                fails <- checkCond (MoqControlStateMachine.activeSubscriptionCount br7.MoqControl = 2) "pre-teardown MoQ active subs = 2" fails
+                                                                                fails <- checkCond (MoqControlStateMachine.activeAnnounceCount br7.MoqControl = 1) "pre-teardown MoQ active announces = 1" fails
+                                                                                let initialShares = WtMoqBridge.activeOwnedShareCount br7
+                                                                                fails <- checkCond (initialShares = 6 && WtMoqBridge.countOccupiedShareSlots br7 = 6 && WtMoqBridge.activeFractionSum br7 = 6 * WT_BOYLAND_SHARE_UNIT && WtMoqBridge.ownerRemainingFraction br7 = WT_BOYLAND_FRAC_FULL - 6 * WT_BOYLAND_SHARE_UNIT) "pre-teardown Boyland owned share handles = 6 (98304 frac active, 950272 remaining)" fails
+
+                                                                                // FAULT INJECTION: abruptly close parent Extended CONNECT stream on the POPULATED liveSess!
+                                                                                let closedSess = WtSessionCodec.onConnectStreamClosed liveSess
+                                                                                fails <- checkCond (closedSess.State = WtSessionState.WtSessionClosed && closedSess.ActiveBidiStreams = 0 && closedSess.ActiveUniStreams = 0) "WtSessionCodec.onConnectStreamClosed transitions populated (2,2) -> closed (0,0)" fails
+
+                                                                                let td = WtMoqBridge.onConnectStreamClosed br7
+                                                                                fails <- checkCond (td.TeardownSucceeded && td.TeardownCode = 1) "cascade TeardownSucceeded = true (TeardownCode = 1)" fails
+                                                                                fails <- checkCond (td.TerminatedWtChildStreams = 4) "cascade terminated all 4 child streams" fails
+                                                                                fails <- checkCond (td.ResetMoqSubgroups = 2) "cascade genuinely reset both MoQ subgroup streams" fails
+                                                                                fails <- checkCond (td.ReleasedSubscriptions = 2) "cascade genuinely released both MoQ subscriptions" fails
+                                                                                fails <- checkCond (td.ReleasedAnnounces = 1) "cascade genuinely released MoQ announcement" fails
+                                                                                fails <- checkCond (td.ReleasedFetches = 0) "cascade released 0 fetches" fails
+                                                                                fails <- checkCond (td.ReleasedMoqBindingsCount = 6 && td.Bridge.ReleasedMoqBindingsCount = 6) "ReleasedMoqBindingsCount = 6 exact" fails
+                                                                                fails <- checkCond (td.ReleasedShareHandles = initialShares && td.RemainingOwnedShares = 0 && td.OwnerRemainingAfter = WT_BOYLAND_FRAC_FULL && td.ActiveFractionSumAfter = 0 && WtMoqBridge.activeOwnedShareCount td.Bridge = 0 && WtMoqBridge.countOccupiedShareSlots td.Bridge = 0 && WtMoqBridge.ownerRemainingFraction td.Bridge = WT_BOYLAND_FRAC_FULL && WtMoqBridge.activeFractionSum td.Bridge = 0) "all 6 Boyland ownership shares genuinely released and reconverged to 1048576 (ActiveFractionSumAfter = 0)" fails
+                                                                                let mutable tdFracSum = 0
+                                                                                let mutable tdToksOk = true
+                                                                                let mutable ti = 0
+                                                                                while ti < td.ReleasedShareHandles do
+                                                                                    if td.ReleasedShareTokens.[ti] < 1 || td.ReleasedShareFractions.[ti] <> WT_BOYLAND_SHARE_UNIT then
+                                                                                        tdToksOk <- false
+                                                                                    tdFracSum <- tdFracSum + td.ReleasedShareFractions.[ti]
+                                                                                    ti <- ti + 1
+                                                                                fails <- checkCond (tdToksOk && tdFracSum = 6 * WT_BOYLAND_SHARE_UNIT) "ReleasedShareTokens & ReleasedShareFractions expose all 6 released slab shares (98304 frac)" fails
+
+                                                                                // B8 fail-closed share-table saturation control: saturate all 64 Boyland share slots,
+                                                                                // verify 65th acquireOwnedShare AND openLocalSubgroupStream fail closed with WtCapacityExceeded
+                                                                                // without mutating bridge, mux, or output buffer, then release 1 share and verify exact conservation!
+                                                                                let mutable satBr = br0
+                                                                                let mutable satShareOk = true
+                                                                                let mutable si = 0
+                                                                                while si < WT_MAX_OWNED_SHARES && satShareOk do
+                                                                                    match WtMoqBridge.acquireOwnedShare satBr WT_SHARE_KIND_SUBSCRIPTION (1000 + si) with
+                                                                                    | Ok (nextSatBr, tokId) ->
+                                                                                        if tokId < 1 then satShareOk <- false
+                                                                                        satBr <- nextSatBr
+                                                                                    | Error _ -> satShareOk <- false
+                                                                                    si <- si + 1
+                                                                                fails <- checkCond (satShareOk && WtMoqBridge.activeOwnedShareCount satBr = WT_MAX_OWNED_SHARES && WtMoqBridge.ownerRemainingFraction satBr = 0 && WtMoqBridge.activeFractionSum satBr = WT_BOYLAND_FRAC_FULL) "B8: saturating all 64 Boyland shares reaches OwnerRemaining = 0, ActiveFractionSum = 1048576" fails
+                                                                                match WtMoqBridge.acquireOwnedShare satBr WT_SHARE_KIND_SUBSCRIPTION 9999 with
+                                                                                | Error WtCapacityExceeded -> ()
+                                                                                | _ -> fails <- checkCond false "B8: 65th acquireOwnedShare must fail closed with WtCapacityExceeded" fails
+                                                                                let satUniBuf : int array = Array.zeroCreate 64
+                                                                                let satSgHdr : MoqSubgroupHeader = { TrackAlias = 101; GroupId = 1; SubgroupId = 0; PublisherPriority = 10 }
+                                                                                match WtMoqBridge.openLocalSubgroupStream satBr (makeSid 31) satSgHdr (View.ofArray satUniBuf) (Faults.create 64) with
+                                                                                | (Error WtCapacityExceeded, cSatUnchanged) ->
+                                                                                    fails <- checkCond (cSatUnchanged.Offset = 0 && not (WtStreamAndDatagramMux.hasChildStream satBr.Mux 8 31)) "B8: openLocalSubgroupStream fails closed with WtCapacityExceeded before mutating mux or output buffer" fails
+                                                                                | _ -> fails <- checkCond false "B8: openLocalSubgroupStream on saturated bridge must fail closed with WtCapacityExceeded" fails
+                                                                                match WtMoqBridge.releaseOwnedShare satBr 0 with
+                                                                                | Ok relOneBr ->
+                                                                                    fails <- checkCond (WtMoqBridge.activeOwnedShareCount relOneBr = WT_MAX_OWNED_SHARES - 1 && WtMoqBridge.countOccupiedShareSlots relOneBr = WT_MAX_OWNED_SHARES - 1 && WtMoqBridge.ownerRemainingFraction relOneBr = WT_BOYLAND_SHARE_UNIT && WtMoqBridge.activeFractionSum relOneBr = WT_BOYLAND_FRAC_FULL - WT_BOYLAND_SHARE_UNIT && WtMoqBridge.ownerRemainingFraction relOneBr + WtMoqBridge.countOccupiedShareSlots relOneBr * WT_BOYLAND_SHARE_UNIT = WT_BOYLAND_FRAC_FULL) "B8: releaseOwnedShare restores exactly WT_BOYLAND_SHARE_UNIT (16384) back to OwnerRemaining" fails
+                                                                                    // B8 Cycle 3 regression: double-releasing inactive slot 0 MUST fail closed with FaultProtocolViolation
+                                                                                    // and preserve exact occupancy (63) + OwnerRemaining (16384) + ActiveFractionSum (1032192) = 1048576!
+                                                                                    match WtMoqBridge.releaseOwnedShare relOneBr 0 with
+                                                                                    | Error (WtCursorFault FaultKind.FaultProtocolViolation) ->
+                                                                                        fails <- checkCond (WtMoqBridge.countOccupiedShareSlots relOneBr = 63 && WtMoqBridge.activeOwnedShareCount relOneBr = 63 && WtMoqBridge.ownerRemainingFraction relOneBr = 16384 && WtMoqBridge.activeFractionSum relOneBr = 1032192 && WtMoqBridge.ownerRemainingFraction relOneBr + WtMoqBridge.countOccupiedShareSlots relOneBr * WT_BOYLAND_SHARE_UNIT = WT_BOYLAND_FRAC_FULL) "B8: double-release of inactive slot 0 rejected with FaultProtocolViolation and preserves exact 1.0 Boyland conservation" fails
+                                                                                    | _ -> fails <- checkCond false "B8: double-release of inactive slot 0 must fail closed with FaultProtocolViolation" fails
+                                                                                | Error _ ->
+                                                                                    fails <- checkCond false "B8: releasing occupied slot 0 on saturated bridge must succeed" fails
+                                                                                fails <- checkCond (td.RemainingSessions = 0 && WtStreamAndDatagramMux.activeSessionCount td.Bridge.Mux = 0) "ActiveSessions = 0 after cascade" fails
+                                                                                fails <- checkCond (WtStreamAndDatagramMux.countOccupiedSessionSlots td.Bridge.Mux = 0) "0 occupied session table slots (zero leak)" fails
+                                                                                fails <- checkCond (td.RemainingChildStreams = 0 && WtStreamAndDatagramMux.activeChildStreamCount td.Bridge.Mux = 0) "ActiveChildStreams = 0 after cascade" fails
+                                                                                fails <- checkCond (WtStreamAndDatagramMux.countOccupiedChildSlots td.Bridge.Mux = 0) "0 occupied child-stream table slots (zero leak)" fails
+                                                                                fails <- checkCond (td.RemainingMoqSubgroups = 0 && MoqDataMapper.activeSubgroupCount td.Bridge.MoqData = 0 && MoqDataMapper.countActiveSubgroupSlots td.Bridge.MoqData = 0 && td.Bridge.MoqData.SubgroupResetCount = 2) "real post-reset MoqDataMapper has 0 active subgroups and SubgroupResetCount = 2" fails
+                                                                                fails <- checkCond (td.Bridge.MoqControl.Phase = MoqSessionPhase.MoqSessionClosed && MoqControlStateMachine.activeSubscriptionCount td.Bridge.MoqControl = 0 && MoqControlStateMachine.countOccupiedSubSlots td.Bridge.MoqControl = 0 && MoqControlStateMachine.countOccupiedAnnSlots td.Bridge.MoqControl = 0) "real post-teardown MoqControl closed with 0 leaked bindings" fails
+                                                                                fails <- checkCond (td.Bridge.IsClosed && td.Bridge.ControlStreamId = -1) "bridge marked closed and control stream unbound" fails
+
+                                                                                // Post-teardown datagram for Quarter Stream ID 2 (SessionId 8) MUST be dropped cleanly with WT_SESSION_GONE
+                                                                                let orphanDg : int array = [ 0x02; 0x01; 0x65; 0x01; 0x00; 0x00; 0x00; 0xAA ]
+                                                                                let guard = makeDefaultDgramGuard 1200 1200
+                                                                                let (orphanRes, brAfterOrphan, _) = WtMoqBridge.receiveMoqDatagram td.Bridge guard (makeView orphanDg) (Faults.create 8)
+                                                                                match orphanRes with
+                                                                                | Error WtSessionGone ->
+                                                                                    fails <- checkCond (WtStreamAndDatagramMux.droppedDatagramCount brAfterOrphan.Mux = 1) "orphaned datagram dropped cleanly (WT_SESSION_GONE)" fails
+                                                                                | _ -> fails <- checkCond false "post-close datagram must return WtSessionGone" fails
+
+                                                                                // Post-teardown incoming 0x41 bidi stream for closed SessionId 8 MUST return WT_SESSION_GONE
+                                                                                match WtStreamAndDatagramMux.acceptBidiStream brAfterOrphan.Mux (makeSid 24) (View.asReadOnly ebV) (Faults.create cEb.Offset) with
+                                                                                | (Error WtSessionGone, _) -> ()
+                                                                                | _ -> fails <- checkCond false "post-close bidi stream must return WtSessionGone" fails
+
+                                                                                // Multi-session isolation: open Session 4 and Session 12, close Session 4, verify Session 12 survives intact
+                                                                                match WtSessionCodec.openSession (makeSid 4) srvS cliS true hdrs allowed,
+                                                                                      WtSessionCodec.openSession (makeSid 12) srvS cliS true hdrs allowed,
+                                                                                      WtStreamAndDatagramMux.createMux 4 with
+                                                                                | Ok sA, Ok sB, Ok isoMux0 ->
+                                                                                    match WtStreamAndDatagramMux.registerSession isoMux0 sA with
+                                                                                    | Ok isoMux1 ->
+                                                                                        match WtStreamAndDatagramMux.registerSession isoMux1 sB with
+                                                                                        | Ok isoMux2 ->
+                                                                                            let pA : int array = Array.zeroCreate 16
+                                                                                            let pB : int array = Array.zeroCreate 16
+                                                                                            match WtStreamAndDatagramMux.encodeBidiStreamPrefix 4 (View.ofArray pA) (Faults.create 16),
+                                                                                                  WtStreamAndDatagramMux.encodeUniStreamPrefix 12 (View.ofArray pB) (Faults.create 16) with
+                                                                                            | (Ok cPA, _), (Ok cPB, _) ->
+                                                                                                match WtStreamAndDatagramMux.acceptBidiStream isoMux2 (makeSid 20) (makeView pA) (Faults.create cPA.Offset) with
+                                                                                                | (Ok (_, isoMux3), _) ->
+                                                                                                    match WtStreamAndDatagramMux.acceptUniStream isoMux3 (makeSid 26) (makeView pB) (Faults.create cPB.Offset) with
+                                                                                                    | (Ok (_, isoMux4), _) ->
+                                                                                                        let cIso1 = WtStreamAndDatagramMux.closeSessionAndCascade isoMux4 4
+                                                                                                        fails <- checkCond (cIso1.SessionFound && cIso1.TerminatedChildCount = 1 && cIso1.TerminatedBidiCount = 1 && cIso1.RemainingSessions = 1 && cIso1.RemainingChildStreams = 1) "multi-session isolation: closing session 4 preserves session 12" fails
+                                                                                                        fails <- checkCond (WtStreamAndDatagramMux.hasOpenSession cIso1.Mux 12 && not (WtStreamAndDatagramMux.hasOpenSession cIso1.Mux 4)) "session 12 still open, session 4 gone" fails
+                                                                                                        let cIso2 = WtStreamAndDatagramMux.closeSessionAndCascade cIso1.Mux 12
+                                                                                                        fails <- checkCond (cIso2.SessionFound && cIso2.TerminatedChildCount = 1 && cIso2.TerminatedUniCount = 1 && cIso2.RemainingSessions = 0 && cIso2.RemainingChildStreams = 0) "closing session 12 reaches 0 sessions and 0 children" fails
+                                                                                                    | _ -> fails <- checkCond false "iso acceptUniStream 26" fails
+                                                                                                | _ -> fails <- checkCond false "iso acceptBidiStream 20" fails
+                                                                                            | _ -> fails <- checkCond false "iso encode prefixes" fails
+                                                                                        | Error _ -> fails <- checkCond false "iso registerSession sB" fails
+                                                                                    | Error _ -> fails <- checkCond false "iso registerSession sA" fails
+                                                                                | _ -> fails <- checkCond false "iso setup" fails
+                                                                            | Error _ -> fails <- checkCond false "lookupSession pre-teardown liveSess" fails
+                                                                        | _ -> fails <- checkCond false "open 2 bridged MoQ subgroup streams" fails
+                                                                    | _ -> fails <- checkCond false "encode 2 MoQ subgroup stream headers" fails
+                                                                | _ -> fails <- checkCond false "accept extra bidi child stream 16" fails
+                                                            | _ -> fails <- checkCond false "encode extra bidi prefix" fails
+                                                        | _ -> fails <- checkCond false "stepControlFrame subB" fails
+                                                    | _ -> fails <- checkCond false "stepControlFrame subA" fails
+                                                | _ -> fails <- checkCond false "stepControlFrame announce" fails
+                                            | _ -> fails <- checkCond false "stepControlFrame clientSetup" fails
+                                        | _ -> fails <- checkCond false "bind control bidi stream for fault test" fails
+                                    | _ -> fails <- checkCond false "encode subB" fails
+                                | _ -> fails <- checkCond false "encode subA" fails
+                            | _ -> fails <- checkCond false "encode announce" fails
+                        | _ -> fails <- checkCond false "encode client setup" fails
+                    | _ -> fails <- checkCond false "encode control stream prefix" fails
+                | Error _ -> fails <- checkCond false "createBridge for fault test" fails
+            | Error _ -> fails <- checkCond false "registerSession for fault test" fails
+        | _ -> fails <- checkCond false "openSession / createMux for fault test" fails
+    | _ -> fails <- checkCond false "fault settings" fails
+    fails
+
+[<EntryPoint>]
+let main (_args: string array) : int =
+    let mutable totalFails = 0
+    totalFails <- totalFails + testH3NegotiationAndStreamDatagramMux ()
+    totalFails <- totalFails + testWtMoqBridgeEndToEnd ()
+    totalFails <- totalFails + testWtBareWireChannelRoundTrip ()
+    totalFails <- totalFails + testCapsuleRoundTrips ()
+    totalFails <- totalFails + testExactReasonNegativeControls ()
+    totalFails <- totalFails + testFaultInjectionParentConnectClosureCascade ()
+    if totalFails = 0 then
+        Console.writeln "HttpWebTransportTests: ALL PASSED"
+        0
+    else
+        Console.ewriteln $"HttpWebTransportTests: FAILED ({totalFails} failure(s))"
+        1

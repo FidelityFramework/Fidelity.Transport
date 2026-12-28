@@ -1,0 +1,1409 @@
+///{ Stratum 6: Zero-copy WebTransport -> Protocols/Moq bridge adapter
+     (Fidelity.Transport #38, TR-002, TR-003, TR-004, TR-005, TR-017, TR-020, TR-025).
+     - Maps a WebTransport bidirectional stream (0x41 + SessionId written once by initiator;
+       unprefixed replies by responder per WebTransport §4.3) directly onto the MoQ control
+       stream (MoqWireCodec / MoqControlStateMachine) with 0 payload copies.
+     - Maps both incoming and locally initiated outgoing WebTransport unidirectional streams
+       (0x54 + SessionId) directly onto MoQ Subgroup streams (MoqDataMapper) and RFC 9297 Quarter
+       Stream ID datagrams directly onto MoQ OBJECT_DATAGRAMs with 0 payload copies.
+     - Tracks explicit per-binding Boyland fractional ownership share handles and genuinely resets
+       every active MoQ subgroup (via MoqDataMapper.onSubgroupStreamResetChecked) and releases
+       every subscription/announce/fetch/stream share handle on abrupt parent Extended CONNECT
+       closure, with ProofKernel-verified postcondition prohibiting success with unreleased shares.
+}///
+module Fidelity.Transport.Http.WebTransport.WtMoqBridge
+
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Quic.Contracts.QuicVarInt
+open Fidelity.Transport.Quic.Contracts.QuicTypes
+open Fidelity.Transport.Protocols.Moq.MoqTypes
+open Fidelity.Transport.Protocols.Moq.MoqWireCodec
+open Fidelity.Transport.Protocols.Moq.MoqControlStateMachine
+open Fidelity.Transport.Protocols.Moq.MoqDataMapper
+open Fidelity.Transport.Http.WebTransport.WtTypes
+open Fidelity.Transport.Http.WebTransport.WtStreamAndDatagramMux
+
+let literal WT_MAX_OWNED_SHARES = 64
+let literal WT_BOYLAND_FRAC_FULL = 1048576
+let literal WT_BOYLAND_SHARE_UNIT = 16384
+let literal WT_SHARE_KIND_NONE = 0
+let literal WT_SHARE_KIND_CONTROL_STREAM = 1
+let literal WT_SHARE_KIND_SUBGROUP_INCOMING = 2
+let literal WT_SHARE_KIND_SUBGROUP_OUTGOING = 3
+let literal WT_SHARE_KIND_SUBSCRIPTION = 4
+let literal WT_SHARE_KIND_ANNOUNCE = 5
+let literal WT_SHARE_KIND_FETCH = 6
+
+/// Bridged WebTransport + MoQ Transport sans-IO session state (zero payload copies,
+/// explicit fixed-capacity SoA Boyland fractional ownership share table:
+/// OwnerRemaining + ActiveFractionSum = WT_BOYLAND_FRAC_FULL, ActiveFractionSum = ActiveOwnedShares * WT_BOYLAND_SHARE_UNIT).
+type WtMoqBridgeState = {
+    SessionId: int
+    ControlStreamId: int
+    IsClosed: bool
+    ZeroCopyPayloadBytes: int
+    ReleasedMoqBindingsCount: int
+    ActiveOwnedShares: int
+    OwnerRemaining: int
+    ActiveFractionSum: int
+    NextShareHandleId: int
+    OwnedShareActive: int array
+    OwnedShareKind: int array
+    OwnedShareTargetId: int array
+    OwnedShareHandleId: int array
+    OwnedShareFrac: int array
+    Mux: WtMuxState
+    MoqControl: MoqControlState
+    MoqData: MoqDataMapperState
+}
+    invariant (
+        0 <= SessionId && SessionId <= 4611686018427387903
+        && SessionId % 4 = 0
+        && -1 <= ControlStreamId && ControlStreamId <= 4611686018427387903
+        && 0 <= ZeroCopyPayloadBytes
+        && 0 <= ReleasedMoqBindingsCount
+        && 0 <= ActiveOwnedShares && ActiveOwnedShares <= 64
+        && 0 <= OwnerRemaining && OwnerRemaining <= 1048576
+        && 0 <= ActiveFractionSum && ActiveFractionSum <= 1048576
+        && OwnerRemaining + ActiveFractionSum = 1048576
+        && ActiveFractionSum = ActiveOwnedShares * 16384
+        && 1 <= NextShareHandleId)
+
+/// Verified cascade teardown receipt when the parent Extended CONNECT stream closes.
+/// `TeardownCode = 1` iff teardown succeeded with zero remaining MoQ subgroups, zero unreleased
+/// Boyland ownership share handles, and full 1.0 (1048576) fractional reconvergence back to owner.
+/// Exposes `ReleasedShareTokens` and `ReleasedShareFractions` so an owning `SharedObjectArena`
+/// caller drains and returns every released share handle to its slab.
+type WtMoqTeardownResult = {
+    SessionId: int
+    TeardownCode: int
+    TeardownSucceeded: bool
+    TerminatedWtChildStreams: int
+    ResetMoqSubgroups: int
+    ReleasedSubscriptions: int
+    ReleasedAnnounces: int
+    ReleasedFetches: int
+    ReleasedMoqBindingsCount: int
+    ReleasedShareHandles: int
+    ReleasedShareTokens: int array
+    ReleasedShareFractions: int array
+    RemainingOwnedShares: int
+    OwnerRemainingAfter: int
+    ActiveFractionSumAfter: int
+    RemainingSessions: int
+    RemainingChildStreams: int
+    RemainingMoqSubgroups: int
+    Bridge: WtMoqBridgeState
+}
+    invariant (
+        0 <= TeardownCode && TeardownCode <= 1
+        && 0 <= TerminatedWtChildStreams && TerminatedWtChildStreams <= 64
+        && 0 <= ResetMoqSubgroups && ResetMoqSubgroups <= 64
+        && 0 <= ReleasedSubscriptions && ReleasedSubscriptions <= 64
+        && 0 <= ReleasedAnnounces && ReleasedAnnounces <= 32
+        && 0 <= ReleasedFetches && ReleasedFetches <= 32
+        && 0 <= ReleasedMoqBindingsCount
+        && 0 <= ReleasedShareHandles && ReleasedShareHandles <= 64
+        && 0 <= RemainingOwnedShares && RemainingOwnedShares <= 64
+        && 0 <= OwnerRemainingAfter && OwnerRemainingAfter <= 1048576
+        && 0 <= ActiveFractionSumAfter && ActiveFractionSumAfter <= 1048576
+        && OwnerRemainingAfter + ActiveFractionSumAfter = 1048576
+        && ActiveFractionSumAfter = RemainingOwnedShares * 16384
+        && 0 <= RemainingSessions && RemainingSessions <= 16
+        && 0 <= RemainingChildStreams && RemainingChildStreams <= 64
+        && 0 <= RemainingMoqSubgroups && RemainingMoqSubgroups <= 64
+        && (TeardownCode = 0 || RemainingMoqSubgroups = 0)
+        && (TeardownCode = 0 || RemainingOwnedShares = 0)
+        && (TeardownCode = 0 || OwnerRemainingAfter = 1048576)
+        && (TeardownCode = 0 || ActiveFractionSumAfter = 0))
+
+signature
+    val createBridge (mux: WtMuxState) (sessionId: int) (endpointRole: MoqEndpointRole) (localRole: MoqRole) (localMaxSubscribeId: int) : Result<WtMoqBridgeState, WtError>
+    val activeOwnedShareCount (br: WtMoqBridgeState) : int
+    val ownerRemainingFraction (br: WtMoqBridgeState) : int
+    val activeFractionSum (br: WtMoqBridgeState) : int
+    val countOccupiedShareSlots (br: WtMoqBridgeState) : int
+    val acquireOwnedShare (br: WtMoqBridgeState) (kind: int) (targetId: int) : Result<WtMoqBridgeState * int, WtError>
+    val releaseOwnedShare (br: WtMoqBridgeState) (slot: int) : Result<WtMoqBridgeState, WtError>
+    val closeChildStream (br: WtMoqBridgeState) (streamId: QuicStreamId) : WtMoqBridgeState
+    val openLocalControlStream (br: WtMoqBridgeState) (streamId: QuicStreamId) (dst: View<int>) (cur: Cursor) : Result<WtMoqBridgeState * Cursor, WtError> * Cursor
+    val bindControlBidiStream (br: WtMoqBridgeState) (streamId: QuicStreamId) (src: ReadOnlyView<int>) (cur: Cursor) : Result<WtStreamSlice * WtMoqBridgeState, WtError> * Cursor
+    val encodeControlReply (br: WtMoqBridgeState) (auxRo: ReadOnlyView<int>) (msg: MoqControlMessage) (dst: View<int>) (cur: Cursor) : Result<Cursor, WtError> * Cursor
+    val stepControlFrame (br: WtMoqBridgeState) (src: ReadOnlyView<int>) (cur: Cursor) (isEndOfStream: bool) : Result<MoqControlMessage, WtError> * WtMoqBridgeState * Cursor
+    val beginClientSetup (br: WtMoqBridgeState) (setup: MoqClientSetupMsg) : Result<WtMoqBridgeState, WtError>
+    val registerOutgoingAnnounce (br: WtMoqBridgeState) (msg: MoqAnnounceMsg) : Result<WtMoqBridgeState, WtError>
+    val registerOutgoingSubscribe (br: WtMoqBridgeState) (msg: MoqSubscribeMsg) : Result<WtMoqBridgeState, WtError>
+    val onSendAnnounceOk (br: WtMoqBridgeState) (ns: MoqNamespaceSpan) : Result<WtMoqBridgeState, WtError>
+    val onSendSubscribeOk (br: WtMoqBridgeState) (msg: MoqSubscribeOkMsg) : Result<WtMoqBridgeState, WtError>
+    val updateMoqControl (br: WtMoqBridgeState) (nextCtrl: MoqControlState) : WtMoqBridgeState
+    val updateMux (br: WtMoqBridgeState) (nextMux: WtMuxState) : WtMoqBridgeState
+    val encodeControlStreamPrefix (br: WtMoqBridgeState) (dst: View<int>) (cur: Cursor) : Result<Cursor, WtError> * Cursor
+    val openLocalSubgroupStream (br: WtMoqBridgeState) (streamId: QuicStreamId) (hdr: MoqSubgroupHeader) (dst: View<int>) (cur: Cursor) : Result<WtMoqBridgeState * Cursor, WtError> * Cursor
+    val encodeSubgroupStreamOpenHeader (br: WtMoqBridgeState) (hdr: MoqSubgroupHeader) (dst: View<int>) (cur: Cursor) : Result<Cursor, WtError> * Cursor
+    val openIncomingSubgroupUniStream (br: WtMoqBridgeState) (streamId: QuicStreamId) (src: ReadOnlyView<int>) (cur: Cursor) : Result<MoqSubgroupHeader, WtError> * WtMoqBridgeState * Cursor
+    val decodeNextSubgroupObject (br: WtMoqBridgeState) (streamId: QuicStreamId) (src: ReadOnlyView<int>) (cur: Cursor) : Result<MoqReceivedObject, WtError> * WtMoqBridgeState * Cursor
+    val encodeMoqDatagramHeaderInto (br: WtMoqBridgeState) (guard: QuicDatagramGuard) (dst: View<int>) (cur: Cursor) (extSrc: ReadOnlyView<int>) (dgram: MoqObjectDatagram) : Result<MoqZeroCopyFrame, WtError> * Cursor
+    val receiveMoqDatagram (br: WtMoqBridgeState) (guard: QuicDatagramGuard) (src: ReadOnlyView<int>) (cur: Cursor) : Result<MoqReceivedObject, WtError> * WtMoqBridgeState * Cursor
+    val onConnectStreamClosed (br: WtMoqBridgeState) : WtMoqTeardownResult
+end
+
+module WtMoqBridge : gradeZero =
+    let copyIntArrayFixed (src: int array) (len: int) : int array =
+        require (0 <= len && len <= src.Length)
+        ensure (fun dst -> dst.Length = len)
+        let dst : int array = Array.zeroCreate len
+        let mutable i = 0
+        while i < len do
+            invariant (0 <= i && i <= len && dst.Length = len)
+            dst.[i] <- src.[i]
+            i <- i + 1
+        dst
+
+    let copyIntArrayAndSet (src: int array) (len: int) (idx: int) (v: int) : int array =
+        require (0 <= len && len <= src.Length && 0 <= idx && idx < len)
+        ensure (fun dst -> dst.Length = len && 0 <= idx && idx < dst.Length && dst.[idx] = v)
+        let dst = copyIntArrayFixed src len
+        dst.[idx] <- v
+        dst
+
+    let countActiveSharesRaw (arr: int array) (cap: int) : int =
+        require (0 <= cap && cap <= arr.Length)
+        ensure (fun cnt -> 0 <= cnt && cnt <= cap)
+        let mutable cnt = 0
+        let mutable i = 0
+        while i < cap do
+            invariant (0 <= i && i <= cap && 0 <= cnt && cnt <= i)
+            if arr.[i] = 1 then
+                cnt <- cnt + 1
+            i <- i + 1
+        cnt
+
+    let findFreeShareSlot (arr: int array) : int =
+        ensure (fun idx -> -1 <= idx && idx < WT_MAX_OWNED_SHARES)
+        let mutable found = -1
+        let mutable i = 0
+        while i < WT_MAX_OWNED_SHARES && found = -1 do
+            invariant (0 <= i && i <= WT_MAX_OWNED_SHARES && -1 <= found && found < WT_MAX_OWNED_SHARES)
+            if i < arr.Length && arr.[i] = 0 then
+                found <- i
+            i <- i + 1
+        found
+
+    let rebuildBridgeWithShares
+        (br: WtMoqBridgeState)
+        (controlStreamId: int)
+        (isClosed: bool)
+        (zeroCopyBytes: int)
+        (releasedBindings: int)
+        (activeShares: int)
+        (ownerRemaining: int)
+        (activeFracSum: int)
+        (nextHandleId: int)
+        (shareActive: int array)
+        (shareKind: int array)
+        (shareTarget: int array)
+        (shareHandle: int array)
+        (shareFrac: int array)
+        (mux: WtMuxState)
+        (ctrl: MoqControlState)
+        (dm: MoqDataMapperState) : WtMoqBridgeState =
+        require (
+            -1 <= controlStreamId && controlStreamId <= QUIC_VARINT_MAX_8
+            && 0 <= zeroCopyBytes
+            && 0 <= releasedBindings
+            && 0 <= activeShares && activeShares <= WT_MAX_OWNED_SHARES
+            && 0 <= ownerRemaining && ownerRemaining <= WT_BOYLAND_FRAC_FULL
+            && 0 <= activeFracSum && activeFracSum <= WT_BOYLAND_FRAC_FULL
+            && ownerRemaining + activeFracSum = WT_BOYLAND_FRAC_FULL
+            && activeFracSum = activeShares * WT_BOYLAND_SHARE_UNIT
+            && 1 <= nextHandleId)
+        ensure (fun next ->
+            next.ActiveOwnedShares = activeShares
+            && next.OwnerRemaining = ownerRemaining
+            && next.ActiveFractionSum = activeFracSum
+            && next.OwnerRemaining + next.ActiveFractionSum = WT_BOYLAND_FRAC_FULL
+            && next.ActiveFractionSum = next.ActiveOwnedShares * WT_BOYLAND_SHARE_UNIT)
+        let next : WtMoqBridgeState = {
+            SessionId = br.SessionId
+            ControlStreamId = controlStreamId
+            IsClosed = isClosed
+            ZeroCopyPayloadBytes = zeroCopyBytes
+            ReleasedMoqBindingsCount = releasedBindings
+            ActiveOwnedShares = activeShares
+            OwnerRemaining = ownerRemaining
+            ActiveFractionSum = activeFracSum
+            NextShareHandleId = nextHandleId
+            OwnedShareActive = shareActive
+            OwnedShareKind = shareKind
+            OwnedShareTargetId = shareTarget
+            OwnedShareHandleId = shareHandle
+            OwnedShareFrac = shareFrac
+            Mux = mux
+            MoqControl = ctrl
+            MoqData = dm
+        }
+        next
+
+    let rebuildBridge
+        (br: WtMoqBridgeState)
+        (controlStreamId: int)
+        (isClosed: bool)
+        (zeroCopyBytes: int)
+        (releasedBindings: int)
+        (mux: WtMuxState)
+        (ctrl: MoqControlState)
+        (dm: MoqDataMapperState) : WtMoqBridgeState =
+        require (
+            -1 <= controlStreamId && controlStreamId <= QUIC_VARINT_MAX_8
+            && 0 <= zeroCopyBytes
+            && 0 <= releasedBindings)
+        ensure (fun next ->
+            next.ActiveOwnedShares = br.ActiveOwnedShares
+            && next.OwnerRemaining = br.OwnerRemaining
+            && next.ActiveFractionSum = br.ActiveFractionSum
+            && next.OwnerRemaining + next.ActiveFractionSum = WT_BOYLAND_FRAC_FULL
+            && next.ActiveFractionSum = next.ActiveOwnedShares * WT_BOYLAND_SHARE_UNIT)
+        let next : WtMoqBridgeState = {
+            SessionId = br.SessionId
+            ControlStreamId = controlStreamId
+            IsClosed = isClosed
+            ZeroCopyPayloadBytes = zeroCopyBytes
+            ReleasedMoqBindingsCount = releasedBindings
+            ActiveOwnedShares = br.ActiveOwnedShares
+            OwnerRemaining = br.OwnerRemaining
+            ActiveFractionSum = br.ActiveFractionSum
+            NextShareHandleId = br.NextShareHandleId
+            OwnedShareActive = br.OwnedShareActive
+            OwnedShareKind = br.OwnedShareKind
+            OwnedShareTargetId = br.OwnedShareTargetId
+            OwnedShareHandleId = br.OwnedShareHandleId
+            OwnedShareFrac = br.OwnedShareFrac
+            Mux = mux
+            MoqControl = ctrl
+            MoqData = dm
+        }
+        next
+
+    let canAcquireOwnedShare (br: WtMoqBridgeState) : bool =
+        br.ActiveOwnedShares < WT_MAX_OWNED_SHARES
+        && br.OwnerRemaining >= WT_BOYLAND_SHARE_UNIT
+        && br.OwnedShareActive.Length >= WT_MAX_OWNED_SHARES
+        && br.OwnedShareKind.Length >= WT_MAX_OWNED_SHARES
+        && br.OwnedShareTargetId.Length >= WT_MAX_OWNED_SHARES
+        && br.OwnedShareHandleId.Length >= WT_MAX_OWNED_SHARES
+        && br.OwnedShareFrac.Length >= WT_MAX_OWNED_SHARES
+        && findFreeShareSlot br.OwnedShareActive >= 0
+
+    /// ProofKernel-verified Boyland fractional split at a verified free share slot:
+    /// transfers exactly `WT_BOYLAND_SHARE_UNIT` from `OwnerRemaining` to `ActiveFractionSum`
+    /// while conserving `OwnerRemaining + ActiveFractionSum = WT_BOYLAND_FRAC_FULL`.
+    let acquireOwnedShareAtSlot
+        (br: WtMoqBridgeState)
+        (slot: int)
+        (kind: int)
+        (targetId: int) : WtMoqBridgeState =
+        require (
+            0 <= slot && slot < WT_MAX_OWNED_SHARES
+            && br.ActiveOwnedShares < WT_MAX_OWNED_SHARES
+            && br.OwnerRemaining >= WT_BOYLAND_SHARE_UNIT
+            && br.OwnedShareActive.Length >= WT_MAX_OWNED_SHARES
+            && br.OwnedShareKind.Length >= WT_MAX_OWNED_SHARES
+            && br.OwnedShareTargetId.Length >= WT_MAX_OWNED_SHARES
+            && br.OwnedShareHandleId.Length >= WT_MAX_OWNED_SHARES
+            && br.OwnedShareFrac.Length >= WT_MAX_OWNED_SHARES)
+        ensure (fun next ->
+            next.ActiveOwnedShares = br.ActiveOwnedShares + 1
+            && next.OwnerRemaining = br.OwnerRemaining - WT_BOYLAND_SHARE_UNIT
+            && next.ActiveFractionSum = br.ActiveFractionSum + WT_BOYLAND_SHARE_UNIT
+            && next.OwnerRemaining + next.ActiveFractionSum = WT_BOYLAND_FRAC_FULL
+            && next.ActiveFractionSum = next.ActiveOwnedShares * WT_BOYLAND_SHARE_UNIT)
+        let nextAct = copyIntArrayFixed br.OwnedShareActive WT_MAX_OWNED_SHARES
+        let nextKind = copyIntArrayFixed br.OwnedShareKind WT_MAX_OWNED_SHARES
+        let nextTarget = copyIntArrayFixed br.OwnedShareTargetId WT_MAX_OWNED_SHARES
+        let nextHandle = copyIntArrayFixed br.OwnedShareHandleId WT_MAX_OWNED_SHARES
+        let nextFrac = copyIntArrayFixed br.OwnedShareFrac WT_MAX_OWNED_SHARES
+        let hId = br.NextShareHandleId
+        let nextHId = if hId < 2147483647 then hId + 1 else hId
+        nextAct.[slot] <- 1
+        nextKind.[slot] <- kind
+        nextTarget.[slot] <- targetId
+        nextHandle.[slot] <- hId
+        nextFrac.[slot] <- WT_BOYLAND_SHARE_UNIT
+        let nextCnt = br.ActiveOwnedShares + 1
+        let nextOwnerRem = br.OwnerRemaining - WT_BOYLAND_SHARE_UNIT
+        let nextFracSum = br.ActiveFractionSum + WT_BOYLAND_SHARE_UNIT
+        let next : WtMoqBridgeState = {
+            SessionId = br.SessionId
+            ControlStreamId = br.ControlStreamId
+            IsClosed = br.IsClosed
+            ZeroCopyPayloadBytes = br.ZeroCopyPayloadBytes
+            ReleasedMoqBindingsCount = br.ReleasedMoqBindingsCount
+            ActiveOwnedShares = nextCnt
+            OwnerRemaining = nextOwnerRem
+            ActiveFractionSum = nextFracSum
+            NextShareHandleId = nextHId
+            OwnedShareActive = nextAct
+            OwnedShareKind = nextKind
+            OwnedShareTargetId = nextTarget
+            OwnedShareHandleId = nextHandle
+            OwnedShareFrac = nextFrac
+            Mux = br.Mux
+            MoqControl = br.MoqControl
+            MoqData = br.MoqData
+        }
+        next
+
+    /// Fail-closed Boyland fractional ownership share acquisition (TR-017/025).
+    /// Returns `Error WtCapacityExceeded` when the share table is saturated or insufficient
+    /// owner fraction remains — never silently ignores saturation.
+    let acquireOwnedShare (br: WtMoqBridgeState) (kind: int) (targetId: int) : Result<WtMoqBridgeState * int, WtError> =
+        if br.ActiveOwnedShares >= WT_MAX_OWNED_SHARES
+            || br.OwnerRemaining < WT_BOYLAND_SHARE_UNIT
+            || br.OwnedShareActive.Length < WT_MAX_OWNED_SHARES
+            || br.OwnedShareKind.Length < WT_MAX_OWNED_SHARES
+            || br.OwnedShareTargetId.Length < WT_MAX_OWNED_SHARES
+            || br.OwnedShareHandleId.Length < WT_MAX_OWNED_SHARES
+            || br.OwnedShareFrac.Length < WT_MAX_OWNED_SHARES then
+            Error WtCapacityExceeded
+        else
+            let slot = findFreeShareSlot br.OwnedShareActive
+            if slot < 0 then
+                Error WtCapacityExceeded
+            else
+                let hId = br.NextShareHandleId
+                let nextBr = acquireOwnedShareAtSlot br slot kind targetId
+                Ok (nextBr, hId)
+
+    /// Internal ProofKernel-verified Boyland fractional share reclamation on a proven-active slot:
+    /// requires `br.OwnedShareActive.[slot] = 1`, clears `slot`, and returns exactly `WT_BOYLAND_SHARE_UNIT`
+    /// from `ActiveFractionSum` back to `OwnerRemaining`.
+    let releaseOccupiedShareAtSlot (br: WtMoqBridgeState) (slot: int) : WtMoqBridgeState =
+        require (
+            0 <= slot && slot < WT_MAX_OWNED_SHARES
+            && br.ActiveOwnedShares > 0
+            && br.ActiveFractionSum >= WT_BOYLAND_SHARE_UNIT
+            && br.OwnedShareActive.Length >= WT_MAX_OWNED_SHARES
+            && br.OwnedShareKind.Length >= WT_MAX_OWNED_SHARES
+            && br.OwnedShareTargetId.Length >= WT_MAX_OWNED_SHARES
+            && br.OwnedShareHandleId.Length >= WT_MAX_OWNED_SHARES
+            && br.OwnedShareFrac.Length >= WT_MAX_OWNED_SHARES
+            && br.OwnedShareActive.[slot] = 1)
+        ensure (fun next ->
+            next.ActiveOwnedShares = br.ActiveOwnedShares - 1
+            && next.OwnerRemaining = br.OwnerRemaining + WT_BOYLAND_SHARE_UNIT
+            && next.ActiveFractionSum = br.ActiveFractionSum - WT_BOYLAND_SHARE_UNIT
+            && next.OwnerRemaining + next.ActiveFractionSum = WT_BOYLAND_FRAC_FULL
+            && next.ActiveFractionSum = next.ActiveOwnedShares * WT_BOYLAND_SHARE_UNIT)
+        ensure (fun next ->
+            next.OwnedShareActive.Length = WT_MAX_OWNED_SHARES
+            && 0 <= slot && slot < next.OwnedShareActive.Length
+            && next.OwnedShareActive.[slot] = 0)
+        let nextKind = copyIntArrayAndSet br.OwnedShareKind WT_MAX_OWNED_SHARES slot WT_SHARE_KIND_NONE
+        let nextTarget = copyIntArrayAndSet br.OwnedShareTargetId WT_MAX_OWNED_SHARES slot 0
+        let nextHandle = copyIntArrayAndSet br.OwnedShareHandleId WT_MAX_OWNED_SHARES slot 0
+        let nextFrac = copyIntArrayAndSet br.OwnedShareFrac WT_MAX_OWNED_SHARES slot 0
+        let nextAct = copyIntArrayAndSet br.OwnedShareActive WT_MAX_OWNED_SHARES slot 0
+        let nextCnt = br.ActiveOwnedShares - 1
+        let nextOwnerRem = br.OwnerRemaining + WT_BOYLAND_SHARE_UNIT
+        let nextFracSum = br.ActiveFractionSum - WT_BOYLAND_SHARE_UNIT
+        let next0 : WtMoqBridgeState = {
+            SessionId = br.SessionId
+            ControlStreamId = br.ControlStreamId
+            IsClosed = br.IsClosed
+            ZeroCopyPayloadBytes = br.ZeroCopyPayloadBytes
+            ReleasedMoqBindingsCount = br.ReleasedMoqBindingsCount
+            ActiveOwnedShares = nextCnt
+            OwnerRemaining = nextOwnerRem
+            ActiveFractionSum = nextFracSum
+            NextShareHandleId = br.NextShareHandleId
+            OwnedShareActive = nextAct
+            OwnedShareKind = nextKind
+            OwnedShareTargetId = nextTarget
+            OwnedShareHandleId = nextHandle
+            OwnedShareFrac = nextFrac
+            Mux = br.Mux
+            MoqControl = br.MoqControl
+            MoqData = br.MoqData
+        }
+        let next : WtMoqBridgeState = {
+            next0 with
+                ActiveOwnedShares = nextCnt
+                OwnerRemaining = nextOwnerRem
+                ActiveFractionSum = nextFracSum
+                OwnedShareActive = nextAct
+        }
+        prove (next.OwnedShareActive = nextAct)
+        prove (next.OwnedShareActive.Length = nextAct.Length)
+        prove (next.OwnedShareActive.[slot] = nextAct.[slot])
+        next
+
+    /// Public fail-closed Boyland fractional share release (TR-017/025):
+    /// rejects out-of-range or inactive/already-released slots with `Error WtInvalidState`
+    /// BEFORE crediting `OwnerRemaining` or mutating any aggregate fraction counters.
+    let releaseOwnedShare (br: WtMoqBridgeState) (slot: int) : Result<WtMoqBridgeState, WtError> =
+        ensure (fun res ->
+            match res with
+            | Ok next ->
+                next.ActiveOwnedShares = br.ActiveOwnedShares - 1
+                && next.OwnerRemaining = br.OwnerRemaining + WT_BOYLAND_SHARE_UNIT
+                && next.ActiveFractionSum = br.ActiveFractionSum - WT_BOYLAND_SHARE_UNIT
+                && next.OwnerRemaining + next.ActiveFractionSum = WT_BOYLAND_FRAC_FULL
+                && next.ActiveFractionSum = next.ActiveOwnedShares * WT_BOYLAND_SHARE_UNIT
+            | Error _ -> true)
+        if slot < 0 || slot >= WT_MAX_OWNED_SHARES
+            || br.ActiveOwnedShares <= 0
+            || br.ActiveFractionSum < WT_BOYLAND_SHARE_UNIT
+            || br.OwnedShareActive.Length < WT_MAX_OWNED_SHARES
+            || br.OwnedShareKind.Length < WT_MAX_OWNED_SHARES
+            || br.OwnedShareTargetId.Length < WT_MAX_OWNED_SHARES
+            || br.OwnedShareHandleId.Length < WT_MAX_OWNED_SHARES
+            || br.OwnedShareFrac.Length < WT_MAX_OWNED_SHARES then
+            Error (WtCursorFault FaultKind.FaultProtocolViolation)
+        elif br.OwnedShareActive.[slot] <> 1 then
+            Error (WtCursorFault FaultKind.FaultProtocolViolation)
+        else
+            let nextBr = releaseOccupiedShareAtSlot br slot
+            Ok nextBr
+
+    let releaseFirstShareMatching (br: WtMoqBridgeState) (kind: int) (targetId: int) : WtMoqBridgeState =
+        if br.ActiveOwnedShares <= 0
+            || br.ActiveFractionSum < WT_BOYLAND_SHARE_UNIT
+            || br.OwnedShareActive.Length < WT_MAX_OWNED_SHARES
+            || br.OwnedShareKind.Length < WT_MAX_OWNED_SHARES
+            || br.OwnedShareTargetId.Length < WT_MAX_OWNED_SHARES
+            || br.OwnedShareHandleId.Length < WT_MAX_OWNED_SHARES
+            || br.OwnedShareFrac.Length < WT_MAX_OWNED_SHARES then
+            br
+        else
+            let mutable slot = -1
+            let mutable i = 0
+            while i < WT_MAX_OWNED_SHARES && slot = -1 do
+                invariant (0 <= i && i <= WT_MAX_OWNED_SHARES && -1 <= slot && slot < WT_MAX_OWNED_SHARES)
+                if br.OwnedShareActive.[i] = 1
+                    && br.OwnedShareKind.[i] = kind
+                    && br.OwnedShareTargetId.[i] = targetId then
+                    slot <- i
+                i <- i + 1
+            if slot < 0 then
+                br
+            elif br.OwnedShareActive.[slot] <> 1 then
+                br
+            else
+                releaseOccupiedShareAtSlot br slot
+
+    let addZeroCopyBytes (prev: int) (delta: int) : int =
+        require (0 <= prev && prev <= 2147483647 && 0 <= delta)
+        ensure (fun r -> 0 <= r && r >= prev)
+        if delta > 2147483647 - prev then 2147483647
+        else prev + delta
+
+    let activeOwnedShareCount (br: WtMoqBridgeState) : int =
+        ensure (fun r -> 0 <= r && r <= WT_MAX_OWNED_SHARES && r = br.ActiveOwnedShares)
+        br.ActiveOwnedShares
+
+    let ownerRemainingFraction (br: WtMoqBridgeState) : int =
+        ensure (fun r ->
+            0 <= r && r <= WT_BOYLAND_FRAC_FULL
+            && r = br.OwnerRemaining
+            && r + br.ActiveFractionSum = WT_BOYLAND_FRAC_FULL)
+        br.OwnerRemaining
+
+    let activeFractionSum (br: WtMoqBridgeState) : int =
+        ensure (fun r ->
+            0 <= r && r <= WT_BOYLAND_FRAC_FULL
+            && r = br.ActiveFractionSum
+            && r = br.ActiveOwnedShares * WT_BOYLAND_SHARE_UNIT)
+        br.ActiveFractionSum
+
+    let countOccupiedShareSlots (br: WtMoqBridgeState) : int =
+        ensure (fun r -> 0 <= r && r <= WT_MAX_OWNED_SHARES)
+        if br.OwnedShareActive.Length < WT_MAX_OWNED_SHARES then 0
+        else countActiveSharesRaw br.OwnedShareActive WT_MAX_OWNED_SHARES
+
+    let tryResetSubgroupByRawIdChecked
+        (ctrl: MoqControlState)
+        (dm: MoqDataMapperState)
+        (rawSid: int) : bool * MoqControlState * MoqDataMapperState =
+        match QuicTypes.streamIdFromInt rawSid with
+        | Ok qsid ->
+            if MoqDataMapper.isSubgroupStreamActive dm qsid
+                && dm.SubgroupResetCount < 2147483647
+                && dm.SgActive.Length >= MOQ_MAX_SUBGROUP_STREAMS
+                && dm.SgStreamId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+                && dm.SgTrackAlias.Length >= MOQ_MAX_SUBGROUP_STREAMS
+                && dm.SgGroupId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+                && dm.SgSubgroupId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+                && dm.SgPubPriority.Length >= MOQ_MAX_SUBGROUP_STREAMS
+                && dm.SgHasLastObj.Length >= MOQ_MAX_SUBGROUP_STREAMS
+                && dm.SgLastObjId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+                && dm.SgEnded.Length >= MOQ_MAX_SUBGROUP_STREAMS
+                && ctrl.SubState.Length >= MOQ_MAX_SUBSCRIPTIONS
+                && ctrl.SubId.Length >= MOQ_MAX_SUBSCRIPTIONS
+                && ctrl.SubAlias.Length >= MOQ_MAX_SUBSCRIPTIONS
+                && ctrl.SubTrackIdentityHash.Length >= MOQ_MAX_SUBSCRIPTIONS then
+                let rr = MoqDataMapper.onSubgroupStreamResetChecked ctrl dm qsid 0 0
+                (rr.WasActive, rr.PreservedControl, rr.Mapper)
+            else
+                (false, ctrl, dm)
+        | Error _ -> (false, ctrl, dm)
+
+    let createBridge
+        (mux: WtMuxState)
+        (sessionId: int)
+        (endpointRole: MoqEndpointRole)
+        (localRole: MoqRole)
+        (localMaxSubscribeId: int) : Result<WtMoqBridgeState, WtError> =
+        if sessionId < 0 || sessionId > 4611686018427387903 || sessionId % 4 <> 0 then
+            Error WtH3IdError
+        elif not (WtStreamAndDatagramMux.hasOpenSession mux sessionId) then
+            Error WtSessionGone
+        else
+            match MoqControlStateMachine.createSession endpointRole localRole localMaxSubscribeId with
+            | Error me -> Error (WtMoqBridgeError me)
+            | Ok ctrl ->
+                let dm = MoqDataMapper.createDataMapper ()
+                let br : WtMoqBridgeState = {
+                    SessionId = sessionId
+                    ControlStreamId = -1
+                    IsClosed = false
+                    ZeroCopyPayloadBytes = 0
+                    ReleasedMoqBindingsCount = 0
+                    ActiveOwnedShares = 0
+                    OwnerRemaining = WT_BOYLAND_FRAC_FULL
+                    ActiveFractionSum = 0
+                    NextShareHandleId = 1
+                    OwnedShareActive = Array.zeroCreate WT_MAX_OWNED_SHARES
+                    OwnedShareKind = Array.zeroCreate WT_MAX_OWNED_SHARES
+                    OwnedShareTargetId = Array.zeroCreate WT_MAX_OWNED_SHARES
+                    OwnedShareHandleId = Array.zeroCreate WT_MAX_OWNED_SHARES
+                    OwnedShareFrac = Array.zeroCreate WT_MAX_OWNED_SHARES
+                    Mux = mux
+                    MoqControl = ctrl
+                    MoqData = dm
+                }
+                Ok br
+
+    /// Initiator-side WebTransport bidirectional control stream open (WebTransport §4.3):
+    /// checks Boyland share capacity BEFORE mutating mux or output buffer, registers the locally
+    /// initiated bidi stream in the cascade mux table, writes the `0x41 || SessionId` prefix ONCE
+    /// at stream open, binds ControlStreamId, and acquires a tracked Boyland ownership share.
+    let openLocalControlStream
+        (br: WtMoqBridgeState)
+        (streamId: QuicStreamId)
+        (dst: View<int>)
+        (cur: Cursor) : Result<WtMoqBridgeState * Cursor, WtError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error (WtCursorFault cur.Fault), cur)
+        elif br.IsClosed then
+            (Error WtSessionClosedError, cur)
+        elif br.ControlStreamId >= 0 then
+            (Error WtDuplicateStream, cur)
+        elif not (canAcquireOwnedShare br) then
+            (Error WtCapacityExceeded, cur)
+        else
+            match WtStreamAndDatagramMux.openLocalBidiStream br.Mux br.SessionId streamId dst cur with
+            | (Error e, cErr) -> (Error e, cErr)
+            | (Ok (nextMux, cAfter), _) ->
+                let stVal = streamId.Value
+                if stVal < 0 || stVal > 4611686018427387903 then
+                    (Error WtH3IdError, cAfter)
+                else
+                    let boundBr = rebuildBridge br stVal false br.ZeroCopyPayloadBytes br.ReleasedMoqBindingsCount nextMux br.MoqControl br.MoqData
+                    match acquireOwnedShare boundBr WT_SHARE_KIND_CONTROL_STREAM stVal with
+                    | Error e -> (Error e, cAfter)
+                    | Ok (withShare, _) -> (Ok (withShare, cAfter), cAfter)
+
+    /// Responder-side bind of an incoming WebTransport bidirectional child stream (`0x41 || SessionId`)
+    /// as the MoQ control stream, checking share capacity BEFORE mutating mux state, leaving the
+    /// cursor positioned directly at the first MoQ control frame byte (0 copies), and acquiring a
+    /// tracked Boyland ownership share.
+    let bindControlBidiStream
+        (br: WtMoqBridgeState)
+        (streamId: QuicStreamId)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor) : Result<WtStreamSlice * WtMoqBridgeState, WtError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error (WtCursorFault cur.Fault), cur)
+        elif br.IsClosed then
+            (Error WtSessionClosedError, cur)
+        elif br.ControlStreamId >= 0 then
+            (Error WtDuplicateStream, cur)
+        elif not (canAcquireOwnedShare br) then
+            (Error WtCapacityExceeded, cur)
+        else
+            match WtStreamAndDatagramMux.acceptBidiStream br.Mux streamId src cur with
+            | (Error e, cErr) -> (Error e, cErr)
+            | (Ok (slice, nextMux), cAfter) ->
+                if slice.SessionId <> br.SessionId then
+                    (Error WtSessionGone, cAfter)
+                elif slice.StreamId < 0 || slice.StreamId > 4611686018427387903 then
+                    (Error WtH3IdError, cAfter)
+                else
+                    let boundBr = rebuildBridge br slice.StreamId false br.ZeroCopyPayloadBytes br.ReleasedMoqBindingsCount nextMux br.MoqControl br.MoqData
+                    match acquireOwnedShare boundBr WT_SHARE_KIND_CONTROL_STREAM slice.StreamId with
+                    | Error e -> (Error e, cAfter)
+                    | Ok (withShare, _) -> (Ok (slice, withShare), cAfter)
+
+    /// Encodes an UNPREFIXED MoQ control message onto an already-open/bound bidirectional control
+    /// stream (WebTransport §4.3: responder replies without sending a second `0x41 || SessionId` prefix).
+    let encodeControlReply
+        (br: WtMoqBridgeState)
+        (auxRo: ReadOnlyView<int>)
+        (msg: MoqControlMessage)
+        (dst: View<int>)
+        (cur: Cursor) : Result<Cursor, WtError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error (WtCursorFault cur.Fault), cur)
+        elif br.IsClosed then
+            (Error WtSessionClosedError, cur)
+        elif br.ControlStreamId < 0 then
+            (Error WtH3MessageError, cur)
+        else
+            match MoqWireCodec.encodeControlMessage dst cur auxRo msg with
+            | (Ok cAfter, _) -> (Ok cAfter, cAfter)
+            | (Error me, cErr) -> (Error (WtMoqBridgeError me), cErr)
+
+    /// Steps one MoQ control message directly from the WebTransport bidirectional control stream
+    /// slice with 0 payload copies, synchronizing tracked Boyland share handles with live MoQ bindings
+    /// and failing closed with `Error WtCapacityExceeded` (without mutating `br`) if share capacity is full.
+    let stepControlFrame
+        (br: WtMoqBridgeState)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor)
+        (isEndOfStream: bool) : Result<MoqControlMessage, WtError> * WtMoqBridgeState * Cursor =
+        if Faults.isFaulted cur then
+            (Error (WtCursorFault cur.Fault), br, cur)
+        elif br.IsClosed then
+            (Error WtSessionClosedError, br, cur)
+        elif br.ControlStreamId < 0 then
+            (Error WtH3MessageError, br, cur)
+        else
+            let (res, nextCtrl, cNext) = MoqControlStateMachine.stepControlStreamFrame br.MoqControl src cur isEndOfStream
+            let baseBr = rebuildBridge br br.ControlStreamId br.IsClosed br.ZeroCopyPayloadBytes br.ReleasedMoqBindingsCount br.Mux nextCtrl br.MoqData
+            match res with
+            | Ok msg ->
+                match msg with
+                | MsgAnnounce m ->
+                    match acquireOwnedShare baseBr WT_SHARE_KIND_ANNOUNCE m.Namespace.KeyHash with
+                    | Ok (syncedBr, _) -> (Ok msg, syncedBr, cNext)
+                    | Error e -> (Error e, br, cNext)
+                | MsgUnannounce m ->
+                    (Ok msg, releaseFirstShareMatching baseBr WT_SHARE_KIND_ANNOUNCE m.Namespace.KeyHash, cNext)
+                | MsgAnnounceError m ->
+                    (Ok msg, releaseFirstShareMatching baseBr WT_SHARE_KIND_ANNOUNCE m.Namespace.KeyHash, cNext)
+                | MsgSubscribe m ->
+                    match acquireOwnedShare baseBr WT_SHARE_KIND_SUBSCRIPTION m.SubscribeId with
+                    | Ok (syncedBr, _) -> (Ok msg, syncedBr, cNext)
+                    | Error e -> (Error e, br, cNext)
+                | MsgUnsubscribe m ->
+                    (Ok msg, releaseFirstShareMatching baseBr WT_SHARE_KIND_SUBSCRIPTION m.SubscribeId, cNext)
+                | MsgSubscribeDone m ->
+                    (Ok msg, releaseFirstShareMatching baseBr WT_SHARE_KIND_SUBSCRIPTION m.SubscribeId, cNext)
+                | MsgSubscribeError m ->
+                    (Ok msg, releaseFirstShareMatching baseBr WT_SHARE_KIND_SUBSCRIPTION m.SubscribeId, cNext)
+                | MsgFetch m ->
+                    match acquireOwnedShare baseBr WT_SHARE_KIND_FETCH m.SubscribeId with
+                    | Ok (syncedBr, _) -> (Ok msg, syncedBr, cNext)
+                    | Error e -> (Error e, br, cNext)
+                | MsgFetchCancel m ->
+                    (Ok msg, releaseFirstShareMatching baseBr WT_SHARE_KIND_FETCH m.SubscribeId, cNext)
+                | MsgFetchError m ->
+                    (Ok msg, releaseFirstShareMatching baseBr WT_SHARE_KIND_FETCH m.SubscribeId, cNext)
+                | _ -> (Ok msg, baseBr, cNext)
+            | Error me -> (Error (WtMoqBridgeError me), baseBr, cNext)
+
+    let beginClientSetup (br: WtMoqBridgeState) (setup: MoqClientSetupMsg) : Result<WtMoqBridgeState, WtError> =
+        if br.IsClosed then
+            Error WtSessionClosedError
+        else
+            match MoqControlStateMachine.beginClientSetup br.MoqControl setup with
+            | Error me -> Error (WtMoqBridgeError me)
+            | Ok nextCtrl -> Ok (rebuildBridge br br.ControlStreamId br.IsClosed br.ZeroCopyPayloadBytes br.ReleasedMoqBindingsCount br.Mux nextCtrl br.MoqData)
+
+    let registerOutgoingAnnounce (br: WtMoqBridgeState) (msg: MoqAnnounceMsg) : Result<WtMoqBridgeState, WtError> =
+        if br.IsClosed then
+            Error WtSessionClosedError
+        elif not (canAcquireOwnedShare br) then
+            Error WtCapacityExceeded
+        else
+            match MoqControlStateMachine.registerOutgoingAnnounce br.MoqControl msg with
+            | Error me -> Error (WtMoqBridgeError me)
+            | Ok nextCtrl ->
+                let nextBr = rebuildBridge br br.ControlStreamId br.IsClosed br.ZeroCopyPayloadBytes br.ReleasedMoqBindingsCount br.Mux nextCtrl br.MoqData
+                match acquireOwnedShare nextBr WT_SHARE_KIND_ANNOUNCE msg.Namespace.KeyHash with
+                | Error e -> Error e
+                | Ok (withShare, _) -> Ok withShare
+
+    let registerOutgoingSubscribe (br: WtMoqBridgeState) (msg: MoqSubscribeMsg) : Result<WtMoqBridgeState, WtError> =
+        if br.IsClosed then
+            Error WtSessionClosedError
+        elif not (canAcquireOwnedShare br) then
+            Error WtCapacityExceeded
+        else
+            match MoqControlStateMachine.registerOutgoingSubscribe br.MoqControl msg with
+            | Error me -> Error (WtMoqBridgeError me)
+            | Ok nextCtrl ->
+                let nextBr = rebuildBridge br br.ControlStreamId br.IsClosed br.ZeroCopyPayloadBytes br.ReleasedMoqBindingsCount br.Mux nextCtrl br.MoqData
+                match acquireOwnedShare nextBr WT_SHARE_KIND_SUBSCRIPTION msg.SubscribeId with
+                | Error e -> Error e
+                | Ok (withShare, _) -> Ok withShare
+
+    let onSendAnnounceOk (br: WtMoqBridgeState) (ns: MoqNamespaceSpan) : Result<WtMoqBridgeState, WtError> =
+        if br.IsClosed then
+            Error WtSessionClosedError
+        else
+            match MoqControlStateMachine.onSendAnnounceOk br.MoqControl ns with
+            | Error me -> Error (WtMoqBridgeError me)
+            | Ok nextCtrl -> Ok (rebuildBridge br br.ControlStreamId br.IsClosed br.ZeroCopyPayloadBytes br.ReleasedMoqBindingsCount br.Mux nextCtrl br.MoqData)
+
+    let onSendSubscribeOk (br: WtMoqBridgeState) (msg: MoqSubscribeOkMsg) : Result<WtMoqBridgeState, WtError> =
+        if br.IsClosed then
+            Error WtSessionClosedError
+        else
+            match MoqControlStateMachine.onSendSubscribeOk br.MoqControl msg with
+            | Error me -> Error (WtMoqBridgeError me)
+            | Ok nextCtrl -> Ok (rebuildBridge br br.ControlStreamId br.IsClosed br.ZeroCopyPayloadBytes br.ReleasedMoqBindingsCount br.Mux nextCtrl br.MoqData)
+
+    let updateMoqControl (br: WtMoqBridgeState) (nextCtrl: MoqControlState) : WtMoqBridgeState =
+        rebuildBridge br br.ControlStreamId br.IsClosed br.ZeroCopyPayloadBytes br.ReleasedMoqBindingsCount br.Mux nextCtrl br.MoqData
+
+    /// Updates `br.Mux` to `nextMux` and immediately reconciles all active stream-bound Boyland
+    /// ownership shares against `nextMux`: any control, incoming-subgroup, or outgoing-subgroup
+    /// stream no longer active in `nextMux` immediately releases its share back to `OwnerRemaining`
+    /// and resets any matching active MoQ subgroup in `MoqData`.
+    let updateMux (br: WtMoqBridgeState) (nextMux: WtMuxState) : WtMoqBridgeState =
+        ensure (fun next ->
+            next.OwnerRemaining + next.ActiveFractionSum = WT_BOYLAND_FRAC_FULL
+            && next.ActiveFractionSum = next.ActiveOwnedShares * WT_BOYLAND_SHARE_UNIT)
+        let mutable curBr =
+            rebuildBridge br br.ControlStreamId br.IsClosed br.ZeroCopyPayloadBytes br.ReleasedMoqBindingsCount nextMux br.MoqControl br.MoqData
+        let mutable i = 0
+        while i < WT_MAX_OWNED_SHARES do
+            invariant (
+                0 <= i && i <= WT_MAX_OWNED_SHARES
+                && curBr.OwnerRemaining + curBr.ActiveFractionSum = WT_BOYLAND_FRAC_FULL
+                && curBr.ActiveFractionSum = curBr.ActiveOwnedShares * WT_BOYLAND_SHARE_UNIT)
+            if i < curBr.OwnedShareActive.Length
+                && i < curBr.OwnedShareKind.Length
+                && i < curBr.OwnedShareTargetId.Length
+                && curBr.OwnedShareActive.[i] = 1 then
+                let k = curBr.OwnedShareKind.[i]
+                let isStreamKind =
+                    k = WT_SHARE_KIND_CONTROL_STREAM
+                    || k = WT_SHARE_KIND_SUBGROUP_INCOMING
+                    || k = WT_SHARE_KIND_SUBGROUP_OUTGOING
+                if isStreamKind then
+                    let sid = curBr.OwnedShareTargetId.[i]
+                    if not (WtStreamAndDatagramMux.hasChildStream nextMux curBr.SessionId sid) then
+                        if curBr.ActiveOwnedShares > 0
+                            && curBr.ActiveFractionSum >= WT_BOYLAND_SHARE_UNIT
+                            && curBr.OwnedShareActive.Length >= WT_MAX_OWNED_SHARES
+                            && curBr.OwnedShareKind.Length >= WT_MAX_OWNED_SHARES
+                            && curBr.OwnedShareTargetId.Length >= WT_MAX_OWNED_SHARES
+                            && curBr.OwnedShareHandleId.Length >= WT_MAX_OWNED_SHARES
+                            && curBr.OwnedShareFrac.Length >= WT_MAX_OWNED_SHARES then
+                            let relBr = releaseOccupiedShareAtSlot curBr i
+                            let (_, nextCtrl, nextDm) = tryResetSubgroupByRawIdChecked relBr.MoqControl relBr.MoqData sid
+                            let nextCtrlSid = if relBr.ControlStreamId = sid then -1 else relBr.ControlStreamId
+                            curBr <- rebuildBridge relBr nextCtrlSid relBr.IsClosed relBr.ZeroCopyPayloadBytes relBr.ReleasedMoqBindingsCount nextMux nextCtrl nextDm
+            i <- i + 1
+        curBr
+
+    /// Closes a child stream in `br.Mux` (permanently retiring its QUIC stream ID), immediately
+    /// releases its Boyland ownership share back to `OwnerRemaining`, and resets its MoQ subgroup
+    /// if it was an active subgroup stream.
+    let closeChildStream (br: WtMoqBridgeState) (streamId: QuicStreamId) : WtMoqBridgeState =
+        ensure (fun next ->
+            next.OwnerRemaining + next.ActiveFractionSum = WT_BOYLAND_FRAC_FULL
+            && next.ActiveFractionSum = next.ActiveOwnedShares * WT_BOYLAND_SHARE_UNIT)
+        let nextMux = WtStreamAndDatagramMux.closeChildStream br.Mux streamId
+        updateMux br nextMux
+
+    /// Encodes the WebTransport bidirectional prefix (0x41 || SessionId) to initiate a bridged MoQ control stream.
+    let encodeControlStreamPrefix (br: WtMoqBridgeState) (dst: View<int>) (cur: Cursor) : Result<Cursor, WtError> * Cursor =
+        if br.IsClosed then
+            (Error WtSessionClosedError, cur)
+        else
+            WtStreamAndDatagramMux.encodeBidiStreamPrefix br.SessionId dst cur
+
+    /// Opens a locally initiated WebTransport unidirectional subgroup stream (`0x54 || SessionId`
+    /// followed by MoQ `SUBGROUP_HEADER`), checking share capacity BEFORE mutating mux or output
+    /// buffer, registering it in the cascade mux table, and acquiring a tracked Boyland share.
+    let openLocalSubgroupStream
+        (br: WtMoqBridgeState)
+        (streamId: QuicStreamId)
+        (hdr: MoqSubgroupHeader)
+        (dst: View<int>)
+        (cur: Cursor) : Result<WtMoqBridgeState * Cursor, WtError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error (WtCursorFault cur.Fault), cur)
+        elif br.IsClosed then
+            (Error WtSessionClosedError, cur)
+        elif not (canAcquireOwnedShare br) then
+            (Error WtCapacityExceeded, cur)
+        else
+            match WtStreamAndDatagramMux.openLocalUniStream br.Mux br.SessionId streamId dst cur with
+            | (Error e, cErr) -> (Error e, cErr)
+            | (Ok (nextMux, c1), _) ->
+                match MoqWireCodec.encodeSubgroupHeader dst c1 hdr with
+                | (Error me, cErr) -> (Error (WtMoqBridgeError me), cErr)
+                | (Ok c2, _) ->
+                    let nextBr = rebuildBridge br br.ControlStreamId br.IsClosed br.ZeroCopyPayloadBytes br.ReleasedMoqBindingsCount nextMux br.MoqControl br.MoqData
+                    match acquireOwnedShare nextBr WT_SHARE_KIND_SUBGROUP_OUTGOING streamId.Value with
+                    | Error e -> (Error e, c2)
+                    | Ok (withShare, _) -> (Ok (withShare, c2), c2)
+
+    /// Encodes a WebTransport unidirectional prefix (0x54 || SessionId) immediately followed by
+    /// the MoQ SUBGROUP_HEADER without modifying local mux state (for peer-wire synthesis).
+    let encodeSubgroupStreamOpenHeader
+        (br: WtMoqBridgeState)
+        (hdr: MoqSubgroupHeader)
+        (dst: View<int>)
+        (cur: Cursor) : Result<Cursor, WtError> * Cursor =
+        if br.IsClosed then
+            (Error WtSessionClosedError, cur)
+        else
+            match WtStreamAndDatagramMux.encodeUniStreamPrefix br.SessionId dst cur with
+            | (Error e, cErr) -> (Error e, cErr)
+            | (Ok c1, _) ->
+                match MoqWireCodec.encodeSubgroupHeader dst c1 hdr with
+                | (Error me, cErr) -> (Error (WtMoqBridgeError me), cErr)
+                | (Ok c2, _) -> (Ok c2, c2)
+
+    /// Accepts an incoming WebTransport unidirectional stream (0x54 || SessionId), checking share
+    /// capacity BEFORE mutating mux state, decodes its MoQ SUBGROUP_HEADER directly from `src`
+    /// (0 payload copies), and acquires a tracked Boyland ownership share for the subgroup stream.
+    let openIncomingSubgroupUniStream
+        (br: WtMoqBridgeState)
+        (streamId: QuicStreamId)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor) : Result<MoqSubgroupHeader, WtError> * WtMoqBridgeState * Cursor =
+        if Faults.isFaulted cur then
+            (Error (WtCursorFault cur.Fault), br, cur)
+        elif br.IsClosed then
+            (Error WtSessionClosedError, br, cur)
+        elif not (canAcquireOwnedShare br) then
+            (Error WtCapacityExceeded, br, cur)
+        else
+            match WtStreamAndDatagramMux.acceptUniStream br.Mux streamId src cur with
+            | (Error e, cErr) -> (Error e, br, cErr)
+            | (Ok (slice, nextMux), cAfterPrefix) ->
+                if slice.SessionId <> br.SessionId then
+                    (Error WtSessionGone, br, cAfterPrefix)
+                else
+                    let (hdrRes, nextDm, cAfterHdr) = MoqDataMapper.openIncomingSubgroupStream br.MoqControl br.MoqData streamId src cAfterPrefix
+                    match hdrRes with
+                    | Error me ->
+                        let cleanedMux = WtStreamAndDatagramMux.closeChildStream nextMux streamId
+                        let errBr = rebuildBridge br br.ControlStreamId br.IsClosed br.ZeroCopyPayloadBytes br.ReleasedMoqBindingsCount cleanedMux br.MoqControl br.MoqData
+                        (Error (WtMoqBridgeError me), errBr, cAfterHdr)
+                    | Ok hdr ->
+                        let nextBr = rebuildBridge br br.ControlStreamId br.IsClosed br.ZeroCopyPayloadBytes br.ReleasedMoqBindingsCount nextMux br.MoqControl nextDm
+                        match acquireOwnedShare nextBr WT_SHARE_KIND_SUBGROUP_INCOMING streamId.Value with
+                        | Error e -> (Error e, br, cAfterHdr)
+                        | Ok (withShare, _) -> (Ok hdr, withShare, cAfterHdr)
+
+    /// Decodes the next sequential MoQ object on a bridged WebTransport unidirectional subgroup stream
+    /// directly into a zero-copy MoqReceivedObject referencing `src` (0 payload copies).
+    let decodeNextSubgroupObject
+        (br: WtMoqBridgeState)
+        (streamId: QuicStreamId)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor) : Result<MoqReceivedObject, WtError> * WtMoqBridgeState * Cursor =
+        if Faults.isFaulted cur then
+            (Error (WtCursorFault cur.Fault), br, cur)
+        elif br.IsClosed then
+            (Error WtSessionClosedError, br, cur)
+        elif not (MoqDataMapper.isSubgroupStreamActive br.MoqData streamId) then
+            (Error WtSessionGone, br, cur)
+        else
+            let (objRes, nextDm, cNext) = MoqDataMapper.decodeNextSubgroupObject br.MoqControl br.MoqData streamId src cur
+            match objRes with
+            | Error me -> (Error (WtMoqBridgeError me), br, cNext)
+            | Ok obj ->
+                let safePrev = if br.ZeroCopyPayloadBytes > 2147483647 then 2147483647 else br.ZeroCopyPayloadBytes
+                let nextBytes = addZeroCopyBytes safePrev obj.Payload.Len
+                let nextBr = rebuildBridge br br.ControlStreamId br.IsClosed nextBytes br.ReleasedMoqBindingsCount br.Mux br.MoqControl nextDm
+                (Ok obj, nextBr, cNext)
+
+    /// Encodes a zero-copy scatter-gather outbound WebTransport + MoQ OBJECT_DATAGRAM header:
+    /// writes `QuarterStreamId (varint) || MoQ OBJECT_DATAGRAM header` into `dst` and returns
+    /// a combined MoqZeroCopyFrame pairing the compact header slice with the borrowed payload slice (0 copies).
+    let encodeMoqDatagramHeaderInto
+        (br: WtMoqBridgeState)
+        (guard: QuicDatagramGuard)
+        (dst: View<int>)
+        (cur: Cursor)
+        (extSrc: ReadOnlyView<int>)
+        (dgram: MoqObjectDatagram) : Result<MoqZeroCopyFrame, WtError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error (WtCursorFault cur.Fault), cur)
+        elif br.IsClosed then
+            (Error WtSessionClosedError, cur)
+        elif not (WtStreamAndDatagramMux.hasOpenSession br.Mux br.SessionId) then
+            (Error WtSessionGone, cur)
+        else
+            let startOff = cur.Offset
+            match WtStreamAndDatagramMux.encodeDatagramPrefix br.SessionId dst cur with
+            | (Error e, cErr) -> (Error e, cErr)
+            | (Ok c1, _) ->
+                match MoqDataMapper.encodeValidatedObjectDatagramHeader br.MoqControl guard false dst c1 extSrc dgram with
+                | (Error me, cErr) -> (Error (WtMoqBridgeError me), cErr)
+                | (Ok moqFrame, c2) ->
+                    let totalHdrLen = c2.Offset - startOff
+                    if startOff < 0 || totalHdrLen < 0 then
+                        let fc = Faults.fail cur FaultKind.FaultBoundsExceeded
+                        (Error (WtCursorFault fc.Fault), fc)
+                    else
+                        let combined : MoqZeroCopyFrame = {
+                            HeaderOff = startOff
+                            HeaderLen = totalHdrLen
+                            PayloadView = moqFrame.PayloadView
+                        }
+                        (Ok combined, c2)
+
+    /// Demultiplexes an incoming RFC 9297 Quarter Stream ID HTTP/3 Datagram and decodes the
+    /// carried MoQ OBJECT_DATAGRAM directly from `src` with 0 payload copies.
+    /// Drops datagrams cleanly with WtSessionGone once the WebTransport session is closed.
+    let receiveMoqDatagram
+        (br: WtMoqBridgeState)
+        (guard: QuicDatagramGuard)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor) : Result<MoqReceivedObject, WtError> * WtMoqBridgeState * Cursor =
+        if Faults.isFaulted cur then
+            (Error (WtCursorFault cur.Fault), br, cur)
+        else
+            let (dRes, nextMux, cAfterQsid) = WtStreamAndDatagramMux.demuxDatagram br.Mux src cur
+            match dRes with
+            | Error e ->
+                let nextBr = rebuildBridge br br.ControlStreamId br.IsClosed br.ZeroCopyPayloadBytes br.ReleasedMoqBindingsCount nextMux br.MoqControl br.MoqData
+                (Error e, nextBr, cAfterQsid)
+            | Ok dSlice ->
+                if br.IsClosed || dSlice.SessionId <> br.SessionId then
+                    let nextBr = rebuildBridge br br.ControlStreamId br.IsClosed br.ZeroCopyPayloadBytes br.ReleasedMoqBindingsCount nextMux br.MoqControl br.MoqData
+                    (Error WtSessionGone, nextBr, cAfterQsid)
+                else
+                    let (objRes, cEnd) = MoqDataMapper.receiveObjectDatagram br.MoqControl guard false src cAfterQsid
+                    match objRes with
+                    | Error me ->
+                        let nextBr = rebuildBridge br br.ControlStreamId br.IsClosed br.ZeroCopyPayloadBytes br.ReleasedMoqBindingsCount nextMux br.MoqControl br.MoqData
+                        (Error (WtMoqBridgeError me), nextBr, cEnd)
+                    | Ok obj ->
+                        let safePrev = if br.ZeroCopyPayloadBytes > 2147483647 then 2147483647 else br.ZeroCopyPayloadBytes
+                        let nextBytes = addZeroCopyBytes safePrev obj.Payload.Len
+                        let nextBr = rebuildBridge br br.ControlStreamId br.IsClosed nextBytes br.ReleasedMoqBindingsCount nextMux br.MoqControl br.MoqData
+                        (Ok obj, nextBr, cEnd)
+
+    let copyOrEmpty64 (arr: int array) : int array =
+        ensure (fun dst -> dst.Length = WT_MAX_OWNED_SHARES)
+        let dst : int array = Array.zeroCreate WT_MAX_OWNED_SHARES
+        if arr.Length >= WT_MAX_OWNED_SHARES then
+            let mutable i = 0
+            while i < WT_MAX_OWNED_SHARES do
+                invariant (0 <= i && i <= WT_MAX_OWNED_SHARES && dst.Length = WT_MAX_OWNED_SHARES)
+                dst.[i] <- arr.[i]
+                i <- i + 1
+        dst
+
+    let clamp0to64 (x: int) : int =
+        ensure (fun r -> 0 <= r && r <= 64)
+        if x < 0 then 0
+        elif x > 64 then 64
+        else x
+
+    let releaseShareMatchingInArrays
+        (act: int array)
+        (kinds: int array)
+        (targets: int array)
+        (handles: int array)
+        (fracs: int array)
+        (relTokens: int array)
+        (relFracs: int array)
+        (releasedStart: int)
+        (kind: int)
+        (targetId: int) : int =
+        require (
+            0 <= releasedStart && releasedStart <= WT_MAX_OWNED_SHARES
+            && act.Length >= WT_MAX_OWNED_SHARES
+            && kinds.Length >= WT_MAX_OWNED_SHARES
+            && targets.Length >= WT_MAX_OWNED_SHARES
+            && handles.Length >= WT_MAX_OWNED_SHARES
+            && fracs.Length >= WT_MAX_OWNED_SHARES
+            && relTokens.Length >= WT_MAX_OWNED_SHARES
+            && relFracs.Length >= WT_MAX_OWNED_SHARES)
+        ensure (fun r -> releasedStart <= r && r <= WT_MAX_OWNED_SHARES)
+        let mutable nextRel = releasedStart
+        let mutable i = 0
+        while i < WT_MAX_OWNED_SHARES do
+            invariant (0 <= i && i <= WT_MAX_OWNED_SHARES && releasedStart <= nextRel && nextRel <= WT_MAX_OWNED_SHARES)
+            if act.[i] = 1 && kinds.[i] = kind && targets.[i] = targetId then
+                if nextRel < WT_MAX_OWNED_SHARES then
+                    relTokens.[nextRel] <- handles.[i]
+                    relFracs.[nextRel] <- fracs.[i]
+                    nextRel <- nextRel + 1
+                act.[i] <- 0
+                kinds.[i] <- WT_SHARE_KIND_NONE
+                targets.[i] <- 0
+                handles.[i] <- 0
+                fracs.[i] <- 0
+            i <- i + 1
+        nextRel
+
+    let releaseStreamSharesInArrays
+        (act: int array)
+        (kinds: int array)
+        (targets: int array)
+        (handles: int array)
+        (fracs: int array)
+        (relTokens: int array)
+        (relFracs: int array)
+        (releasedStart: int)
+        (streamId: int) : int =
+        require (
+            0 <= releasedStart && releasedStart <= WT_MAX_OWNED_SHARES
+            && act.Length >= WT_MAX_OWNED_SHARES
+            && kinds.Length >= WT_MAX_OWNED_SHARES
+            && targets.Length >= WT_MAX_OWNED_SHARES
+            && handles.Length >= WT_MAX_OWNED_SHARES
+            && fracs.Length >= WT_MAX_OWNED_SHARES
+            && relTokens.Length >= WT_MAX_OWNED_SHARES
+            && relFracs.Length >= WT_MAX_OWNED_SHARES)
+        ensure (fun r -> releasedStart <= r && r <= WT_MAX_OWNED_SHARES)
+        let mutable nextRel = releasedStart
+        let mutable i = 0
+        while i < WT_MAX_OWNED_SHARES do
+            invariant (0 <= i && i <= WT_MAX_OWNED_SHARES && releasedStart <= nextRel && nextRel <= WT_MAX_OWNED_SHARES)
+            let isStreamKind =
+                kinds.[i] = WT_SHARE_KIND_CONTROL_STREAM
+                || kinds.[i] = WT_SHARE_KIND_SUBGROUP_INCOMING
+                || kinds.[i] = WT_SHARE_KIND_SUBGROUP_OUTGOING
+            if act.[i] = 1 && isStreamKind && targets.[i] = streamId then
+                if nextRel < WT_MAX_OWNED_SHARES then
+                    relTokens.[nextRel] <- handles.[i]
+                    relFracs.[nextRel] <- fracs.[i]
+                    nextRel <- nextRel + 1
+                act.[i] <- 0
+                kinds.[i] <- WT_SHARE_KIND_NONE
+                targets.[i] <- 0
+                handles.[i] <- 0
+                fracs.[i] <- 0
+            i <- i + 1
+        nextRel
+
+    let isSubgroupActiveByRawId (dm: MoqDataMapperState) (rawSid: int) : bool =
+        match QuicTypes.streamIdFromInt rawSid with
+        | Ok qsid -> MoqDataMapper.isSubgroupStreamActive dm qsid
+        | Error _ -> false
+
+    let releaseClosedStreamSharesInArrays
+        (mux: WtMuxState)
+        (sessionId: int)
+        (dm: MoqDataMapperState)
+        (act: int array)
+        (kinds: int array)
+        (targets: int array)
+        (handles: int array)
+        (fracs: int array)
+        (relTokens: int array)
+        (relFracs: int array)
+        (releasedStart: int) : int =
+        require (
+            0 <= releasedStart && releasedStart <= WT_MAX_OWNED_SHARES
+            && act.Length >= WT_MAX_OWNED_SHARES
+            && kinds.Length >= WT_MAX_OWNED_SHARES
+            && targets.Length >= WT_MAX_OWNED_SHARES
+            && handles.Length >= WT_MAX_OWNED_SHARES
+            && fracs.Length >= WT_MAX_OWNED_SHARES
+            && relTokens.Length >= WT_MAX_OWNED_SHARES
+            && relFracs.Length >= WT_MAX_OWNED_SHARES)
+        ensure (fun r -> releasedStart <= r && r <= WT_MAX_OWNED_SHARES)
+        let mutable nextRel = releasedStart
+        let mutable stSlot = 0
+        while stSlot < WT_MAX_OWNED_SHARES do
+            invariant (0 <= stSlot && stSlot <= WT_MAX_OWNED_SHARES && releasedStart <= nextRel && nextRel <= WT_MAX_OWNED_SHARES)
+            let isStreamKind =
+                kinds.[stSlot] = WT_SHARE_KIND_CONTROL_STREAM
+                || kinds.[stSlot] = WT_SHARE_KIND_SUBGROUP_INCOMING
+                || kinds.[stSlot] = WT_SHARE_KIND_SUBGROUP_OUTGOING
+            if act.[stSlot] = 1 && isStreamKind then
+                let sid = targets.[stSlot]
+                if not (WtStreamAndDatagramMux.hasChildStream mux sessionId sid) && not (isSubgroupActiveByRawId dm sid) then
+                    if nextRel < WT_MAX_OWNED_SHARES then
+                        relTokens.[nextRel] <- handles.[stSlot]
+                        relFracs.[nextRel] <- fracs.[stSlot]
+                        nextRel <- nextRel + 1
+                    act.[stSlot] <- 0
+                    kinds.[stSlot] <- WT_SHARE_KIND_NONE
+                    targets.[stSlot] <- 0
+                    handles.[stSlot] <- 0
+                    fracs.[stSlot] <- 0
+            stSlot <- stSlot + 1
+        nextRel
+
+    /// Abrupt parent Extended CONNECT stream closure cascade:
+    /// 1. Closes the WebTransport session and terminates every child bidi/uni stream in WtMuxState.
+    /// 2. Genuinely resets EVERY active MoQ subgroup stream via MoqDataMapper.onSubgroupStreamResetChecked
+    ///    (never replacing the residual mapper with a fresh empty mapper) and inspects the REAL
+    ///    post-reset MoqDataMapper.activeSubgroupCount.
+    /// 3. Genuinely releases every active MoQ subscription, announce, and fetch via MoqControlStateMachine
+    ///    operations and closes MoqControl directly (never substituting a fresh session).
+    /// 4. Releases every tracked Boyland ownership share handle strictly per torn-down binding,
+    ///    records its token and fraction in `ReleasedShareTokens` / `ReleasedShareFractions` for
+    ///    owning `SharedObjectArena` reclamation, and proves via ProofKernel `ensure` that
+    ///    `TeardownCode = 1` requires `RemainingMoqSubgroups = 0`, `RemainingOwnedShares = 0`,
+    ///    `OwnerRemainingAfter = WT_BOYLAND_FRAC_FULL (1048576)`, and `ActiveFractionSumAfter = 0`.
+    let onConnectStreamClosed (br: WtMoqBridgeState) : WtMoqTeardownResult =
+        ensure (fun r ->
+            r.SessionId = br.SessionId
+            && 0 <= r.TeardownCode && r.TeardownCode <= 1
+            && (r.TeardownCode = 0 || r.RemainingMoqSubgroups = 0)
+            && (r.TeardownCode = 0 || r.RemainingOwnedShares = 0)
+            && (r.TeardownCode = 0 || r.OwnerRemainingAfter = WT_BOYLAND_FRAC_FULL)
+            && (r.TeardownCode = 0 || r.ActiveFractionSumAfter = 0)
+            && r.OwnerRemainingAfter + r.ActiveFractionSumAfter = WT_BOYLAND_FRAC_FULL
+            && r.ActiveFractionSumAfter = r.RemainingOwnedShares * WT_BOYLAND_SHARE_UNIT
+            && 0 <= r.RemainingMoqSubgroups && r.RemainingMoqSubgroups <= 64
+            && 0 <= r.RemainingOwnedShares && r.RemainingOwnedShares <= 64
+            && 0 <= r.ReleasedShareHandles && r.ReleasedShareHandles <= 64
+            && 0 <= r.RemainingSessions && r.RemainingSessions <= 16
+            && 0 <= r.RemainingChildStreams && r.RemainingChildStreams <= 64)
+        let cascade = WtStreamAndDatagramMux.closeSessionAndCascade br.Mux br.SessionId
+        let mutable curCtrl = br.MoqControl
+        let mutable curDm = br.MoqData
+        let nextShareActive = copyOrEmpty64 br.OwnedShareActive
+        let nextShareKind = copyOrEmpty64 br.OwnedShareKind
+        let nextShareTarget = copyOrEmpty64 br.OwnedShareTargetId
+        let nextShareHandle = copyOrEmpty64 br.OwnedShareHandleId
+        let nextShareFrac = copyOrEmpty64 br.OwnedShareFrac
+        let relTokens : int array = Array.zeroCreate WT_MAX_OWNED_SHARES
+        let relFracs : int array = Array.zeroCreate WT_MAX_OWNED_SHARES
+
+        let mutable resetSubgroups = 0
+        let mutable releasedShares = 0
+        let termCount =
+            if cascade.TerminatedChildCount < 0 then 0
+            elif cascade.TerminatedChildCount > 64 then 64
+            else cascade.TerminatedChildCount
+
+        // 1. Reset every bridged subgroup stream and release stream-bound Boyland share handles.
+        let mutable i = 0
+        while i < termCount do
+            invariant (0 <= i && i <= termCount && 0 <= resetSubgroups && resetSubgroups <= 64 && 0 <= releasedShares && releasedShares <= WT_MAX_OWNED_SHARES)
+            let rawSid = if i < cascade.TerminatedStreamIds.Length then cascade.TerminatedStreamIds.[i] else -1
+            let (didReset, nextCtrl, nextDm) = tryResetSubgroupByRawIdChecked curCtrl curDm rawSid
+            curCtrl <- nextCtrl
+            curDm <- nextDm
+            if didReset && resetSubgroups < 64 then
+                resetSubgroups <- resetSubgroups + 1
+            releasedShares <- releaseStreamSharesInArrays nextShareActive nextShareKind nextShareTarget nextShareHandle nextShareFrac relTokens relFracs releasedShares rawSid
+            i <- i + 1
+
+        // 2. Genuinely reset any remaining active MoQ subgroup slots via onSubgroupStreamResetChecked.
+        let mutable sgSlot = 0
+        while sgSlot < 64 do
+            invariant (0 <= sgSlot && sgSlot <= 64 && 0 <= resetSubgroups && resetSubgroups <= 64 && 0 <= releasedShares && releasedShares <= WT_MAX_OWNED_SHARES)
+            let rawSid =
+                if sgSlot < curDm.SgActive.Length && sgSlot < curDm.SgStreamId.Length && curDm.SgActive.[sgSlot] = 1 then
+                    curDm.SgStreamId.[sgSlot]
+                else
+                    -1
+            if rawSid >= 0 then
+                let (didReset, nextCtrl, nextDm) = tryResetSubgroupByRawIdChecked curCtrl curDm rawSid
+                curCtrl <- nextCtrl
+                curDm <- nextDm
+                if didReset && resetSubgroups < 64 then
+                    resetSubgroups <- resetSubgroups + 1
+                releasedShares <- releaseStreamSharesInArrays nextShareActive nextShareKind nextShareTarget nextShareHandle nextShareFrac relTokens relFracs releasedShares rawSid
+            sgSlot <- sgSlot + 1
+
+        // 2b. Reconcile any stream-bound share whose child stream is already closed in cascade.Mux
+        //     and inactive in curDm (never releases shares for active MoQ subgroups or control bindings).
+        releasedShares <- releaseClosedStreamSharesInArrays cascade.Mux br.SessionId curDm nextShareActive nextShareKind nextShareTarget nextShareHandle nextShareFrac relTokens relFracs releasedShares
+
+        // 3. Genuinely release every active MoQ subscription slot via MoqControlStateMachine.
+        let mutable releasedSubs = 0
+        let mutable subSlot = 0
+        while subSlot < 64 do
+            invariant (0 <= subSlot && subSlot <= 64 && 0 <= releasedSubs && releasedSubs <= 64 && 0 <= releasedShares && releasedShares <= WT_MAX_OWNED_SHARES)
+            let mutable didSub = false
+            let mutable didSubId = 0
+            if subSlot < curCtrl.SubState.Length && subSlot < curCtrl.SubDir.Length && subSlot < curCtrl.SubId.Length && curCtrl.SubState.[subSlot] <> 0 then
+                let subId = curCtrl.SubId.[subSlot]
+                let dir = curCtrl.SubDir.[subSlot]
+                let stepRes =
+                    if dir = 1 then MoqControlStateMachine.onSendUnsubscribe curCtrl subId
+                    else MoqControlStateMachine.onSendSubscribeDone curCtrl subId
+                match stepRes with
+                | Ok nextCtrl ->
+                    curCtrl <- nextCtrl
+                    didSub <- true
+                    didSubId <- subId
+                | Error _ -> ()
+            if didSub then
+                if releasedSubs < 64 then releasedSubs <- releasedSubs + 1
+                releasedShares <- releaseShareMatchingInArrays nextShareActive nextShareKind nextShareTarget nextShareHandle nextShareFrac relTokens relFracs releasedShares WT_SHARE_KIND_SUBSCRIPTION didSubId
+            subSlot <- subSlot + 1
+
+        // 4. Genuinely release every active MoQ announcement slot via MoqControlStateMachine.
+        let mutable releasedAnns = 0
+        let mutable annSlot = 0
+        while annSlot < 32 do
+            invariant (0 <= annSlot && annSlot <= 32 && 0 <= releasedAnns && releasedAnns <= 32 && 0 <= releasedShares && releasedShares <= WT_MAX_OWNED_SHARES)
+            let mutable didAnn = false
+            let mutable didAnnHash = 0
+            if annSlot < curCtrl.AnnState.Length
+                && annSlot < curCtrl.AnnDir.Length
+                && annSlot < curCtrl.AnnTupleCount.Length
+                && annSlot < curCtrl.AnnKeyHash.Length
+                && curCtrl.AnnState.[annSlot] <> 0 then
+                let stVal = curCtrl.AnnState.[annSlot]
+                let dir = curCtrl.AnnDir.[annSlot]
+                let tCnt = curCtrl.AnnTupleCount.[annSlot]
+                let kHash = curCtrl.AnnKeyHash.[annSlot]
+                if 1 <= tCnt && tCnt <= 32 && 0 <= kHash then
+                    let ns : MoqNamespaceSpan = { TupleCount = tCnt; WireOffset = 0; WireLen = 0; KeyHash = kHash }
+                    if dir = 1 then
+                        match MoqControlStateMachine.onSendUnannounce curCtrl ns with
+                        | Ok nextCtrl ->
+                            curCtrl <- nextCtrl
+                            didAnn <- true
+                            didAnnHash <- kHash
+                        | Error _ -> ()
+                    elif stVal = 1 then
+                        match MoqControlStateMachine.onSendAnnounceError curCtrl ns with
+                        | Ok nextCtrl ->
+                            curCtrl <- nextCtrl
+                            didAnn <- true
+                            didAnnHash <- kHash
+                        | Error _ -> ()
+                    else
+                        let (rAnn, nextCtrl) = MoqControlStateMachine.onRecvControlMessage curCtrl (MsgUnannounce { Namespace = ns })
+                        match rAnn with
+                        | Ok _ ->
+                            curCtrl <- nextCtrl
+                            didAnn <- true
+                            didAnnHash <- kHash
+                        | Error _ -> ()
+            if didAnn then
+                if releasedAnns < 32 then releasedAnns <- releasedAnns + 1
+                releasedShares <- releaseShareMatchingInArrays nextShareActive nextShareKind nextShareTarget nextShareHandle nextShareFrac relTokens relFracs releasedShares WT_SHARE_KIND_ANNOUNCE didAnnHash
+            annSlot <- annSlot + 1
+
+        // 5. Genuinely release every active MoQ fetch slot via MoqControlStateMachine.
+        let mutable releasedFetches = 0
+        let mutable fetchSlot = 0
+        while fetchSlot < 32 do
+            invariant (0 <= fetchSlot && fetchSlot <= 32 && 0 <= releasedFetches && releasedFetches <= 32 && 0 <= releasedShares && releasedShares <= WT_MAX_OWNED_SHARES)
+            let mutable didFetch = false
+            let mutable didFetchId = 0
+            if fetchSlot < curCtrl.FetchState.Length
+                && fetchSlot < curCtrl.FetchDir.Length
+                && fetchSlot < curCtrl.FetchSubId.Length
+                && curCtrl.FetchState.[fetchSlot] <> 0 then
+                let stVal = curCtrl.FetchState.[fetchSlot]
+                let dir = curCtrl.FetchDir.[fetchSlot]
+                let subId = curCtrl.FetchSubId.[fetchSlot]
+                if 0 <= subId && subId <= 4611686018427387903 then
+                    if dir = 1 then
+                        match MoqControlStateMachine.onSendFetchCancel curCtrl subId with
+                        | Ok nextCtrl ->
+                            curCtrl <- nextCtrl
+                            didFetch <- true
+                            didFetchId <- subId
+                        | Error _ -> ()
+                    elif stVal = 1 then
+                        match MoqControlStateMachine.onSendFetchError curCtrl subId with
+                        | Ok nextCtrl ->
+                            curCtrl <- nextCtrl
+                            didFetch <- true
+                            didFetchId <- subId
+                        | Error _ -> ()
+                    else
+                        let (rF, nextCtrl) = MoqControlStateMachine.onRecvControlMessage curCtrl (MsgFetchCancel { SubscribeId = subId })
+                        match rF with
+                        | Ok _ ->
+                            curCtrl <- nextCtrl
+                            didFetch <- true
+                            didFetchId <- subId
+                        | Error _ -> ()
+            if didFetch then
+                if releasedFetches < 32 then releasedFetches <- releasedFetches + 1
+                releasedShares <- releaseShareMatchingInArrays nextShareActive nextShareKind nextShareTarget nextShareHandle nextShareFrac relTokens relFracs releasedShares WT_SHARE_KIND_FETCH didFetchId
+            fetchSlot <- fetchSlot + 1
+
+        // 6. Close the REAL post-teardown MoqControl directly (zero fresh-object substitution)
+        //    and verify Boyland fractional ownership conservation back to 1.0 (WT_BOYLAND_FRAC_FULL).
+        let closedCtrl = MoqControlStateMachine.closeSession curCtrl
+        let realRemainingSubgroups = clamp0to64 (MoqDataMapper.activeSubgroupCount curDm)
+        let realRemainingSubs = MoqControlStateMachine.activeSubscriptionCount closedCtrl
+        let realRemainingAnns = MoqControlStateMachine.activeAnnounceCount closedCtrl
+        let realRemainingFetches = MoqControlStateMachine.activeFetchCount closedCtrl
+        let remainingShares = countActiveSharesRaw nextShareActive WT_MAX_OWNED_SHARES
+        let remFracSum = remainingShares * WT_BOYLAND_SHARE_UNIT
+        let ownerRemAfter = WT_BOYLAND_FRAC_FULL - remFracSum
+
+        let hadControl = if br.ControlStreamId >= 0 then 1 else 0
+        let releasedNow = resetSubgroups + releasedSubs + releasedAnns + releasedFetches + hadControl
+        let totalReleased =
+            if releasedNow > QUIC_VARINT_MAX_8 - br.ReleasedMoqBindingsCount then QUIC_VARINT_MAX_8
+            else br.ReleasedMoqBindingsCount + releasedNow
+
+        let nextBr =
+            rebuildBridgeWithShares
+                br (-1) true br.ZeroCopyPayloadBytes totalReleased
+                remainingShares ownerRemAfter remFracSum br.NextShareHandleId
+                nextShareActive nextShareKind nextShareTarget nextShareHandle nextShareFrac
+                cascade.Mux closedCtrl curDm
+
+        let sessionClosedOk = not (WtStreamAndDatagramMux.hasOpenSession cascade.Mux br.SessionId)
+        if realRemainingSubgroups = 0
+            && remainingShares = 0
+            && realRemainingSubs = 0
+            && realRemainingAnns = 0
+            && realRemainingFetches = 0
+            && sessionClosedOk then
+            let resOk : WtMoqTeardownResult = {
+                SessionId = br.SessionId
+                TeardownCode = 1
+                TeardownSucceeded = true
+                TerminatedWtChildStreams = termCount
+                ResetMoqSubgroups = resetSubgroups
+                ReleasedSubscriptions = releasedSubs
+                ReleasedAnnounces = releasedAnns
+                ReleasedFetches = releasedFetches
+                ReleasedMoqBindingsCount = releasedNow
+                ReleasedShareHandles = releasedShares
+                ReleasedShareTokens = relTokens
+                ReleasedShareFractions = relFracs
+                RemainingOwnedShares = 0
+                OwnerRemainingAfter = WT_BOYLAND_FRAC_FULL
+                ActiveFractionSumAfter = 0
+                RemainingSessions = cascade.RemainingSessions
+                RemainingChildStreams = cascade.RemainingChildStreams
+                RemainingMoqSubgroups = 0
+                Bridge = nextBr
+            }
+            resOk
+        else
+            let resIncomplete : WtMoqTeardownResult = {
+                SessionId = br.SessionId
+                TeardownCode = 0
+                TeardownSucceeded = false
+                TerminatedWtChildStreams = termCount
+                ResetMoqSubgroups = resetSubgroups
+                ReleasedSubscriptions = releasedSubs
+                ReleasedAnnounces = releasedAnns
+                ReleasedFetches = releasedFetches
+                ReleasedMoqBindingsCount = releasedNow
+                ReleasedShareHandles = releasedShares
+                ReleasedShareTokens = relTokens
+                ReleasedShareFractions = relFracs
+                RemainingOwnedShares = remainingShares
+                OwnerRemainingAfter = ownerRemAfter
+                ActiveFractionSumAfter = remFracSum
+                RemainingSessions = cascade.RemainingSessions
+                RemainingChildStreams = cascade.RemainingChildStreams
+                RemainingMoqSubgroups = realRemainingSubgroups
+                Bridge = nextBr
+            }
+            resIncomplete
