@@ -1,0 +1,2716 @@
+///{ Stratum 2A: Pure sans-IO Virtio 1.2 §5.10 Vsock guest connection state machine,
+     generation- and direction-tagged virtqueue descriptor-slot ring pump, Event virtqueue
+     TRANSPORT_RESET handler (§5.10.6.7), HostVsockStream readiness & drain state machine,
+     cooperative Ariel/DCont VsockReadinessToken, and zero-loss BAREWire BareEnvelopeFramer
+     adapters (Fidelity.Transport #6, TR-002..TR-008, TR-023, TR-025).
+
+     TR-003 / TR-006 Platform Boundary:
+       - Linux AF_VSOCK syscall bindings belong in Fidelity.Platform/Environments/Linux/*/Bindings/PosixNet.
+       - Virtio MMIO/PCI register drivers belong in Fidelity.Platform/Protocols/Virtio.
+       - This Stratum 2A package is 100% Pure-NTU Zone A Clef: zero FFI, zero Virtio MMIO/PCI
+         register definitions, zero ITransport, zero heap allocation on hot paths, sticky
+         Cursor.Fault propagation, zero leaked virtqueue descriptor slots on abrupt RST,
+         transport reset, or header/payload fault, signature-sealed gradeZero.
+}///
+module Fidelity.Transport.Local.Vsock.GuestVirtioVsock
+
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Contracts.Stream
+open Fidelity.Transport.Contracts.Lifecycle
+open Fidelity.Transport.Framing.BareEnvelopeFramer
+open Fidelity.Transport.Local.Vsock.VsockCodec
+
+// =========================================================================
+// Virtqueue Descriptor-Slot Ring & Connection State Machine Types
+// =========================================================================
+
+let literal MAX_VIRTQ_SLOTS = 4096
+
+/// Explicit directional connection lifecycle state for sans-IO Virtio Vsock channels.
+/// ClientConnecting (sent OP_REQUEST, awaiting OP_RESPONSE) and ServerAccepting
+/// (received OP_REQUEST, must emit OP_RESPONSE) are strictly distinct to prevent
+/// handshake direction bypass.
+type VsockConnState =
+    | VsockStateClosed = 0
+    | VsockStateListening = 1
+    | VsockStateClientConnecting = 2
+    | VsockStateServerAccepting = 3
+    | VsockStateEstablished = 4
+    | VsockStateClosing = 5
+    | VsockStateReset = 6
+
+/// Virtqueue direction tag distinguishing RX and TX descriptor-slot rings.
+type VsockQueueDir =
+    | QueueDirRx = 0
+    | QueueDirTx = 1
+
+/// Caller-owned virtqueue descriptor-slot token (zero raw pointers, generation- and direction-tagged).
+type VsockDescriptorSlot : struct = {
+    SlotIndex: int
+    ByteLen: int
+    Generation: int
+    Direction: VsockQueueDir
+}
+    invariant (0 <= SlotIndex && 0 <= ByteLen && 0 <= Generation)
+
+/// Bounded FIFO virtqueue descriptor-slot tracker with static InFlight and exact
+/// monotonic generation invariants (HeadGeneration + InFlight = SubmittedCount).
+/// Every in-flight slot at FIFO offset i has SlotIndex = (CompleteSlot + i) mod QueueSize,
+/// Generation = HeadGeneration + i, and Direction = Dir.
+/// On abortRing / releaseAllInFlight, InFlight = 0 and HeadGeneration = SubmittedCount so
+/// zero descriptor slots leak and no stale pre-abort token can ever match.
+type VsockVirtqSlotRing : struct = {
+    Dir: VsockQueueDir
+    QueueSize: int
+    NextSlot: int
+    CompleteSlot: int
+    InFlight: int
+    HeadGeneration: int
+    SubmittedCount: int
+    CompletedCount: int
+    AbortedCount: int
+}
+    invariant (1 <= QueueSize && QueueSize <= 4096 && 0 <= NextSlot && NextSlot < QueueSize && 0 <= CompleteSlot && CompleteSlot < QueueSize && 0 <= InFlight && InFlight <= QueueSize && 0 <= HeadGeneration && 0 <= SubmittedCount && HeadGeneration + InFlight = SubmittedCount && 0 <= CompletedCount && 0 <= AbortedCount)
+
+/// Pure sans-IO Virtio 1.2 §5.10 Vsock connection state machine with sliding-window credit
+/// flow control and paired TX/RX virtqueue descriptor-slot rings.
+type VsockConn : struct = {
+    LocalCid: int
+    LocalPort: int
+    RemoteCid: int
+    RemotePort: int
+    SocketType: int
+    State: VsockConnState
+    LocalBufAlloc: int
+    LocalFwdCnt: int
+    LocalRxBuffered: int
+    TxCnt: int
+    PeerBufAlloc: int
+    PeerFwdCnt: int
+    LocalShutdownFlags: int
+    PeerShutdownFlags: int
+    PendingCreditGrant: bool
+    MaxPayloadBytes: int
+    TxRing: VsockVirtqSlotRing
+    RxRing: VsockVirtqSlotRing
+    Fault: FaultKind
+}
+    invariant (0 <= LocalCid && LocalCid <= 4294967295 && 0 <= LocalPort && LocalPort <= 4294967295 && 0 <= RemoteCid && RemoteCid <= 4294967295 && 0 <= RemotePort && RemotePort <= 4294967295 && (SocketType = 1 || SocketType = 2) && 0 <= LocalBufAlloc && LocalBufAlloc <= 4294967295 && 0 <= LocalFwdCnt && LocalFwdCnt <= 4294967295 && 0 <= LocalRxBuffered && LocalRxBuffered <= LocalBufAlloc && 0 <= TxCnt && TxCnt <= 4294967295 && 0 <= PeerBufAlloc && PeerBufAlloc <= 4294967295 && 0 <= PeerFwdCnt && PeerFwdCnt <= 4294967295 && 0 <= LocalShutdownFlags && LocalShutdownFlags <= 3 && 0 <= PeerShutdownFlags && PeerShutdownFlags <= 3 && 1 <= MaxPayloadBytes && MaxPayloadBytes <= 16777216)
+
+/// Structured event produced when processing an incoming Virtio Vsock packet.
+type VsockRxEvent =
+    | VsockEvRequest of VsockEndpoint
+    | VsockEvConnected
+    | VsockEvData of int * int
+    | VsockEvCreditUpdated of int
+    | VsockEvCreditRequested
+    | VsockEvPeerShutdown of int
+    | VsockEvReset
+
+/// Host-side AF_VSOCK readiness bitmask flags (non-blocking reactor / Ariel readiness).
+type VsockReadiness =
+    | ReadinessNone = 0
+    | ReadinessReadable = 1
+    | ReadinessWritable = 2
+    | ReadinessReadWrite = 3
+    | ReadinessHangup = 4
+    | ReadinessError = 8
+
+/// Cooperative Ariel / DCont readiness token bridging sans-IO Vsock state machines
+/// to external platform reactors (Fidelity.Platform/Environments/Linux/*/Bindings/PosixNet
+/// and Fidelity.Platform/Protocols/Virtio) without FFI or heap closures.
+type VsockReadinessToken : struct = {
+    Readable: bool
+    Writable: bool
+    Hangup: bool
+    Error: bool
+    Epoch: int
+    Poll: PollState
+    Interest: PollInterest
+}
+    invariant (0 <= Epoch)
+
+/// Caller-owned sans-IO receive buffer for BAREWire envelope decoding over VsockConn.
+/// Preserves unconsumed suffix bytes when multiple envelopes are coalesced into one OP_RW packet,
+/// preserves exact SEQPACKET SEQ_EOM byte boundaries (HasPendingEom / PendingEomEnd) so distinct
+/// messages can never merge across boundaries, and distinguishes mid-frame EOF/EOM truncation.
+type VsockBareRxBuffer : struct = {
+    Window: StreamWindow
+    LastPacketFlags: int
+    HasPendingEom: bool
+    PendingEomEnd: int
+    PeerEof: bool
+    Fault: FaultKind
+}
+    invariant (0 <= LastPacketFlags && LastPacketFlags <= 3 && 0 <= PendingEomEnd && PendingEomEnd <= 16777216)
+
+/// Pure sans-IO host-side AF_VSOCK stream state machine exposing Stratum 0 StreamWindow,
+/// DrainState, PollState readiness, cooperative VsockReadinessToken, and sticky Cursor.Fault propagation.
+type HostVsockStream : struct = {
+    LocalEp: VsockEndpoint
+    RemoteEp: VsockEndpoint
+    State: VsockConnState
+    LocalShutdownFlags: int
+    PeerShutdownFlags: int
+    RxWindow: StreamWindow
+    TxWindow: StreamWindow
+    Drain: DrainState
+    ReadinessFlags: int
+    Fault: FaultKind
+}
+    invariant (0 <= LocalShutdownFlags && LocalShutdownFlags <= 3 && 0 <= PeerShutdownFlags && PeerShutdownFlags <= 3 && 0 <= ReadinessFlags && ReadinessFlags <= 15)
+
+// =========================================================================
+// ProofKernel Tier 2 Virtqueue Ring-Index & RX-Buffer Conservation Guards
+// =========================================================================
+
+// Ring index wraparound strictly stays within [0 .. queueSize - 1].
+prove tr_virtq_ring_advance_bounds (idx: int) (qSize: int) =
+    require (1 <= qSize && qSize <= 4096 && 0 <= idx && idx < qSize)
+    let next = idx + 1
+    let wrapped = if next = qSize then 0 else next
+    ensure (0 <= wrapped && wrapped < qSize)
+
+// Acquiring a slot when inFlight < qSize strictly preserves 0 <= nextInFlight <= qSize.
+prove tr_virtq_slot_acquire_bounds (inFlight: int) (qSize: int) =
+    require (1 <= qSize && qSize <= 4096 && 0 <= inFlight && inFlight < qSize)
+    let nextInFlight = inFlight + 1
+    ensure (1 <= nextInFlight && nextInFlight <= qSize)
+
+// Completing a slot when inFlight > 0 strictly preserves 0 <= nextInFlight < qSize.
+prove tr_virtq_slot_complete_bounds (inFlight: int) (qSize: int) =
+    require (1 <= qSize && qSize <= 4096 && 1 <= inFlight && inFlight <= qSize)
+    let nextInFlight = inFlight - 1
+    ensure (0 <= nextInFlight && nextInFlight < qSize)
+
+// RX buffer accounting conservation: buffering incoming bytes never exceeds LocalBufAlloc.
+prove tr_vsock_rx_buffer_bounds (bufAlloc: int) (rxBuf: int) (incoming: int) =
+    require (0 <= rxBuf && rxBuf <= bufAlloc && 0 <= incoming && incoming <= bufAlloc - rxBuf)
+    let nextRx = rxBuf + incoming
+    ensure (0 <= nextRx && nextRx <= bufAlloc)
+
+signature
+    // Virtqueue slot ring operations
+    val createSlotRing (dir: VsockQueueDir) (queueSize: int) : Result<VsockVirtqSlotRing, VsockError>
+    val acquireSlot (ring: VsockVirtqSlotRing) (byteLen: int) : Result<VsockDescriptorSlot * VsockVirtqSlotRing, VsockError>
+    val completeSlot (ring: VsockVirtqSlotRing) (slot: VsockDescriptorSlot) : Result<VsockVirtqSlotRing, VsockError>
+    val abortRing (ring: VsockVirtqSlotRing) : VsockVirtqSlotRing
+    val releaseAllInFlight (ring: VsockVirtqSlotRing) : VsockVirtqSlotRing
+    val inFlightSlots (ring: VsockVirtqSlotRing) : int
+
+    // GuestVirtioVsock sans-IO state machine
+    val createClient
+        (localEp: VsockEndpoint)
+        (remoteEp: VsockEndpoint)
+        (socketType: int)
+        (localBufAlloc: int)
+        (maxPayloadBytes: int)
+        (queueSize: int) : Result<VsockConn, VsockError>
+    val createListener
+        (localEp: VsockEndpoint)
+        (socketType: int)
+        (localBufAlloc: int)
+        (maxPayloadBytes: int)
+        (queueSize: int) : Result<VsockConn, VsockError>
+    val restoreCreditCounters
+        (conn: VsockConn)
+        (txCnt: int)
+        (peerFwdCnt: int)
+        (localFwdCnt: int) : Result<VsockConn, VsockError>
+    val txInFlightCount (conn: VsockConn) : int
+    val rxInFlightCount (conn: VsockConn) : int
+    val availablePeerCredit (conn: VsockConn) : Result<int, VsockError>
+    val isCleanTeardownReady (conn: VsockConn) : bool
+    val completeTxSlot (conn: VsockConn) (slot: VsockDescriptorSlot) : Result<VsockConn, VsockError>
+    val stageRxSlot (conn: VsockConn) (byteLen: int) : Result<VsockDescriptorSlot * VsockConn, VsockError>
+    val completeRxSlot (conn: VsockConn) (slot: VsockDescriptorSlot) : Result<VsockConn, VsockError>
+    val consumeRxBytes (conn: VsockConn) (count: int) : Result<VsockConn, VsockError>
+    val abortConnection (conn: VsockConn) (reason: FaultKind) : VsockConn
+    val applyTransportReset (conn: VsockConn) (refreshedLocalCid: int) : VsockConn
+    val onTransportResetEvent
+        (conn: VsockConn)
+        (refreshedLocalCid: int)
+        (eventSrc: ReadOnlyView<int>)
+        (cur: Cursor) : Result<VsockDeviceEvent, VsockError> * VsockConn * Cursor
+    val buildResetReplyForInvalidPacket
+        (incomingSrc: ReadOnlyView<int>)
+        (incomingCur: Cursor)
+        (txDst: View<int>)
+        (txCur: Cursor) : Result<unit, VsockError> * Cursor
+    val emitResetReplySlot
+        (txRing: VsockVirtqSlotRing)
+        (incomingSrc: ReadOnlyView<int>)
+        (incomingCur: Cursor)
+        (txDst: View<int>)
+        (txCur: Cursor) : Result<VsockDescriptorSlot * VsockVirtqSlotRing, VsockError> * Cursor
+    val emitConnectRequest (conn: VsockConn) (txDst: View<int>) (cur: Cursor) : Result<VsockDescriptorSlot * VsockConn, VsockError> * Cursor
+    val emitResponse (conn: VsockConn) (txDst: View<int>) (cur: Cursor) : Result<VsockDescriptorSlot * VsockConn, VsockError> * Cursor
+    val emitRw
+        (conn: VsockConn)
+        (payload: ReadOnlyView<int>)
+        (payloadOff: int)
+        (payloadLen: int)
+        (flags: int)
+        (txDst: View<int>)
+        (cur: Cursor) : Result<VsockDescriptorSlot * VsockConn, VsockError> * Cursor
+    val emitDataWithFlags
+        (conn: VsockConn)
+        (payload: ReadOnlyView<int>)
+        (payloadOff: int)
+        (payloadLen: int)
+        (flags: int)
+        (txDst: View<int>)
+        (cur: Cursor) : Result<VsockDescriptorSlot * VsockConn, VsockError> * Cursor
+    val emitCreditRequest (conn: VsockConn) (txDst: View<int>) (cur: Cursor) : Result<VsockDescriptorSlot * VsockConn, VsockError> * Cursor
+    val emitCreditUpdate (conn: VsockConn) (txDst: View<int>) (cur: Cursor) : Result<VsockDescriptorSlot * VsockConn, VsockError> * Cursor
+    val emitShutdown (conn: VsockConn) (shutdownFlags: int) (txDst: View<int>) (cur: Cursor) : Result<VsockDescriptorSlot * VsockConn, VsockError> * Cursor
+    val emitRst (conn: VsockConn) (txDst: View<int>) (cur: Cursor) : Result<VsockDescriptorSlot * VsockConn, VsockError> * Cursor
+    val onRxPacket
+        (conn: VsockConn)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor)
+        (rxDst: View<int>)
+        (rxDstOff: int) : Result<VsockRxEvent, VsockError> * VsockConn * Cursor
+
+    // Cooperative Ariel / DCont readiness tokens
+    val guestReadinessToken (conn: VsockConn) (epoch: int) : VsockReadinessToken
+    val hostReadinessToken (st: HostVsockStream) (epoch: int) : VsockReadinessToken
+    val readinessToWakeHandle (slot: int) (tok: VsockReadinessToken) : Result<WakeHandle, TransportError>
+
+    // HostVsockStream sans-IO stream, readiness & drain state machine
+    val hasReadiness (mask: int) (flag: VsockReadiness) : bool
+    val createHostStream
+        (localCid: int)
+        (localPort: int)
+        (remoteCid: int)
+        (remotePort: int)
+        (rxCap: int)
+        (txCap: int) : Result<HostVsockStream, VsockError>
+    val hostListen (st: HostVsockStream) : Result<HostVsockStream, VsockError>
+    val hostConnect (st: HostVsockStream) : Result<HostVsockStream, VsockError>
+    val hostCompleteConnect (st: HostVsockStream) : Result<HostVsockStream, VsockError>
+    val hostAccept (st: HostVsockStream) : Result<HostVsockStream, VsockError>
+    val hostReadiness (st: HostVsockStream) : int
+    val hostPollState (st: HostVsockStream) : PollState
+    val hostWrite
+        (st: HostVsockStream)
+        (txBacking: View<int>)
+        (src: ReadOnlyView<int>)
+        (srcOff: int)
+        (count: int) : StreamWriteOutcome * HostVsockStream
+    val hostRead
+        (st: HostVsockStream)
+        (rxBacking: ReadOnlyView<int>)
+        (dst: View<int>)
+        (dstOff: int)
+        (maxLen: int) : StreamReadOutcome * HostVsockStream
+    val hostFeedFromPeer
+        (st: HostVsockStream)
+        (rxBacking: View<int>)
+        (src: ReadOnlyView<int>)
+        (srcOff: int)
+        (count: int) : StreamWriteOutcome * HostVsockStream
+    val hostDrainToPeer
+        (st: HostVsockStream)
+        (txBacking: ReadOnlyView<int>)
+        (dst: View<int>)
+        (dstOff: int)
+        (maxLen: int) : StreamReadOutcome * HostVsockStream
+    val hostCompactWindows (st: HostVsockStream) (rxBacking: View<int>) (txBacking: View<int>) : HostVsockStream
+    val hostShutdown (st: HostVsockStream) (shutdownFlags: int) (deadline: DeadlineNs) : Result<HostVsockStream, VsockError>
+    val hostNotifyPeerHangup (st: HostVsockStream) : HostVsockStream
+    val hostFail (st: HostVsockStream) (reason: FaultKind) : HostVsockStream
+
+    // BAREWire BareEnvelopeFramer integration over HostVsockStream and VsockConn
+    val createBareRxBuffer (capacity: int) : Result<VsockBareRxBuffer, VsockError>
+    val sendBareEnvelope
+        (st: HostVsockStream)
+        (txBacking: View<int>)
+        (cfg: BareEnvelopeConfig)
+        (kind: int)
+        (correlation: int)
+        (seqNo: int)
+        (payload: ReadOnlyView<int>)
+        (payloadOff: int)
+        (payloadLen: int)
+        (stagingBuf: View<int>)
+        (cur: Cursor) : Result<int * HostVsockStream, VsockError> * Cursor
+    val recvBareEnvelope
+        (st: HostVsockStream)
+        (rxBacking: ReadOnlyView<int>)
+        (cfg: BareEnvelopeConfig)
+        (decSt: BareDecodeState)
+        (win: ReplayWindow)
+        (peerPk: ReadOnlyView<int>)
+        (frameBuf: View<int>)
+        (cur: Cursor) : BareDecodeOutcome * HostVsockStream * BareDecodeState * ReplayWindow * Cursor
+    val sendBareEnvelopePacketWithFlags
+        (conn: VsockConn)
+        (cfg: BareEnvelopeConfig)
+        (kind: int)
+        (correlation: int)
+        (seqNo: int)
+        (payload: ReadOnlyView<int>)
+        (payloadOff: int)
+        (payloadLen: int)
+        (seqFlags: int)
+        (stagingBuf: View<int>)
+        (txDst: View<int>)
+        (cur: Cursor) : Result<VsockDescriptorSlot * VsockConn, VsockError> * Cursor
+    val sendBareEnvelopePacket
+        (conn: VsockConn)
+        (cfg: BareEnvelopeConfig)
+        (kind: int)
+        (correlation: int)
+        (seqNo: int)
+        (payload: ReadOnlyView<int>)
+        (payloadOff: int)
+        (payloadLen: int)
+        (stagingBuf: View<int>)
+        (txDst: View<int>)
+        (cur: Cursor) : Result<VsockDescriptorSlot * VsockConn, VsockError> * Cursor
+    val feedBareEnvelopePacket
+        (conn: VsockConn)
+        (rxBuf: VsockBareRxBuffer)
+        (rxBacking: View<int>)
+        (rxPacketSrc: ReadOnlyView<int>)
+        (rxPacketCur: Cursor) : Result<VsockBareRxBuffer, VsockError> * VsockConn * Cursor
+    val stepDecodeBareRxBuffer
+        (conn: VsockConn)
+        (rxBuf: VsockBareRxBuffer)
+        (rxBacking: ReadOnlyView<int>)
+        (cfg: BareEnvelopeConfig)
+        (decSt: BareDecodeState)
+        (win: ReplayWindow)
+        (peerPk: ReadOnlyView<int>)
+        (frameBuf: View<int>)
+        (cur: Cursor) : Result<BareDecodeOutcome, VsockError> * VsockConn * VsockBareRxBuffer * BareDecodeState * ReplayWindow * Cursor
+    val recvBareEnvelopePacket
+        (conn: VsockConn)
+        (rxBuf: VsockBareRxBuffer)
+        (rxBacking: View<int>)
+        (cfg: BareEnvelopeConfig)
+        (decSt: BareDecodeState)
+        (win: ReplayWindow)
+        (peerPk: ReadOnlyView<int>)
+        (rxPacketSrc: ReadOnlyView<int>)
+        (rxPacketCur: Cursor)
+        (frameBuf: View<int>) : Result<BareDecodeOutcome, VsockError> * VsockConn * VsockBareRxBuffer * BareDecodeState * ReplayWindow * Cursor
+end
+module GuestVirtioVsock : gradeZero =
+    let literal MAX_MONOTONIC_COUNT = 4611686018427387903
+
+    let advanceRingIdx (idx: int) (qSize: int) : int =
+        require (1 <= qSize && qSize <= MAX_VIRTQ_SLOTS && 0 <= idx && idx < qSize)
+        ensure (fun r -> 0 <= r && r < qSize)
+        let n = idx + 1
+        if n = qSize then 0 else n
+
+    let createSlotRing (dir: VsockQueueDir) (queueSize: int) : Result<VsockVirtqSlotRing, VsockError> =
+        if dir <> VsockQueueDir.QueueDirRx && dir <> VsockQueueDir.QueueDirTx then
+            Error VsockError.ProtocolViolation
+        elif queueSize < 1 || queueSize > MAX_VIRTQ_SLOTS then
+            Error VsockError.BufferTooSmall
+        else
+            Ok {
+                Dir = dir
+                QueueSize = queueSize
+                NextSlot = 0
+                CompleteSlot = 0
+                InFlight = 0
+                HeadGeneration = 0
+                SubmittedCount = 0
+                CompletedCount = 0
+                AbortedCount = 0
+            }
+
+    let acquireSlot (ring: VsockVirtqSlotRing) (byteLen: int) : Result<VsockDescriptorSlot * VsockVirtqSlotRing, VsockError> =
+        if byteLen < 0 then
+            Error VsockError.InvalidPayload
+        elif ring.InFlight >= ring.QueueSize || ring.SubmittedCount >= MAX_MONOTONIC_COUNT then
+            Error VsockError.QueueFull
+        else
+            let slotIdx = ring.NextSlot
+            let nextSlot = advanceRingIdx ring.NextSlot ring.QueueSize
+            let tok =
+                {
+                    SlotIndex = slotIdx
+                    ByteLen = byteLen
+                    Generation = ring.SubmittedCount
+                    Direction = ring.Dir
+                }
+            let nextRing =
+                {
+                    Dir = ring.Dir
+                    QueueSize = ring.QueueSize
+                    NextSlot = nextSlot
+                    CompleteSlot = ring.CompleteSlot
+                    InFlight = ring.InFlight + 1
+                    HeadGeneration = ring.HeadGeneration
+                    SubmittedCount = ring.SubmittedCount + 1
+                    CompletedCount = ring.CompletedCount
+                    AbortedCount = ring.AbortedCount
+                }
+            Ok (tok, nextRing)
+
+    let completeSlot (ring: VsockVirtqSlotRing) (slot: VsockDescriptorSlot) : Result<VsockVirtqSlotRing, VsockError> =
+        if ring.InFlight <= 0 then
+            Error VsockError.QueueEmpty
+        elif slot.Direction <> ring.Dir then
+            Error VsockError.ProtocolViolation
+        elif slot.SlotIndex <> ring.CompleteSlot then
+            Error VsockError.ProtocolViolation
+        elif slot.Generation <> ring.HeadGeneration then
+            Error VsockError.ProtocolViolation
+        else
+            let nextCompSlot = advanceRingIdx ring.CompleteSlot ring.QueueSize
+            let nextCompCnt = if ring.CompletedCount < MAX_MONOTONIC_COUNT then ring.CompletedCount + 1 else ring.CompletedCount
+            Ok {
+                Dir = ring.Dir
+                QueueSize = ring.QueueSize
+                NextSlot = ring.NextSlot
+                CompleteSlot = nextCompSlot
+                InFlight = ring.InFlight - 1
+                HeadGeneration = ring.HeadGeneration + 1
+                SubmittedCount = ring.SubmittedCount
+                CompletedCount = nextCompCnt
+                AbortedCount = ring.AbortedCount
+            }
+
+    let abortRing (ring: VsockVirtqSlotRing) : VsockVirtqSlotRing =
+        ensure (fun r -> r.InFlight = 0 && r.AbortedCount >= ring.AbortedCount && r.HeadGeneration = ring.SubmittedCount)
+        if ring.InFlight > 0 && ring.AbortedCount <= MAX_MONOTONIC_COUNT - ring.InFlight then
+            {
+                Dir = ring.Dir
+                QueueSize = ring.QueueSize
+                NextSlot = ring.NextSlot
+                CompleteSlot = ring.NextSlot
+                InFlight = 0
+                HeadGeneration = ring.SubmittedCount
+                SubmittedCount = ring.SubmittedCount
+                CompletedCount = ring.CompletedCount
+                AbortedCount = ring.AbortedCount + ring.InFlight
+            }
+        else
+            {
+                Dir = ring.Dir
+                QueueSize = ring.QueueSize
+                NextSlot = ring.NextSlot
+                CompleteSlot = ring.NextSlot
+                InFlight = 0
+                HeadGeneration = ring.SubmittedCount
+                SubmittedCount = ring.SubmittedCount
+                CompletedCount = ring.CompletedCount
+                AbortedCount = ring.AbortedCount
+            }
+
+    let releaseAllInFlight (ring: VsockVirtqSlotRing) : VsockVirtqSlotRing =
+        ensure (fun r -> r.InFlight = 0 && r.AbortedCount >= ring.AbortedCount && r.HeadGeneration = ring.SubmittedCount)
+        if ring.InFlight > 0 && ring.AbortedCount <= MAX_MONOTONIC_COUNT - ring.InFlight then
+            {
+                Dir = ring.Dir
+                QueueSize = ring.QueueSize
+                NextSlot = ring.NextSlot
+                CompleteSlot = ring.NextSlot
+                InFlight = 0
+                HeadGeneration = ring.SubmittedCount
+                SubmittedCount = ring.SubmittedCount
+                CompletedCount = ring.CompletedCount
+                AbortedCount = ring.AbortedCount + ring.InFlight
+            }
+        else
+            {
+                Dir = ring.Dir
+                QueueSize = ring.QueueSize
+                NextSlot = ring.NextSlot
+                CompleteSlot = ring.NextSlot
+                InFlight = 0
+                HeadGeneration = ring.SubmittedCount
+                SubmittedCount = ring.SubmittedCount
+                CompletedCount = ring.CompletedCount
+                AbortedCount = ring.AbortedCount
+            }
+
+    let inFlightSlots (ring: VsockVirtqSlotRing) : int =
+        ensure (fun r -> 0 <= r && r <= ring.QueueSize)
+        ring.InFlight
+
+    // =====================================================================
+    // GuestVirtioVsock Connection State Machine
+    // =====================================================================
+
+    let createClient
+        (localEp: VsockEndpoint)
+        (remoteEp: VsockEndpoint)
+        (socketType: int)
+        (localBufAlloc: int)
+        (maxPayloadBytes: int)
+        (queueSize: int) : Result<VsockConn, VsockError> =
+        match VsockCodec.validateRemoteEndpoint localEp.Cid localEp.Port,
+              VsockCodec.validateRemoteEndpoint remoteEp.Cid remoteEp.Port with
+        | Error _, _ -> Error VsockError.InvalidEndpoint
+        | _, Error _ -> Error VsockError.InvalidEndpoint
+        | Ok lEp, Ok rEp ->
+            if not (socketType = 1 || socketType = 2) then
+                Error VsockError.ProtocolViolation
+            elif lEp.Cid < 0 || lEp.Cid > 4294967295 || lEp.Port < 0 || lEp.Port > 4294967295
+                 || rEp.Cid < 0 || rEp.Cid > 4294967295 || rEp.Port < 0 || rEp.Port > 4294967295 then
+                Error VsockError.InvalidEndpoint
+            elif localBufAlloc < 1 || localBufAlloc > 4294967295 then
+                Error VsockError.BufferTooSmall
+            elif maxPayloadBytes < 1 || maxPayloadBytes > 16777216 then
+                Error VsockError.BufferTooSmall
+            else
+                let stVal = if socketType = 1 then 1 else 2
+                match createSlotRing VsockQueueDir.QueueDirTx queueSize, createSlotRing VsockQueueDir.QueueDirRx queueSize with
+                | Ok txR, Ok rxR ->
+                    Ok {
+                        LocalCid = lEp.Cid
+                        LocalPort = lEp.Port
+                        RemoteCid = rEp.Cid
+                        RemotePort = rEp.Port
+                        SocketType = stVal
+                        State = VsockConnState.VsockStateClosed
+                        LocalBufAlloc = localBufAlloc
+                        LocalFwdCnt = 0
+                        LocalRxBuffered = 0
+                        TxCnt = 0
+                        PeerBufAlloc = 0
+                        PeerFwdCnt = 0
+                        LocalShutdownFlags = 0
+                        PeerShutdownFlags = 0
+                        PendingCreditGrant = false
+                        MaxPayloadBytes = maxPayloadBytes
+                        TxRing = txR
+                        RxRing = rxR
+                        Fault = FaultKind.FaultNone
+                    }
+                | Error e, _ -> Error e
+                | _, Error e -> Error e
+
+    let createListener
+        (localEp: VsockEndpoint)
+        (socketType: int)
+        (localBufAlloc: int)
+        (maxPayloadBytes: int)
+        (queueSize: int) : Result<VsockConn, VsockError> =
+        match VsockCodec.validateBindEndpoint localEp.Cid localEp.Port with
+        | Error _ -> Error VsockError.InvalidEndpoint
+        | Ok lEp ->
+            if not (socketType = 1 || socketType = 2) then
+                Error VsockError.ProtocolViolation
+            elif lEp.Cid < 0 || lEp.Cid > 4294967295 || lEp.Port < 0 || lEp.Port > 4294967295 then
+                Error VsockError.InvalidEndpoint
+            elif localBufAlloc < 1 || localBufAlloc > 4294967295 then
+                Error VsockError.BufferTooSmall
+            elif maxPayloadBytes < 1 || maxPayloadBytes > 16777216 then
+                Error VsockError.BufferTooSmall
+            else
+                let stVal = if socketType = 1 then 1 else 2
+                match createSlotRing VsockQueueDir.QueueDirTx queueSize, createSlotRing VsockQueueDir.QueueDirRx queueSize with
+                | Ok txR, Ok rxR ->
+                    Ok {
+                        LocalCid = lEp.Cid
+                        LocalPort = lEp.Port
+                        RemoteCid = 0
+                        RemotePort = 0
+                        SocketType = stVal
+                        State = VsockConnState.VsockStateListening
+                        LocalBufAlloc = localBufAlloc
+                        LocalFwdCnt = 0
+                        LocalRxBuffered = 0
+                        TxCnt = 0
+                        PeerBufAlloc = 0
+                        PeerFwdCnt = 0
+                        LocalShutdownFlags = 0
+                        PeerShutdownFlags = 0
+                        PendingCreditGrant = false
+                        MaxPayloadBytes = maxPayloadBytes
+                        TxRing = txR
+                        RxRing = rxR
+                        Fault = FaultKind.FaultNone
+                    }
+                | Error e, _ -> Error e
+                | _, Error e -> Error e
+
+    let restoreCreditCounters
+        (conn: VsockConn)
+        (txCnt: int)
+        (peerFwdCnt: int)
+        (localFwdCnt: int) : Result<VsockConn, VsockError> =
+        if conn.Fault <> FaultKind.FaultNone then
+            Error VsockError.CursorFaulted
+        elif txCnt < 0 || txCnt > VSOCK_MAX_U32
+             || peerFwdCnt < 0 || peerFwdCnt > VSOCK_MAX_U32
+             || localFwdCnt < 0 || localFwdCnt > VSOCK_MAX_U32 then
+            Error VsockError.ProtocolViolation
+        else
+            match VsockCodec.peerAvailableCredit conn.PeerBufAlloc txCnt peerFwdCnt with
+            | Error e -> Error e
+            | Ok _ ->
+                Ok {
+                    LocalCid = conn.LocalCid
+                    LocalPort = conn.LocalPort
+                    RemoteCid = conn.RemoteCid
+                    RemotePort = conn.RemotePort
+                    SocketType = conn.SocketType
+                    State = conn.State
+                    LocalBufAlloc = conn.LocalBufAlloc
+                    LocalFwdCnt = localFwdCnt
+                    LocalRxBuffered = conn.LocalRxBuffered
+                    TxCnt = txCnt
+                    PeerBufAlloc = conn.PeerBufAlloc
+                    PeerFwdCnt = peerFwdCnt
+                    LocalShutdownFlags = conn.LocalShutdownFlags
+                    PeerShutdownFlags = conn.PeerShutdownFlags
+                    PendingCreditGrant = conn.PendingCreditGrant
+                    MaxPayloadBytes = conn.MaxPayloadBytes
+                    TxRing = conn.TxRing
+                    RxRing = conn.RxRing
+                    Fault = conn.Fault
+                }
+
+    let txInFlightCount (conn: VsockConn) : int =
+        ensure (fun r -> r >= 0)
+        conn.TxRing.InFlight
+
+    let rxInFlightCount (conn: VsockConn) : int =
+        ensure (fun r -> r >= 0)
+        conn.RxRing.InFlight
+
+    let availablePeerCredit (conn: VsockConn) : Result<int, VsockError> =
+        VsockCodec.peerAvailableCredit conn.PeerBufAlloc conn.TxCnt conn.PeerFwdCnt
+
+    let isCleanTeardownReady (conn: VsockConn) : bool =
+        let localToPeerClosed =
+            ((conn.LocalShutdownFlags &&& VIRTIO_VSOCK_SHUTDOWN_SEND) <> 0)
+            || ((conn.PeerShutdownFlags &&& VIRTIO_VSOCK_SHUTDOWN_RECEIVE) <> 0)
+        let peerToLocalClosed =
+            ((conn.LocalShutdownFlags &&& VIRTIO_VSOCK_SHUTDOWN_RECEIVE) <> 0)
+            || ((conn.PeerShutdownFlags &&& VIRTIO_VSOCK_SHUTDOWN_SEND) <> 0)
+        conn.State = VsockConnState.VsockStateClosing
+        && localToPeerClosed
+        && peerToLocalClosed
+        && not conn.PendingCreditGrant
+
+    let completeTxSlot (conn: VsockConn) (slot: VsockDescriptorSlot) : Result<VsockConn, VsockError> =
+        match completeSlot conn.TxRing slot with
+        | Error e -> Error e
+        | Ok nextTx ->
+            Ok {
+                LocalCid = conn.LocalCid
+                LocalPort = conn.LocalPort
+                RemoteCid = conn.RemoteCid
+                RemotePort = conn.RemotePort
+                SocketType = conn.SocketType
+                State = conn.State
+                LocalBufAlloc = conn.LocalBufAlloc
+                LocalFwdCnt = conn.LocalFwdCnt
+                LocalRxBuffered = conn.LocalRxBuffered
+                TxCnt = conn.TxCnt
+                PeerBufAlloc = conn.PeerBufAlloc
+                PeerFwdCnt = conn.PeerFwdCnt
+                LocalShutdownFlags = conn.LocalShutdownFlags
+                PeerShutdownFlags = conn.PeerShutdownFlags
+                PendingCreditGrant = conn.PendingCreditGrant
+                MaxPayloadBytes = conn.MaxPayloadBytes
+                TxRing = nextTx
+                RxRing = conn.RxRing
+                Fault = conn.Fault
+            }
+
+    let stageRxSlot (conn: VsockConn) (byteLen: int) : Result<VsockDescriptorSlot * VsockConn, VsockError> =
+        if conn.Fault <> FaultKind.FaultNone then
+            Error VsockError.CursorFaulted
+        elif conn.State = VsockConnState.VsockStateReset then
+            Error VsockError.ConnectionReset
+        else
+            match acquireSlot conn.RxRing byteLen with
+            | Error e -> Error e
+            | Ok (slot, nextRx) ->
+                let nextConn =
+                    {
+                        LocalCid = conn.LocalCid
+                        LocalPort = conn.LocalPort
+                        RemoteCid = conn.RemoteCid
+                        RemotePort = conn.RemotePort
+                        SocketType = conn.SocketType
+                        State = conn.State
+                        LocalBufAlloc = conn.LocalBufAlloc
+                        LocalFwdCnt = conn.LocalFwdCnt
+                        LocalRxBuffered = conn.LocalRxBuffered
+                        TxCnt = conn.TxCnt
+                        PeerBufAlloc = conn.PeerBufAlloc
+                        PeerFwdCnt = conn.PeerFwdCnt
+                        LocalShutdownFlags = conn.LocalShutdownFlags
+                        PeerShutdownFlags = conn.PeerShutdownFlags
+                        PendingCreditGrant = conn.PendingCreditGrant
+                        MaxPayloadBytes = conn.MaxPayloadBytes
+                        TxRing = conn.TxRing
+                        RxRing = nextRx
+                        Fault = conn.Fault
+                    }
+                Ok (slot, nextConn)
+
+    let completeRxSlot (conn: VsockConn) (slot: VsockDescriptorSlot) : Result<VsockConn, VsockError> =
+        match completeSlot conn.RxRing slot with
+        | Error e -> Error e
+        | Ok nextRx ->
+            Ok {
+                LocalCid = conn.LocalCid
+                LocalPort = conn.LocalPort
+                RemoteCid = conn.RemoteCid
+                RemotePort = conn.RemotePort
+                SocketType = conn.SocketType
+                State = conn.State
+                LocalBufAlloc = conn.LocalBufAlloc
+                LocalFwdCnt = conn.LocalFwdCnt
+                LocalRxBuffered = conn.LocalRxBuffered
+                TxCnt = conn.TxCnt
+                PeerBufAlloc = conn.PeerBufAlloc
+                PeerFwdCnt = conn.PeerFwdCnt
+                LocalShutdownFlags = conn.LocalShutdownFlags
+                PeerShutdownFlags = conn.PeerShutdownFlags
+                PendingCreditGrant = conn.PendingCreditGrant
+                MaxPayloadBytes = conn.MaxPayloadBytes
+                TxRing = conn.TxRing
+                RxRing = nextRx
+                Fault = conn.Fault
+            }
+
+    /// Marks `count` buffered RX bytes as forwarded/consumed by the application,
+    /// freeing receive buffer capacity and advancing LocalFwdCnt mod 2^32.
+    let consumeRxBytes (conn: VsockConn) (count: int) : Result<VsockConn, VsockError> =
+        if conn.Fault <> FaultKind.FaultNone then
+            Error VsockError.CursorFaulted
+        elif count < 0 || count > conn.LocalRxBuffered then
+            Error VsockError.BufferTooSmall
+        else
+            let nextFwd = VsockCodec.u32Add conn.LocalFwdCnt count
+            let nextBuf = conn.LocalRxBuffered - count
+            if nextBuf < 0 || nextBuf > conn.LocalBufAlloc || nextFwd < 0 || nextFwd > VSOCK_MAX_U32 then
+                Error VsockError.ProtocolViolation
+            else
+                Ok {
+                    LocalCid = conn.LocalCid
+                    LocalPort = conn.LocalPort
+                    RemoteCid = conn.RemoteCid
+                    RemotePort = conn.RemotePort
+                    SocketType = conn.SocketType
+                    State = conn.State
+                    LocalBufAlloc = conn.LocalBufAlloc
+                    LocalFwdCnt = nextFwd
+                    LocalRxBuffered = nextBuf
+                    TxCnt = conn.TxCnt
+                    PeerBufAlloc = conn.PeerBufAlloc
+                    PeerFwdCnt = conn.PeerFwdCnt
+                    LocalShutdownFlags = conn.LocalShutdownFlags
+                    PeerShutdownFlags = conn.PeerShutdownFlags
+                    PendingCreditGrant = conn.PendingCreditGrant
+                    MaxPayloadBytes = conn.MaxPayloadBytes
+                    TxRing = conn.TxRing
+                    RxRing = conn.RxRing
+                    Fault = conn.Fault
+                }
+
+    /// Aborts connection deterministically: preserves/sets sticky Fault, aborts pending credit
+    /// grants, zeroes peer credit, transitions to VsockStateReset, and releases ALL TX/RX
+    /// in-flight descriptor slots so zero descriptor slots can ever leak.
+    let abortConnection (conn: VsockConn) (reason: FaultKind) : VsockConn =
+        ensure (fun c ->
+            c.State = VsockConnState.VsockStateReset
+            && c.Fault <> FaultKind.FaultNone
+            && c.TxRing.InFlight = 0
+            && c.RxRing.InFlight = 0
+            && c.PendingCreditGrant = false
+            && c.LocalRxBuffered = 0
+            && c.PeerBufAlloc = 0)
+        let nextTxAbort =
+            if conn.TxRing.InFlight > 0 && conn.TxRing.AbortedCount <= MAX_MONOTONIC_COUNT - conn.TxRing.InFlight then
+                conn.TxRing.AbortedCount + conn.TxRing.InFlight
+            else
+                conn.TxRing.AbortedCount
+        let nextRxAbort =
+            if conn.RxRing.InFlight > 0 && conn.RxRing.AbortedCount <= MAX_MONOTONIC_COUNT - conn.RxRing.InFlight then
+                conn.RxRing.AbortedCount + conn.RxRing.InFlight
+            else
+                conn.RxRing.AbortedCount
+        if conn.Fault <> FaultKind.FaultNone then
+            {
+                LocalCid = conn.LocalCid
+                LocalPort = conn.LocalPort
+                RemoteCid = conn.RemoteCid
+                RemotePort = conn.RemotePort
+                SocketType = conn.SocketType
+                State = VsockConnState.VsockStateReset
+                LocalBufAlloc = conn.LocalBufAlloc
+                LocalFwdCnt = conn.LocalFwdCnt
+                LocalRxBuffered = 0
+                TxCnt = conn.TxCnt
+                PeerBufAlloc = 0
+                PeerFwdCnt = conn.PeerFwdCnt
+                LocalShutdownFlags = conn.LocalShutdownFlags
+                PeerShutdownFlags = conn.PeerShutdownFlags
+                PendingCreditGrant = false
+                MaxPayloadBytes = conn.MaxPayloadBytes
+                TxRing = {
+                    Dir = conn.TxRing.Dir
+                    QueueSize = conn.TxRing.QueueSize
+                    NextSlot = conn.TxRing.NextSlot
+                    CompleteSlot = conn.TxRing.NextSlot
+                    InFlight = 0
+                    HeadGeneration = conn.TxRing.SubmittedCount
+                    SubmittedCount = conn.TxRing.SubmittedCount
+                    CompletedCount = conn.TxRing.CompletedCount
+                    AbortedCount = nextTxAbort
+                }
+                RxRing = {
+                    Dir = conn.RxRing.Dir
+                    QueueSize = conn.RxRing.QueueSize
+                    NextSlot = conn.RxRing.NextSlot
+                    CompleteSlot = conn.RxRing.NextSlot
+                    InFlight = 0
+                    HeadGeneration = conn.RxRing.SubmittedCount
+                    SubmittedCount = conn.RxRing.SubmittedCount
+                    CompletedCount = conn.RxRing.CompletedCount
+                    AbortedCount = nextRxAbort
+                }
+                Fault = conn.Fault
+            }
+        else
+            let actualFault =
+                if reason = FaultKind.FaultNone then FaultKind.FaultProtocolViolation
+                else reason
+            {
+                LocalCid = conn.LocalCid
+                LocalPort = conn.LocalPort
+                RemoteCid = conn.RemoteCid
+                RemotePort = conn.RemotePort
+                SocketType = conn.SocketType
+                State = VsockConnState.VsockStateReset
+                LocalBufAlloc = conn.LocalBufAlloc
+                LocalFwdCnt = conn.LocalFwdCnt
+                LocalRxBuffered = 0
+                TxCnt = conn.TxCnt
+                PeerBufAlloc = 0
+                PeerFwdCnt = conn.PeerFwdCnt
+                LocalShutdownFlags = conn.LocalShutdownFlags
+                PeerShutdownFlags = conn.PeerShutdownFlags
+                PendingCreditGrant = false
+                MaxPayloadBytes = conn.MaxPayloadBytes
+                TxRing = {
+                    Dir = conn.TxRing.Dir
+                    QueueSize = conn.TxRing.QueueSize
+                    NextSlot = conn.TxRing.NextSlot
+                    CompleteSlot = conn.TxRing.NextSlot
+                    InFlight = 0
+                    HeadGeneration = conn.TxRing.SubmittedCount
+                    SubmittedCount = conn.TxRing.SubmittedCount
+                    CompletedCount = conn.TxRing.CompletedCount
+                    AbortedCount = nextTxAbort
+                }
+                RxRing = {
+                    Dir = conn.RxRing.Dir
+                    QueueSize = conn.RxRing.QueueSize
+                    NextSlot = conn.RxRing.NextSlot
+                    CompleteSlot = conn.RxRing.NextSlot
+                    InFlight = 0
+                    HeadGeneration = conn.RxRing.SubmittedCount
+                    SubmittedCount = conn.RxRing.SubmittedCount
+                    CompletedCount = conn.RxRing.CompletedCount
+                    AbortedCount = nextRxAbort
+                }
+                Fault = actualFault
+            }
+
+    /// Applies Virtio 1.2 §5.10.6.7.1 VIRTIO_VSOCK_EVENT_TRANSPORT_RESET:
+    /// - Listening sockets (VsockStateListening) remain operational with LastFault = FaultNone,
+    ///   stale TX/RX slots cleared, PendingCreditGrant = false, and LocalCid refreshed to
+    ///   `refreshedLocalCid` (preserving VMADDR_CID_ANY for wildcard listeners).
+    /// - Active/non-listening connections transition to VsockStateReset with sticky fault,
+    ///   all TX/RX descriptor slots cleared (InFlight = 0), and PendingCreditGrant = false.
+    let applyTransportReset (conn: VsockConn) (refreshedLocalCid: int) : VsockConn =
+        require (1 <= refreshedLocalCid && refreshedLocalCid <= 4294967295)
+        ensure (fun c ->
+            c.TxRing.InFlight = 0
+            && c.RxRing.InFlight = 0
+            && c.PendingCreditGrant = false
+            && c.LocalRxBuffered = 0
+            && c.PeerBufAlloc = 0
+            && ((conn.State = VsockConnState.VsockStateListening
+                 && c.State = VsockConnState.VsockStateListening
+                 && c.Fault = FaultKind.FaultNone
+                 && ((conn.LocalCid = VMADDR_CID_ANY && c.LocalCid = VMADDR_CID_ANY)
+                     || (conn.LocalCid <> VMADDR_CID_ANY && c.LocalCid = refreshedLocalCid)))
+                || (conn.State <> VsockConnState.VsockStateListening
+                    && c.State = VsockConnState.VsockStateReset
+                    && c.Fault <> FaultKind.FaultNone)))
+        let nextTxAbort =
+            if conn.TxRing.InFlight > 0 && conn.TxRing.AbortedCount <= MAX_MONOTONIC_COUNT - conn.TxRing.InFlight then
+                conn.TxRing.AbortedCount + conn.TxRing.InFlight
+            else
+                conn.TxRing.AbortedCount
+        let nextRxAbort =
+            if conn.RxRing.InFlight > 0 && conn.RxRing.AbortedCount <= MAX_MONOTONIC_COUNT - conn.RxRing.InFlight then
+                conn.RxRing.AbortedCount + conn.RxRing.InFlight
+            else
+                conn.RxRing.AbortedCount
+        if conn.State = VsockConnState.VsockStateListening then
+            if conn.LocalCid = VMADDR_CID_ANY then
+                {
+                    LocalCid = VMADDR_CID_ANY
+                    LocalPort = conn.LocalPort
+                    RemoteCid = conn.RemoteCid
+                    RemotePort = conn.RemotePort
+                    SocketType = conn.SocketType
+                    State = VsockConnState.VsockStateListening
+                    LocalBufAlloc = conn.LocalBufAlloc
+                    LocalFwdCnt = conn.LocalFwdCnt
+                    LocalRxBuffered = 0
+                    TxCnt = conn.TxCnt
+                    PeerBufAlloc = 0
+                    PeerFwdCnt = conn.PeerFwdCnt
+                    LocalShutdownFlags = conn.LocalShutdownFlags
+                    PeerShutdownFlags = conn.PeerShutdownFlags
+                    PendingCreditGrant = false
+                    MaxPayloadBytes = conn.MaxPayloadBytes
+                    TxRing = {
+                        Dir = conn.TxRing.Dir
+                        QueueSize = conn.TxRing.QueueSize
+                        NextSlot = conn.TxRing.NextSlot
+                        CompleteSlot = conn.TxRing.NextSlot
+                        InFlight = 0
+                        HeadGeneration = conn.TxRing.SubmittedCount
+                        SubmittedCount = conn.TxRing.SubmittedCount
+                        CompletedCount = conn.TxRing.CompletedCount
+                        AbortedCount = nextTxAbort
+                    }
+                    RxRing = {
+                        Dir = conn.RxRing.Dir
+                        QueueSize = conn.RxRing.QueueSize
+                        NextSlot = conn.RxRing.NextSlot
+                        CompleteSlot = conn.RxRing.NextSlot
+                        InFlight = 0
+                        HeadGeneration = conn.RxRing.SubmittedCount
+                        SubmittedCount = conn.RxRing.SubmittedCount
+                        CompletedCount = conn.RxRing.CompletedCount
+                        AbortedCount = nextRxAbort
+                    }
+                    Fault = FaultKind.FaultNone
+                }
+            else
+                {
+                    LocalCid = refreshedLocalCid
+                    LocalPort = conn.LocalPort
+                    RemoteCid = conn.RemoteCid
+                    RemotePort = conn.RemotePort
+                    SocketType = conn.SocketType
+                    State = VsockConnState.VsockStateListening
+                    LocalBufAlloc = conn.LocalBufAlloc
+                    LocalFwdCnt = conn.LocalFwdCnt
+                    LocalRxBuffered = 0
+                    TxCnt = conn.TxCnt
+                    PeerBufAlloc = 0
+                    PeerFwdCnt = conn.PeerFwdCnt
+                    LocalShutdownFlags = conn.LocalShutdownFlags
+                    PeerShutdownFlags = conn.PeerShutdownFlags
+                    PendingCreditGrant = false
+                    MaxPayloadBytes = conn.MaxPayloadBytes
+                    TxRing = {
+                        Dir = conn.TxRing.Dir
+                        QueueSize = conn.TxRing.QueueSize
+                        NextSlot = conn.TxRing.NextSlot
+                        CompleteSlot = conn.TxRing.NextSlot
+                        InFlight = 0
+                        HeadGeneration = conn.TxRing.SubmittedCount
+                        SubmittedCount = conn.TxRing.SubmittedCount
+                        CompletedCount = conn.TxRing.CompletedCount
+                        AbortedCount = nextTxAbort
+                    }
+                    RxRing = {
+                        Dir = conn.RxRing.Dir
+                        QueueSize = conn.RxRing.QueueSize
+                        NextSlot = conn.RxRing.NextSlot
+                        CompleteSlot = conn.RxRing.NextSlot
+                        InFlight = 0
+                        HeadGeneration = conn.RxRing.SubmittedCount
+                        SubmittedCount = conn.RxRing.SubmittedCount
+                        CompletedCount = conn.RxRing.CompletedCount
+                        AbortedCount = nextRxAbort
+                    }
+                    Fault = FaultKind.FaultNone
+                }
+        elif conn.Fault <> FaultKind.FaultNone then
+            {
+                LocalCid = conn.LocalCid
+                LocalPort = conn.LocalPort
+                RemoteCid = conn.RemoteCid
+                RemotePort = conn.RemotePort
+                SocketType = conn.SocketType
+                State = VsockConnState.VsockStateReset
+                LocalBufAlloc = conn.LocalBufAlloc
+                LocalFwdCnt = conn.LocalFwdCnt
+                LocalRxBuffered = 0
+                TxCnt = conn.TxCnt
+                PeerBufAlloc = 0
+                PeerFwdCnt = conn.PeerFwdCnt
+                LocalShutdownFlags = conn.LocalShutdownFlags
+                PeerShutdownFlags = conn.PeerShutdownFlags
+                PendingCreditGrant = false
+                MaxPayloadBytes = conn.MaxPayloadBytes
+                TxRing = {
+                    Dir = conn.TxRing.Dir
+                    QueueSize = conn.TxRing.QueueSize
+                    NextSlot = conn.TxRing.NextSlot
+                    CompleteSlot = conn.TxRing.NextSlot
+                    InFlight = 0
+                    HeadGeneration = conn.TxRing.SubmittedCount
+                    SubmittedCount = conn.TxRing.SubmittedCount
+                    CompletedCount = conn.TxRing.CompletedCount
+                    AbortedCount = nextTxAbort
+                }
+                RxRing = {
+                    Dir = conn.RxRing.Dir
+                    QueueSize = conn.RxRing.QueueSize
+                    NextSlot = conn.RxRing.NextSlot
+                    CompleteSlot = conn.RxRing.NextSlot
+                    InFlight = 0
+                    HeadGeneration = conn.RxRing.SubmittedCount
+                    SubmittedCount = conn.RxRing.SubmittedCount
+                    CompletedCount = conn.RxRing.CompletedCount
+                    AbortedCount = nextRxAbort
+                }
+                Fault = conn.Fault
+            }
+        else
+            {
+                LocalCid = conn.LocalCid
+                LocalPort = conn.LocalPort
+                RemoteCid = conn.RemoteCid
+                RemotePort = conn.RemotePort
+                SocketType = conn.SocketType
+                State = VsockConnState.VsockStateReset
+                LocalBufAlloc = conn.LocalBufAlloc
+                LocalFwdCnt = conn.LocalFwdCnt
+                LocalRxBuffered = 0
+                TxCnt = conn.TxCnt
+                PeerBufAlloc = 0
+                PeerFwdCnt = conn.PeerFwdCnt
+                LocalShutdownFlags = conn.LocalShutdownFlags
+                PeerShutdownFlags = conn.PeerShutdownFlags
+                PendingCreditGrant = false
+                MaxPayloadBytes = conn.MaxPayloadBytes
+                TxRing = {
+                    Dir = conn.TxRing.Dir
+                    QueueSize = conn.TxRing.QueueSize
+                    NextSlot = conn.TxRing.NextSlot
+                    CompleteSlot = conn.TxRing.NextSlot
+                    InFlight = 0
+                    HeadGeneration = conn.TxRing.SubmittedCount
+                    SubmittedCount = conn.TxRing.SubmittedCount
+                    CompletedCount = conn.TxRing.CompletedCount
+                    AbortedCount = nextTxAbort
+                }
+                RxRing = {
+                    Dir = conn.RxRing.Dir
+                    QueueSize = conn.RxRing.QueueSize
+                    NextSlot = conn.RxRing.NextSlot
+                    CompleteSlot = conn.RxRing.NextSlot
+                    InFlight = 0
+                    HeadGeneration = conn.RxRing.SubmittedCount
+                    SubmittedCount = conn.RxRing.SubmittedCount
+                    CompletedCount = conn.RxRing.CompletedCount
+                    AbortedCount = nextRxAbort
+                }
+                Fault = FaultKind.FaultProtocolViolation
+            }
+
+    /// Decodes a 4-byte Virtio 1.2 §5.10.6.7 Event virtqueue entry and executes TRANSPORT_RESET
+    /// cleanup across the guest socket: listening sockets stay VsockStateListening with the
+    /// validated `refreshedLocalCid`; active connections reset with zero leaked slots.
+    let onTransportResetEvent
+        (conn: VsockConn)
+        (refreshedLocalCid: int)
+        (eventSrc: ReadOnlyView<int>)
+        (cur: Cursor) : Result<VsockDeviceEvent, VsockError> * VsockConn * Cursor =
+        if Faults.isFaulted cur then
+            (Error VsockError.CursorFaulted, abortConnection conn cur.Fault, cur)
+        elif not (VsockCodec.isValidConcreteLocalCid refreshedLocalCid || refreshedLocalCid = VMADDR_CID_ANY)
+             || refreshedLocalCid < 1 || refreshedLocalCid > VSOCK_MAX_U32 then
+            (Error VsockError.InvalidEndpoint, conn, Faults.fail cur FaultKind.FaultInvalidSyntax)
+        else
+            let (evRes, cAfter) = VsockCodec.decodeVsockEvent eventSrc cur
+            match evRes with
+            | Error e ->
+                let aborted = abortConnection conn cAfter.Fault
+                (Error e, aborted, cAfter)
+            | Ok ev ->
+                let resetConn = applyTransportReset conn refreshedLocalCid
+                (Ok ev, resetConn, cAfter)
+
+    /// Builds a stateless Virtio 1.2 §5.10.6.4.1 OP_RST reply directly from a raw incoming
+    /// 44-byte packet (e.g. carrying an unknown socket type) without requiring an active connection.
+    let buildResetReplyForInvalidPacket
+        (incomingSrc: ReadOnlyView<int>)
+        (incomingCur: Cursor)
+        (txDst: View<int>)
+        (txCur: Cursor) : Result<unit, VsockError> * Cursor =
+        if Faults.isFaulted txCur then
+            (Error VsockError.CursorFaulted, txCur)
+        elif Faults.isFaulted incomingCur then
+            (Error VsockError.CursorFaulted, Faults.fail txCur incomingCur.Fault)
+        else
+            let (rawRes, cIn) = VsockCodec.decodeRawHeaderForReset incomingSrc incomingCur
+            match rawRes with
+            | Error e ->
+                (Error e, Faults.fail txCur cIn.Fault)
+            | Ok rawHdr ->
+                VsockCodec.encodeStatelessResetReplyInto rawHdr txDst txCur
+
+    /// Acquires a TX descriptor slot on `txRing` and emits a stateless Virtio 1.2 §5.10.6.4.1
+    /// OP_RST reply for an incoming unknown-type or unmatched packet.
+    let emitResetReplySlot
+        (txRing: VsockVirtqSlotRing)
+        (incomingSrc: ReadOnlyView<int>)
+        (incomingCur: Cursor)
+        (txDst: View<int>)
+        (txCur: Cursor) : Result<VsockDescriptorSlot * VsockVirtqSlotRing, VsockError> * Cursor =
+        if txRing.Dir <> VsockQueueDir.QueueDirTx then
+            (Error VsockError.ProtocolViolation, txCur)
+        else
+            let (repRes, cAfter) = buildResetReplyForInvalidPacket incomingSrc incomingCur txDst txCur
+            match repRes with
+            | Error e -> (Error e, cAfter)
+            | Ok () ->
+                match acquireSlot txRing VIRTIO_VSOCK_HDR_LEN with
+                | Error e -> (Error e, txCur)
+                | Ok (slot, nextRing) -> (Ok (slot, nextRing), cAfter)
+
+    let emitControlPacket
+        (conn: VsockConn)
+        (op: int)
+        (flags: int)
+        (nextState: VsockConnState)
+        (nextLocalShut: int)
+        (nextPendingCredit: bool)
+        (txDst: View<int>)
+        (cur: Cursor) : Result<VsockDescriptorSlot * VsockConn, VsockError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error VsockError.CursorFaulted, cur)
+        elif conn.Fault <> FaultKind.FaultNone then
+            (Error VsockError.CursorFaulted, Faults.fail cur conn.Fault)
+        elif nextLocalShut < 0 || nextLocalShut > VIRTIO_VSOCK_SHUTDOWN_MASK then
+            (Error VsockError.ProtocolViolation, cur)
+        elif cur.Limit > View.length txDst || VIRTIO_VSOCK_HDR_LEN > cur.Limit - cur.Offset then
+            (Error VsockError.BufferTooSmall, Faults.fail cur FaultKind.FaultBoundsExceeded)
+        else
+            match VsockCodec.makeHeader conn.LocalCid conn.RemoteCid conn.LocalPort conn.RemotePort 0 conn.SocketType op flags conn.LocalBufAlloc conn.LocalFwdCnt conn.MaxPayloadBytes with
+            | Error e ->
+                (Error e, Faults.fail cur FaultKind.FaultProtocolViolation)
+            | Ok hdr ->
+                match acquireSlot conn.TxRing VIRTIO_VSOCK_HDR_LEN with
+                | Error e -> (Error e, cur)
+                | Ok (slot, nextTxRing) ->
+                    let (encRes, cAfter) = VsockCodec.encodeVsockHeaderInto hdr conn.MaxPayloadBytes txDst cur
+                    match encRes with
+                    | Error e -> (Error e, cAfter)
+                    | Ok () ->
+                        let nextConn =
+                            {
+                                LocalCid = conn.LocalCid
+                                LocalPort = conn.LocalPort
+                                RemoteCid = conn.RemoteCid
+                                RemotePort = conn.RemotePort
+                                SocketType = conn.SocketType
+                                State = nextState
+                                LocalBufAlloc = conn.LocalBufAlloc
+                                LocalFwdCnt = conn.LocalFwdCnt
+                                LocalRxBuffered = conn.LocalRxBuffered
+                                TxCnt = conn.TxCnt
+                                PeerBufAlloc = conn.PeerBufAlloc
+                                PeerFwdCnt = conn.PeerFwdCnt
+                                LocalShutdownFlags = nextLocalShut
+                                PeerShutdownFlags = conn.PeerShutdownFlags
+                                PendingCreditGrant = nextPendingCredit
+                                MaxPayloadBytes = conn.MaxPayloadBytes
+                                TxRing = nextTxRing
+                                RxRing = conn.RxRing
+                                Fault = conn.Fault
+                            }
+                        (Ok (slot, nextConn), cAfter)
+
+    let emitConnectRequest (conn: VsockConn) (txDst: View<int>) (cur: Cursor) : Result<VsockDescriptorSlot * VsockConn, VsockError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error VsockError.CursorFaulted, cur)
+        elif conn.Fault <> FaultKind.FaultNone then
+            (Error VsockError.CursorFaulted, Faults.fail cur conn.Fault)
+        elif conn.State = VsockConnState.VsockStateReset then
+            (Error VsockError.ConnectionReset, cur)
+        elif conn.State = VsockConnState.VsockStateClientConnecting
+             || conn.State = VsockConnState.VsockStateServerAccepting
+             || conn.State = VsockConnState.VsockStateEstablished then
+            (Error VsockError.AlreadyConnected, cur)
+        elif conn.State <> VsockConnState.VsockStateClosed then
+            (Error VsockError.ProtocolViolation, cur)
+        else
+            emitControlPacket conn VIRTIO_VSOCK_OP_REQUEST 0 VsockConnState.VsockStateClientConnecting conn.LocalShutdownFlags false txDst cur
+
+    let emitResponse (conn: VsockConn) (txDst: View<int>) (cur: Cursor) : Result<VsockDescriptorSlot * VsockConn, VsockError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error VsockError.CursorFaulted, cur)
+        elif conn.Fault <> FaultKind.FaultNone then
+            (Error VsockError.CursorFaulted, Faults.fail cur conn.Fault)
+        elif conn.State = VsockConnState.VsockStateReset then
+            (Error VsockError.ConnectionReset, cur)
+        elif conn.State = VsockConnState.VsockStateEstablished then
+            (Error VsockError.AlreadyConnected, cur)
+        elif conn.State <> VsockConnState.VsockStateServerAccepting then
+            // Strictly forbids client self-establishing from VsockStateClientConnecting
+            (Error VsockError.ProtocolViolation, cur)
+        else
+            emitControlPacket conn VIRTIO_VSOCK_OP_RESPONSE 0 VsockConnState.VsockStateEstablished conn.LocalShutdownFlags false txDst cur
+
+    let emitRw
+        (conn: VsockConn)
+        (payload: ReadOnlyView<int>)
+        (payloadOff: int)
+        (payloadLen: int)
+        (flags: int)
+        (txDst: View<int>)
+        (cur: Cursor) : Result<VsockDescriptorSlot * VsockConn, VsockError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error VsockError.CursorFaulted, cur)
+        elif conn.Fault <> FaultKind.FaultNone then
+            (Error VsockError.CursorFaulted, Faults.fail cur conn.Fault)
+        elif conn.State = VsockConnState.VsockStateReset then
+            (Error VsockError.ConnectionReset, cur)
+        elif conn.State <> VsockConnState.VsockStateEstablished && conn.State <> VsockConnState.VsockStateClosing then
+            (Error VsockError.NotConnected, cur)
+        elif ((conn.LocalShutdownFlags &&& VIRTIO_VSOCK_SHUTDOWN_SEND) <> 0)
+             || ((conn.PeerShutdownFlags &&& VIRTIO_VSOCK_SHUTDOWN_RECEIVE) <> 0) then
+            (Error VsockError.PeerShutdown, cur)
+        elif payloadLen < 0 || payloadLen > conn.MaxPayloadBytes then
+            (Error VsockError.InvalidPayload, cur)
+        elif payloadOff < 0 || payloadOff > View.length payload || payloadLen > View.length payload - payloadOff then
+            (Error VsockError.BufferTooSmall, cur)
+        else
+            match VsockCodec.peerAvailableCredit conn.PeerBufAlloc conn.TxCnt conn.PeerFwdCnt with
+            | Error _ ->
+                // Fail-closed without mutating TxCnt or cursor
+                (Error VsockError.CreditExhausted, cur)
+            | Ok availCredit ->
+                if payloadLen > availCredit then
+                    // Exceeding peer credit window deterministically returns CreditExhausted without mutating TxCnt or cursor
+                    (Error VsockError.CreditExhausted, cur)
+                elif cur.Limit > View.length txDst || VIRTIO_VSOCK_HDR_LEN + payloadLen > cur.Limit - cur.Offset then
+                    (Error VsockError.BufferTooSmall, Faults.fail cur FaultKind.FaultBoundsExceeded)
+                elif Faults.findInvalidOctetInRange payload payloadOff payloadLen <> -1 then
+                    (Error VsockError.InvalidPayload, Faults.fail cur FaultKind.FaultInvalidOctet)
+                else
+                    match VsockCodec.makeHeader conn.LocalCid conn.RemoteCid conn.LocalPort conn.RemotePort payloadLen conn.SocketType VIRTIO_VSOCK_OP_RW flags conn.LocalBufAlloc conn.LocalFwdCnt conn.MaxPayloadBytes with
+                    | Error e ->
+                        (Error e, Faults.fail cur FaultKind.FaultProtocolViolation)
+                    | Ok hdr ->
+                        let totalBytes = VIRTIO_VSOCK_HDR_LEN + payloadLen
+                        match acquireSlot conn.TxRing totalBytes with
+                        | Error e -> (Error e, cur)
+                        | Ok (slot, nextTxRing) ->
+                            let (encRes, cHdr) = VsockCodec.encodeVsockHeaderInto hdr conn.MaxPayloadBytes txDst cur
+                            match encRes with
+                            | Error e -> (Error e, cHdr)
+                            | Ok () ->
+                                let cBody = Faults.writeFrom txDst cHdr payload payloadOff payloadLen
+                                if Faults.isFaulted cBody then
+                                    (Error VsockError.InvalidPayload, cBody)
+                                else
+                                    let nextTxCnt = VsockCodec.u32Add conn.TxCnt payloadLen
+                                    let nextConn =
+                                        {
+                                            LocalCid = conn.LocalCid
+                                            LocalPort = conn.LocalPort
+                                            RemoteCid = conn.RemoteCid
+                                            RemotePort = conn.RemotePort
+                                            SocketType = conn.SocketType
+                                            State = conn.State
+                                            LocalBufAlloc = conn.LocalBufAlloc
+                                            LocalFwdCnt = conn.LocalFwdCnt
+                                            LocalRxBuffered = conn.LocalRxBuffered
+                                            TxCnt = nextTxCnt
+                                            PeerBufAlloc = conn.PeerBufAlloc
+                                            PeerFwdCnt = conn.PeerFwdCnt
+                                            LocalShutdownFlags = conn.LocalShutdownFlags
+                                            PeerShutdownFlags = conn.PeerShutdownFlags
+                                            PendingCreditGrant = conn.PendingCreditGrant
+                                            MaxPayloadBytes = conn.MaxPayloadBytes
+                                            TxRing = nextTxRing
+                                            RxRing = conn.RxRing
+                                            Fault = conn.Fault
+                                        }
+                                    (Ok (slot, nextConn), cBody)
+
+    let emitDataWithFlags
+        (conn: VsockConn)
+        (payload: ReadOnlyView<int>)
+        (payloadOff: int)
+        (payloadLen: int)
+        (flags: int)
+        (txDst: View<int>)
+        (cur: Cursor) : Result<VsockDescriptorSlot * VsockConn, VsockError> * Cursor =
+        emitRw conn payload payloadOff payloadLen flags txDst cur
+
+    let emitCreditRequest (conn: VsockConn) (txDst: View<int>) (cur: Cursor) : Result<VsockDescriptorSlot * VsockConn, VsockError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error VsockError.CursorFaulted, cur)
+        elif conn.Fault <> FaultKind.FaultNone then
+            (Error VsockError.CursorFaulted, Faults.fail cur conn.Fault)
+        elif conn.State = VsockConnState.VsockStateReset then
+            (Error VsockError.ConnectionReset, cur)
+        elif conn.State <> VsockConnState.VsockStateEstablished && conn.State <> VsockConnState.VsockStateClosing then
+            (Error VsockError.NotConnected, cur)
+        else
+            emitControlPacket conn VIRTIO_VSOCK_OP_CREDIT_REQUEST 0 conn.State conn.LocalShutdownFlags true txDst cur
+
+    let emitCreditUpdate (conn: VsockConn) (txDst: View<int>) (cur: Cursor) : Result<VsockDescriptorSlot * VsockConn, VsockError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error VsockError.CursorFaulted, cur)
+        elif conn.Fault <> FaultKind.FaultNone then
+            (Error VsockError.CursorFaulted, Faults.fail cur conn.Fault)
+        elif conn.State = VsockConnState.VsockStateReset then
+            (Error VsockError.ConnectionReset, cur)
+        elif conn.State <> VsockConnState.VsockStateEstablished && conn.State <> VsockConnState.VsockStateClosing then
+            (Error VsockError.NotConnected, cur)
+        else
+            emitControlPacket conn VIRTIO_VSOCK_OP_CREDIT_UPDATE 0 conn.State conn.LocalShutdownFlags conn.PendingCreditGrant txDst cur
+
+    let emitShutdown (conn: VsockConn) (shutdownFlags: int) (txDst: View<int>) (cur: Cursor) : Result<VsockDescriptorSlot * VsockConn, VsockError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error VsockError.CursorFaulted, cur)
+        elif conn.Fault <> FaultKind.FaultNone then
+            (Error VsockError.CursorFaulted, Faults.fail cur conn.Fault)
+        elif conn.State = VsockConnState.VsockStateReset then
+            (Error VsockError.ConnectionReset, cur)
+        elif conn.State <> VsockConnState.VsockStateEstablished && conn.State <> VsockConnState.VsockStateClosing then
+            (Error VsockError.NotConnected, cur)
+        elif shutdownFlags < 1 || shutdownFlags > VIRTIO_VSOCK_SHUTDOWN_MASK then
+            (Error VsockError.ProtocolViolation, cur)
+        else
+            let nextFlags = (conn.LocalShutdownFlags ||| shutdownFlags) &&& VIRTIO_VSOCK_SHUTDOWN_MASK
+            emitControlPacket conn VIRTIO_VSOCK_OP_SHUTDOWN shutdownFlags VsockConnState.VsockStateClosing nextFlags conn.PendingCreditGrant txDst cur
+
+    /// Emits OP_RST with deterministic slot reclamation: cancels and reclaims ALL prior
+    /// in-flight RX and TX descriptor slots FIRST (guaranteeing TX ring InFlight = 0 even if
+    /// the TX ring was 100% full), then acquires a single fresh TX slot for the OP_RST control
+    /// packet. Completing that returned slot leaves TxRing.InFlight = 0 and RxRing.InFlight = 0.
+    let emitRst (conn: VsockConn) (txDst: View<int>) (cur: Cursor) : Result<VsockDescriptorSlot * VsockConn, VsockError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error VsockError.CursorFaulted, cur)
+        elif conn.Fault <> FaultKind.FaultNone then
+            (Error VsockError.CursorFaulted, Faults.fail cur conn.Fault)
+        else
+            let targetState =
+                if isCleanTeardownReady conn then VsockConnState.VsockStateClosed
+                else VsockConnState.VsockStateReset
+            let releasedConn =
+                {
+                    LocalCid = conn.LocalCid
+                    LocalPort = conn.LocalPort
+                    RemoteCid = conn.RemoteCid
+                    RemotePort = conn.RemotePort
+                    SocketType = conn.SocketType
+                    State = conn.State
+                    LocalBufAlloc = conn.LocalBufAlloc
+                    LocalFwdCnt = conn.LocalFwdCnt
+                    LocalRxBuffered = 0
+                    TxCnt = conn.TxCnt
+                    PeerBufAlloc = 0
+                    PeerFwdCnt = conn.PeerFwdCnt
+                    LocalShutdownFlags = conn.LocalShutdownFlags
+                    PeerShutdownFlags = conn.PeerShutdownFlags
+                    PendingCreditGrant = false
+                    MaxPayloadBytes = conn.MaxPayloadBytes
+                    TxRing = abortRing conn.TxRing
+                    RxRing = abortRing conn.RxRing
+                    Fault = conn.Fault
+                }
+            emitControlPacket releasedConn VIRTIO_VSOCK_OP_RST 0 targetState conn.LocalShutdownFlags false txDst cur
+
+    /// Processes a single incoming Virtio Vsock packet (44-byte header + optional OP_RW payload).
+    /// Strict state-machine enforcement and fail-closed fault handling:
+    ///   - Truncated header (< 44B) or truncated OP_RW payload sets sticky Cursor.Fault, aborts
+    ///     pending credit grants, and releases ALL pending TX/RX virtqueue descriptor slots (0 leaks).
+    ///   - Sudden OP_RST mid-stream sets sticky Cursor.Fault, aborts pending credit grants, and
+    ///     releases ALL pending TX/RX virtqueue descriptor slots (0 leaks).
+    ///   - Clean OP_RST after full bidirectional OP_SHUTDOWN releases all slots cleanly without faulting.
+    ///   - Out-of-state OP_RW before OP_RESPONSE, OP_RESPONSE in ServerAccepting/Closed/Established,
+    ///     or wildcard listener receiving invalid concrete DstCid returns exact error.
+    ///   - Invalid/shrunken peer credit updates ALWAYS overwrite PeerBufAlloc/PeerFwdCnt so stale
+    ///     prior transmission authority is never retained.
+    let onRxPacket
+        (conn: VsockConn)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor)
+        (rxDst: View<int>)
+        (rxDstOff: int) : Result<VsockRxEvent, VsockError> * VsockConn * Cursor =
+        if Faults.isFaulted cur then
+            let aborted = abortConnection conn cur.Fault
+            (Error VsockError.CursorFaulted, aborted, cur)
+        elif conn.Fault <> FaultKind.FaultNone then
+            let fc = Faults.fail cur conn.Fault
+            let aborted = abortConnection conn conn.Fault
+            (Error VsockError.CursorFaulted, aborted, fc)
+        else
+            let (hdrRes, cHdr) = VsockCodec.decodeVsockHeader src cur conn.MaxPayloadBytes
+            match hdrRes with
+            | Error e ->
+                // Truncated or malformed Virtio Vsock header: sticky Cursor.Fault, abort pending credit grants, 0 leaked slots
+                let aborted = abortConnection conn cHdr.Fault
+                (Error e, aborted, cHdr)
+            | Ok hdr ->
+                if hdr.BufAlloc < 0 || hdr.BufAlloc > VSOCK_MAX_U32
+                   || hdr.FwdCnt < 0 || hdr.FwdCnt > VSOCK_MAX_U32
+                   || hdr.Len < 0 || hdr.Len > conn.MaxPayloadBytes
+                   || hdr.DstCid < 0 || hdr.DstCid > VSOCK_MAX_U32
+                   || hdr.SrcCid < 0 || hdr.SrcCid > VSOCK_MAX_U32 then
+                    (Error VsockError.InvalidHeader, abortConnection conn FaultKind.FaultProtocolViolation, Faults.fail cHdr FaultKind.FaultProtocolViolation)
+                elif conn.State = VsockConnState.VsockStateListening then
+                    if hdr.Op <> VIRTIO_VSOCK_OP_REQUEST then
+                        (Error VsockError.ProtocolViolation, conn, cHdr)
+                    elif hdr.Type <> conn.SocketType || hdr.DstPort <> conn.LocalPort then
+                        (Error VsockError.ProtocolViolation, conn, cHdr)
+                    elif conn.LocalCid <> VMADDR_CID_ANY && hdr.DstCid <> conn.LocalCid then
+                        (Error VsockError.ProtocolViolation, conn, cHdr)
+                    elif conn.LocalCid = VMADDR_CID_ANY && not (VsockCodec.isValidConcreteLocalCid hdr.DstCid) then
+                        // Wildcard listener MUST reject VMADDR_CID_ANY / VMADDR_CID_HYPERVISOR as local CID
+                        (Error VsockError.InvalidEndpoint, conn, cHdr)
+                    else
+                        match VsockCodec.validateRemoteEndpoint hdr.SrcCid hdr.SrcPort with
+                        | Error _ -> (Error VsockError.InvalidEndpoint, conn, cHdr)
+                        | Ok remoteEp ->
+                            if remoteEp.Cid < 0 || remoteEp.Cid > VSOCK_MAX_U32 || remoteEp.Port < 0 || remoteEp.Port > VSOCK_MAX_U32 then
+                                (Error VsockError.InvalidEndpoint, conn, cHdr)
+                            else
+                                let boundLocalCid =
+                                    if conn.LocalCid = VMADDR_CID_ANY then hdr.DstCid
+                                    else conn.LocalCid
+                                let nextConn =
+                                    {
+                                        LocalCid = boundLocalCid
+                                        LocalPort = conn.LocalPort
+                                        RemoteCid = remoteEp.Cid
+                                        RemotePort = remoteEp.Port
+                                        SocketType = conn.SocketType
+                                        State = VsockConnState.VsockStateServerAccepting
+                                        LocalBufAlloc = conn.LocalBufAlloc
+                                        LocalFwdCnt = conn.LocalFwdCnt
+                                        LocalRxBuffered = conn.LocalRxBuffered
+                                        TxCnt = conn.TxCnt
+                                        PeerBufAlloc = hdr.BufAlloc
+                                        PeerFwdCnt = hdr.FwdCnt
+                                        LocalShutdownFlags = conn.LocalShutdownFlags
+                                        PeerShutdownFlags = conn.PeerShutdownFlags
+                                        PendingCreditGrant = false
+                                        MaxPayloadBytes = conn.MaxPayloadBytes
+                                        TxRing = conn.TxRing
+                                        RxRing = conn.RxRing
+                                        Fault = conn.Fault
+                                    }
+                                (Ok (VsockEvRequest remoteEp), nextConn, cHdr)
+                else
+                    let tupleOk =
+                        hdr.SrcCid = conn.RemoteCid
+                        && hdr.SrcPort = conn.RemotePort
+                        && hdr.DstCid = conn.LocalCid
+                        && hdr.DstPort = conn.LocalPort
+                        && hdr.Type = conn.SocketType
+                    if not tupleOk then
+                        (Error VsockError.ProtocolViolation, conn, cHdr)
+                    elif hdr.Op = VIRTIO_VSOCK_OP_RST then
+                        if isCleanTeardownReady conn then
+                            let cleanConn =
+                                {
+                                    LocalCid = conn.LocalCid
+                                    LocalPort = conn.LocalPort
+                                    RemoteCid = conn.RemoteCid
+                                    RemotePort = conn.RemotePort
+                                    SocketType = conn.SocketType
+                                    State = VsockConnState.VsockStateClosed
+                                    LocalBufAlloc = conn.LocalBufAlloc
+                                    LocalFwdCnt = conn.LocalFwdCnt
+                                    LocalRxBuffered = 0
+                                    TxCnt = conn.TxCnt
+                                    PeerBufAlloc = 0
+                                    PeerFwdCnt = hdr.FwdCnt
+                                    LocalShutdownFlags = conn.LocalShutdownFlags
+                                    PeerShutdownFlags = conn.PeerShutdownFlags
+                                    PendingCreditGrant = false
+                                    MaxPayloadBytes = conn.MaxPayloadBytes
+                                    TxRing = abortRing conn.TxRing
+                                    RxRing = abortRing conn.RxRing
+                                    Fault = FaultKind.FaultNone
+                                }
+                            (Ok VsockEvReset, cleanConn, cHdr)
+                        else
+                            // Sudden OP_RST mid-stream: sticky Cursor.Fault, abort credit grants, 0 leaked slots
+                            let fc = Faults.fail cHdr FaultKind.FaultProtocolViolation
+                            let aborted = abortConnection conn FaultKind.FaultProtocolViolation
+                            (Error VsockError.ConnectionReset, aborted, fc)
+                    elif conn.State = VsockConnState.VsockStateReset then
+                        (Error VsockError.ConnectionReset, conn, cHdr)
+                    elif hdr.Op = VIRTIO_VSOCK_OP_RESPONSE then
+                        if conn.State <> VsockConnState.VsockStateClientConnecting then
+                            // Strictly rejects OP_RESPONSE on ServerAccepting, Closed, Established, etc.
+                            (Error VsockError.ProtocolViolation, conn, cHdr)
+                        else
+                            let nextConn =
+                                {
+                                    LocalCid = conn.LocalCid
+                                    LocalPort = conn.LocalPort
+                                    RemoteCid = conn.RemoteCid
+                                    RemotePort = conn.RemotePort
+                                    SocketType = conn.SocketType
+                                    State = VsockConnState.VsockStateEstablished
+                                    LocalBufAlloc = conn.LocalBufAlloc
+                                    LocalFwdCnt = conn.LocalFwdCnt
+                                    LocalRxBuffered = conn.LocalRxBuffered
+                                    TxCnt = conn.TxCnt
+                                    PeerBufAlloc = hdr.BufAlloc
+                                    PeerFwdCnt = hdr.FwdCnt
+                                    LocalShutdownFlags = conn.LocalShutdownFlags
+                                    PeerShutdownFlags = conn.PeerShutdownFlags
+                                    PendingCreditGrant = false
+                                    MaxPayloadBytes = conn.MaxPayloadBytes
+                                    TxRing = conn.TxRing
+                                    RxRing = conn.RxRing
+                                    Fault = conn.Fault
+                                }
+                            (Ok VsockEvConnected, nextConn, cHdr)
+                    elif hdr.Op = VIRTIO_VSOCK_OP_RW then
+                        if conn.State <> VsockConnState.VsockStateEstablished && conn.State <> VsockConnState.VsockStateClosing then
+                            // Out-of-state OP_RW before OP_RESPONSE -> exact ProtocolViolation
+                            (Error VsockError.ProtocolViolation, conn, cHdr)
+                        elif ((conn.LocalShutdownFlags &&& VIRTIO_VSOCK_SHUTDOWN_RECEIVE) <> 0)
+                             || ((conn.PeerShutdownFlags &&& VIRTIO_VSOCK_SHUTDOWN_SEND) <> 0) then
+                            (Error VsockError.PeerShutdown, conn, cHdr)
+                        elif hdr.Len > Faults.remaining cHdr then
+                            // Truncated payload sets sticky FaultTruncated and releases all pending slots
+                            let fc = Faults.fail cHdr FaultKind.FaultTruncated
+                            let aborted = abortConnection conn FaultKind.FaultTruncated
+                            (Error VsockError.InvalidPayload, aborted, fc)
+                        else
+                            // Virtio 1.2 §5.10.6.3.1: commit peer's advertised buf_alloc and fwd_cnt
+                            // BEFORE recoverable local receive-window or destination-buffer rejections
+                            // so shrunken peer credit takes effect immediately without retaining stale credit.
+                            let connWithCredit =
+                                {
+                                    LocalCid = conn.LocalCid
+                                    LocalPort = conn.LocalPort
+                                    RemoteCid = conn.RemoteCid
+                                    RemotePort = conn.RemotePort
+                                    SocketType = conn.SocketType
+                                    State = conn.State
+                                    LocalBufAlloc = conn.LocalBufAlloc
+                                    LocalFwdCnt = conn.LocalFwdCnt
+                                    LocalRxBuffered = conn.LocalRxBuffered
+                                    TxCnt = conn.TxCnt
+                                    PeerBufAlloc = hdr.BufAlloc
+                                    PeerFwdCnt = hdr.FwdCnt
+                                    LocalShutdownFlags = conn.LocalShutdownFlags
+                                    PeerShutdownFlags = conn.PeerShutdownFlags
+                                    PendingCreditGrant = conn.PendingCreditGrant
+                                    MaxPayloadBytes = conn.MaxPayloadBytes
+                                    TxRing = conn.TxRing
+                                    RxRing = conn.RxRing
+                                    Fault = conn.Fault
+                                }
+                            if hdr.Len > connWithCredit.LocalBufAlloc - connWithCredit.LocalRxBuffered then
+                                (Error VsockError.CreditExhausted, connWithCredit, cHdr)
+                            elif rxDstOff < 0 || rxDstOff > View.length rxDst || hdr.Len > View.length rxDst - rxDstOff then
+                                (Error VsockError.BufferTooSmall, connWithCredit, cHdr)
+                            else
+                                match VsockCodec.peerAvailableCredit hdr.BufAlloc connWithCredit.TxCnt hdr.FwdCnt with
+                                | Error e ->
+                                    let updatedPeerCreditConn =
+                                        {
+                                            LocalCid = connWithCredit.LocalCid
+                                            LocalPort = connWithCredit.LocalPort
+                                            RemoteCid = connWithCredit.RemoteCid
+                                            RemotePort = connWithCredit.RemotePort
+                                            SocketType = connWithCredit.SocketType
+                                            State = connWithCredit.State
+                                            LocalBufAlloc = connWithCredit.LocalBufAlloc
+                                            LocalFwdCnt = connWithCredit.LocalFwdCnt
+                                            LocalRxBuffered = connWithCredit.LocalRxBuffered
+                                            TxCnt = connWithCredit.TxCnt
+                                            PeerBufAlloc = connWithCredit.PeerBufAlloc
+                                            PeerFwdCnt = connWithCredit.PeerFwdCnt
+                                            LocalShutdownFlags = connWithCredit.LocalShutdownFlags
+                                            PeerShutdownFlags = connWithCredit.PeerShutdownFlags
+                                            PendingCreditGrant = false
+                                            MaxPayloadBytes = connWithCredit.MaxPayloadBytes
+                                            TxRing = connWithCredit.TxRing
+                                            RxRing = connWithCredit.RxRing
+                                            Fault = connWithCredit.Fault
+                                        }
+                                    (Error e, updatedPeerCreditConn, cHdr)
+                                | Ok _ ->
+                                    let cBody = Faults.copyOut src cHdr hdr.Len rxDst rxDstOff
+                                    if Faults.isFaulted cBody then
+                                        let aborted = abortConnection connWithCredit cBody.Fault
+                                        (Error VsockError.InvalidPayload, aborted, cBody)
+                                    else
+                                        let nextRxBuffered = connWithCredit.LocalRxBuffered + hdr.Len
+                                        if nextRxBuffered < 0 || nextRxBuffered > connWithCredit.LocalBufAlloc then
+                                            (Error VsockError.CreditExhausted, connWithCredit, cHdr)
+                                        else
+                                            let nextConn =
+                                                {
+                                                    LocalCid = connWithCredit.LocalCid
+                                                    LocalPort = connWithCredit.LocalPort
+                                                    RemoteCid = connWithCredit.RemoteCid
+                                                    RemotePort = connWithCredit.RemotePort
+                                                    SocketType = connWithCredit.SocketType
+                                                    State = connWithCredit.State
+                                                    LocalBufAlloc = connWithCredit.LocalBufAlloc
+                                                    LocalFwdCnt = connWithCredit.LocalFwdCnt
+                                                    LocalRxBuffered = nextRxBuffered
+                                                    TxCnt = connWithCredit.TxCnt
+                                                    PeerBufAlloc = connWithCredit.PeerBufAlloc
+                                                    PeerFwdCnt = connWithCredit.PeerFwdCnt
+                                                    LocalShutdownFlags = connWithCredit.LocalShutdownFlags
+                                                    PeerShutdownFlags = connWithCredit.PeerShutdownFlags
+                                                    PendingCreditGrant = connWithCredit.PendingCreditGrant
+                                                    MaxPayloadBytes = connWithCredit.MaxPayloadBytes
+                                                    TxRing = connWithCredit.TxRing
+                                                    RxRing = connWithCredit.RxRing
+                                                    Fault = connWithCredit.Fault
+                                                }
+                                            (Ok (VsockEvData (hdr.Len, hdr.Flags)), nextConn, cBody)
+                    elif hdr.Op = VIRTIO_VSOCK_OP_CREDIT_UPDATE then
+                        if conn.State <> VsockConnState.VsockStateEstablished && conn.State <> VsockConnState.VsockStateClosing then
+                            (Error VsockError.ProtocolViolation, conn, cHdr)
+                        else
+                            // Always overwrite PeerBufAlloc/PeerFwdCnt so obsolete credit is NEVER retained
+                            let updatedConn =
+                                {
+                                    LocalCid = conn.LocalCid
+                                    LocalPort = conn.LocalPort
+                                    RemoteCid = conn.RemoteCid
+                                    RemotePort = conn.RemotePort
+                                    SocketType = conn.SocketType
+                                    State = conn.State
+                                    LocalBufAlloc = conn.LocalBufAlloc
+                                    LocalFwdCnt = conn.LocalFwdCnt
+                                    LocalRxBuffered = conn.LocalRxBuffered
+                                    TxCnt = conn.TxCnt
+                                    PeerBufAlloc = hdr.BufAlloc
+                                    PeerFwdCnt = hdr.FwdCnt
+                                    LocalShutdownFlags = conn.LocalShutdownFlags
+                                    PeerShutdownFlags = conn.PeerShutdownFlags
+                                    PendingCreditGrant = false
+                                    MaxPayloadBytes = conn.MaxPayloadBytes
+                                    TxRing = conn.TxRing
+                                    RxRing = conn.RxRing
+                                    Fault = conn.Fault
+                                }
+                            match VsockCodec.peerAvailableCredit hdr.BufAlloc conn.TxCnt hdr.FwdCnt with
+                            | Error e -> (Error e, updatedConn, cHdr)
+                            | Ok avail -> (Ok (VsockEvCreditUpdated avail), updatedConn, cHdr)
+                    elif hdr.Op = VIRTIO_VSOCK_OP_CREDIT_REQUEST then
+                        if conn.State <> VsockConnState.VsockStateEstablished && conn.State <> VsockConnState.VsockStateClosing then
+                            (Error VsockError.ProtocolViolation, conn, cHdr)
+                        else
+                            let nextConn =
+                                {
+                                    LocalCid = conn.LocalCid
+                                    LocalPort = conn.LocalPort
+                                    RemoteCid = conn.RemoteCid
+                                    RemotePort = conn.RemotePort
+                                    SocketType = conn.SocketType
+                                    State = conn.State
+                                    LocalBufAlloc = conn.LocalBufAlloc
+                                    LocalFwdCnt = conn.LocalFwdCnt
+                                    LocalRxBuffered = conn.LocalRxBuffered
+                                    TxCnt = conn.TxCnt
+                                    PeerBufAlloc = hdr.BufAlloc
+                                    PeerFwdCnt = hdr.FwdCnt
+                                    LocalShutdownFlags = conn.LocalShutdownFlags
+                                    PeerShutdownFlags = conn.PeerShutdownFlags
+                                    PendingCreditGrant = conn.PendingCreditGrant
+                                    MaxPayloadBytes = conn.MaxPayloadBytes
+                                    TxRing = conn.TxRing
+                                    RxRing = conn.RxRing
+                                    Fault = conn.Fault
+                                }
+                            (Ok VsockEvCreditRequested, nextConn, cHdr)
+                    elif hdr.Op = VIRTIO_VSOCK_OP_SHUTDOWN then
+                        if conn.State <> VsockConnState.VsockStateEstablished && conn.State <> VsockConnState.VsockStateClosing then
+                            (Error VsockError.ProtocolViolation, conn, cHdr)
+                        else
+                            let rawPeerShut = (conn.PeerShutdownFlags ||| (hdr.Flags &&& VIRTIO_VSOCK_SHUTDOWN_MASK)) &&& VIRTIO_VSOCK_SHUTDOWN_MASK
+                            let nextPeerShut = if rawPeerShut >= 0 && rawPeerShut <= VIRTIO_VSOCK_SHUTDOWN_MASK then rawPeerShut else VIRTIO_VSOCK_SHUTDOWN_MASK
+                            let nextConn =
+                                {
+                                    LocalCid = conn.LocalCid
+                                    LocalPort = conn.LocalPort
+                                    RemoteCid = conn.RemoteCid
+                                    RemotePort = conn.RemotePort
+                                    SocketType = conn.SocketType
+                                    State = VsockConnState.VsockStateClosing
+                                    LocalBufAlloc = conn.LocalBufAlloc
+                                    LocalFwdCnt = conn.LocalFwdCnt
+                                    LocalRxBuffered = conn.LocalRxBuffered
+                                    TxCnt = conn.TxCnt
+                                    PeerBufAlloc = hdr.BufAlloc
+                                    PeerFwdCnt = hdr.FwdCnt
+                                    LocalShutdownFlags = conn.LocalShutdownFlags
+                                    PeerShutdownFlags = nextPeerShut
+                                    PendingCreditGrant = conn.PendingCreditGrant
+                                    MaxPayloadBytes = conn.MaxPayloadBytes
+                                    TxRing = conn.TxRing
+                                    RxRing = conn.RxRing
+                                    Fault = conn.Fault
+                                }
+                            (Ok (VsockEvPeerShutdown nextPeerShut), nextConn, cHdr)
+                    else
+                        (Error VsockError.ProtocolViolation, conn, cHdr)
+
+    // =====================================================================
+    // HostVsockStream & Cooperative Ariel / DCont Readiness Tokens
+    // =====================================================================
+
+    let hasReadiness (mask: int) (flag: VsockReadiness) : bool =
+        let bit = int flag
+        if bit = 0 then mask = 0
+        else (mask &&& bit) = bit
+
+    let computeHostReadiness
+        (state: VsockConnState)
+        (localShut: int)
+        (peerShut: int)
+        (rxWin: StreamWindow)
+        (txWin: StreamWindow)
+        (fault: FaultKind) : int =
+        ensure (fun r -> 0 <= r && r <= 15)
+        if fault <> FaultKind.FaultNone || state = VsockConnState.VsockStateReset then
+            int VsockReadiness.ReadinessError ||| int VsockReadiness.ReadinessHangup
+        elif state = VsockConnState.VsockStateClosed then
+            int VsockReadiness.ReadinessHangup
+        elif state = VsockConnState.VsockStateListening
+             || state = VsockConnState.VsockStateClientConnecting
+             || state = VsockConnState.VsockStateServerAccepting then
+            0
+        else
+            let canRead =
+                if Stream.readableBytes rxWin > 0 && ((localShut &&& VIRTIO_VSOCK_SHUTDOWN_RECEIVE) = 0) then
+                    int VsockReadiness.ReadinessReadable
+                else 0
+            let canWrite =
+                if Stream.writableBytes txWin > 0
+                   && ((localShut &&& VIRTIO_VSOCK_SHUTDOWN_SEND) = 0)
+                   && ((peerShut &&& VIRTIO_VSOCK_SHUTDOWN_RECEIVE) = 0) then
+                    int VsockReadiness.ReadinessWritable
+                else 0
+            let isHup =
+                if rxWin.EofReached || ((peerShut &&& VIRTIO_VSOCK_SHUTDOWN_SEND) <> 0) then
+                    int VsockReadiness.ReadinessHangup
+                else 0
+            (canRead ||| canWrite ||| isHup) &&& 15
+
+    let buildReadinessToken (readable: bool) (writable: bool) (hangup: bool) (isErr: bool) (closed: bool) (epoch: int) : VsockReadinessToken =
+        let safeEpoch = if epoch < 0 then 0 else epoch
+        let poll =
+            if isErr || closed then PollState.PollClosed
+            elif readable && writable then PollState.PollReadyBoth
+            elif readable then PollState.PollReadyRead
+            elif writable then PollState.PollReadyWrite
+            elif hangup then PollState.PollClosed
+            else PollState.PollPending
+        let interest =
+            if isErr || closed then PollInterest.PollNone
+            elif readable && writable then PollInterest.PollReadWrite
+            elif readable then PollInterest.PollRead
+            elif writable then PollInterest.PollWrite
+            else PollInterest.PollNone
+        {
+            Readable = readable
+            Writable = writable
+            Hangup = hangup
+            Error = isErr
+            Epoch = safeEpoch
+            Poll = poll
+            Interest = interest
+        }
+
+    let guestReadinessToken (conn: VsockConn) (epoch: int) : VsockReadinessToken =
+        if conn.Fault <> FaultKind.FaultNone || conn.State = VsockConnState.VsockStateReset then
+            buildReadinessToken false false true true true epoch
+        elif conn.State = VsockConnState.VsockStateClosed then
+            buildReadinessToken false false true false true epoch
+        elif conn.State = VsockConnState.VsockStateListening
+             || conn.State = VsockConnState.VsockStateClientConnecting
+             || conn.State = VsockConnState.VsockStateServerAccepting then
+            buildReadinessToken false false false false false epoch
+        else
+            let readable =
+                conn.LocalRxBuffered > 0
+                && ((conn.LocalShutdownFlags &&& VIRTIO_VSOCK_SHUTDOWN_RECEIVE) = 0)
+            let availPeer = VsockCodec.peerCreditBytes conn.PeerBufAlloc conn.TxCnt conn.PeerFwdCnt
+            let writable =
+                availPeer > 0
+                && conn.TxRing.InFlight < conn.TxRing.QueueSize
+                && ((conn.LocalShutdownFlags &&& VIRTIO_VSOCK_SHUTDOWN_SEND) = 0)
+                && ((conn.PeerShutdownFlags &&& VIRTIO_VSOCK_SHUTDOWN_RECEIVE) = 0)
+            let hangup = (conn.PeerShutdownFlags &&& VIRTIO_VSOCK_SHUTDOWN_SEND) <> 0
+            buildReadinessToken readable writable hangup false false epoch
+
+    let hostReadiness (st: HostVsockStream) : int =
+        computeHostReadiness st.State st.LocalShutdownFlags st.PeerShutdownFlags st.RxWindow st.TxWindow st.Fault
+
+    let hostReadinessToken (st: HostVsockStream) (epoch: int) : VsockReadinessToken =
+        let rdy = hostReadiness st
+        let readable = hasReadiness rdy VsockReadiness.ReadinessReadable
+        let writable = hasReadiness rdy VsockReadiness.ReadinessWritable
+        let hangup = hasReadiness rdy VsockReadiness.ReadinessHangup
+        let isErr = hasReadiness rdy VsockReadiness.ReadinessError
+        let closed = st.State = VsockConnState.VsockStateClosed
+        buildReadinessToken readable writable hangup isErr closed epoch
+
+    let readinessToWakeHandle (slot: int) (tok: VsockReadinessToken) : Result<WakeHandle, TransportError> =
+        Lifecycle.createWakeHandle slot tok.Epoch tok.Interest
+
+    let createHostStream
+        (localCid: int)
+        (localPort: int)
+        (remoteCid: int)
+        (remotePort: int)
+        (rxCap: int)
+        (txCap: int) : Result<HostVsockStream, VsockError> =
+        match VsockCodec.validateRemoteEndpoint localCid localPort,
+              VsockCodec.validateRemoteEndpoint remoteCid remotePort with
+        | Error _, _ -> Error VsockError.InvalidEndpoint
+        | _, Error _ -> Error VsockError.InvalidEndpoint
+        | Ok lEp, Ok rEp ->
+            if rxCap < 1 || txCap < 1 || rxCap > MAX_ALLOWED_PAYLOAD_BYTES || txCap > MAX_ALLOWED_PAYLOAD_BYTES then
+                Error VsockError.BufferTooSmall
+            else
+                let rxW = Stream.createWindow rxCap
+                let txW = Stream.createWindow txCap
+                let rdy = computeHostReadiness VsockConnState.VsockStateClosed 0 0 rxW txW FaultKind.FaultNone
+                Ok {
+                    LocalEp = lEp
+                    RemoteEp = rEp
+                    State = VsockConnState.VsockStateClosed
+                    LocalShutdownFlags = 0
+                    PeerShutdownFlags = 0
+                    RxWindow = rxW
+                    TxWindow = txW
+                    Drain = Lifecycle.openDrain ()
+                    ReadinessFlags = rdy
+                    Fault = FaultKind.FaultNone
+                }
+
+    let hostListen (st: HostVsockStream) : Result<HostVsockStream, VsockError> =
+        if st.Fault <> FaultKind.FaultNone then
+            Error VsockError.CursorFaulted
+        elif st.State = VsockConnState.VsockStateReset then
+            Error VsockError.ConnectionReset
+        elif st.State <> VsockConnState.VsockStateClosed then
+            Error VsockError.ProtocolViolation
+        else
+            let rdy = computeHostReadiness VsockConnState.VsockStateListening st.LocalShutdownFlags st.PeerShutdownFlags st.RxWindow st.TxWindow st.Fault
+            Ok {
+                LocalEp = st.LocalEp
+                RemoteEp = st.RemoteEp
+                State = VsockConnState.VsockStateListening
+                LocalShutdownFlags = st.LocalShutdownFlags
+                PeerShutdownFlags = st.PeerShutdownFlags
+                RxWindow = st.RxWindow
+                TxWindow = st.TxWindow
+                Drain = st.Drain
+                ReadinessFlags = rdy
+                Fault = st.Fault
+            }
+
+    let hostConnect (st: HostVsockStream) : Result<HostVsockStream, VsockError> =
+        if st.Fault <> FaultKind.FaultNone then
+            Error VsockError.CursorFaulted
+        elif st.State = VsockConnState.VsockStateReset then
+            Error VsockError.ConnectionReset
+        elif st.State = VsockConnState.VsockStateClientConnecting
+             || st.State = VsockConnState.VsockStateServerAccepting
+             || st.State = VsockConnState.VsockStateEstablished then
+            Error VsockError.AlreadyConnected
+        elif st.State <> VsockConnState.VsockStateClosed then
+            Error VsockError.ProtocolViolation
+        else
+            let rdy = computeHostReadiness VsockConnState.VsockStateClientConnecting st.LocalShutdownFlags st.PeerShutdownFlags st.RxWindow st.TxWindow st.Fault
+            Ok {
+                LocalEp = st.LocalEp
+                RemoteEp = st.RemoteEp
+                State = VsockConnState.VsockStateClientConnecting
+                LocalShutdownFlags = st.LocalShutdownFlags
+                PeerShutdownFlags = st.PeerShutdownFlags
+                RxWindow = st.RxWindow
+                TxWindow = st.TxWindow
+                Drain = st.Drain
+                ReadinessFlags = rdy
+                Fault = st.Fault
+            }
+
+    let hostCompleteConnect (st: HostVsockStream) : Result<HostVsockStream, VsockError> =
+        if st.Fault <> FaultKind.FaultNone then
+            Error VsockError.CursorFaulted
+        elif st.State = VsockConnState.VsockStateReset then
+            Error VsockError.ConnectionReset
+        elif st.State = VsockConnState.VsockStateEstablished then
+            Error VsockError.AlreadyConnected
+        elif st.State <> VsockConnState.VsockStateClientConnecting then
+            Error VsockError.ProtocolViolation
+        else
+            let rdy = computeHostReadiness VsockConnState.VsockStateEstablished st.LocalShutdownFlags st.PeerShutdownFlags st.RxWindow st.TxWindow st.Fault
+            Ok {
+                LocalEp = st.LocalEp
+                RemoteEp = st.RemoteEp
+                State = VsockConnState.VsockStateEstablished
+                LocalShutdownFlags = st.LocalShutdownFlags
+                PeerShutdownFlags = st.PeerShutdownFlags
+                RxWindow = st.RxWindow
+                TxWindow = st.TxWindow
+                Drain = st.Drain
+                ReadinessFlags = rdy
+                Fault = st.Fault
+            }
+
+    let hostAccept (st: HostVsockStream) : Result<HostVsockStream, VsockError> =
+        if st.Fault <> FaultKind.FaultNone then
+            Error VsockError.CursorFaulted
+        elif st.State = VsockConnState.VsockStateReset then
+            Error VsockError.ConnectionReset
+        elif st.State = VsockConnState.VsockStateEstablished then
+            Error VsockError.AlreadyConnected
+        elif st.State <> VsockConnState.VsockStateListening && st.State <> VsockConnState.VsockStateServerAccepting then
+            Error VsockError.ProtocolViolation
+        else
+            let rdy = computeHostReadiness VsockConnState.VsockStateEstablished st.LocalShutdownFlags st.PeerShutdownFlags st.RxWindow st.TxWindow st.Fault
+            Ok {
+                LocalEp = st.LocalEp
+                RemoteEp = st.RemoteEp
+                State = VsockConnState.VsockStateEstablished
+                LocalShutdownFlags = st.LocalShutdownFlags
+                PeerShutdownFlags = st.PeerShutdownFlags
+                RxWindow = st.RxWindow
+                TxWindow = st.TxWindow
+                Drain = st.Drain
+                ReadinessFlags = rdy
+                Fault = st.Fault
+            }
+
+    let hostPollState (st: HostVsockStream) : PollState =
+        let rdy = hostReadiness st
+        if hasReadiness rdy VsockReadiness.ReadinessError then PollState.PollClosed
+        elif st.State = VsockConnState.VsockStateClosed then PollState.PollClosed
+        elif hasReadiness rdy VsockReadiness.ReadinessReadWrite then PollState.PollReadyBoth
+        elif hasReadiness rdy VsockReadiness.ReadinessReadable then PollState.PollReadyRead
+        elif hasReadiness rdy VsockReadiness.ReadinessWritable then PollState.PollReadyWrite
+        elif hasReadiness rdy VsockReadiness.ReadinessHangup then PollState.PollClosed
+        else PollState.PollPending
+
+    let hostFail (st: HostVsockStream) (reason: FaultKind) : HostVsockStream =
+        let sticky =
+            if st.Fault <> FaultKind.FaultNone then st.Fault
+            elif reason = FaultKind.FaultNone then FaultKind.FaultProtocolViolation
+            else reason
+        let rdy = computeHostReadiness VsockConnState.VsockStateReset st.LocalShutdownFlags st.PeerShutdownFlags st.RxWindow st.TxWindow sticky
+        {
+            LocalEp = st.LocalEp
+            RemoteEp = st.RemoteEp
+            State = VsockConnState.VsockStateReset
+            LocalShutdownFlags = st.LocalShutdownFlags
+            PeerShutdownFlags = st.PeerShutdownFlags
+            RxWindow = st.RxWindow
+            TxWindow = st.TxWindow
+            Drain = Lifecycle.finishClose st.Drain
+            ReadinessFlags = rdy
+            Fault = sticky
+        }
+
+    let hostWrite
+        (st: HostVsockStream)
+        (txBacking: View<int>)
+        (src: ReadOnlyView<int>)
+        (srcOff: int)
+        (count: int) : StreamWriteOutcome * HostVsockStream =
+        if st.Fault <> FaultKind.FaultNone then
+            (WriteFault (ErrFault st.Fault), st)
+        elif st.State = VsockConnState.VsockStateReset then
+            (WriteFault ErrPeerReset, st)
+        elif st.State <> VsockConnState.VsockStateEstablished && st.State <> VsockConnState.VsockStateClosing then
+            (WriteFault ErrInvalidStateTransition, st)
+        elif ((st.LocalShutdownFlags &&& VIRTIO_VSOCK_SHUTDOWN_SEND) <> 0)
+             || ((st.PeerShutdownFlags &&& VIRTIO_VSOCK_SHUTDOWN_RECEIVE) <> 0) then
+            (WriteClosed, st)
+        else
+            let (outc, nextTx) = Stream.pushIntoWindow st.TxWindow txBacking src srcOff count
+            let nextFault =
+                if nextTx.Fault <> FaultKind.FaultNone then nextTx.Fault
+                else st.Fault
+            let nextState = if nextFault <> FaultKind.FaultNone then VsockConnState.VsockStateReset else st.State
+            let rdy = computeHostReadiness nextState st.LocalShutdownFlags st.PeerShutdownFlags st.RxWindow nextTx nextFault
+            let nextSt =
+                {
+                    LocalEp = st.LocalEp
+                    RemoteEp = st.RemoteEp
+                    State = nextState
+                    LocalShutdownFlags = st.LocalShutdownFlags
+                    PeerShutdownFlags = st.PeerShutdownFlags
+                    RxWindow = st.RxWindow
+                    TxWindow = nextTx
+                    Drain = st.Drain
+                    ReadinessFlags = rdy
+                    Fault = nextFault
+                }
+            (outc, nextSt)
+
+    let hostRead
+        (st: HostVsockStream)
+        (rxBacking: ReadOnlyView<int>)
+        (dst: View<int>)
+        (dstOff: int)
+        (maxLen: int) : StreamReadOutcome * HostVsockStream =
+        if st.Fault <> FaultKind.FaultNone then
+            (ReadFault (ErrFault st.Fault), st)
+        elif st.State = VsockConnState.VsockStateReset then
+            (ReadFault ErrPeerReset, st)
+        elif st.State <> VsockConnState.VsockStateEstablished && st.State <> VsockConnState.VsockStateClosing then
+            (ReadFault ErrInvalidStateTransition, st)
+        elif (st.LocalShutdownFlags &&& VIRTIO_VSOCK_SHUTDOWN_RECEIVE) <> 0 then
+            (ReadEof, st)
+        else
+            let (outc, nextRx) = Stream.pullFromWindow st.RxWindow rxBacking dst dstOff maxLen
+            let nextFault =
+                if nextRx.Fault <> FaultKind.FaultNone then nextRx.Fault
+                else st.Fault
+            let nextState = if nextFault <> FaultKind.FaultNone then VsockConnState.VsockStateReset else st.State
+            let rdy = computeHostReadiness nextState st.LocalShutdownFlags st.PeerShutdownFlags nextRx st.TxWindow nextFault
+            let nextSt =
+                {
+                    LocalEp = st.LocalEp
+                    RemoteEp = st.RemoteEp
+                    State = nextState
+                    LocalShutdownFlags = st.LocalShutdownFlags
+                    PeerShutdownFlags = st.PeerShutdownFlags
+                    RxWindow = nextRx
+                    TxWindow = st.TxWindow
+                    Drain = st.Drain
+                    ReadinessFlags = rdy
+                    Fault = nextFault
+                }
+            (outc, nextSt)
+
+    let hostFeedFromPeer
+        (st: HostVsockStream)
+        (rxBacking: View<int>)
+        (src: ReadOnlyView<int>)
+        (srcOff: int)
+        (count: int) : StreamWriteOutcome * HostVsockStream =
+        if st.Fault <> FaultKind.FaultNone then
+            (WriteFault (ErrFault st.Fault), st)
+        elif st.State = VsockConnState.VsockStateReset then
+            (WriteFault ErrPeerReset, st)
+        elif st.State <> VsockConnState.VsockStateEstablished && st.State <> VsockConnState.VsockStateClosing then
+            (WriteFault ErrInvalidStateTransition, st)
+        elif ((st.LocalShutdownFlags &&& VIRTIO_VSOCK_SHUTDOWN_RECEIVE) <> 0)
+             || ((st.PeerShutdownFlags &&& VIRTIO_VSOCK_SHUTDOWN_SEND) <> 0) then
+            // Reject feeding RX window after local receive shutdown or peer send shutdown
+            (WriteClosed, st)
+        else
+            let (outc, nextRx) = Stream.pushIntoWindow st.RxWindow rxBacking src srcOff count
+            let nextFault =
+                if nextRx.Fault <> FaultKind.FaultNone then nextRx.Fault
+                else st.Fault
+            let nextState = if nextFault <> FaultKind.FaultNone then VsockConnState.VsockStateReset else st.State
+            let rdy = computeHostReadiness nextState st.LocalShutdownFlags st.PeerShutdownFlags nextRx st.TxWindow nextFault
+            let nextSt =
+                {
+                    LocalEp = st.LocalEp
+                    RemoteEp = st.RemoteEp
+                    State = nextState
+                    LocalShutdownFlags = st.LocalShutdownFlags
+                    PeerShutdownFlags = st.PeerShutdownFlags
+                    RxWindow = nextRx
+                    TxWindow = st.TxWindow
+                    Drain = st.Drain
+                    ReadinessFlags = rdy
+                    Fault = nextFault
+                }
+            (outc, nextSt)
+
+    let hostDrainToPeer
+        (st: HostVsockStream)
+        (txBacking: ReadOnlyView<int>)
+        (dst: View<int>)
+        (dstOff: int)
+        (maxLen: int) : StreamReadOutcome * HostVsockStream =
+        if st.Fault <> FaultKind.FaultNone then
+            (ReadFault (ErrFault st.Fault), st)
+        elif st.State = VsockConnState.VsockStateReset then
+            (ReadFault ErrPeerReset, st)
+        else
+            let (outc, nextTx) = Stream.pullFromWindow st.TxWindow txBacking dst dstOff maxLen
+            let nextFault =
+                if nextTx.Fault <> FaultKind.FaultNone then nextTx.Fault
+                else st.Fault
+            let nextState = if nextFault <> FaultKind.FaultNone then VsockConnState.VsockStateReset else st.State
+            let nextDrain =
+                if nextFault <> FaultKind.FaultNone then
+                    Lifecycle.finishClose st.Drain
+                elif st.LocalShutdownFlags = VIRTIO_VSOCK_SHUTDOWN_MASK && Stream.readableBytes nextTx = 0 then
+                    Lifecycle.finishClose st.Drain
+                else
+                    st.Drain
+            let rdy = computeHostReadiness nextState st.LocalShutdownFlags st.PeerShutdownFlags st.RxWindow nextTx nextFault
+            let nextSt =
+                {
+                    LocalEp = st.LocalEp
+                    RemoteEp = st.RemoteEp
+                    State = nextState
+                    LocalShutdownFlags = st.LocalShutdownFlags
+                    PeerShutdownFlags = st.PeerShutdownFlags
+                    RxWindow = st.RxWindow
+                    TxWindow = nextTx
+                    Drain = nextDrain
+                    ReadinessFlags = rdy
+                    Fault = nextFault
+                }
+            (outc, nextSt)
+
+    let hostCompactWindows (st: HostVsockStream) (rxBacking: View<int>) (txBacking: View<int>) : HostVsockStream =
+        if st.Fault <> FaultKind.FaultNone then st
+        else
+            let nextRx = Stream.compactWindow st.RxWindow rxBacking
+            let nextTx = Stream.compactWindow st.TxWindow txBacking
+            let nextFault =
+                if nextRx.Fault <> FaultKind.FaultNone then nextRx.Fault
+                elif nextTx.Fault <> FaultKind.FaultNone then nextTx.Fault
+                else st.Fault
+            let nextState = if nextFault <> FaultKind.FaultNone then VsockConnState.VsockStateReset else st.State
+            let rdy = computeHostReadiness nextState st.LocalShutdownFlags st.PeerShutdownFlags nextRx nextTx nextFault
+            {
+                LocalEp = st.LocalEp
+                RemoteEp = st.RemoteEp
+                State = nextState
+                LocalShutdownFlags = st.LocalShutdownFlags
+                PeerShutdownFlags = st.PeerShutdownFlags
+                RxWindow = nextRx
+                TxWindow = nextTx
+                Drain = st.Drain
+                ReadinessFlags = rdy
+                Fault = nextFault
+            }
+
+    let hostShutdown (st: HostVsockStream) (shutdownFlags: int) (deadline: DeadlineNs) : Result<HostVsockStream, VsockError> =
+        if st.Fault <> FaultKind.FaultNone then
+            Error VsockError.CursorFaulted
+        elif st.State = VsockConnState.VsockStateReset then
+            Error VsockError.ConnectionReset
+        elif st.State <> VsockConnState.VsockStateEstablished && st.State <> VsockConnState.VsockStateClosing then
+            Error VsockError.NotConnected
+        elif shutdownFlags < 1 || shutdownFlags > VIRTIO_VSOCK_SHUTDOWN_MASK then
+            Error VsockError.ProtocolViolation
+        else
+            let nextLocal = (st.LocalShutdownFlags ||| shutdownFlags) &&& VIRTIO_VSOCK_SHUTDOWN_MASK
+            let nextTx =
+                if (nextLocal &&& VIRTIO_VSOCK_SHUTDOWN_SEND) <> 0 then Stream.markEof st.TxWindow
+                else st.TxWindow
+            let nextDrain =
+                if nextLocal = VIRTIO_VSOCK_SHUTDOWN_MASK && Stream.readableBytes nextTx = 0 then
+                    Lifecycle.finishClose st.Drain
+                else
+                    match Lifecycle.beginDrain st.Drain deadline with
+                    | Ok d -> d
+                    | Error _ -> st.Drain
+            let rdy = computeHostReadiness VsockConnState.VsockStateClosing nextLocal st.PeerShutdownFlags st.RxWindow nextTx st.Fault
+            Ok {
+                LocalEp = st.LocalEp
+                RemoteEp = st.RemoteEp
+                State = VsockConnState.VsockStateClosing
+                LocalShutdownFlags = nextLocal
+                PeerShutdownFlags = st.PeerShutdownFlags
+                RxWindow = st.RxWindow
+                TxWindow = nextTx
+                Drain = nextDrain
+                ReadinessFlags = rdy
+                Fault = st.Fault
+            }
+
+    let hostNotifyPeerHangup (st: HostVsockStream) : HostVsockStream =
+        if st.Fault <> FaultKind.FaultNone then st
+        else
+            let nextPeer = (st.PeerShutdownFlags ||| VIRTIO_VSOCK_SHUTDOWN_SEND) &&& VIRTIO_VSOCK_SHUTDOWN_MASK
+            let nextRx = Stream.markEof st.RxWindow
+            let nextState =
+                if st.State = VsockConnState.VsockStateEstablished then VsockConnState.VsockStateClosing
+                else st.State
+            let rdy = computeHostReadiness nextState st.LocalShutdownFlags nextPeer nextRx st.TxWindow st.Fault
+            {
+                LocalEp = st.LocalEp
+                RemoteEp = st.RemoteEp
+                State = nextState
+                LocalShutdownFlags = st.LocalShutdownFlags
+                PeerShutdownFlags = nextPeer
+                RxWindow = nextRx
+                TxWindow = st.TxWindow
+                Drain = st.Drain
+                ReadinessFlags = rdy
+                Fault = st.Fault
+            }
+
+    // =====================================================================
+    // BAREWire BareEnvelopeFramer Integration (HostVsockStream & VsockConn)
+    // Zero-loss coalesced-frame suffix preservation & mid-frame EOF truncation
+    // =====================================================================
+
+    let hasIncompleteBareFrame (decSt: BareDecodeState) : bool =
+        decSt.Phase = BareDecodePhase.BarePhaseBody
+        || decSt.PrefixBytes > 0
+        || decSt.BodyBytes > 0
+
+    let makeFaultedDecodeState (decSt: BareDecodeState) (reason: FaultKind) : BareDecodeState =
+        let actual =
+            if decSt.Fault <> FaultKind.FaultNone then decSt.Fault
+            elif reason = FaultKind.FaultNone then FaultKind.FaultTruncated
+            else reason
+        {
+            Phase = BareDecodePhase.BarePhaseLength
+            PrefixBytes = 0
+            ExpectedBodyLen = 0
+            BodyBytes = 0
+            Fault = actual
+        }
+
+    let createBareRxBuffer (capacity: int) : Result<VsockBareRxBuffer, VsockError> =
+        if capacity < 1 || capacity > MAX_ALLOWED_PAYLOAD_BYTES then
+            Error VsockError.BufferTooSmall
+        else
+            Ok {
+                Window = Stream.createWindow capacity
+                LastPacketFlags = 0
+                HasPendingEom = false
+                PendingEomEnd = 0
+                PeerEof = false
+                Fault = FaultKind.FaultNone
+            }
+
+    let sendBareEnvelope
+        (st: HostVsockStream)
+        (txBacking: View<int>)
+        (cfg: BareEnvelopeConfig)
+        (kind: int)
+        (correlation: int)
+        (seqNo: int)
+        (payload: ReadOnlyView<int>)
+        (payloadOff: int)
+        (payloadLen: int)
+        (stagingBuf: View<int>)
+        (cur: Cursor) : Result<int * HostVsockStream, VsockError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error VsockError.CursorFaulted, cur)
+        elif st.Fault <> FaultKind.FaultNone then
+            (Error VsockError.CursorFaulted, Faults.fail cur st.Fault)
+        else
+            let stagingCur = Faults.create (View.length stagingBuf)
+            let cEnc = BareEnvelopeFramer.encodePlainInto cfg kind correlation seqNo payload payloadOff payloadLen stagingBuf stagingCur
+            if Faults.isFaulted cEnc then
+                let fc = Faults.fail cur cEnc.Fault
+                (Error VsockError.InvalidPayload, fc)
+            else
+                let wireLen = cEnc.Offset
+                if wireLen > Stream.writableBytes st.TxWindow then
+                    (Error VsockError.BufferTooSmall, cur)
+                else
+                    let stagingRo = View.asReadOnly stagingBuf
+                    let (wOut, nextSt) = hostWrite st txBacking stagingRo 0 wireLen
+                    match wOut with
+                    | WroteBytes n when n = wireLen ->
+                        (Ok (n, nextSt), cur)
+                    | WroteBytes _ ->
+                        (Error VsockError.BufferTooSmall, cur)
+                    | WriteWouldBlock ->
+                        (Error VsockError.CreditExhausted, cur)
+                    | WriteClosed ->
+                        (Error VsockError.PeerShutdown, cur)
+                    | WriteFault (ErrFault fk) ->
+                        (Error VsockError.CursorFaulted, Faults.fail cur fk)
+                    | WriteFault ErrPeerReset ->
+                        (Error VsockError.ConnectionReset, cur)
+                    | WriteFault _ ->
+                        (Error VsockError.NotConnected, cur)
+
+    /// Decodes at most ONE BAREWire envelope directly from `st.RxWindow` in `rxBacking`,
+    /// advancing `RxWindow.ReadPos` by ONLY the exact consumed byte count so any coalesced
+    /// trailing envelope bytes remain intact in `RxWindow` for the next call.
+    /// Distinguishes clean EOF at a frame boundary from mid-frame EOF truncation
+    /// (returning `BareRejected FaultKind.FaultTruncated` and sticky `FaultTruncated`).
+    let recvBareEnvelope
+        (st: HostVsockStream)
+        (rxBacking: ReadOnlyView<int>)
+        (cfg: BareEnvelopeConfig)
+        (decSt: BareDecodeState)
+        (win: ReplayWindow)
+        (peerPk: ReadOnlyView<int>)
+        (frameBuf: View<int>)
+        (cur: Cursor) : BareDecodeOutcome * HostVsockStream * BareDecodeState * ReplayWindow * Cursor =
+        if Faults.isFaulted cur then
+            let fst = hostFail st cur.Fault
+            (BareRejected cur.Fault, fst, makeFaultedDecodeState decSt cur.Fault, win, cur)
+        elif st.Fault <> FaultKind.FaultNone then
+            let fc = Faults.fail cur st.Fault
+            (BareRejected st.Fault, st, makeFaultedDecodeState decSt st.Fault, win, fc)
+        elif BareEnvelopeFramer.isFaulted decSt then
+            let fc = Faults.fail cur decSt.Fault
+            let fst = hostFail st decSt.Fault
+            (BareRejected decSt.Fault, fst, decSt, win, fc)
+        elif st.State = VsockConnState.VsockStateReset then
+            let fc = Faults.fail cur FaultKind.FaultProtocolViolation
+            (BareRejected FaultKind.FaultProtocolViolation, hostFail st FaultKind.FaultProtocolViolation, makeFaultedDecodeState decSt FaultKind.FaultProtocolViolation, win, fc)
+        elif st.State <> VsockConnState.VsockStateEstablished && st.State <> VsockConnState.VsockStateClosing then
+            let fc = Faults.fail cur FaultKind.FaultProtocolViolation
+            (BareRejected FaultKind.FaultProtocolViolation, hostFail st FaultKind.FaultProtocolViolation, makeFaultedDecodeState decSt FaultKind.FaultProtocolViolation, win, fc)
+        elif st.RxWindow.Capacity > View.length rxBacking then
+            let fc = Faults.fail cur FaultKind.FaultBoundsExceeded
+            (BareRejected FaultKind.FaultBoundsExceeded, hostFail st FaultKind.FaultBoundsExceeded, makeFaultedDecodeState decSt FaultKind.FaultBoundsExceeded, win, fc)
+        else
+            let eofLocal = (st.LocalShutdownFlags &&& VIRTIO_VSOCK_SHUTDOWN_RECEIVE) <> 0
+            let avail = Stream.readableBytes st.RxWindow
+            if eofLocal then
+                if hasIncompleteBareFrame decSt then
+                    let fc = Faults.fail cur FaultKind.FaultTruncated
+                    (BareRejected FaultKind.FaultTruncated, hostFail st FaultKind.FaultTruncated, makeFaultedDecodeState decSt FaultKind.FaultTruncated, win, fc)
+                else
+                    (BareNeedMore, st, decSt, win, cur)
+            elif avail = 0 then
+                if st.RxWindow.EofReached && hasIncompleteBareFrame decSt then
+                    let fc = Faults.fail cur FaultKind.FaultTruncated
+                    (BareRejected FaultKind.FaultTruncated, hostFail st FaultKind.FaultTruncated, makeFaultedDecodeState decSt FaultKind.FaultTruncated, win, fc)
+                else
+                    (BareNeedMore, st, decSt, win, cur)
+            else
+                let startOff = st.RxWindow.ReadPos
+                let endOff = st.RxWindow.WritePos
+                let sliceCur = Faults.createAt startOff endOff
+                let (decOut, nextDec, nextWin, cDec) =
+                    BareEnvelopeFramer.stepDecode cfg decSt win peerPk rxBacking sliceCur frameBuf
+                let nextReadPos =
+                    if cDec.Offset >= startOff && cDec.Offset <= endOff then cDec.Offset
+                    else startOff
+                let nextRxWin =
+                    {
+                        ReadPos = nextReadPos
+                        WritePos = st.RxWindow.WritePos
+                        Capacity = st.RxWindow.Capacity
+                        EofReached = st.RxWindow.EofReached
+                        Fault = st.RxWindow.Fault
+                    }
+                let rdy = computeHostReadiness st.State st.LocalShutdownFlags st.PeerShutdownFlags nextRxWin st.TxWindow st.Fault
+                let nextSt =
+                    {
+                        LocalEp = st.LocalEp
+                        RemoteEp = st.RemoteEp
+                        State = st.State
+                        LocalShutdownFlags = st.LocalShutdownFlags
+                        PeerShutdownFlags = st.PeerShutdownFlags
+                        RxWindow = nextRxWin
+                        TxWindow = st.TxWindow
+                        Drain = st.Drain
+                        ReadinessFlags = rdy
+                        Fault = st.Fault
+                    }
+                if Faults.isFaulted cDec then
+                    let fc = Faults.fail cur cDec.Fault
+                    (decOut, hostFail nextSt cDec.Fault, nextDec, nextWin, fc)
+                else
+                    match decOut with
+                    | BareNeedMore ->
+                        if nextRxWin.EofReached && nextRxWin.ReadPos = nextRxWin.WritePos && hasIncompleteBareFrame nextDec then
+                            let fc = Faults.fail cur FaultKind.FaultTruncated
+                            (BareRejected FaultKind.FaultTruncated, hostFail nextSt FaultKind.FaultTruncated, makeFaultedDecodeState nextDec FaultKind.FaultTruncated, nextWin, fc)
+                        else
+                            (BareNeedMore, nextSt, nextDec, nextWin, cur)
+                    | _ ->
+                        (decOut, nextSt, nextDec, nextWin, cur)
+
+    let sendBareEnvelopePacketWithFlags
+        (conn: VsockConn)
+        (cfg: BareEnvelopeConfig)
+        (kind: int)
+        (correlation: int)
+        (seqNo: int)
+        (payload: ReadOnlyView<int>)
+        (payloadOff: int)
+        (payloadLen: int)
+        (seqFlags: int)
+        (stagingBuf: View<int>)
+        (txDst: View<int>)
+        (cur: Cursor) : Result<VsockDescriptorSlot * VsockConn, VsockError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error VsockError.CursorFaulted, cur)
+        elif conn.Fault <> FaultKind.FaultNone then
+            (Error VsockError.CursorFaulted, Faults.fail cur conn.Fault)
+        else
+            let stagingCur = Faults.create (View.length stagingBuf)
+            let cEnc = BareEnvelopeFramer.encodePlainInto cfg kind correlation seqNo payload payloadOff payloadLen stagingBuf stagingCur
+            if Faults.isFaulted cEnc then
+                (Error VsockError.InvalidPayload, Faults.fail cur cEnc.Fault)
+            else
+                let stagingRo = View.asReadOnly stagingBuf
+                emitRw conn stagingRo 0 cEnc.Offset seqFlags txDst cur
+
+    /// Encodes and emits one complete BAREWire envelope packet over `conn`.
+    /// On VIRTIO_VSOCK_TYPE_SEQPACKET, automatically sets VIRTIO_VSOCK_SEQ_EOM | VIRTIO_VSOCK_SEQ_EOR
+    /// to preserve Virtio 1.2 §5.10.6.6.1 message and record boundaries; on STREAM, emits flags = 0.
+    let sendBareEnvelopePacket
+        (conn: VsockConn)
+        (cfg: BareEnvelopeConfig)
+        (kind: int)
+        (correlation: int)
+        (seqNo: int)
+        (payload: ReadOnlyView<int>)
+        (payloadOff: int)
+        (payloadLen: int)
+        (stagingBuf: View<int>)
+        (txDst: View<int>)
+        (cur: Cursor) : Result<VsockDescriptorSlot * VsockConn, VsockError> * Cursor =
+        let flags =
+            if conn.SocketType = VIRTIO_VSOCK_TYPE_SEQPACKET then
+                VIRTIO_VSOCK_SEQ_EOM ||| VIRTIO_VSOCK_SEQ_EOR
+            else
+                0
+        sendBareEnvelopePacketWithFlags conn cfg kind correlation seqNo payload payloadOff payloadLen flags stagingBuf txDst cur
+
+    /// Feeds one incoming Virtio Vsock packet into `rxBuf` (`rxBacking`), preserving any
+    /// previously buffered unconsumed suffix bytes and exact SEQPACKET `SEQ_EOM` byte boundaries
+    /// (refusing admission of subsequent messages until the pending EOM boundary is decoded/settled)
+    /// without prematurely crediting bytes before they are decoded.
+    let feedBareEnvelopePacket
+        (conn: VsockConn)
+        (rxBuf: VsockBareRxBuffer)
+        (rxBacking: View<int>)
+        (rxPacketSrc: ReadOnlyView<int>)
+        (rxPacketCur: Cursor) : Result<VsockBareRxBuffer, VsockError> * VsockConn * Cursor =
+        if Faults.isFaulted rxPacketCur then
+            let aborted = abortConnection conn rxPacketCur.Fault
+            (Error VsockError.CursorFaulted, aborted, rxPacketCur)
+        elif conn.Fault <> FaultKind.FaultNone then
+            let fc = Faults.fail rxPacketCur conn.Fault
+            (Error VsockError.CursorFaulted, abortConnection conn conn.Fault, fc)
+        elif rxBuf.Fault <> FaultKind.FaultNone then
+            let fc = Faults.fail rxPacketCur rxBuf.Fault
+            (Error VsockError.CursorFaulted, abortConnection conn rxBuf.Fault, fc)
+        elif rxBuf.Window.Capacity > View.length rxBacking then
+            let fc = Faults.fail rxPacketCur FaultKind.FaultBoundsExceeded
+            (Error VsockError.BufferTooSmall, abortConnection conn FaultKind.FaultBoundsExceeded, fc)
+        elif conn.SocketType = VIRTIO_VSOCK_TYPE_SEQPACKET && rxBuf.HasPendingEom then
+            // Virtio 1.2 §5.10.6.6.1: refuse admitting bytes from a subsequent SEQPACKET message
+            // until stepDecodeBareRxBuffer has drained/settled the active SEQ_EOM boundary.
+            (Error VsockError.QueueFull, conn, rxPacketCur)
+        else
+            let compactWin = Stream.compactWindow rxBuf.Window rxBacking
+            if compactWin.Fault <> FaultKind.FaultNone then
+                let fc = Faults.fail rxPacketCur compactWin.Fault
+                (Error VsockError.CursorFaulted, abortConnection conn compactWin.Fault, fc)
+            else
+                let writeOff = compactWin.WritePos
+                let (rxRes, conn1, cAfter) = onRxPacket conn rxPacketSrc rxPacketCur rxBacking writeOff
+                match rxRes with
+                | Error e -> (Error e, conn1, cAfter)
+                | Ok ev ->
+                    match ev with
+                    | VsockEvData (n, flags) ->
+                        let nextWrite = writeOff + n
+                        if n < 0 || compactWin.ReadPos < 0 || compactWin.ReadPos > nextWrite || nextWrite > compactWin.Capacity || nextWrite > MAX_ALLOWED_PAYLOAD_BYTES then
+                            let fc = Faults.fail cAfter FaultKind.FaultBoundsExceeded
+                            (Error VsockError.BufferTooSmall, abortConnection conn1 FaultKind.FaultBoundsExceeded, fc)
+                        else
+                            let nextWin =
+                                {
+                                    ReadPos = compactWin.ReadPos
+                                    WritePos = nextWrite
+                                    Capacity = compactWin.Capacity
+                                    EofReached = compactWin.EofReached
+                                    Fault = compactWin.Fault
+                                }
+                            let rawFlags = flags &&& VIRTIO_VSOCK_SEQ_MASK
+                            let safeFlags = if rawFlags >= 0 && rawFlags <= 3 then rawFlags else 0
+                            let isSeqEom =
+                                conn1.SocketType = VIRTIO_VSOCK_TYPE_SEQPACKET
+                                && ((safeFlags &&& VIRTIO_VSOCK_SEQ_EOM) <> 0)
+                            let nextPendingEomEnd = if isSeqEom then nextWrite else 0
+                            let nextBuf =
+                                {
+                                    Window = nextWin
+                                    LastPacketFlags = safeFlags
+                                    HasPendingEom = isSeqEom
+                                    PendingEomEnd = nextPendingEomEnd
+                                    PeerEof = rxBuf.PeerEof
+                                    Fault = FaultKind.FaultNone
+                                }
+                            (Ok nextBuf, conn1, cAfter)
+                    | VsockEvPeerShutdown shutFlags ->
+                        let peerDone = (shutFlags &&& VIRTIO_VSOCK_SHUTDOWN_SEND) <> 0
+                        let nextWin = if peerDone then Stream.markEof compactWin else compactWin
+                        let nextBuf =
+                            {
+                                Window = nextWin
+                                LastPacketFlags = rxBuf.LastPacketFlags
+                                HasPendingEom = false
+                                PendingEomEnd = 0
+                                PeerEof = rxBuf.PeerEof || peerDone
+                                Fault = FaultKind.FaultNone
+                            }
+                        (Ok nextBuf, conn1, cAfter)
+                    | VsockEvReset ->
+                        let nextBuf =
+                            {
+                                Window = Stream.markEof compactWin
+                                LastPacketFlags = rxBuf.LastPacketFlags
+                                HasPendingEom = false
+                                PendingEomEnd = 0
+                                PeerEof = true
+                                Fault = FaultKind.FaultNone
+                            }
+                        (Ok nextBuf, conn1, cAfter)
+                    | _ ->
+                        (Error VsockError.ProtocolViolation, conn1, cAfter)
+
+    /// Decodes at most ONE BAREWire envelope from `rxBuf` (`rxBacking`), crediting `conn`
+    /// via `consumeRxBytes` for ONLY the exact bytes consumed so coalesced trailing frames
+    /// stay intact and un-credited until decoded. On SEQPACKET with `HasPendingEom = true`,
+    /// decodes strictly within `[ReadPos .. PendingEomEnd)`, deterministically rejecting
+    /// mid-frame truncation with `FaultTruncated`, and clears `HasPendingEom` once settled.
+    let stepDecodeBareRxBuffer
+        (conn: VsockConn)
+        (rxBuf: VsockBareRxBuffer)
+        (rxBacking: ReadOnlyView<int>)
+        (cfg: BareEnvelopeConfig)
+        (decSt: BareDecodeState)
+        (win: ReplayWindow)
+        (peerPk: ReadOnlyView<int>)
+        (frameBuf: View<int>)
+        (cur: Cursor) : Result<BareDecodeOutcome, VsockError> * VsockConn * VsockBareRxBuffer * BareDecodeState * ReplayWindow * Cursor =
+        if Faults.isFaulted cur then
+            let aborted = abortConnection conn cur.Fault
+            let fBuf = { Window = rxBuf.Window; LastPacketFlags = rxBuf.LastPacketFlags; HasPendingEom = false; PendingEomEnd = 0; PeerEof = rxBuf.PeerEof; Fault = cur.Fault }
+            (Error VsockError.CursorFaulted, aborted, fBuf, makeFaultedDecodeState decSt cur.Fault, win, cur)
+        elif conn.Fault <> FaultKind.FaultNone then
+            let fc = Faults.fail cur conn.Fault
+            let fBuf = { Window = rxBuf.Window; LastPacketFlags = rxBuf.LastPacketFlags; HasPendingEom = false; PendingEomEnd = 0; PeerEof = rxBuf.PeerEof; Fault = conn.Fault }
+            (Error VsockError.CursorFaulted, abortConnection conn conn.Fault, fBuf, makeFaultedDecodeState decSt conn.Fault, win, fc)
+        elif rxBuf.Fault <> FaultKind.FaultNone then
+            let fc = Faults.fail cur rxBuf.Fault
+            (Error VsockError.CursorFaulted, abortConnection conn rxBuf.Fault, rxBuf, makeFaultedDecodeState decSt rxBuf.Fault, win, fc)
+        elif BareEnvelopeFramer.isFaulted decSt then
+            let fc = Faults.fail cur decSt.Fault
+            let fBuf = { Window = rxBuf.Window; LastPacketFlags = rxBuf.LastPacketFlags; HasPendingEom = false; PendingEomEnd = 0; PeerEof = rxBuf.PeerEof; Fault = decSt.Fault }
+            (Error VsockError.CursorFaulted, abortConnection conn decSt.Fault, fBuf, decSt, win, fc)
+        elif rxBuf.Window.Capacity > View.length rxBacking then
+            let fc = Faults.fail cur FaultKind.FaultBoundsExceeded
+            let fBuf = { Window = rxBuf.Window; LastPacketFlags = rxBuf.LastPacketFlags; HasPendingEom = false; PendingEomEnd = 0; PeerEof = rxBuf.PeerEof; Fault = FaultKind.FaultBoundsExceeded }
+            (Error VsockError.BufferTooSmall, abortConnection conn FaultKind.FaultBoundsExceeded, fBuf, makeFaultedDecodeState decSt FaultKind.FaultBoundsExceeded, win, fc)
+        else
+            let startOff = rxBuf.Window.ReadPos
+            let endOff =
+                if rxBuf.HasPendingEom then rxBuf.PendingEomEnd
+                else rxBuf.Window.WritePos
+            if endOff < startOff || endOff > rxBuf.Window.WritePos then
+                let fc = Faults.fail cur FaultKind.FaultBoundsExceeded
+                let fBuf = { Window = rxBuf.Window; LastPacketFlags = rxBuf.LastPacketFlags; HasPendingEom = false; PendingEomEnd = 0; PeerEof = rxBuf.PeerEof; Fault = FaultKind.FaultBoundsExceeded }
+                (Error VsockError.BufferTooSmall, abortConnection conn FaultKind.FaultBoundsExceeded, fBuf, makeFaultedDecodeState decSt FaultKind.FaultBoundsExceeded, win, fc)
+            else
+                let avail = endOff - startOff
+                if avail = 0 then
+                    if (rxBuf.PeerEof || rxBuf.Window.EofReached || rxBuf.HasPendingEom) && hasIncompleteBareFrame decSt then
+                        let fc = Faults.fail cur FaultKind.FaultTruncated
+                        let fBuf = { Window = rxBuf.Window; LastPacketFlags = rxBuf.LastPacketFlags; HasPendingEom = false; PendingEomEnd = 0; PeerEof = rxBuf.PeerEof; Fault = FaultKind.FaultTruncated }
+                        (Ok (BareRejected FaultKind.FaultTruncated), abortConnection conn FaultKind.FaultTruncated, fBuf, makeFaultedDecodeState decSt FaultKind.FaultTruncated, win, fc)
+                    elif rxBuf.HasPendingEom then
+                        let clearedBuf = { Window = rxBuf.Window; LastPacketFlags = rxBuf.LastPacketFlags; HasPendingEom = false; PendingEomEnd = 0; PeerEof = rxBuf.PeerEof; Fault = FaultKind.FaultNone }
+                        (Ok BareNeedMore, conn, clearedBuf, decSt, win, cur)
+                    else
+                        (Ok BareNeedMore, conn, rxBuf, decSt, win, cur)
+                else
+                    let sliceCur = Faults.createAt startOff endOff
+                    let (decOut, nextDec, nextWin, cDec) =
+                        BareEnvelopeFramer.stepDecode cfg decSt win peerPk rxBacking sliceCur frameBuf
+                    let nextReadPos =
+                        if cDec.Offset >= startOff && cDec.Offset <= endOff then cDec.Offset
+                        else startOff
+                    let consumed = nextReadPos - startOff
+                    let nextStreamWin =
+                        {
+                            ReadPos = nextReadPos
+                            WritePos = rxBuf.Window.WritePos
+                            Capacity = rxBuf.Window.Capacity
+                            EofReached = rxBuf.Window.EofReached
+                            Fault = rxBuf.Window.Fault
+                        }
+                    let clearedEom = rxBuf.HasPendingEom && nextReadPos = endOff
+                    let nextHasEom = rxBuf.HasPendingEom && not clearedEom
+                    let nextEomEnd = if nextHasEom then rxBuf.PendingEomEnd else 0
+                    let nextBuf =
+                        {
+                            Window = nextStreamWin
+                            LastPacketFlags = rxBuf.LastPacketFlags
+                            HasPendingEom = nextHasEom
+                            PendingEomEnd = nextEomEnd
+                            PeerEof = rxBuf.PeerEof
+                            Fault = FaultKind.FaultNone
+                        }
+                    if Faults.isFaulted cDec then
+                        let fc = Faults.fail cur cDec.Fault
+                        let fBuf = { Window = nextStreamWin; LastPacketFlags = rxBuf.LastPacketFlags; HasPendingEom = false; PendingEomEnd = 0; PeerEof = rxBuf.PeerEof; Fault = cDec.Fault }
+                        (Ok decOut, abortConnection conn cDec.Fault, fBuf, nextDec, nextWin, fc)
+                    else
+                        match consumeRxBytes conn consumed with
+                        | Error e ->
+                            let fc = Faults.fail cur FaultKind.FaultProtocolViolation
+                            let fBuf = { Window = nextStreamWin; LastPacketFlags = rxBuf.LastPacketFlags; HasPendingEom = false; PendingEomEnd = 0; PeerEof = rxBuf.PeerEof; Fault = FaultKind.FaultProtocolViolation }
+                            (Error e, abortConnection conn FaultKind.FaultProtocolViolation, fBuf, nextDec, nextWin, fc)
+                        | Ok connCredited ->
+                            match decOut with
+                            | BareNeedMore ->
+                                let eomTruncated =
+                                    rxBuf.HasPendingEom
+                                    && nextReadPos = endOff
+                                    && hasIncompleteBareFrame nextDec
+                                let eofTruncated =
+                                    (nextBuf.PeerEof || nextStreamWin.EofReached)
+                                    && nextStreamWin.ReadPos = nextStreamWin.WritePos
+                                    && hasIncompleteBareFrame nextDec
+                                if eomTruncated || eofTruncated then
+                                    let fc = Faults.fail cur FaultKind.FaultTruncated
+                                    let fBuf = { Window = nextStreamWin; LastPacketFlags = rxBuf.LastPacketFlags; HasPendingEom = false; PendingEomEnd = 0; PeerEof = rxBuf.PeerEof; Fault = FaultKind.FaultTruncated }
+                                    (Ok (BareRejected FaultKind.FaultTruncated), abortConnection connCredited FaultKind.FaultTruncated, fBuf, makeFaultedDecodeState nextDec FaultKind.FaultTruncated, nextWin, fc)
+                                else
+                                    (Ok BareNeedMore, connCredited, nextBuf, nextDec, nextWin, cur)
+                            | _ ->
+                                (Ok decOut, connCredited, nextBuf, nextDec, nextWin, cur)
+
+    /// Feeds an incoming Virtio Vsock packet into `rxBuf` and performs one incremental
+    /// BAREWire envelope decode step. Any unconsumed coalesced suffix bytes remain in `rxBuf`
+    /// for subsequent `stepDecodeBareRxBuffer` calls with zero data loss.
+    let recvBareEnvelopePacket
+        (conn: VsockConn)
+        (rxBuf: VsockBareRxBuffer)
+        (rxBacking: View<int>)
+        (cfg: BareEnvelopeConfig)
+        (decSt: BareDecodeState)
+        (win: ReplayWindow)
+        (peerPk: ReadOnlyView<int>)
+        (rxPacketSrc: ReadOnlyView<int>)
+        (rxPacketCur: Cursor)
+        (frameBuf: View<int>) : Result<BareDecodeOutcome, VsockError> * VsockConn * VsockBareRxBuffer * BareDecodeState * ReplayWindow * Cursor =
+        let (feedRes, conn1, cAfter) = feedBareEnvelopePacket conn rxBuf rxBacking rxPacketSrc rxPacketCur
+        match feedRes with
+        | Error e -> (Error e, conn1, rxBuf, decSt, win, cAfter)
+        | Ok rxBuf1 ->
+            stepDecodeBareRxBuffer conn1 rxBuf1 (View.asReadOnly rxBacking) cfg decSt win peerPk frameBuf cAfter
