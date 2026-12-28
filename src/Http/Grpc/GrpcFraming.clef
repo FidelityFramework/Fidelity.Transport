@@ -1,0 +1,1279 @@
+///{ Stratum 6 (Http/Grpc): Pure-NTU sans-IO gRPC status taxonomy, static wire-mode selector,
+     grpc-timeout / Connect-Timeout-Ms parser & monotonic deadline conversion, RFC 3986
+     grpc-message percent-encoding (spec-compliant best-effort decode preserving malformed escapes),
+     5-byte length-prefixed envelope framer with wire-mode flag validation and inline ProofKernel
+     bounds/mapping/sticky-fault contracts, zero-alloc GzipInflate decompression, and incremental
+     streaming frame decoder (Fidelity.Transport #28, TR-002, TR-003, TR-004, TR-005, TR-007, TR-022, TR-025).
+     Zero FFI, zero OS/network deps, zero reflection, zero exceptions, signature-sealed gradeZero.
+}///
+module Fidelity.Transport.Http.Grpc.GrpcFraming
+
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Contracts.Lifecycle
+open Fidelity.Transport.Http.Core.HttpTypes
+open Fidelity.Transport.Http.Core.GzipInflate
+
+let literal GRPC_FRAME_HEADER_LEN = 5
+let literal GRPC_DEFAULT_MAX_MESSAGE_BYTES = 4194304
+let literal GRPC_MAX_MESSAGE_HARD_CAP = 1073741823
+
+let literal GRPC_FLAG_UNCOMPRESSED = 0
+let literal GRPC_FLAG_COMPRESSED = 1
+let literal GRPC_FLAG_CONNECT_END_STREAM = 2
+let literal GRPC_FLAG_CONNECT_END_STREAM_COMPRESSED = 3
+let literal GRPC_FLAG_WEB_TRAILER = 128
+let literal GRPC_FLAG_WEB_TRAILER_COMPRESSED = 129
+
+let literal GRPC_TIMEOUT_UNIT_HOUR = 72
+let literal GRPC_TIMEOUT_UNIT_MINUTE = 77
+let literal GRPC_TIMEOUT_UNIT_SECOND = 83
+let literal GRPC_TIMEOUT_UNIT_MILLI = 109
+let literal GRPC_TIMEOUT_UNIT_MICRO = 117
+let literal GRPC_TIMEOUT_UNIT_NANO = 110
+
+let literal GRPC_MAX_NS = 4611686018427387903
+let literal GRPC_MAX_HOURS_SAFE = 1281023
+let literal GRPC_MAX_MINUTES_SAFE = 76861433
+let literal GRPC_MAX_TIMEOUT_8_DIGITS = 99999999
+let literal GRPC_MAX_CONNECT_MS_10_DIGITS = 9999999999
+
+/// All 17 canonical gRPC status codes (0..16).
+type GrpcStatus =
+    | GrpcOk = 0
+    | GrpcCancelled = 1
+    | GrpcUnknown = 2
+    | GrpcInvalidArgument = 3
+    | GrpcDeadlineExceeded = 4
+    | GrpcNotFound = 5
+    | GrpcAlreadyExists = 6
+    | GrpcPermissionDenied = 7
+    | GrpcResourceExhausted = 8
+    | GrpcFailedPrecondition = 9
+    | GrpcAborted = 10
+    | GrpcOutOfRange = 11
+    | GrpcUnimplemented = 12
+    | GrpcInternal = 13
+    | GrpcUnavailable = 14
+    | GrpcDataLoss = 15
+    | GrpcUnauthenticated = 16
+
+/// Explicit statically selected RPC wire mode (TR-022: zero silent protocol downgrade).
+type GrpcWireMode =
+    | ModeNativeH2 = 0
+    | ModeGrpcWebBinary = 1
+    | ModeGrpcWebText = 2
+    | ModeConnectUnary = 3
+    | ModeConnectStream = 4
+
+/// Payload serialization codec selected via content-type (+proto or +bare).
+type GrpcCodecKind =
+    | CodecProto = 0
+    | CodecBare = 1
+
+/// Supported gRPC message compression codings.
+type GrpcCompression =
+    | CompIdentity = 0
+    | CompGzip = 1
+
+/// Parsed grpc-timeout or Connect-Timeout-Ms value with monotonic nanosecond and millisecond durations.
+type GrpcTimeout : struct = {
+    Value: int
+    UnitCode: int
+    DurationNs: int
+    DurationMs: int
+}
+    invariant (0 <= Value && Value <= 9999999999 && 0 <= DurationNs && DurationNs <= 4611686018427387903 && 0 <= DurationMs && DurationMs <= 4611686018427)
+
+/// Zero-copy decoded 5-byte gRPC / gRPC-Web / Connect frame descriptor.
+type GrpcDecodedFrame : struct = {
+    Flags: int
+    Compressed: bool
+    IsTrailerOrEnd: bool
+    PayloadOff: int
+    PayloadLen: int
+}
+    invariant (0 <= Flags && Flags <= 255 && 0 <= PayloadOff && 0 <= PayloadLen && PayloadLen <= 1073741823)
+
+/// Incremental sans-IO phase for GrpcFrameDecoderState.
+type GrpcFrameDecoderPhase =
+    | DecPhaseHeader = 0
+    | DecPhasePayload = 1
+    | DecPhaseFaulted = 2
+
+/// Register-friendly incremental streaming 5-byte envelope frame accumulator (zero heap allocation).
+type GrpcFrameDecoderState : struct = {
+    Phase: GrpcFrameDecoderPhase
+    MaxMessageBytes: int
+    AllowTrailerFlag: bool
+    AllowConnectEndFlag: bool
+    HdrBytesRead: int
+    HdrB0: int
+    HdrB1: int
+    HdrB2: int
+    HdrB3: int
+    HdrB4: int
+    CurFlags: int
+    ExpectedPayloadLen: int
+    PayloadBytesRead: int
+    Fault: FaultKind
+    LastStatus: GrpcStatus
+}
+    invariant (0 <= MaxMessageBytes && MaxMessageBytes <= 1073741823 &&
+               0 <= HdrBytesRead && HdrBytesRead <= 5 &&
+               0 <= HdrB0 && HdrB0 <= 255 &&
+               0 <= HdrB1 && HdrB1 <= 255 &&
+               0 <= HdrB2 && HdrB2 <= 255 &&
+               0 <= HdrB3 && HdrB3 <= 255 &&
+               0 <= HdrB4 && HdrB4 <= 255 &&
+               0 <= CurFlags && CurFlags <= 255 &&
+               0 <= ExpectedPayloadLen && ExpectedPayloadLen <= 1073741823 &&
+               0 <= PayloadBytesRead && PayloadBytesRead <= ExpectedPayloadLen)
+
+/// Outcome of one incremental streaming frame decode step.
+type GrpcFrameStepOutcome =
+    | FrameNeedMore
+    | FrameReady of GrpcDecodedFrame
+    | FrameError of GrpcStatus * FaultKind
+
+/// Proof-bearing result of encodeFrameInto (B16).
+type GrpcFrameEncodeResult : struct = {
+    Status: GrpcStatus
+    NextCur: Cursor
+    NextOffset: int
+    NextLimit: int
+    NextFault: FaultKind
+}
+
+/// Proof-bearing result of decodeFrame (B16).
+type GrpcFrameDecodeResult : struct = {
+    Frame: GrpcDecodedFrame
+    Status: GrpcStatus
+    NextCur: Cursor
+    NextOffset: int
+    NextLimit: int
+    NextFault: FaultKind
+}
+
+/// Proof-bearing result of stepFrameDecoder (B16).
+type GrpcFrameStepResult : struct = {
+    Outcome: GrpcFrameStepOutcome
+    State: GrpcFrameDecoderState
+    NextCur: Cursor
+    StateFault: FaultKind
+    StatePhase: GrpcFrameDecoderPhase
+    NextOffset: int
+    NextLimit: int
+    NextCurFault: FaultKind
+}
+
+signature
+    val checkedFramePayloadLen (payloadLen: int) (maxMessageBytes: int) (remaining: int) : int
+    val checkedEnvelopeTotalLen (payloadLen: int) (maxMessageBytes: int) : int
+
+    val statusToInt (s: GrpcStatus) : int
+    val tryIntToStatus (code: int) : Result<GrpcStatus, GrpcStatus>
+    val parseStatusDecimal (src: ReadOnlyView<int>) (off: int) (len: int) : Result<GrpcStatus, GrpcStatus>
+    val statusToConnectCode (s: GrpcStatus) : string
+    val tryConnectCodeToStatus (src: ReadOnlyView<int>) (off: int) (len: int) : Result<GrpcStatus, GrpcStatus>
+    val httpStatusToGrpcStatus (httpStatus: int) : GrpcStatus
+    val httpStatusToConnectGrpcStatus (httpStatus: int) : GrpcStatus
+    val grpcStatusToConnectHttpStatus (s: GrpcStatus) : int
+
+    val parseGrpcEncoding (src: ReadOnlyView<int>) (off: int) (len: int) : Result<GrpcCompression, GrpcStatus>
+    val compressionToString (c: GrpcCompression) : string
+
+    val parseGrpcTimeout (src: ReadOnlyView<int>) (off: int) (len: int) : Result<GrpcTimeout, GrpcStatus>
+    val formatGrpcTimeoutInto (timeout: GrpcTimeout) (dst: View<int>) (cur: Cursor) : Result<Cursor, GrpcStatus>
+    val parseConnectTimeoutMs (src: ReadOnlyView<int>) (off: int) (len: int) : Result<GrpcTimeout, GrpcStatus>
+    val timeoutToDeadlineNs (nowNs: int) (t: GrpcTimeout) : Result<DeadlineNs, GrpcStatus>
+    val timeoutToDeadlineMs (nowMs: int) (t: GrpcTimeout) : Result<int, GrpcStatus>
+    val isDeadlineExpiredMs (nowMs: int) (deadlineMs: int) (hasDeadline: bool) : bool
+
+    val percentEncodeMessageInto (src: ReadOnlyView<int>) (off: int) (len: int) (dst: View<int>) (cur: Cursor) : Result<Cursor, GrpcStatus>
+    val percentDecodeMessageInto (src: ReadOnlyView<int>) (off: int) (len: int) (dst: View<int>) (cur: Cursor) : Result<Cursor, GrpcStatus>
+
+    val isValidFrameFlag (flag: int) (allowTrailerFlag: bool) (allowConnectEndFlag: bool) : bool
+    val isValidFrameFlagForMode (mode: GrpcWireMode) (flag: int) : bool
+    val isCompressedFrameFlag (flag: int) : bool
+    val isTrailerOrEndFrameFlag (flag: int) : bool
+    val encodeFrameInto (mode: GrpcWireMode) (flags: int) (payload: ReadOnlyView<int>) (payloadOff: int) (payloadLen: int) (maxMessageBytes: int) (dst: View<int>) (cur: Cursor) : GrpcFrameEncodeResult
+    val decodeFrame (src: ReadOnlyView<int>) (cur: Cursor) (maxMessageBytes: int) (allowTrailerFlag: bool) (allowConnectEndFlag: bool) : GrpcFrameDecodeResult
+    val decompressFramePayloadInto (frame: GrpcDecodedFrame) (src: ReadOnlyView<int>) (encoding: GrpcCompression) (maxMessageBytes: int) (dst: View<int>) (dstCur: Cursor) : Result<Cursor, GrpcStatus>
+
+    val createFrameDecoder (maxMessageBytes: int) (allowTrailerFlag: bool) (allowConnectEndFlag: bool) : Result<GrpcFrameDecoderState, GrpcStatus>
+    val resetFrameDecoder (st: GrpcFrameDecoderState) : GrpcFrameDecoderState
+    val faultFrameDecoder (st: GrpcFrameDecoderState) (status: GrpcStatus) (fk: FaultKind) : GrpcFrameDecoderState
+    val stepFrameDecoder (st: GrpcFrameDecoderState) (src: ReadOnlyView<int>) (srcCur: Cursor) (payloadBuf: View<int>) : GrpcFrameStepResult
+    val finishFrameDecoderEof (st: GrpcFrameDecoderState) : Result<unit, GrpcStatus * FaultKind>
+end
+module GrpcFraming : gradeZero =
+    /// ProofKernel-verified 5-byte envelope payload length validator (B16):
+    /// performs non-vacuous runtime validation of payloadLen, maxMessageBytes, and remaining.
+    /// Returns payloadLen iff all bounds hold, otherwise -1.
+    let checkedFramePayloadLen (payloadLen: int) (maxMessageBytes: int) (remaining: int) : int =
+        ensure (fun r ->
+            ((0 <= maxMessageBytes && maxMessageBytes <= GRPC_MAX_MESSAGE_HARD_CAP &&
+              0 <= payloadLen && payloadLen <= maxMessageBytes && payloadLen <= remaining) &&
+             r = payloadLen && 0 <= r && r <= maxMessageBytes && r <= remaining) ||
+            ((not (0 <= maxMessageBytes && maxMessageBytes <= GRPC_MAX_MESSAGE_HARD_CAP &&
+                   0 <= payloadLen && payloadLen <= maxMessageBytes && payloadLen <= remaining)) &&
+             r = -1))
+        if maxMessageBytes < 0 || maxMessageBytes > GRPC_MAX_MESSAGE_HARD_CAP then -1
+        elif remaining < 0 then -1
+        elif payloadLen < 0 || payloadLen > maxMessageBytes || payloadLen > remaining then -1
+        else payloadLen
+
+    /// ProofKernel-verified 5-byte envelope total wire size calculation without signed overflow.
+    /// Returns payloadLen + 5 iff valid, otherwise -1.
+    let checkedEnvelopeTotalLen (payloadLen: int) (maxMessageBytes: int) : int =
+        ensure (fun r ->
+            ((0 <= maxMessageBytes && maxMessageBytes <= GRPC_MAX_MESSAGE_HARD_CAP &&
+              0 <= payloadLen && payloadLen <= maxMessageBytes) &&
+             r = payloadLen + GRPC_FRAME_HEADER_LEN && GRPC_FRAME_HEADER_LEN <= r && r <= maxMessageBytes + GRPC_FRAME_HEADER_LEN) ||
+            ((not (0 <= maxMessageBytes && maxMessageBytes <= GRPC_MAX_MESSAGE_HARD_CAP &&
+                   0 <= payloadLen && payloadLen <= maxMessageBytes)) &&
+             r = -1))
+        if maxMessageBytes < 0 || maxMessageBytes > GRPC_MAX_MESSAGE_HARD_CAP then -1
+        elif payloadLen < 0 || payloadLen > maxMessageBytes then -1
+        else payloadLen + GRPC_FRAME_HEADER_LEN
+
+    let statusToInt (s: GrpcStatus) : int =
+        ensure (fun r -> 0 <= r && r <= 16)
+        match s with
+        | GrpcStatus.GrpcOk -> 0
+        | GrpcStatus.GrpcCancelled -> 1
+        | GrpcStatus.GrpcUnknown -> 2
+        | GrpcStatus.GrpcInvalidArgument -> 3
+        | GrpcStatus.GrpcDeadlineExceeded -> 4
+        | GrpcStatus.GrpcNotFound -> 5
+        | GrpcStatus.GrpcAlreadyExists -> 6
+        | GrpcStatus.GrpcPermissionDenied -> 7
+        | GrpcStatus.GrpcResourceExhausted -> 8
+        | GrpcStatus.GrpcFailedPrecondition -> 9
+        | GrpcStatus.GrpcAborted -> 10
+        | GrpcStatus.GrpcOutOfRange -> 11
+        | GrpcStatus.GrpcUnimplemented -> 12
+        | GrpcStatus.GrpcInternal -> 13
+        | GrpcStatus.GrpcUnavailable -> 14
+        | GrpcStatus.GrpcDataLoss -> 15
+        | GrpcStatus.GrpcUnauthenticated -> 16
+        | _ -> 2
+
+    let tryIntToStatus (code: int) : Result<GrpcStatus, GrpcStatus> =
+        match code with
+        | 0 -> Ok GrpcStatus.GrpcOk
+        | 1 -> Ok GrpcStatus.GrpcCancelled
+        | 2 -> Ok GrpcStatus.GrpcUnknown
+        | 3 -> Ok GrpcStatus.GrpcInvalidArgument
+        | 4 -> Ok GrpcStatus.GrpcDeadlineExceeded
+        | 5 -> Ok GrpcStatus.GrpcNotFound
+        | 6 -> Ok GrpcStatus.GrpcAlreadyExists
+        | 7 -> Ok GrpcStatus.GrpcPermissionDenied
+        | 8 -> Ok GrpcStatus.GrpcResourceExhausted
+        | 9 -> Ok GrpcStatus.GrpcFailedPrecondition
+        | 10 -> Ok GrpcStatus.GrpcAborted
+        | 11 -> Ok GrpcStatus.GrpcOutOfRange
+        | 12 -> Ok GrpcStatus.GrpcUnimplemented
+        | 13 -> Ok GrpcStatus.GrpcInternal
+        | 14 -> Ok GrpcStatus.GrpcUnavailable
+        | 15 -> Ok GrpcStatus.GrpcDataLoss
+        | 16 -> Ok GrpcStatus.GrpcUnauthenticated
+        | _ -> Error GrpcStatus.GrpcInternal
+
+    /// Strict canonical decimal grpc-status parser (M01: rejects leading zeros such as "00" and "07").
+    let parseStatusDecimal (src: ReadOnlyView<int>) (off: int) (len: int) : Result<GrpcStatus, GrpcStatus> =
+        let n = View.length src
+        if off < 0 || len <= 0 || len > 2 || off > n || len > n - off then
+            Error GrpcStatus.GrpcInternal
+        else
+            let d0 = src.[off] - 48
+            if d0 < 0 || d0 > 9 then
+                Error GrpcStatus.GrpcInternal
+            elif len = 1 then
+                tryIntToStatus d0
+            else
+                // Canonical 2-digit gRPC statuses are strictly 10..16 (reject leading zero "00".."09").
+                let d1 = src.[off + 1] - 48
+                if d0 <> 1 || d1 < 0 || d1 > 6 then
+                    Error GrpcStatus.GrpcInternal
+                else
+                    tryIntToStatus (10 + d1)
+
+    /// Connect protocol canonical JSON error code names (B10: "canceled" with single 'l').
+    let statusToConnectCode (s: GrpcStatus) : string =
+        match s with
+        | GrpcStatus.GrpcOk -> "ok"
+        | GrpcStatus.GrpcCancelled -> "canceled"
+        | GrpcStatus.GrpcUnknown -> "unknown"
+        | GrpcStatus.GrpcInvalidArgument -> "invalid_argument"
+        | GrpcStatus.GrpcDeadlineExceeded -> "deadline_exceeded"
+        | GrpcStatus.GrpcNotFound -> "not_found"
+        | GrpcStatus.GrpcAlreadyExists -> "already_exists"
+        | GrpcStatus.GrpcPermissionDenied -> "permission_denied"
+        | GrpcStatus.GrpcResourceExhausted -> "resource_exhausted"
+        | GrpcStatus.GrpcFailedPrecondition -> "failed_precondition"
+        | GrpcStatus.GrpcAborted -> "aborted"
+        | GrpcStatus.GrpcOutOfRange -> "out_of_range"
+        | GrpcStatus.GrpcUnimplemented -> "unimplemented"
+        | GrpcStatus.GrpcInternal -> "internal"
+        | GrpcStatus.GrpcUnavailable -> "unavailable"
+        | GrpcStatus.GrpcDataLoss -> "data_loss"
+        | GrpcStatus.GrpcUnauthenticated -> "unauthenticated"
+        | _ -> "unknown"
+
+    let viewEqStr (src: ReadOnlyView<int>) (off: int) (len: int) (lit: string) : bool =
+        let n = View.length src
+        if off < 0 || len < 0 || off > n || len > n - off || len <> lit.Length then
+            false
+        else
+            let mutable i = 0
+            let mutable ok = true
+            while i < len && ok do
+                invariant (0 <= i && i <= len)
+                decreases (len - i)
+                if src.[off + i] <> ((int lit.[i]) &&& 255) then
+                    ok <- false
+                i <- i + 1
+            ok
+
+    /// Strict Connect protocol error code parser (B10):
+    /// accepts ONLY the 16 canonical Connect error codes ("canceled", etc.) and rejects "ok" / "cancelled".
+    let tryConnectCodeToStatus (src: ReadOnlyView<int>) (off: int) (len: int) : Result<GrpcStatus, GrpcStatus> =
+        if viewEqStr src off len "canceled" then Ok GrpcStatus.GrpcCancelled
+        elif viewEqStr src off len "unknown" then Ok GrpcStatus.GrpcUnknown
+        elif viewEqStr src off len "invalid_argument" then Ok GrpcStatus.GrpcInvalidArgument
+        elif viewEqStr src off len "deadline_exceeded" then Ok GrpcStatus.GrpcDeadlineExceeded
+        elif viewEqStr src off len "not_found" then Ok GrpcStatus.GrpcNotFound
+        elif viewEqStr src off len "already_exists" then Ok GrpcStatus.GrpcAlreadyExists
+        elif viewEqStr src off len "permission_denied" then Ok GrpcStatus.GrpcPermissionDenied
+        elif viewEqStr src off len "resource_exhausted" then Ok GrpcStatus.GrpcResourceExhausted
+        elif viewEqStr src off len "failed_precondition" then Ok GrpcStatus.GrpcFailedPrecondition
+        elif viewEqStr src off len "aborted" then Ok GrpcStatus.GrpcAborted
+        elif viewEqStr src off len "out_of_range" then Ok GrpcStatus.GrpcOutOfRange
+        elif viewEqStr src off len "unimplemented" then Ok GrpcStatus.GrpcUnimplemented
+        elif viewEqStr src off len "internal" then Ok GrpcStatus.GrpcInternal
+        elif viewEqStr src off len "unavailable" then Ok GrpcStatus.GrpcUnavailable
+        elif viewEqStr src off len "data_loss" then Ok GrpcStatus.GrpcDataLoss
+        elif viewEqStr src off len "unauthenticated" then Ok GrpcStatus.GrpcUnauthenticated
+        else Error GrpcStatus.GrpcInternal
+
+    /// HTTP-to-gRPC status mapping per gRPC over HTTP/2 specification (http-grpc-status-mapping.md).
+    let httpStatusToGrpcStatus (httpStatus: int) : GrpcStatus =
+        ensure (fun r ->
+            (httpStatus <> 400 || r = GrpcStatus.GrpcInternal) &&
+            (httpStatus <> 401 || r = GrpcStatus.GrpcUnauthenticated) &&
+            (httpStatus <> 403 || r = GrpcStatus.GrpcPermissionDenied) &&
+            (httpStatus <> 404 || r = GrpcStatus.GrpcUnimplemented) &&
+            (httpStatus <> 429 || r = GrpcStatus.GrpcUnavailable) &&
+            (httpStatus <> 502 || r = GrpcStatus.GrpcUnavailable) &&
+            (httpStatus <> 503 || r = GrpcStatus.GrpcUnavailable) &&
+            (httpStatus <> 504 || r = GrpcStatus.GrpcUnavailable))
+        match httpStatus with
+        | 400 -> GrpcStatus.GrpcInternal
+        | 401 -> GrpcStatus.GrpcUnauthenticated
+        | 403 -> GrpcStatus.GrpcPermissionDenied
+        | 404 -> GrpcStatus.GrpcUnimplemented
+        | 429 -> GrpcStatus.GrpcUnavailable
+        | 502 -> GrpcStatus.GrpcUnavailable
+        | 503 -> GrpcStatus.GrpcUnavailable
+        | 504 -> GrpcStatus.GrpcUnavailable
+        | _ -> GrpcStatus.GrpcUnknown
+
+    /// HTTP-to-Connect error code fallback mapping per Connect protocol specification (B11).
+    let httpStatusToConnectGrpcStatus (httpStatus: int) : GrpcStatus =
+        ensure (fun r ->
+            (httpStatus <> 400 || r = GrpcStatus.GrpcInternal) &&
+            (httpStatus <> 401 || r = GrpcStatus.GrpcUnauthenticated) &&
+            (httpStatus <> 403 || r = GrpcStatus.GrpcPermissionDenied) &&
+            (httpStatus <> 404 || r = GrpcStatus.GrpcUnimplemented) &&
+            (httpStatus <> 429 || r = GrpcStatus.GrpcUnavailable) &&
+            (httpStatus <> 502 || r = GrpcStatus.GrpcUnavailable) &&
+            (httpStatus <> 503 || r = GrpcStatus.GrpcUnavailable) &&
+            (httpStatus <> 504 || r = GrpcStatus.GrpcUnavailable))
+        match httpStatus with
+        | 400 -> GrpcStatus.GrpcInternal
+        | 401 -> GrpcStatus.GrpcUnauthenticated
+        | 403 -> GrpcStatus.GrpcPermissionDenied
+        | 404 -> GrpcStatus.GrpcUnimplemented
+        | 429 -> GrpcStatus.GrpcUnavailable
+        | 502 -> GrpcStatus.GrpcUnavailable
+        | 503 -> GrpcStatus.GrpcUnavailable
+        | 504 -> GrpcStatus.GrpcUnavailable
+        | _ -> GrpcStatus.GrpcUnknown
+
+    /// Connect protocol HTTP status code mapping for unary responses (B10 & B16):
+    /// pins all 17 exact mappings in ProofKernel (DeadlineExceeded -> 504, FailedPrecondition -> 400).
+    let grpcStatusToConnectHttpStatus (s: GrpcStatus) : int =
+        ensure (fun r ->
+            200 <= r && r <= 599 &&
+            (s <> GrpcStatus.GrpcOk || r = 200) &&
+            (s <> GrpcStatus.GrpcCancelled || r = 499) &&
+            (s <> GrpcStatus.GrpcUnknown || r = 500) &&
+            (s <> GrpcStatus.GrpcInvalidArgument || r = 400) &&
+            (s <> GrpcStatus.GrpcDeadlineExceeded || r = 504) &&
+            (s <> GrpcStatus.GrpcNotFound || r = 404) &&
+            (s <> GrpcStatus.GrpcAlreadyExists || r = 409) &&
+            (s <> GrpcStatus.GrpcPermissionDenied || r = 403) &&
+            (s <> GrpcStatus.GrpcResourceExhausted || r = 429) &&
+            (s <> GrpcStatus.GrpcFailedPrecondition || r = 400) &&
+            (s <> GrpcStatus.GrpcAborted || r = 409) &&
+            (s <> GrpcStatus.GrpcOutOfRange || r = 400) &&
+            (s <> GrpcStatus.GrpcUnimplemented || r = 501) &&
+            (s <> GrpcStatus.GrpcInternal || r = 500) &&
+            (s <> GrpcStatus.GrpcUnavailable || r = 503) &&
+            (s <> GrpcStatus.GrpcDataLoss || r = 500) &&
+            (s <> GrpcStatus.GrpcUnauthenticated || r = 401))
+        match s with
+        | GrpcStatus.GrpcOk -> 200
+        | GrpcStatus.GrpcCancelled -> 499
+        | GrpcStatus.GrpcUnknown -> 500
+        | GrpcStatus.GrpcInvalidArgument -> 400
+        | GrpcStatus.GrpcDeadlineExceeded -> 504
+        | GrpcStatus.GrpcNotFound -> 404
+        | GrpcStatus.GrpcAlreadyExists -> 409
+        | GrpcStatus.GrpcPermissionDenied -> 403
+        | GrpcStatus.GrpcResourceExhausted -> 429
+        | GrpcStatus.GrpcFailedPrecondition -> 400
+        | GrpcStatus.GrpcAborted -> 409
+        | GrpcStatus.GrpcOutOfRange -> 400
+        | GrpcStatus.GrpcUnimplemented -> 501
+        | GrpcStatus.GrpcInternal -> 500
+        | GrpcStatus.GrpcUnavailable -> 503
+        | GrpcStatus.GrpcDataLoss -> 500
+        | GrpcStatus.GrpcUnauthenticated -> 401
+        | _ -> 500
+
+    let parseGrpcEncoding (src: ReadOnlyView<int>) (off: int) (len: int) : Result<GrpcCompression, GrpcStatus> =
+        if viewEqStr src off len "identity" then
+            Ok GrpcCompression.CompIdentity
+        elif viewEqStr src off len "gzip" then
+            Ok GrpcCompression.CompGzip
+        else
+            Error GrpcStatus.GrpcUnimplemented
+
+    let compressionToString (c: GrpcCompression) : string =
+        match c with
+        | GrpcCompression.CompGzip -> "gzip"
+        | _ -> "identity"
+
+    /// Strict grpc-timeout parser: <1..8 ASCII digits><H|M|S|m|u|n>.
+    /// Rejects 0 digits, >8 digits, invalid units, negative values, or nanosecond overflow with InvalidArgument.
+    let parseGrpcTimeout (src: ReadOnlyView<int>) (off: int) (len: int) : Result<GrpcTimeout, GrpcStatus> =
+        let n = View.length src
+        if off < 0 || len < 2 || len > 9 || off > n || len > n - off then
+            Error GrpcStatus.GrpcInvalidArgument
+        else
+            let digitCount = len - 1
+            let unitByte = src.[off + digitCount]
+            let mutable acc = 0
+            let mutable i = 0
+            let mutable ok = true
+            while i < digitCount && ok do
+                invariant (0 <= i && i <= digitCount && 0 <= acc && acc <= GRPC_MAX_TIMEOUT_8_DIGITS)
+                decreases (digitCount - i)
+                let b = src.[off + i]
+                if b < 48 || b > 57 then
+                    ok <- false
+                else
+                    let d = b - 48
+                    if acc > (GRPC_MAX_TIMEOUT_8_DIGITS - d) / 10 then
+                        ok <- false
+                    else
+                        acc <- acc * 10 + d
+                i <- i + 1
+            if not ok || acc < 0 || acc > GRPC_MAX_TIMEOUT_8_DIGITS then
+                Error GrpcStatus.GrpcInvalidArgument
+            elif unitByte = GRPC_TIMEOUT_UNIT_HOUR then
+                if acc > GRPC_MAX_HOURS_SAFE then
+                    Error GrpcStatus.GrpcInvalidArgument
+                else
+                    let durNs = acc * 3600000000000
+                    let durMs = acc * 3600000
+                    if durNs >= 0 && durNs <= GRPC_MAX_NS && durMs >= 0 && durMs <= 4611686018427 then
+                        Ok { Value = acc; UnitCode = unitByte; DurationNs = durNs; DurationMs = durMs }
+                    else
+                        Error GrpcStatus.GrpcInvalidArgument
+            elif unitByte = GRPC_TIMEOUT_UNIT_MINUTE then
+                if acc > GRPC_MAX_MINUTES_SAFE then
+                    Error GrpcStatus.GrpcInvalidArgument
+                else
+                    let durNs = acc * 60000000000
+                    let durMs = acc * 60000
+                    if durNs >= 0 && durNs <= GRPC_MAX_NS && durMs >= 0 && durMs <= 4611686018427 then
+                        Ok { Value = acc; UnitCode = unitByte; DurationNs = durNs; DurationMs = durMs }
+                    else
+                        Error GrpcStatus.GrpcInvalidArgument
+            elif unitByte = GRPC_TIMEOUT_UNIT_SECOND then
+                let durNs = acc * 1000000000
+                let durMs = acc * 1000
+                if durNs >= 0 && durNs <= GRPC_MAX_NS && durMs >= 0 && durMs <= 4611686018427 then
+                    Ok { Value = acc; UnitCode = unitByte; DurationNs = durNs; DurationMs = durMs }
+                else
+                    Error GrpcStatus.GrpcInvalidArgument
+            elif unitByte = GRPC_TIMEOUT_UNIT_MILLI then
+                let durNs = acc * 1000000
+                if durNs >= 0 && durNs <= GRPC_MAX_NS && acc <= 4611686018427 then
+                    Ok { Value = acc; UnitCode = unitByte; DurationNs = durNs; DurationMs = acc }
+                else
+                    Error GrpcStatus.GrpcInvalidArgument
+            elif unitByte = GRPC_TIMEOUT_UNIT_MICRO then
+                let durNs = acc * 1000
+                let durMs = if acc = 0 then 0 else (acc + 999) / 1000
+                if durNs >= 0 && durNs <= GRPC_MAX_NS && durMs >= 0 && durMs <= 4611686018427 then
+                    Ok { Value = acc; UnitCode = unitByte; DurationNs = durNs; DurationMs = durMs }
+                else
+                    Error GrpcStatus.GrpcInvalidArgument
+            elif unitByte = GRPC_TIMEOUT_UNIT_NANO then
+                let durMs = if acc = 0 then 0 else (acc + 999999) / 1000000
+                if acc <= GRPC_MAX_NS && durMs >= 0 && durMs <= 4611686018427 then
+                    Ok { Value = acc; UnitCode = unitByte; DurationNs = acc; DurationMs = durMs }
+                else
+                    Error GrpcStatus.GrpcInvalidArgument
+            else
+                Error GrpcStatus.GrpcInvalidArgument
+
+    /// Zero-allocation non-negative decimal integer writer using scalar power-of-10 divisor loop (B16).
+    let writeDecimalInto (v: int) (dst: View<int>) (cur: Cursor) : Result<Cursor, GrpcStatus> =
+        if v < 0 then
+            Error GrpcStatus.GrpcInvalidArgument
+        elif v = 0 then
+            let c1 = Faults.writeOctet dst cur 48
+            if Faults.isFaulted c1 then Error GrpcStatus.GrpcInternal else Ok c1
+        else
+            let mutable div = 1
+            let mutable pSteps = 0
+            while div <= 100000000000000000 && div * 10 <= v && pSteps < 18 do
+                invariant (1 <= div && div <= v && 0 <= pSteps && pSteps <= 18)
+                decreases (18 - pSteps)
+                div <- div * 10
+                pSteps <- pSteps + 1
+            let mutable c = cur
+            let mutable rem = v
+            let mutable dSteps = 0
+            while div > 0 && Faults.isOk c && dSteps < 20 do
+                invariant (0 <= div && 0 <= rem && 0 <= dSteps && dSteps <= 20)
+                decreases (20 - dSteps)
+                let digit = rem / div
+                c <- Faults.writeOctet dst c (48 + digit)
+                rem <- rem % div
+                div <- div / 10
+                dSteps <- dSteps + 1
+            if Faults.isFaulted c then Error GrpcStatus.GrpcInternal else Ok c
+
+    let formatGrpcTimeoutInto (timeout: GrpcTimeout) (dst: View<int>) (cur: Cursor) : Result<Cursor, GrpcStatus> =
+        let u = timeout.UnitCode
+        let validUnit =
+            u = GRPC_TIMEOUT_UNIT_HOUR || u = GRPC_TIMEOUT_UNIT_MINUTE ||
+            u = GRPC_TIMEOUT_UNIT_SECOND || u = GRPC_TIMEOUT_UNIT_MILLI ||
+            u = GRPC_TIMEOUT_UNIT_MICRO || u = GRPC_TIMEOUT_UNIT_NANO
+        if not validUnit || timeout.Value < 0 || timeout.Value > GRPC_MAX_TIMEOUT_8_DIGITS then
+            Error GrpcStatus.GrpcInvalidArgument
+        else
+            match writeDecimalInto timeout.Value dst cur with
+            | Error e -> Error e
+            | Ok c1 ->
+                let c2 = Faults.writeOctet dst c1 u
+                if Faults.isFaulted c2 then Error GrpcStatus.GrpcInternal else Ok c2
+
+    /// Strict Connect-Timeout-Ms parser: <1..10 ASCII digits> milliseconds (0..9999999999).
+    let parseConnectTimeoutMs (src: ReadOnlyView<int>) (off: int) (len: int) : Result<GrpcTimeout, GrpcStatus> =
+        let n = View.length src
+        if off < 0 || len < 1 || len > 10 || off > n || len > n - off then
+            Error GrpcStatus.GrpcInvalidArgument
+        else
+            let mutable acc = 0
+            let mutable i = 0
+            let mutable ok = true
+            while i < len && ok do
+                invariant (0 <= i && i <= len && 0 <= acc && acc <= GRPC_MAX_CONNECT_MS_10_DIGITS)
+                decreases (len - i)
+                let b = src.[off + i]
+                if b < 48 || b > 57 then
+                    ok <- false
+                else
+                    let d = b - 48
+                    if acc > (GRPC_MAX_CONNECT_MS_10_DIGITS - d) / 10 then
+                        ok <- false
+                    else
+                        acc <- acc * 10 + d
+                i <- i + 1
+            if not ok || acc < 0 || acc > GRPC_MAX_CONNECT_MS_10_DIGITS then
+                Error GrpcStatus.GrpcInvalidArgument
+            else
+                let durNs = acc * 1000000
+                if durNs >= 0 && durNs <= GRPC_MAX_NS && acc <= 4611686018427 then
+                    Ok { Value = acc; UnitCode = GRPC_TIMEOUT_UNIT_MILLI; DurationNs = durNs; DurationMs = acc }
+                else
+                    Error GrpcStatus.GrpcInvalidArgument
+
+    let timeoutToDeadlineNs (nowNs: int) (t: GrpcTimeout) : Result<DeadlineNs, GrpcStatus> =
+        match Lifecycle.deadlineAfter nowNs t.DurationNs with
+        | Ok dl -> Ok dl
+        | Error _ -> Error GrpcStatus.GrpcInvalidArgument
+
+    let timeoutToDeadlineMs (nowMs: int) (t: GrpcTimeout) : Result<int, GrpcStatus> =
+        let maxMs = GRPC_MAX_NS / 1000000
+        if nowMs < 0 || nowMs > maxMs || t.DurationMs > maxMs - nowMs then
+            Error GrpcStatus.GrpcInvalidArgument
+        else
+            Ok (nowMs + t.DurationMs)
+
+    let isDeadlineExpiredMs (nowMs: int) (deadlineMs: int) (hasDeadline: bool) : bool =
+        hasDeadline && nowMs >= deadlineMs
+
+    let hexUpperChar (nib: int) : int =
+        require (0 <= nib && nib <= 15)
+        ensure (fun r -> (48 <= r && r <= 57) || (65 <= r && r <= 70))
+        if nib < 10 then 48 + nib else 55 + nib
+
+    let hexNibbleVal (b: int) : int =
+        if b >= 48 && b <= 57 then b - 48
+        elif b >= 65 && b <= 70 then (b - 65) + 10
+        elif b >= 97 && b <= 102 then (b - 97) + 10
+        else -1
+
+    /// Percent-encode grpc-message per gRPC over HTTP/2 spec:
+    /// printable ASCII 0x20..0x7E except '%' (0x25) verbatim; all other octets %XX uppercase hex.
+    let percentEncodeMessageInto (src: ReadOnlyView<int>) (off: int) (len: int) (dst: View<int>) (cur: Cursor) : Result<Cursor, GrpcStatus> =
+        let n = View.length src
+        if Faults.isFaulted cur then
+            Error GrpcStatus.GrpcInternal
+        elif off < 0 || len < 0 || off > n || len > n - off then
+            Error GrpcStatus.GrpcInvalidArgument
+        else
+            let mutable c = cur
+            let mutable i = 0
+            let mutable badOctet = false
+            while i < len && Faults.isOk c && not badOctet do
+                invariant (0 <= i && i <= len)
+                decreases (len - i)
+                let b = src.[off + i]
+                if b < 0 || b > 255 then
+                    badOctet <- true
+                elif b >= 32 && b <= 126 && b <> 37 then
+                    c <- Faults.writeOctet dst c b
+                else
+                    let hi = (b >>> 4) &&& 15
+                    let lo = b &&& 15
+                    c <- Faults.writeOctet dst c 37
+                    c <- Faults.writeOctet dst c (hexUpperChar hi)
+                    c <- Faults.writeOctet dst c (hexUpperChar lo)
+                i <- i + 1
+            if badOctet then
+                Error GrpcStatus.GrpcInvalidArgument
+            elif Faults.isFaulted c then
+                Error GrpcStatus.GrpcInternal
+            else
+                Ok c
+
+    /// Spec-compliant percent-decoder for grpc-message (B07, PROTOCOL-HTTP2.md):
+    /// decodes valid %XX hex sequences and preserves malformed '%' sequences verbatim
+    /// so the received grpc-status and status message are never discarded on malformed escapes.
+    let percentDecodeMessageInto (src: ReadOnlyView<int>) (off: int) (len: int) (dst: View<int>) (cur: Cursor) : Result<Cursor, GrpcStatus> =
+        let n = View.length src
+        if Faults.isFaulted cur then
+            Error GrpcStatus.GrpcInternal
+        elif off < 0 || len < 0 || off > n || len > n - off then
+            Error GrpcStatus.GrpcInvalidArgument
+        else
+            let mutable c = cur
+            let mutable i = 0
+            let mutable badOctet = false
+            while i < len && Faults.isOk c && not badOctet do
+                invariant (0 <= i && i <= len)
+                decreases (len - i)
+                let b = src.[off + i]
+                if b < 0 || b > 255 then
+                    badOctet <- true
+                    i <- i + 1
+                elif b = 37 then
+                    if i + 2 < len then
+                        let hi = hexNibbleVal src.[off + i + 1]
+                        let lo = hexNibbleVal src.[off + i + 2]
+                        if hi >= 0 && lo >= 0 then
+                            let decoded = (hi <<< 4) ||| lo
+                            c <- Faults.writeOctet dst c decoded
+                            i <- i + 3
+                        else
+                            c <- Faults.writeOctet dst c 37
+                            i <- i + 1
+                    else
+                        c <- Faults.writeOctet dst c 37
+                        i <- i + 1
+                else
+                    c <- Faults.writeOctet dst c b
+                    i <- i + 1
+            if badOctet then
+                Error GrpcStatus.GrpcInvalidArgument
+            elif Faults.isFaulted c then
+                Error GrpcStatus.GrpcInternal
+            else
+                Ok c
+
+    let isValidFrameFlag (flag: int) (allowTrailerFlag: bool) (allowConnectEndFlag: bool) : bool =
+        if flag = GRPC_FLAG_UNCOMPRESSED || flag = GRPC_FLAG_COMPRESSED then
+            true
+        elif allowTrailerFlag && (flag = GRPC_FLAG_WEB_TRAILER || flag = GRPC_FLAG_WEB_TRAILER_COMPRESSED) then
+            true
+        elif allowConnectEndFlag && (flag = GRPC_FLAG_CONNECT_END_STREAM || flag = GRPC_FLAG_CONNECT_END_STREAM_COMPRESSED) then
+            true
+        else
+            false
+
+    /// Strict per-wire-mode frame flag validator (B03):
+    /// NativeH2: {0x00, 0x01}; GrpcWeb/WebText: {0x00, 0x01, 0x80, 0x81}; ConnectStream: {0x00, 0x01, 0x02, 0x03}.
+    let isValidFrameFlagForMode (mode: GrpcWireMode) (flag: int) : bool =
+        match mode with
+        | GrpcWireMode.ModeNativeH2 -> isValidFrameFlag flag false false
+        | GrpcWireMode.ModeGrpcWebBinary -> isValidFrameFlag flag true false
+        | GrpcWireMode.ModeGrpcWebText -> isValidFrameFlag flag true false
+        | GrpcWireMode.ModeConnectStream -> isValidFrameFlag flag false true
+        | _ -> false
+
+    let isCompressedFrameFlag (flag: int) : bool =
+        (flag &&& 1) <> 0
+
+    let isTrailerOrEndFrameFlag (flag: int) : bool =
+        flag = GRPC_FLAG_WEB_TRAILER || flag = GRPC_FLAG_WEB_TRAILER_COMPRESSED ||
+        flag = GRPC_FLAG_CONNECT_END_STREAM || flag = GRPC_FLAG_CONNECT_END_STREAM_COMPRESSED
+
+    let emptyDecodedFrame () : GrpcDecodedFrame =
+        { Flags = 0; Compressed = false; IsTrailerOrEnd = false; PayloadOff = 0; PayloadLen = 0 }
+
+    let stickyFailCur (c: Cursor) (reason: FaultKind) : Cursor =
+        ensure (fun r ->
+            r.Offset = c.Offset && r.Limit = c.Limit &&
+            (c.Fault = FaultKind.FaultNone || r.Fault = c.Fault) &&
+            r.Fault <> FaultKind.FaultNone)
+        if c.Fault <> FaultKind.FaultNone then
+            c
+        elif reason = FaultKind.FaultNone then
+            { Offset = c.Offset; Limit = c.Limit; Fault = FaultKind.FaultProtocolViolation }
+        else
+            { Offset = c.Offset; Limit = c.Limit; Fault = reason }
+
+    let mkEncRes (st: GrpcStatus) (c: Cursor) : GrpcFrameEncodeResult =
+        ensure (fun r ->
+            r.Status = st &&
+            r.NextCur.Offset = c.Offset && r.NextCur.Limit = c.Limit && r.NextCur.Fault = c.Fault &&
+            r.NextOffset = r.NextCur.Offset && r.NextLimit = r.NextCur.Limit && r.NextFault = r.NextCur.Fault)
+        { Status = st; NextCur = c; NextOffset = c.Offset; NextLimit = c.Limit; NextFault = c.Fault }
+
+    let mkDecRes (fr: GrpcDecodedFrame) (st: GrpcStatus) (c: Cursor) : GrpcFrameDecodeResult =
+        ensure (fun r ->
+            r.Status = st &&
+            r.NextCur.Offset = c.Offset && r.NextCur.Limit = c.Limit && r.NextCur.Fault = c.Fault &&
+            r.NextOffset = r.NextCur.Offset && r.NextLimit = r.NextCur.Limit && r.NextFault = r.NextCur.Fault)
+        { Frame = fr; Status = st; NextCur = c; NextOffset = c.Offset; NextLimit = c.Limit; NextFault = c.Fault }
+
+    let mkStepRes (out: GrpcFrameStepOutcome) (st: GrpcFrameDecoderState) (c: Cursor) : GrpcFrameStepResult =
+        ensure (fun r ->
+            r.State.Fault = st.Fault && r.State.Phase = st.Phase &&
+            r.StateFault = r.State.Fault && r.StatePhase = r.State.Phase &&
+            r.NextCur.Offset = c.Offset && r.NextCur.Limit = c.Limit && r.NextCur.Fault = c.Fault &&
+            r.NextOffset = r.NextCur.Offset && r.NextLimit = r.NextCur.Limit && r.NextCurFault = r.NextCur.Fault)
+        { Outcome = out; State = st; NextCur = c; StateFault = st.Fault; StatePhase = st.Phase; NextOffset = c.Offset; NextLimit = c.Limit; NextCurFault = c.Fault }
+
+    let mkEncFail (st: GrpcStatus) (cur: Cursor) (fk: FaultKind) : GrpcFrameEncodeResult =
+        ensure (fun r ->
+            r.Status = st &&
+            r.NextCur.Offset = cur.Offset && r.NextCur.Limit = cur.Limit &&
+            (cur.Fault = FaultKind.FaultNone || r.NextCur.Fault = cur.Fault) &&
+            r.NextCur.Fault <> FaultKind.FaultNone &&
+            r.NextOffset = r.NextCur.Offset && r.NextLimit = r.NextCur.Limit && r.NextFault = r.NextCur.Fault)
+        if cur.Fault <> FaultKind.FaultNone then
+            mkEncRes st cur
+        elif fk = FaultKind.FaultNone then
+            let fc = stickyFailCur cur FaultKind.FaultProtocolViolation
+            mkEncRes st fc
+        else
+            let fc = stickyFailCur cur fk
+            mkEncRes st fc
+
+    let mkDecFail (st: GrpcStatus) (cur: Cursor) (fk: FaultKind) : GrpcFrameDecodeResult =
+        ensure (fun r ->
+            r.Status = st &&
+            r.NextCur.Offset = cur.Offset && r.NextCur.Limit = cur.Limit &&
+            (cur.Fault = FaultKind.FaultNone || r.NextCur.Fault = cur.Fault) &&
+            r.NextCur.Fault <> FaultKind.FaultNone &&
+            r.NextOffset = r.NextCur.Offset && r.NextLimit = r.NextCur.Limit && r.NextFault = r.NextCur.Fault)
+        if cur.Fault <> FaultKind.FaultNone then
+            mkDecRes (emptyDecodedFrame ()) st cur
+        elif fk = FaultKind.FaultNone then
+            let fc = stickyFailCur cur FaultKind.FaultProtocolViolation
+            mkDecRes (emptyDecodedFrame ()) st fc
+        else
+            let fc = stickyFailCur cur fk
+            mkDecRes (emptyDecodedFrame ()) st fc
+
+    let mkStepFail (st: GrpcFrameDecoderState) (errStatus: GrpcStatus) (fk: FaultKind) (cur: Cursor) : GrpcFrameStepResult =
+        ensure (fun r ->
+            r.State.Phase = GrpcFrameDecoderPhase.DecPhaseFaulted &&
+            (st.Fault = FaultKind.FaultNone || r.State.Fault = st.Fault) &&
+            r.State.Fault <> FaultKind.FaultNone &&
+            r.StateFault = r.State.Fault && r.StatePhase = r.State.Phase &&
+            r.NextCur.Offset = cur.Offset && r.NextCur.Limit = cur.Limit &&
+            (cur.Fault = FaultKind.FaultNone || r.NextCur.Fault = cur.Fault) &&
+            r.NextCur.Fault <> FaultKind.FaultNone &&
+            r.NextOffset = r.NextCur.Offset && r.NextLimit = r.NextCur.Limit && r.NextCurFault = r.NextCur.Fault)
+        if st.Fault <> FaultKind.FaultNone then
+            let fs = faultFrameDecoder st st.LastStatus st.Fault
+            if cur.Fault <> FaultKind.FaultNone then
+                mkStepRes (FrameError (fs.LastStatus, fs.Fault)) fs cur
+            else
+                let fc = stickyFailCur cur fs.Fault
+                mkStepRes (FrameError (fs.LastStatus, fs.Fault)) fs fc
+        else
+            let fs = faultFrameDecoder st errStatus fk
+            if cur.Fault <> FaultKind.FaultNone then
+                mkStepRes (FrameError (fs.LastStatus, fs.Fault)) fs cur
+            else
+                let fc = stickyFailCur cur fs.Fault
+                mkStepRes (FrameError (fs.LastStatus, fs.Fault)) fs fc
+
+    /// Encode one 5-byte length-prefixed gRPC/gRPC-Web/Connect frame atomically into dst (B03, B16).
+    /// Strictly validates `flags` against the permitted flag set for `mode` (rejecting reserved flags like 0x04).
+    let encodeFrameInto
+        (mode: GrpcWireMode)
+        (flags: int)
+        (payload: ReadOnlyView<int>)
+        (payloadOff: int)
+        (payloadLen: int)
+        (maxMessageBytes: int)
+        (dst: View<int>)
+        (cur: Cursor) : GrpcFrameEncodeResult =
+        ensure (fun r ->
+            r.NextCur.Offset = r.NextOffset &&
+            r.NextCur.Limit = r.NextLimit &&
+            r.NextCur.Fault = r.NextFault &&
+            (cur.Fault = FaultKind.FaultNone || (r.NextCur.Fault = cur.Fault && r.NextCur.Offset = cur.Offset)) &&
+            r.NextCur.Limit = cur.Limit &&
+            cur.Offset <= r.NextCur.Offset && r.NextCur.Offset <= cur.Limit)
+        if cur.Fault <> FaultKind.FaultNone then
+            mkEncRes GrpcStatus.GrpcInternal cur
+        elif not (isValidFrameFlagForMode mode flags) then
+            mkEncFail GrpcStatus.GrpcUnimplemented cur FaultKind.FaultProtocolViolation
+        elif maxMessageBytes < 0 || maxMessageBytes > GRPC_MAX_MESSAGE_HARD_CAP then
+            mkEncFail GrpcStatus.GrpcInvalidArgument cur FaultKind.FaultBoundsExceeded
+        elif payloadOff < 0 || payloadLen < 0 || payloadOff > View.length payload || payloadLen > View.length payload - payloadOff then
+            mkEncFail GrpcStatus.GrpcInvalidArgument cur FaultKind.FaultBoundsExceeded
+        elif payloadLen > maxMessageBytes then
+            mkEncFail GrpcStatus.GrpcResourceExhausted cur FaultKind.FaultLengthOverflow
+        else
+            let totalNeed = checkedEnvelopeTotalLen payloadLen maxMessageBytes
+            if totalNeed < 0 || totalNeed > Faults.remaining cur then
+                mkEncFail GrpcStatus.GrpcResourceExhausted cur FaultKind.FaultBoundsExceeded
+            else
+                let c1 = Faults.writeOctet dst cur flags
+                let c2 = Faults.writeU32Be dst c1 payloadLen
+                let c3 = Faults.writeFrom dst c2 payload payloadOff payloadLen
+                if cur.Fault <> FaultKind.FaultNone then
+                    mkEncRes GrpcStatus.GrpcInternal cur
+                elif c3.Offset < cur.Offset || c3.Offset > cur.Limit || c3.Limit <> cur.Limit then
+                    mkEncFail GrpcStatus.GrpcInternal cur FaultKind.FaultBoundsExceeded
+                elif Faults.isFaulted c3 then
+                    mkEncRes GrpcStatus.GrpcInternal c3
+                else
+                    mkEncRes GrpcStatus.GrpcOk c3
+
+    /// Decode one complete 5-byte length-prefixed frame with zero heap allocation (B16).
+    let decodeFrame
+        (src: ReadOnlyView<int>)
+        (cur: Cursor)
+        (maxMessageBytes: int)
+        (allowTrailerFlag: bool)
+        (allowConnectEndFlag: bool) : GrpcFrameDecodeResult =
+        ensure (fun r ->
+            r.NextCur.Offset = r.NextOffset &&
+            r.NextCur.Limit = r.NextLimit &&
+            r.NextCur.Fault = r.NextFault &&
+            (cur.Fault = FaultKind.FaultNone || (r.NextCur.Fault = cur.Fault && r.NextCur.Offset = cur.Offset)) &&
+            r.NextCur.Limit = cur.Limit &&
+            cur.Offset <= r.NextCur.Offset && r.NextCur.Offset <= cur.Limit)
+        if cur.Fault <> FaultKind.FaultNone then
+            mkDecRes (emptyDecodedFrame ()) GrpcStatus.GrpcInternal cur
+        elif maxMessageBytes < 0 || maxMessageBytes > GRPC_MAX_MESSAGE_HARD_CAP then
+            mkDecFail GrpcStatus.GrpcInvalidArgument cur FaultKind.FaultBoundsExceeded
+        elif cur.Limit > View.length src then
+            mkDecFail GrpcStatus.GrpcInternal cur FaultKind.FaultBoundsExceeded
+        elif Faults.remaining cur < GRPC_FRAME_HEADER_LEN then
+            mkDecFail GrpcStatus.GrpcInternal cur FaultKind.FaultTruncated
+        else
+            let (flagByte, c1) = Faults.tryReadOctet src cur
+            let (rawLen, c2) = Faults.tryReadU32Be src c1
+            if cur.Fault <> FaultKind.FaultNone then
+                mkDecRes (emptyDecodedFrame ()) GrpcStatus.GrpcInternal cur
+            elif c2.Offset < cur.Offset || c2.Offset > cur.Limit || c2.Limit <> cur.Limit then
+                mkDecFail GrpcStatus.GrpcInternal cur FaultKind.FaultBoundsExceeded
+            elif Faults.isFaulted c2 then
+                mkDecRes (emptyDecodedFrame ()) GrpcStatus.GrpcInternal c2
+            elif not (isValidFrameFlag flagByte allowTrailerFlag allowConnectEndFlag) then
+                mkDecFail GrpcStatus.GrpcUnimplemented c2 FaultKind.FaultProtocolViolation
+            elif rawLen < 0 || rawLen > maxMessageBytes then
+                mkDecFail GrpcStatus.GrpcResourceExhausted c2 FaultKind.FaultLengthOverflow
+            else
+                let rem = Faults.remaining c2
+                let verifiedLen = checkedFramePayloadLen rawLen maxMessageBytes rem
+                if verifiedLen < 0 then
+                    mkDecFail GrpcStatus.GrpcInternal c2 FaultKind.FaultTruncated
+                else
+                    let payOff = c2.Offset
+                    let c3 = Faults.advance c2 verifiedLen
+                    if cur.Fault <> FaultKind.FaultNone then
+                        mkDecRes (emptyDecodedFrame ()) GrpcStatus.GrpcInternal cur
+                    elif c3.Offset < cur.Offset || c3.Offset > cur.Limit || c3.Limit <> cur.Limit then
+                        mkDecFail GrpcStatus.GrpcInternal cur FaultKind.FaultBoundsExceeded
+                    elif Faults.isFaulted c3 || flagByte < 0 || flagByte > 255 || payOff < 0 then
+                        mkDecRes (emptyDecodedFrame ()) GrpcStatus.GrpcInternal c3
+                    else
+                        let frame : GrpcDecodedFrame = {
+                            Flags = flagByte
+                            Compressed = isCompressedFrameFlag flagByte
+                            IsTrailerOrEnd = isTrailerOrEndFrameFlag flagByte
+                            PayloadOff = payOff
+                            PayloadLen = verifiedLen
+                        }
+                        mkDecRes frame GrpcStatus.GrpcOk c3
+
+    /// Decompress (if frame.Compressed) or copy a decoded frame payload into dst using GzipInflate.gunzipViewInto
+    /// with strict maxMessageBytes zip-bomb cap and zero intermediate allocation.
+    let decompressFramePayloadInto
+        (frame: GrpcDecodedFrame)
+        (src: ReadOnlyView<int>)
+        (encoding: GrpcCompression)
+        (maxMessageBytes: int)
+        (dst: View<int>)
+        (dstCur: Cursor) : Result<Cursor, GrpcStatus> =
+        let n = View.length src
+        if Faults.isFaulted dstCur then
+            Error GrpcStatus.GrpcInternal
+        elif maxMessageBytes < 0 || maxMessageBytes > GRPC_MAX_MESSAGE_HARD_CAP then
+            Error GrpcStatus.GrpcInvalidArgument
+        elif frame.PayloadOff > n || frame.PayloadLen > n - frame.PayloadOff then
+            Error GrpcStatus.GrpcInternal
+        elif not frame.Compressed then
+            if frame.PayloadLen > maxMessageBytes then
+                Error GrpcStatus.GrpcResourceExhausted
+            else
+                let c1 = Faults.writeFrom dst dstCur src frame.PayloadOff frame.PayloadLen
+                if Faults.isFaulted c1 then Error GrpcStatus.GrpcResourceExhausted
+                else Ok c1
+        else
+            match encoding with
+            | GrpcCompression.CompIdentity ->
+                // Compressed flag = 1 with identity encoding is a protocol mismatch.
+                Error GrpcStatus.GrpcInternal
+            | GrpcCompression.CompGzip ->
+                if frame.PayloadLen <= 0 then
+                    Error GrpcStatus.GrpcInternal
+                else
+                    let gzSlice = View.slice frame.PayloadOff (frame.PayloadOff + frame.PayloadLen - 1) src
+                    match GzipInflate.gunzipViewInto gzSlice maxMessageBytes dst dstCur with
+                    | Ok nextCur -> Ok nextCur
+                    | Error (DecompressionLimitExceeded _) -> Error GrpcStatus.GrpcResourceExhausted
+                    | Error TruncatedDecompression -> Error GrpcStatus.GrpcInternal
+                    | Error (DecompressionFailed _) -> Error GrpcStatus.GrpcInternal
+                    | Error _ -> Error GrpcStatus.GrpcInternal
+            | _ ->
+                Error GrpcStatus.GrpcUnimplemented
+
+    // ---- Incremental Streaming Frame Decoder (zero heap allocation) ----
+
+    let createFrameDecoder
+        (maxMessageBytes: int)
+        (allowTrailerFlag: bool)
+        (allowConnectEndFlag: bool) : Result<GrpcFrameDecoderState, GrpcStatus> =
+        if maxMessageBytes < 0 || maxMessageBytes > GRPC_MAX_MESSAGE_HARD_CAP then
+            Error GrpcStatus.GrpcInvalidArgument
+        else
+            Ok {
+                Phase = GrpcFrameDecoderPhase.DecPhaseHeader
+                MaxMessageBytes = maxMessageBytes
+                AllowTrailerFlag = allowTrailerFlag
+                AllowConnectEndFlag = allowConnectEndFlag
+                HdrBytesRead = 0
+                HdrB0 = 0
+                HdrB1 = 0
+                HdrB2 = 0
+                HdrB3 = 0
+                HdrB4 = 0
+                CurFlags = 0
+                ExpectedPayloadLen = 0
+                PayloadBytesRead = 0
+                Fault = FaultKind.FaultNone
+                LastStatus = GrpcStatus.GrpcOk
+            }
+
+    let resetFrameDecoder (st: GrpcFrameDecoderState) : GrpcFrameDecoderState =
+        ensure (fun r -> st.Fault = FaultKind.FaultNone || (r.Fault = st.Fault && r.Phase = GrpcFrameDecoderPhase.DecPhaseFaulted))
+        if st.Phase = GrpcFrameDecoderPhase.DecPhaseFaulted || st.Fault <> FaultKind.FaultNone then
+            {
+                Phase = GrpcFrameDecoderPhase.DecPhaseFaulted
+                MaxMessageBytes = st.MaxMessageBytes
+                AllowTrailerFlag = st.AllowTrailerFlag
+                AllowConnectEndFlag = st.AllowConnectEndFlag
+                HdrBytesRead = st.HdrBytesRead
+                HdrB0 = st.HdrB0
+                HdrB1 = st.HdrB1
+                HdrB2 = st.HdrB2
+                HdrB3 = st.HdrB3
+                HdrB4 = st.HdrB4
+                CurFlags = st.CurFlags
+                ExpectedPayloadLen = st.ExpectedPayloadLen
+                PayloadBytesRead = st.PayloadBytesRead
+                Fault = st.Fault
+                LastStatus = st.LastStatus
+            }
+        else
+            {
+                Phase = GrpcFrameDecoderPhase.DecPhaseHeader
+                MaxMessageBytes = st.MaxMessageBytes
+                AllowTrailerFlag = st.AllowTrailerFlag
+                AllowConnectEndFlag = st.AllowConnectEndFlag
+                HdrBytesRead = 0
+                HdrB0 = 0
+                HdrB1 = 0
+                HdrB2 = 0
+                HdrB3 = 0
+                HdrB4 = 0
+                CurFlags = 0
+                ExpectedPayloadLen = 0
+                PayloadBytesRead = 0
+                Fault = FaultKind.FaultNone
+                LastStatus = GrpcStatus.GrpcOk
+            }
+
+    let faultFrameDecoder (st: GrpcFrameDecoderState) (status: GrpcStatus) (fk: FaultKind) : GrpcFrameDecoderState =
+        ensure (fun r ->
+            r.Phase = GrpcFrameDecoderPhase.DecPhaseFaulted &&
+            (st.Fault = FaultKind.FaultNone || r.Fault = st.Fault) &&
+            r.Fault <> FaultKind.FaultNone)
+        if st.Fault <> FaultKind.FaultNone then
+            {
+                Phase = GrpcFrameDecoderPhase.DecPhaseFaulted
+                MaxMessageBytes = st.MaxMessageBytes
+                AllowTrailerFlag = st.AllowTrailerFlag
+                AllowConnectEndFlag = st.AllowConnectEndFlag
+                HdrBytesRead = st.HdrBytesRead
+                HdrB0 = st.HdrB0
+                HdrB1 = st.HdrB1
+                HdrB2 = st.HdrB2
+                HdrB3 = st.HdrB3
+                HdrB4 = st.HdrB4
+                CurFlags = st.CurFlags
+                ExpectedPayloadLen = st.ExpectedPayloadLen
+                PayloadBytesRead = st.PayloadBytesRead
+                Fault = st.Fault
+                LastStatus = st.LastStatus
+            }
+        elif fk = FaultKind.FaultNone then
+            {
+                Phase = GrpcFrameDecoderPhase.DecPhaseFaulted
+                MaxMessageBytes = st.MaxMessageBytes
+                AllowTrailerFlag = st.AllowTrailerFlag
+                AllowConnectEndFlag = st.AllowConnectEndFlag
+                HdrBytesRead = st.HdrBytesRead
+                HdrB0 = st.HdrB0
+                HdrB1 = st.HdrB1
+                HdrB2 = st.HdrB2
+                HdrB3 = st.HdrB3
+                HdrB4 = st.HdrB4
+                CurFlags = st.CurFlags
+                ExpectedPayloadLen = st.ExpectedPayloadLen
+                PayloadBytesRead = st.PayloadBytesRead
+                Fault = FaultKind.FaultProtocolViolation
+                LastStatus = status
+            }
+        else
+            {
+                Phase = GrpcFrameDecoderPhase.DecPhaseFaulted
+                MaxMessageBytes = st.MaxMessageBytes
+                AllowTrailerFlag = st.AllowTrailerFlag
+                AllowConnectEndFlag = st.AllowConnectEndFlag
+                HdrBytesRead = st.HdrBytesRead
+                HdrB0 = st.HdrB0
+                HdrB1 = st.HdrB1
+                HdrB2 = st.HdrB2
+                HdrB3 = st.HdrB3
+                HdrB4 = st.HdrB4
+                CurFlags = st.CurFlags
+                ExpectedPayloadLen = st.ExpectedPayloadLen
+                PayloadBytesRead = st.PayloadBytesRead
+                Fault = fk
+                LastStatus = status
+            }
+
+    /// Incrementally feed bytes from srcCur into caller-owned payloadBuf across arbitrary chunk boundaries (B01, B16).
+    /// Returns FrameReady when one full envelope is assembled in payloadBuf.[0 .. frame.PayloadLen - 1]
+    /// along with the exact remaining unread Cursor suffix.
+    /// Proves cursor monotonicity, bounded consumption, and sticky fault preservation.
+    let stepFrameDecoder
+        (st: GrpcFrameDecoderState)
+        (src: ReadOnlyView<int>)
+        (srcCur: Cursor)
+        (payloadBuf: View<int>) : GrpcFrameStepResult =
+        ensure (fun r ->
+            r.NextCur.Offset = r.NextOffset &&
+            r.NextCur.Limit = r.NextLimit &&
+            r.NextCur.Fault = r.NextCurFault &&
+            r.State.Fault = r.StateFault &&
+            r.State.Phase = r.StatePhase &&
+            (st.Fault = FaultKind.FaultNone || (r.State.Fault = st.Fault && r.State.Phase = GrpcFrameDecoderPhase.DecPhaseFaulted)) &&
+            (srcCur.Fault = FaultKind.FaultNone || (r.NextCur.Fault = srcCur.Fault && r.NextCur.Offset = srcCur.Offset)) &&
+            r.NextCur.Limit = srcCur.Limit &&
+            srcCur.Offset <= r.NextCur.Offset && r.NextCur.Offset <= srcCur.Limit)
+        if st.Phase = GrpcFrameDecoderPhase.DecPhaseFaulted || st.Fault <> FaultKind.FaultNone then
+            mkStepFail st st.LastStatus st.Fault srcCur
+        elif srcCur.Fault <> FaultKind.FaultNone then
+            mkStepFail st GrpcStatus.GrpcInternal srcCur.Fault srcCur
+        elif srcCur.Limit > View.length src then
+            mkStepFail st GrpcStatus.GrpcInternal FaultKind.FaultBoundsExceeded srcCur
+        else
+            let mutable c = srcCur
+            let mutable phase = st.Phase
+            let mutable hRead = st.HdrBytesRead
+            let mutable b0 = st.HdrB0
+            let mutable b1 = st.HdrB1
+            let mutable b2 = st.HdrB2
+            let mutable b3 = st.HdrB3
+            let mutable b4 = st.HdrB4
+            let mutable curFlags = st.CurFlags
+            let mutable expLen = st.ExpectedPayloadLen
+            let mutable pRead = st.PayloadBytesRead
+            let mutable errStatus = GrpcStatus.GrpcOk
+            let mutable errFault = FaultKind.FaultNone
+            let mutable ready = false
+
+            // Stage 1: Accumulate 5-byte envelope header across arbitrary chunk splits
+            while phase = GrpcFrameDecoderPhase.DecPhaseHeader && hRead < GRPC_FRAME_HEADER_LEN && c.Offset < c.Limit && errFault = FaultKind.FaultNone do
+                let (oct, cNext) = Faults.tryReadOctet src c
+                if Faults.isFaulted cNext || cNext.Offset < c.Offset || cNext.Limit <> srcCur.Limit then
+                    c <- if cNext.Offset < c.Offset || cNext.Limit <> srcCur.Limit then stickyFailCur c FaultKind.FaultBoundsExceeded else cNext
+                    errStatus <- GrpcStatus.GrpcInternal
+                    errFault <- c.Fault
+                else
+                    c <- cNext
+                    let safeOct = oct &&& 255
+                    if hRead = 0 then b0 <- safeOct
+                    elif hRead = 1 then b1 <- safeOct
+                    elif hRead = 2 then b2 <- safeOct
+                    elif hRead = 3 then b3 <- safeOct
+                    else b4 <- safeOct
+                    hRead <- hRead + 1
+
+            if errFault = FaultKind.FaultNone && phase = GrpcFrameDecoderPhase.DecPhaseHeader && hRead = GRPC_FRAME_HEADER_LEN then
+                let rawLen = (b1 <<< 24) ||| (b2 <<< 16) ||| (b3 <<< 8) ||| b4
+                if not (isValidFrameFlag b0 st.AllowTrailerFlag st.AllowConnectEndFlag) then
+                    errStatus <- GrpcStatus.GrpcUnimplemented
+                    errFault <- FaultKind.FaultProtocolViolation
+                elif rawLen < 0 || rawLen > st.MaxMessageBytes then
+                    errStatus <- GrpcStatus.GrpcResourceExhausted
+                    errFault <- FaultKind.FaultLengthOverflow
+                else
+                    let verifiedLen = checkedFramePayloadLen rawLen st.MaxMessageBytes (View.length payloadBuf)
+                    if verifiedLen < 0 then
+                        errStatus <- GrpcStatus.GrpcResourceExhausted
+                        errFault <- FaultKind.FaultBoundsExceeded
+                    else
+                        curFlags <- b0
+                        expLen <- verifiedLen
+                        pRead <- 0
+                        phase <- GrpcFrameDecoderPhase.DecPhasePayload
+                        if verifiedLen = 0 then
+                            ready <- true
+
+            // Stage 2: Accumulate payload bytes directly into payloadBuf.[pRead .. expLen - 1]
+            if errFault = FaultKind.FaultNone && not ready && phase = GrpcFrameDecoderPhase.DecPhasePayload then
+                let need = expLen - pRead
+                let avail = Faults.remaining c
+                if need > 0 && avail > 0 then
+                    let take = if need <= avail then need else avail
+                    if pRead + take > View.length payloadBuf then
+                        errStatus <- GrpcStatus.GrpcResourceExhausted
+                        errFault <- FaultKind.FaultBoundsExceeded
+                    else
+                        let cCopy = Faults.copyOut src c take payloadBuf pRead
+                        if Faults.isFaulted cCopy || cCopy.Offset < c.Offset || cCopy.Limit <> srcCur.Limit then
+                            c <- if cCopy.Offset < c.Offset || cCopy.Limit <> srcCur.Limit then stickyFailCur c FaultKind.FaultBoundsExceeded else cCopy
+                            errStatus <- GrpcStatus.GrpcInternal
+                            errFault <- c.Fault
+                        else
+                            c <- cCopy
+                            pRead <- pRead + take
+                if errFault = FaultKind.FaultNone && pRead = expLen then
+                    ready <- true
+
+            if st.Fault <> FaultKind.FaultNone then
+                mkStepFail st st.LastStatus st.Fault srcCur
+            elif srcCur.Fault <> FaultKind.FaultNone then
+                mkStepFail st GrpcStatus.GrpcInternal srcCur.Fault srcCur
+            elif c.Offset < srcCur.Offset || c.Offset > srcCur.Limit || c.Limit <> srcCur.Limit then
+                mkStepFail st GrpcStatus.GrpcInternal FaultKind.FaultBoundsExceeded srcCur
+            elif errFault <> FaultKind.FaultNone then
+                mkStepFail st errStatus errFault c
+            elif ready then
+                if curFlags >= 0 && curFlags <= 255 && expLen >= 0 && expLen <= GRPC_MAX_MESSAGE_HARD_CAP then
+                    let frame : GrpcDecodedFrame = {
+                        Flags = curFlags
+                        Compressed = isCompressedFrameFlag curFlags
+                        IsTrailerOrEnd = isTrailerOrEndFrameFlag curFlags
+                        PayloadOff = 0
+                        PayloadLen = expLen
+                    }
+                    let nextSt : GrpcFrameDecoderState = {
+                        Phase = GrpcFrameDecoderPhase.DecPhaseHeader
+                        MaxMessageBytes = st.MaxMessageBytes
+                        AllowTrailerFlag = st.AllowTrailerFlag
+                        AllowConnectEndFlag = st.AllowConnectEndFlag
+                        HdrBytesRead = 0
+                        HdrB0 = 0
+                        HdrB1 = 0
+                        HdrB2 = 0
+                        HdrB3 = 0
+                        HdrB4 = 0
+                        CurFlags = 0
+                        ExpectedPayloadLen = 0
+                        PayloadBytesRead = 0
+                        Fault = FaultKind.FaultNone
+                        LastStatus = GrpcStatus.GrpcOk
+                    }
+                    mkStepRes (FrameReady frame) nextSt c
+                else
+                    mkStepFail st GrpcStatus.GrpcInternal FaultKind.FaultBoundsExceeded c
+            else
+                if hRead >= 0 && hRead <= 5 &&
+                   b0 >= 0 && b0 <= 255 && b1 >= 0 && b1 <= 255 && b2 >= 0 && b2 <= 255 && b3 >= 0 && b3 <= 255 && b4 >= 0 && b4 <= 255 &&
+                   curFlags >= 0 && curFlags <= 255 &&
+                   expLen >= 0 && expLen <= GRPC_MAX_MESSAGE_HARD_CAP &&
+                   pRead >= 0 && pRead <= expLen then
+                    let nextSt : GrpcFrameDecoderState = {
+                        Phase = phase
+                        MaxMessageBytes = st.MaxMessageBytes
+                        AllowTrailerFlag = st.AllowTrailerFlag
+                        AllowConnectEndFlag = st.AllowConnectEndFlag
+                        HdrBytesRead = hRead
+                        HdrB0 = b0
+                        HdrB1 = b1
+                        HdrB2 = b2
+                        HdrB3 = b3
+                        HdrB4 = b4
+                        CurFlags = curFlags
+                        ExpectedPayloadLen = expLen
+                        PayloadBytesRead = pRead
+                        Fault = FaultKind.FaultNone
+                        LastStatus = GrpcStatus.GrpcOk
+                    }
+                    mkStepRes FrameNeedMore nextSt c
+                else
+                    mkStepFail st GrpcStatus.GrpcInternal FaultKind.FaultBoundsExceeded c
+
+    /// Validate clean EOF boundary: rejects any partial 5-byte header or truncated payload with FaultTruncated + Internal.
+    let finishFrameDecoderEof (st: GrpcFrameDecoderState) : Result<unit, GrpcStatus * FaultKind> =
+        if st.Phase = GrpcFrameDecoderPhase.DecPhaseFaulted || st.Fault <> FaultKind.FaultNone then
+            Error (st.LastStatus, st.Fault)
+        elif st.Phase = GrpcFrameDecoderPhase.DecPhasePayload then
+            Error (GrpcStatus.GrpcInternal, FaultKind.FaultTruncated)
+        elif st.HdrBytesRead > 0 then
+            Error (GrpcStatus.GrpcInternal, FaultKind.FaultTruncated)
+        else
+            Ok ()

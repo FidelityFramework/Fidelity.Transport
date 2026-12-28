@@ -1,0 +1,2092 @@
+///{ Stratum 6 (Http/Grpc): Native HTTP/2 gRPC Client & Server over H2Connection + HpackCodec
+     supporting all 4 RPC shapes (Unary, ServerStreaming, ClientStreaming, BidiStreaming),
+     arbitrary DATA frame coalescing/splitting with unread suffix draining (B01), negotiated
+     compression/encoding enforcement with bounded gzip decompression in the native receive path (B02),
+     mid-stream truncation -> cancellation propagation with explicit stream/continuation/arena
+     resource-ledger teardown (B04), receive-side RPC cardinality enforcement (B05), explicit
+     grpc-status precedence over HTTP fallback on non-200 responses (B06), duplicate grpc-status
+     rejection (M02), case-insensitive parameterized media types (M04), and ProofKernel contracts (B16)
+     (Fidelity.Transport #28, TR-002, TR-003, TR-005, TR-007, TR-022, TR-025).
+     Pure-NTU Zone A core: zero FFI, zero OS/network deps, zero reflection, zero exceptions, signature-sealed gradeZero.
+}///
+module Fidelity.Transport.Http.Grpc.GrpcNativeH2
+
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Http.Core.HttpTypes
+open Fidelity.Transport.Http.Http2.HpackHuffman
+open Fidelity.Transport.Http.Http2.HpackCodec
+open Fidelity.Transport.Http.Http2.H2FrameCodec
+open Fidelity.Transport.Http.Http2.H2Connection
+open Fidelity.Transport.Protocols.Protobuf.ProtoCodegen
+open Fidelity.Transport.Http.Grpc.GrpcFraming
+
+/// Canonical gRPC RPC cardinality shape.
+type GrpcRpcShape =
+    | RpcUnary = 0
+    | RpcServerStreaming = 1
+    | RpcClientStreaming = 2
+    | RpcBidiStreaming = 3
+
+/// Per-call sans-IO HTTP/2 gRPC lifecycle state.
+type GrpcCallPhase =
+    | CallIdle = 0
+    | CallRequestSent = 1
+    | CallRequestRecv = 2
+    | CallResponseHeadersRecv = 3
+    | CallResponseHeadersSent = 4
+    | CallCompleted = 5
+    | CallCancelled = 6
+    | CallFaulted = 7
+
+/// Explicit resource accounting for active RPC streams, continuations, and message-assembly arenas (B04).
+type GrpcResourceLedger = {
+    mutable ActiveStreams: int
+    mutable ActiveContinuations: int
+    mutable ActiveArenas: int
+}
+
+/// Zero-copy validated native HTTP/2 gRPC request metadata extracted from decoded HPACK headers.
+type GrpcRequestMeta : struct = {
+    Valid: bool
+    ErrorStatus: GrpcStatus
+    PathOff: int
+    PathLen: int
+    AuthorityOff: int
+    AuthorityLen: int
+    Codec: GrpcCodecKind
+    Encoding: GrpcCompression
+    HasTimeout: bool
+    Timeout: GrpcTimeout
+}
+    invariant (0 <= PathOff && 0 <= PathLen && 0 <= AuthorityOff && 0 <= AuthorityLen)
+
+/// Zero-copy validated native HTTP/2 gRPC response header metadata (supports Trailers-Only & B06 deferred HTTP fallback).
+type GrpcResponseHeadMeta : struct = {
+    Valid: bool
+    DeferHttpFallback: bool
+    ErrorStatus: GrpcStatus
+    HttpStatus: int
+    Codec: GrpcCodecKind
+    Encoding: GrpcCompression
+    IsTrailersOnly: bool
+    HasGrpcStatus: bool
+    TrailerStatus: GrpcStatus
+    MessageOff: int
+    MessageLen: int
+}
+    invariant (0 <= HttpStatus && HttpStatus <= 999 && 0 <= MessageOff && 0 <= MessageLen)
+
+/// Zero-copy validated trailing HEADERS metadata.
+type GrpcTrailersMeta : struct = {
+    HasGrpcStatus: bool
+    Status: GrpcStatus
+    MessageOff: int
+    MessageLen: int
+}
+    invariant (0 <= MessageOff && 0 <= MessageLen)
+
+/// Sans-IO native HTTP/2 gRPC call state driving H2Connection across all 4 RPC shapes.
+type GrpcH2CallState : struct = {
+    Role: H2Role
+    Shape: GrpcRpcShape
+    Codec: GrpcCodecKind
+    StreamId: int
+    Phase: GrpcCallPhase
+    SendEncoding: GrpcCompression
+    RecvEncoding: GrpcCompression
+    HasDeadline: bool
+    DeadlineMs: int
+    MessagesSent: int
+    MessagesReceived: int
+    SawResponseHeaders: bool
+    SawTrailers: bool
+    TrailersOnly: bool
+    HttpStatus: int
+    PendingHttpStatus: int
+    FinalStatus: GrpcStatus
+    Decoder: GrpcFrameDecoderState
+    Fault: FaultKind
+    ContinuationActive: bool
+    ArenaReserved: bool
+    StreamReleased: bool
+}
+    invariant (0 <= StreamId && StreamId <= 2147483647 &&
+               0 <= DeadlineMs &&
+               0 <= MessagesSent &&
+               0 <= MessagesReceived &&
+               0 <= HttpStatus && HttpStatus <= 999 &&
+               0 <= PendingHttpStatus && PendingHttpStatus <= 999)
+
+/// Event returned when feeding an H2RecvEvent or DATA step into GrpcH2CallState.
+type GrpcH2CallEvent =
+    | GrpcCallNone
+    | GrpcCallResponseHeaders of int * GrpcCodecKind * GrpcCompression
+    | GrpcCallMessage of GrpcDecodedFrame
+    | GrpcCallCompleted of GrpcStatus * int * int
+    | GrpcCallCancelled of FaultKind
+    | GrpcCallFailed of GrpcStatus * FaultKind
+
+/// Proof-bearing result of onH2DataStep and onH2Event (B01, B16).
+type GrpcH2StepResult : struct = {
+    Event: GrpcH2CallEvent
+    Call: GrpcH2CallState
+    NextCur: Cursor
+    CallFault: FaultKind
+    CallPhase: GrpcCallPhase
+    NextOffset: int
+    NextLimit: int
+    NextCurFault: FaultKind
+}
+
+signature
+    val createResourceLedger () : GrpcResourceLedger
+    val extractMediaTypeEssence (src: ReadOnlyView<int>) (off: int) (len: int) : int
+
+    val rpcShapeFromDescriptor (desc: GrpcMethodDescriptor) : GrpcRpcShape
+    val parseNativeContentType (src: ReadOnlyView<int>) (off: int) (len: int) : Result<GrpcCodecKind, GrpcStatus>
+    val nativeContentTypeString (codec: GrpcCodecKind) : string
+    val h2ErrorToGrpcStatus (errCode: H2ErrorCode) : GrpcStatus
+
+    val encodeRequestHeadersInto
+        (conn: H2ConnectionState)
+        (encSt: HpackDynamicTableState)
+        (encStorage: HpackDynamicStorage)
+        (scheme: string)
+        (authority: string)
+        (fullPath: string)
+        (codec: GrpcCodecKind)
+        (encoding: GrpcCompression)
+        (hasTimeout: bool)
+        (timeout: GrpcTimeout)
+        (scratch: View<int>)
+        (dst: View<int>)
+        (cur: Cursor) : GrpcStatus * H2ConnectionState * HpackDynamicTableState * Cursor
+
+    val encodeResponseHeadersInto
+        (conn: H2ConnectionState)
+        (encSt: HpackDynamicTableState)
+        (encStorage: HpackDynamicStorage)
+        (codec: GrpcCodecKind)
+        (encoding: GrpcCompression)
+        (scratch: View<int>)
+        (dst: View<int>)
+        (cur: Cursor) : GrpcStatus * H2ConnectionState * HpackDynamicTableState * Cursor
+
+    val encodeTrailersInto
+        (conn: H2ConnectionState)
+        (encSt: HpackDynamicTableState)
+        (encStorage: HpackDynamicStorage)
+        (status: GrpcStatus)
+        (msgSrc: ReadOnlyView<int>)
+        (msgOff: int)
+        (msgLen: int)
+        (scratch: View<int>)
+        (dst: View<int>)
+        (cur: Cursor) : GrpcStatus * H2ConnectionState * HpackDynamicTableState * Cursor
+
+    val encodeTrailersOnlyResponseInto
+        (conn: H2ConnectionState)
+        (encSt: HpackDynamicTableState)
+        (encStorage: HpackDynamicStorage)
+        (codec: GrpcCodecKind)
+        (status: GrpcStatus)
+        (msgSrc: ReadOnlyView<int>)
+        (msgOff: int)
+        (msgLen: int)
+        (scratch: View<int>)
+        (dst: View<int>)
+        (cur: Cursor) : GrpcStatus * H2ConnectionState * HpackDynamicTableState * Cursor
+
+    val parseDecodedRequestHeaders (decodedBuf: ReadOnlyView<int>) (hdrs: HpackHeaderTable) (hdrCount: int) : GrpcRequestMeta
+    val parseDecodedResponseHeaders (decodedBuf: ReadOnlyView<int>) (hdrs: HpackHeaderTable) (hdrCount: int) (endStream: bool) : GrpcResponseHeadMeta
+    val parseDecodedTrailers (decodedBuf: ReadOnlyView<int>) (hdrs: HpackHeaderTable) (hdrCount: int) : GrpcTrailersMeta
+
+    val startClientCallInto
+        (ledger: GrpcResourceLedger)
+        (conn: H2ConnectionState)
+        (streams: H2StreamTable)
+        (encSt: HpackDynamicTableState)
+        (encStorage: HpackDynamicStorage)
+        (desc: GrpcMethodDescriptor)
+        (scheme: string)
+        (authority: string)
+        (codec: GrpcCodecKind)
+        (sendEncoding: GrpcCompression)
+        (hasTimeout: bool)
+        (timeout: GrpcTimeout)
+        (nowMs: int)
+        (maxMessageBytes: int)
+        (scratch: View<int>)
+        (hpackDst: View<int>)
+        (txDst: View<int>)
+        (txCur: Cursor) : Result<GrpcH2CallState * H2ConnectionState * HpackDynamicTableState * Cursor, GrpcStatus>
+
+    val acceptServerCall
+        (ledger: GrpcResourceLedger)
+        (streamId: int)
+        (shape: GrpcRpcShape)
+        (decodedBuf: ReadOnlyView<int>)
+        (hdrs: HpackHeaderTable)
+        (hdrCount: int)
+        (endStream: bool)
+        (nowMs: int)
+        (maxMessageBytes: int) : Result<GrpcH2CallState * GrpcRequestMeta, GrpcStatus>
+
+    val checkCallDeadline (call: GrpcH2CallState) (ledger: GrpcResourceLedger) (nowMs: int) : GrpcH2CallState
+
+    val sendServerResponseHeadersInto
+        (call: GrpcH2CallState)
+        (conn: H2ConnectionState)
+        (streams: H2StreamTable)
+        (encSt: HpackDynamicTableState)
+        (encStorage: HpackDynamicStorage)
+        (sendEncoding: GrpcCompression)
+        (nowMs: int)
+        (scratch: View<int>)
+        (hpackDst: View<int>)
+        (txDst: View<int>)
+        (txCur: Cursor) : Result<GrpcH2CallState * H2ConnectionState * HpackDynamicTableState * Cursor, GrpcStatus>
+
+    val sendCallMessageInto
+        (call: GrpcH2CallState)
+        (conn: H2ConnectionState)
+        (streams: H2StreamTable)
+        (payload: ReadOnlyView<int>)
+        (payloadOff: int)
+        (payloadLen: int)
+        (compressed: bool)
+        (endStream: bool)
+        (nowMs: int)
+        (frameScratch: View<int>)
+        (txDst: View<int>)
+        (txCur: Cursor) : Result<GrpcH2CallState * H2ConnectionState * Cursor, GrpcStatus>
+
+    val sendServerTrailersInto
+        (call: GrpcH2CallState)
+        (ledger: GrpcResourceLedger)
+        (conn: H2ConnectionState)
+        (streams: H2StreamTable)
+        (encSt: HpackDynamicTableState)
+        (encStorage: HpackDynamicStorage)
+        (status: GrpcStatus)
+        (msgSrc: ReadOnlyView<int>)
+        (msgOff: int)
+        (msgLen: int)
+        (scratch: View<int>)
+        (hpackDst: View<int>)
+        (txDst: View<int>)
+        (txCur: Cursor) : Result<GrpcH2CallState * H2ConnectionState * HpackDynamicTableState * Cursor, GrpcStatus>
+
+    val sendServerTrailersOnlyInto
+        (call: GrpcH2CallState)
+        (ledger: GrpcResourceLedger)
+        (conn: H2ConnectionState)
+        (streams: H2StreamTable)
+        (encSt: HpackDynamicTableState)
+        (encStorage: HpackDynamicStorage)
+        (status: GrpcStatus)
+        (msgSrc: ReadOnlyView<int>)
+        (msgOff: int)
+        (msgLen: int)
+        (scratch: View<int>)
+        (hpackDst: View<int>)
+        (txDst: View<int>)
+        (txCur: Cursor) : Result<GrpcH2CallState * H2ConnectionState * HpackDynamicTableState * Cursor, GrpcStatus>
+
+    val cancelCallInto
+        (call: GrpcH2CallState)
+        (ledger: GrpcResourceLedger)
+        (conn: H2ConnectionState)
+        (streams: H2StreamTable)
+        (txDst: View<int>)
+        (txCur: Cursor) : Result<GrpcH2CallState * H2ConnectionState * Cursor, GrpcStatus>
+
+    val onCallTransportEofInto
+        (call: GrpcH2CallState)
+        (ledger: GrpcResourceLedger)
+        (conn: H2ConnectionState)
+        (streams: H2StreamTable)
+        (txDst: View<int>)
+        (txCur: Cursor) : GrpcH2CallEvent * GrpcH2CallState * H2ConnectionState * Cursor
+
+    val onH2DataStep
+        (call: GrpcH2CallState)
+        (ledger: GrpcResourceLedger)
+        (sid: int)
+        (rxSrc: ReadOnlyView<int>)
+        (dataCur: Cursor)
+        (endStream: bool)
+        (assemblyBuf: View<int>)
+        (msgBuf: View<int>)
+        (nowMs: int) : GrpcH2StepResult
+
+    val onH2EventData
+        (call: GrpcH2CallState)
+        (ledger: GrpcResourceLedger)
+        (sid: int)
+        (dataOff: int)
+        (dataLen: int)
+        (endStream: bool)
+        (rxSrc: ReadOnlyView<int>)
+        (assemblyBuf: View<int>)
+        (msgBuf: View<int>)
+        (nowMs: int) : GrpcH2StepResult
+
+    val onH2Event
+        (call: GrpcH2CallState)
+        (ledger: GrpcResourceLedger)
+        (ev: H2RecvEvent)
+        (rxSrc: ReadOnlyView<int>)
+        (decodedBuf: ReadOnlyView<int>)
+        (decodedHeaders: HpackHeaderTable)
+        (assemblyBuf: View<int>)
+        (msgBuf: View<int>)
+        (nowMs: int) : GrpcH2StepResult
+end
+module GrpcNativeH2 : gradeZero =
+    let createResourceLedger () : GrpcResourceLedger =
+        { ActiveStreams = 0; ActiveContinuations = 0; ActiveArenas = 0 }
+
+    let acquireResources (ledger: GrpcResourceLedger) : unit =
+        ledger.ActiveStreams <- ledger.ActiveStreams + 1
+        ledger.ActiveContinuations <- ledger.ActiveContinuations + 1
+        ledger.ActiveArenas <- ledger.ActiveArenas + 1
+
+    let releaseCallResources (call: GrpcH2CallState) (ledger: GrpcResourceLedger) : GrpcH2CallState =
+        ensure (fun r -> r.Fault = call.Fault && r.Phase = call.Phase && r.ContinuationActive = false && r.ArenaReserved = false && r.StreamReleased = true)
+        if call.ContinuationActive && ledger.ActiveContinuations > 0 then
+            ledger.ActiveContinuations <- ledger.ActiveContinuations - 1
+        if call.ArenaReserved && ledger.ActiveArenas > 0 then
+            ledger.ActiveArenas <- ledger.ActiveArenas - 1
+        if not call.StreamReleased && ledger.ActiveStreams > 0 then
+            ledger.ActiveStreams <- ledger.ActiveStreams - 1
+        {
+            Role = call.Role; Shape = call.Shape; Codec = call.Codec; StreamId = call.StreamId
+            Phase = call.Phase
+            SendEncoding = call.SendEncoding; RecvEncoding = call.RecvEncoding
+            HasDeadline = call.HasDeadline; DeadlineMs = call.DeadlineMs
+            MessagesSent = call.MessagesSent; MessagesReceived = call.MessagesReceived
+            SawResponseHeaders = call.SawResponseHeaders; SawTrailers = call.SawTrailers
+            TrailersOnly = call.TrailersOnly; HttpStatus = call.HttpStatus; PendingHttpStatus = call.PendingHttpStatus
+            FinalStatus = call.FinalStatus; Decoder = call.Decoder; Fault = call.Fault
+            ContinuationActive = false; ArenaReserved = false; StreamReleased = true
+        }
+
+    let emptyTimeout () : GrpcTimeout =
+        { Value = 0; UnitCode = GRPC_TIMEOUT_UNIT_MILLI; DurationNs = 0; DurationMs = 0 }
+
+    let viewEqStr (v: ReadOnlyView<int>) (off: int) (len: int) (s: string) : bool =
+        let n = View.length v
+        if off < 0 || len < 0 || off > n || len > n - off || len <> s.Length then
+            false
+        else
+            let mutable i = 0
+            let mutable ok = true
+            while i < len && ok do
+                invariant (0 <= i && i <= len)
+                decreases (len - i)
+                if v.[off + i] <> ((int s.[i]) &&& 255) then
+                    ok <- false
+                i <- i + 1
+            ok
+
+    let toLowerAscii (b: int) : int =
+        if b >= 65 && b <= 90 then b + 32 else b
+
+    let viewEqStrLower (v: ReadOnlyView<int>) (off: int) (len: int) (lowerTarget: string) : bool =
+        let n = View.length v
+        if off < 0 || len < 0 || off > n || len > n - off || len <> lowerTarget.Length then
+            false
+        else
+            let mutable i = 0
+            let mutable ok = true
+            while i < len && ok do
+                invariant (0 <= i && i <= len)
+                decreases (len - i)
+                if toLowerAscii v.[off + i] <> ((int lowerTarget.[i]) &&& 255) then
+                    ok <- false
+                i <- i + 1
+            ok
+
+    let isHttpTchar (b: int) : bool =
+        (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
+        b = 33 || b = 35 || b = 36 || b = 37 || b = 38 || b = 39 || b = 42 ||
+        b = 43 || b = 45 || b = 46 || b = 94 || b = 95 || b = 96 || b = 124 || b = 126
+
+    /// Validate RFC 9110 media-type syntax and return the length of the media-type essence
+    /// before any optional `; param=value` parameters (M04). Returns -1 on malformed syntax.
+    let extractMediaTypeEssence (src: ReadOnlyView<int>) (off: int) (len: int) : int =
+        let n = View.length src
+        if off < 0 || len <= 0 || off > n || len > n - off then
+            -1
+        elif src.[off] = 32 || src.[off] = 9 then
+            -1
+        else
+            let endPos = off + len
+            let mutable semi = off
+            while semi < endPos && src.[semi] <> 59 do
+                invariant (off <= semi && semi <= endPos)
+                decreases (endPos - semi)
+                semi <- semi + 1
+            let mutable essEnd = semi
+            while essEnd > off && (src.[essEnd - 1] = 32 || src.[essEnd - 1] = 9) do
+                invariant (off <= essEnd && essEnd <= semi)
+                decreases (essEnd - off)
+                essEnd <- essEnd - 1
+            let essLen = essEnd - off
+            if essLen <= 0 then
+                -1
+            elif semi = endPos then
+                essLen
+            else
+                // Validate each `; key=val` parameter strictly
+                let mutable pos = semi
+                let mutable ok = true
+                while pos < endPos && ok do
+                    if src.[pos] <> 59 then
+                        ok <- false
+                    else
+                        pos <- pos + 1
+                        while pos < endPos && (src.[pos] = 32 || src.[pos] = 9) do
+                            pos <- pos + 1
+                        let nameStart = pos
+                        while pos < endPos && isHttpTchar src.[pos] do
+                            pos <- pos + 1
+                        if pos = nameStart || pos >= endPos || src.[pos] <> 61 then
+                            ok <- false
+                        else
+                            pos <- pos + 1
+                            if pos >= endPos then
+                                ok <- false
+                            elif src.[pos] = 34 then
+                                // Quoted-string parameter value
+                                pos <- pos + 1
+                                let mutable closed = false
+                                while pos < endPos && not closed && ok do
+                                    let b = src.[pos]
+                                    if b = 34 then
+                                        closed <- true
+                                        pos <- pos + 1
+                                    elif b = 92 then
+                                        if pos + 1 >= endPos then ok <- false
+                                        else pos <- pos + 2
+                                    elif b < 32 || b = 127 || b > 255 then
+                                        ok <- false
+                                    else
+                                        pos <- pos + 1
+                                if not closed then ok <- false
+                            else
+                                let valStart = pos
+                                while pos < endPos && isHttpTchar src.[pos] do
+                                    pos <- pos + 1
+                                if pos = valStart then ok <- false
+                        while pos < endPos && ok && (src.[pos] = 32 || src.[pos] = 9) do
+                            pos <- pos + 1
+                if ok then essLen else -1
+
+    let writeStrToScratch (scratch: View<int>) (off: int) (s: string) : int =
+        let n = View.length scratch
+        if off < 0 || off > n || s.Length > n - off then
+            -1
+        else
+            let mutable i = 0
+            while i < s.Length do
+                invariant (0 <= i && i <= s.Length)
+                decreases (s.Length - i)
+                scratch.[off + i] <- (int s.[i]) &&& 255
+                i <- i + 1
+            off + s.Length
+
+    let rpcShapeFromDescriptor (desc: GrpcMethodDescriptor) : GrpcRpcShape =
+        if desc.ClientStreaming && desc.ServerStreaming then GrpcRpcShape.RpcBidiStreaming
+        elif desc.ServerStreaming then GrpcRpcShape.RpcServerStreaming
+        elif desc.ClientStreaming then GrpcRpcShape.RpcClientStreaming
+        else GrpcRpcShape.RpcUnary
+
+    let isSingleRecvShape (role: H2Role) (shape: GrpcRpcShape) : bool =
+        if role = H2Role.H2RoleClient then
+            shape = GrpcRpcShape.RpcUnary || shape = GrpcRpcShape.RpcClientStreaming
+        else
+            shape = GrpcRpcShape.RpcUnary || shape = GrpcRpcShape.RpcServerStreaming
+
+    let isTerminalPhase (phase: GrpcCallPhase) : bool =
+        phase = GrpcCallPhase.CallCompleted ||
+        phase = GrpcCallPhase.CallCancelled ||
+        phase = GrpcCallPhase.CallFaulted
+
+    /// Strict native HTTP/2 gRPC content-type validator (TR-022 & M04):
+    /// ASCII case-insensitive essence with optional validated parameters; zero silent downgrade from grpc-web or connect.
+    let parseNativeContentType (src: ReadOnlyView<int>) (off: int) (len: int) : Result<GrpcCodecKind, GrpcStatus> =
+        let essLen = extractMediaTypeEssence src off len
+        if essLen < 0 then
+            Error GrpcStatus.GrpcInvalidArgument
+        elif viewEqStrLower src off essLen "application/grpc" || viewEqStrLower src off essLen "application/grpc+proto" then
+            Ok GrpcCodecKind.CodecProto
+        elif viewEqStrLower src off essLen "application/grpc+bare" then
+            Ok GrpcCodecKind.CodecBare
+        else
+            Error GrpcStatus.GrpcInvalidArgument
+
+    let nativeContentTypeString (codec: GrpcCodecKind) : string =
+        match codec with
+        | GrpcCodecKind.CodecBare -> "application/grpc+bare"
+        | _ -> "application/grpc+proto"
+
+    let h2ErrorToGrpcStatus (errCode: H2ErrorCode) : GrpcStatus =
+        match errCode with
+        | H2ErrorCode.H2NoError -> GrpcStatus.GrpcInternal
+        | H2ErrorCode.H2Cancel -> GrpcStatus.GrpcCancelled
+        | H2ErrorCode.H2RefusedStream -> GrpcStatus.GrpcUnavailable
+        | H2ErrorCode.H2EnhanceYourCalm -> GrpcStatus.GrpcResourceExhausted
+        | H2ErrorCode.H2InadequateSecurity -> GrpcStatus.GrpcPermissionDenied
+        | H2ErrorCode.H2ProtocolError -> GrpcStatus.GrpcInternal
+        | H2ErrorCode.H2InternalError -> GrpcStatus.GrpcInternal
+        | H2ErrorCode.H2FlowControlError -> GrpcStatus.GrpcInternal
+        | H2ErrorCode.H2FrameSizeError -> GrpcStatus.GrpcInternal
+        | H2ErrorCode.H2CompressionError -> GrpcStatus.GrpcInternal
+        | H2ErrorCode.H2ConnectError -> GrpcStatus.GrpcInternal
+        | _ -> GrpcStatus.GrpcInternal
+
+    let encodePairStr
+        (blk: HpackEncodeBlockState)
+        (encSt: HpackDynamicTableState)
+        (encStorage: HpackDynamicStorage)
+        (scratch: View<int>)
+        (dst: View<int>)
+        (cur: Cursor)
+        (name: string)
+        (value: string) : HpackError * HpackEncodeBlockState * HpackDynamicTableState * Cursor =
+        let nameEnd = writeStrToScratch scratch 0 name
+        if nameEnd < 0 then
+            (HpackError.HpackErrOutputBufferTooSmall, blk, encSt, Faults.fail cur FaultKind.FaultBoundsExceeded)
+        else
+            let valEnd = writeStrToScratch scratch nameEnd value
+            if valEnd < 0 then
+                (HpackError.HpackErrOutputBufferTooSmall, blk, encSt, Faults.fail cur FaultKind.FaultBoundsExceeded)
+            else
+                let ro = View.asReadOnly scratch
+                HpackCodec.encodeBlockHeaderInto blk encSt encStorage dst cur ro 0 name.Length ro nameEnd value.Length HpackIndexMode.HpackWithoutIndexing false
+
+    let encodePairNameStrValView
+        (blk: HpackEncodeBlockState)
+        (encSt: HpackDynamicTableState)
+        (encStorage: HpackDynamicStorage)
+        (scratch: View<int>)
+        (dst: View<int>)
+        (cur: Cursor)
+        (name: string)
+        (valSrc: ReadOnlyView<int>)
+        (valOff: int)
+        (valLen: int) : HpackError * HpackEncodeBlockState * HpackDynamicTableState * Cursor =
+        let nameEnd = writeStrToScratch scratch 0 name
+        if nameEnd < 0 then
+            (HpackError.HpackErrOutputBufferTooSmall, blk, encSt, Faults.fail cur FaultKind.FaultBoundsExceeded)
+        else
+            let roName = View.asReadOnly scratch
+            HpackCodec.encodeBlockHeaderInto blk encSt encStorage dst cur roName 0 name.Length valSrc valOff valLen HpackIndexMode.HpackWithoutIndexing false
+
+    let statusDecimalString (s: GrpcStatus) : string =
+        match s with
+        | GrpcStatus.GrpcOk -> "0"
+        | GrpcStatus.GrpcCancelled -> "1"
+        | GrpcStatus.GrpcUnknown -> "2"
+        | GrpcStatus.GrpcInvalidArgument -> "3"
+        | GrpcStatus.GrpcDeadlineExceeded -> "4"
+        | GrpcStatus.GrpcNotFound -> "5"
+        | GrpcStatus.GrpcAlreadyExists -> "6"
+        | GrpcStatus.GrpcPermissionDenied -> "7"
+        | GrpcStatus.GrpcResourceExhausted -> "8"
+        | GrpcStatus.GrpcFailedPrecondition -> "9"
+        | GrpcStatus.GrpcAborted -> "10"
+        | GrpcStatus.GrpcOutOfRange -> "11"
+        | GrpcStatus.GrpcUnimplemented -> "12"
+        | GrpcStatus.GrpcInternal -> "13"
+        | GrpcStatus.GrpcUnavailable -> "14"
+        | GrpcStatus.GrpcDataLoss -> "15"
+        | GrpcStatus.GrpcUnauthenticated -> "16"
+        | _ -> "2"
+
+    let encodeRequestHeadersInto
+        (conn: H2ConnectionState)
+        (encSt: HpackDynamicTableState)
+        (encStorage: HpackDynamicStorage)
+        (scheme: string)
+        (authority: string)
+        (fullPath: string)
+        (codec: GrpcCodecKind)
+        (encoding: GrpcCompression)
+        (hasTimeout: bool)
+        (timeout: GrpcTimeout)
+        (scratch: View<int>)
+        (dst: View<int>)
+        (cur: Cursor) : GrpcStatus * H2ConnectionState * HpackDynamicTableState * Cursor =
+        if fullPath.Length = 0 || ((int fullPath.[0]) &&& 255) <> 47 || authority.Length = 0 then
+            (GrpcStatus.GrpcInvalidArgument, conn, encSt, Faults.fail cur FaultKind.FaultInvalidSyntax)
+        else
+            let blk0 = HpackCodec.beginEncodeBlock ()
+            let (e0, conn1, blk1, enc1, c1) = H2Connection.flushEncoderTableSizeUpdatesInto conn blk0 encSt encStorage dst cur
+            if e0 <> HpackError.HpackErrNone then
+                (GrpcStatus.GrpcInternal, conn1, enc1, c1)
+            else
+                let (e1, blk2, enc2, c2) = encodePairStr blk1 enc1 encStorage scratch dst c1 ":method" "POST"
+                let (e2, blk3, enc3, c3) =
+                    if e1 <> HpackError.HpackErrNone then (e1, blk2, enc2, c2)
+                    else encodePairStr blk2 enc2 encStorage scratch dst c2 ":scheme" scheme
+                let (e3, blk4, enc4, c4) =
+                    if e2 <> HpackError.HpackErrNone then (e2, blk3, enc3, c3)
+                    else encodePairStr blk3 enc3 encStorage scratch dst c3 ":path" fullPath
+                let (e4, blk5, enc5, c5) =
+                    if e3 <> HpackError.HpackErrNone then (e3, blk4, enc4, c4)
+                    else encodePairStr blk4 enc4 encStorage scratch dst c4 ":authority" authority
+                let (e5, blk6, enc6, c6) =
+                    if e4 <> HpackError.HpackErrNone then (e4, blk5, enc5, c5)
+                    else encodePairStr blk5 enc5 encStorage scratch dst c5 "content-type" (nativeContentTypeString codec)
+                let (e6, blk7, enc7, c7) =
+                    if e5 <> HpackError.HpackErrNone then (e5, blk6, enc6, c6)
+                    else encodePairStr blk6 enc6 encStorage scratch dst c6 "te" "trailers"
+                if e6 <> HpackError.HpackErrNone then
+                    (GrpcStatus.GrpcInternal, conn1, enc7, c7)
+                else
+                    let (e7, blk8, enc8, c8) =
+                        if encoding = GrpcCompression.CompGzip then
+                            encodePairStr blk7 enc7 encStorage scratch dst c7 "grpc-encoding" "gzip"
+                        else
+                            (HpackError.HpackErrNone, blk7, enc7, c7)
+                    if e7 <> HpackError.HpackErrNone then
+                        (GrpcStatus.GrpcInternal, conn1, enc8, c8)
+                    elif not hasTimeout then
+                        (GrpcStatus.GrpcOk, conn1, enc8, c8)
+                    else
+                        let nameLen = 12 // "grpc-timeout"
+                        if View.length scratch < nameLen + 16 then
+                            (GrpcStatus.GrpcInternal, conn1, enc8, Faults.fail c8 FaultKind.FaultBoundsExceeded)
+                        else
+                            let tCur0 = Faults.createAt nameLen (View.length scratch)
+                            match GrpcFraming.formatGrpcTimeoutInto timeout scratch tCur0 with
+                            | Error st -> (st, conn1, enc8, Faults.fail c8 FaultKind.FaultInvalidSyntax)
+                            | Ok tCur1 ->
+                                let tLen = tCur1.Offset - nameLen
+                                let roScr = View.asReadOnly scratch
+                                let (e8, _, enc9, c9) = encodePairNameStrValView blk8 enc8 encStorage scratch dst c8 "grpc-timeout" roScr nameLen tLen
+                                if e8 <> HpackError.HpackErrNone then
+                                    (GrpcStatus.GrpcInternal, conn1, enc9, c9)
+                                else
+                                    (GrpcStatus.GrpcOk, conn1, enc9, c9)
+
+    let encodeResponseHeadersInto
+        (conn: H2ConnectionState)
+        (encSt: HpackDynamicTableState)
+        (encStorage: HpackDynamicStorage)
+        (codec: GrpcCodecKind)
+        (encoding: GrpcCompression)
+        (scratch: View<int>)
+        (dst: View<int>)
+        (cur: Cursor) : GrpcStatus * H2ConnectionState * HpackDynamicTableState * Cursor =
+        let blk0 = HpackCodec.beginEncodeBlock ()
+        let (e0, conn1, blk1, enc1, c1) = H2Connection.flushEncoderTableSizeUpdatesInto conn blk0 encSt encStorage dst cur
+        if e0 <> HpackError.HpackErrNone then
+            (GrpcStatus.GrpcInternal, conn1, enc1, c1)
+        else
+            let (e1, blk2, enc2, c2) = encodePairStr blk1 enc1 encStorage scratch dst c1 ":status" "200"
+            let (e2, blk3, enc3, c3) =
+                if e1 <> HpackError.HpackErrNone then (e1, blk2, enc2, c2)
+                else encodePairStr blk2 enc2 encStorage scratch dst c2 "content-type" (nativeContentTypeString codec)
+            let (e3, _, enc4, c4) =
+                if e2 <> HpackError.HpackErrNone then (e2, blk3, enc3, c3)
+                elif encoding = GrpcCompression.CompGzip then
+                    encodePairStr blk3 enc3 encStorage scratch dst c3 "grpc-encoding" "gzip"
+                else
+                    (HpackError.HpackErrNone, blk3, enc3, c3)
+            if e3 <> HpackError.HpackErrNone then
+                (GrpcStatus.GrpcInternal, conn1, enc4, c4)
+            else
+                (GrpcStatus.GrpcOk, conn1, enc4, c4)
+
+    let encodeTrailersInto
+        (conn: H2ConnectionState)
+        (encSt: HpackDynamicTableState)
+        (encStorage: HpackDynamicStorage)
+        (status: GrpcStatus)
+        (msgSrc: ReadOnlyView<int>)
+        (msgOff: int)
+        (msgLen: int)
+        (scratch: View<int>)
+        (dst: View<int>)
+        (cur: Cursor) : GrpcStatus * H2ConnectionState * HpackDynamicTableState * Cursor =
+        let blk0 = HpackCodec.beginEncodeBlock ()
+        let (e0, conn1, blk1, enc1, c1) = H2Connection.flushEncoderTableSizeUpdatesInto conn blk0 encSt encStorage dst cur
+        if e0 <> HpackError.HpackErrNone then
+            (GrpcStatus.GrpcInternal, conn1, enc1, c1)
+        else
+            let (e1, blk2, enc2, c2) = encodePairStr blk1 enc1 encStorage scratch dst c1 "grpc-status" (statusDecimalString status)
+            if e1 <> HpackError.HpackErrNone then
+                (GrpcStatus.GrpcInternal, conn1, enc2, c2)
+            elif msgLen <= 0 then
+                (GrpcStatus.GrpcOk, conn1, enc2, c2)
+            else
+                let nameLen = 12 // "grpc-message"
+                if View.length scratch <= nameLen then
+                    (GrpcStatus.GrpcInternal, conn1, enc2, Faults.fail c2 FaultKind.FaultBoundsExceeded)
+                else
+                    let pctCur0 = Faults.createAt nameLen (View.length scratch)
+                    match GrpcFraming.percentEncodeMessageInto msgSrc msgOff msgLen scratch pctCur0 with
+                    | Error st -> (st, conn1, enc2, Faults.fail c2 FaultKind.FaultInvalidSyntax)
+                    | Ok pctCur1 ->
+                        let pctLen = pctCur1.Offset - nameLen
+                        let roScr = View.asReadOnly scratch
+                        let (e2, _, enc3, c3) = encodePairNameStrValView blk2 enc2 encStorage scratch dst c2 "grpc-message" roScr nameLen pctLen
+                        if e2 <> HpackError.HpackErrNone then
+                            (GrpcStatus.GrpcInternal, conn1, enc3, c3)
+                        else
+                            (GrpcStatus.GrpcOk, conn1, enc3, c3)
+
+    let encodeTrailersOnlyResponseInto
+        (conn: H2ConnectionState)
+        (encSt: HpackDynamicTableState)
+        (encStorage: HpackDynamicStorage)
+        (codec: GrpcCodecKind)
+        (status: GrpcStatus)
+        (msgSrc: ReadOnlyView<int>)
+        (msgOff: int)
+        (msgLen: int)
+        (scratch: View<int>)
+        (dst: View<int>)
+        (cur: Cursor) : GrpcStatus * H2ConnectionState * HpackDynamicTableState * Cursor =
+        let blk0 = HpackCodec.beginEncodeBlock ()
+        let (e0, conn1, blk1, enc1, c1) = H2Connection.flushEncoderTableSizeUpdatesInto conn blk0 encSt encStorage dst cur
+        if e0 <> HpackError.HpackErrNone then
+            (GrpcStatus.GrpcInternal, conn1, enc1, c1)
+        else
+            let (e1, blk2, enc2, c2) = encodePairStr blk1 enc1 encStorage scratch dst c1 ":status" "200"
+            let (e2, blk3, enc3, c3) =
+                if e1 <> HpackError.HpackErrNone then (e1, blk2, enc2, c2)
+                else encodePairStr blk2 enc2 encStorage scratch dst c2 "content-type" (nativeContentTypeString codec)
+            let (e3, blk4, enc4, c4) =
+                if e2 <> HpackError.HpackErrNone then (e2, blk3, enc3, c3)
+                else encodePairStr blk3 enc3 encStorage scratch dst c3 "grpc-status" (statusDecimalString status)
+            if e3 <> HpackError.HpackErrNone then
+                (GrpcStatus.GrpcInternal, conn1, enc4, c4)
+            elif msgLen <= 0 then
+                (GrpcStatus.GrpcOk, conn1, enc4, c4)
+            else
+                let nameLen = 12
+                if View.length scratch <= nameLen then
+                    (GrpcStatus.GrpcInternal, conn1, enc4, Faults.fail c4 FaultKind.FaultBoundsExceeded)
+                else
+                    let pctCur0 = Faults.createAt nameLen (View.length scratch)
+                    match GrpcFraming.percentEncodeMessageInto msgSrc msgOff msgLen scratch pctCur0 with
+                    | Error st -> (st, conn1, enc4, Faults.fail c4 FaultKind.FaultInvalidSyntax)
+                    | Ok pctCur1 ->
+                        let pctLen = pctCur1.Offset - nameLen
+                        let roScr = View.asReadOnly scratch
+                        let (e4, _, enc5, c5) = encodePairNameStrValView blk4 enc4 encStorage scratch dst c4 "grpc-message" roScr nameLen pctLen
+                        if e4 <> HpackError.HpackErrNone then
+                            (GrpcStatus.GrpcInternal, conn1, enc5, c5)
+                        else
+                            (GrpcStatus.GrpcOk, conn1, enc5, c5)
+
+    let parseThreeDigitStatus (v: ReadOnlyView<int>) (off: int) (len: int) : int =
+        let n = View.length v
+        if len <> 3 || off < 0 || off > n || 3 > n - off then -1
+        else
+            let d0 = v.[off] - 48
+            let d1 = v.[off + 1] - 48
+            let d2 = v.[off + 2] - 48
+            if d0 < 1 || d0 > 5 || d1 < 0 || d1 > 9 || d2 < 0 || d2 > 9 then -1
+            else d0 * 100 + d1 * 10 + d2
+
+    let parseDecodedRequestHeaders (decodedBuf: ReadOnlyView<int>) (hdrs: HpackHeaderTable) (hdrCount: int) : GrpcRequestMeta =
+        let cap = if hdrs.Cap > 0 then hdrs.Cap else 0
+        let safeCnt = if hdrCount <= 0 then 0 elif hdrCount > cap then cap else hdrCount
+        let mutable methodIsPost = false
+        let mutable sawMethod = false
+        let mutable pathOff = 0
+        let mutable pathLen = 0
+        let mutable authOff = 0
+        let mutable authLen = 0
+        let mutable sawContentType = false
+        let mutable codec = GrpcCodecKind.CodecProto
+        let mutable sawTeTrailers = false
+        let mutable encoding = GrpcCompression.CompIdentity
+        let mutable hasTimeout = false
+        let mutable timeout = emptyTimeout ()
+        let mutable errStatus = GrpcStatus.GrpcOk
+        let mutable i = 0
+        while i < safeCnt && errStatus = GrpcStatus.GrpcOk do
+            invariant (0 <= i && i <= safeCnt)
+            decreases (safeCnt - i)
+            let nOff = hdrs.NameOff.[i]
+            let nLen = hdrs.NameLen.[i]
+            let vOff = hdrs.ValOff.[i]
+            let vLen = hdrs.ValLen.[i]
+            if nOff >= 0 && nLen >= 0 && vOff >= 0 && vLen >= 0 then
+                if viewEqStr decodedBuf nOff nLen ":method" then
+                    sawMethod <- true
+                    methodIsPost <- viewEqStr decodedBuf vOff vLen "POST"
+                elif viewEqStr decodedBuf nOff nLen ":path" then
+                    pathOff <- vOff
+                    pathLen <- vLen
+                elif viewEqStr decodedBuf nOff nLen ":authority" then
+                    authOff <- vOff
+                    authLen <- vLen
+                elif viewEqStr decodedBuf nOff nLen "content-type" then
+                    sawContentType <- true
+                    match parseNativeContentType decodedBuf vOff vLen with
+                    | Ok c -> codec <- c
+                    | Error st -> errStatus <- st
+                elif viewEqStr decodedBuf nOff nLen "te" then
+                    if viewEqStrLower decodedBuf vOff vLen "trailers" then
+                        sawTeTrailers <- true
+                elif viewEqStr decodedBuf nOff nLen "grpc-encoding" then
+                    match GrpcFraming.parseGrpcEncoding decodedBuf vOff vLen with
+                    | Ok enc -> encoding <- enc
+                    | Error st -> errStatus <- st
+                elif viewEqStr decodedBuf nOff nLen "grpc-timeout" then
+                    match GrpcFraming.parseGrpcTimeout decodedBuf vOff vLen with
+                    | Ok t ->
+                        hasTimeout <- true
+                        timeout <- t
+                    | Error st -> errStatus <- st
+            i <- i + 1
+
+        let safePathOff = if pathOff >= 0 then pathOff else 0
+        let safePathLen = if pathLen >= 0 then pathLen else 0
+        let safeAuthOff = if authOff >= 0 then authOff else 0
+        let safeAuthLen = if authLen >= 0 then authLen else 0
+        if errStatus <> GrpcStatus.GrpcOk then
+            { Valid = false; ErrorStatus = errStatus; PathOff = safePathOff; PathLen = safePathLen; AuthorityOff = safeAuthOff; AuthorityLen = safeAuthLen; Codec = codec; Encoding = encoding; HasTimeout = hasTimeout; Timeout = timeout }
+        elif not sawMethod || not methodIsPost then
+            { Valid = false; ErrorStatus = GrpcStatus.GrpcInvalidArgument; PathOff = safePathOff; PathLen = safePathLen; AuthorityOff = safeAuthOff; AuthorityLen = safeAuthLen; Codec = codec; Encoding = encoding; HasTimeout = hasTimeout; Timeout = timeout }
+        elif safePathLen <= 0 || safePathOff >= View.length decodedBuf || decodedBuf.[safePathOff] <> 47 then
+            { Valid = false; ErrorStatus = GrpcStatus.GrpcInvalidArgument; PathOff = safePathOff; PathLen = safePathLen; AuthorityOff = safeAuthOff; AuthorityLen = safeAuthLen; Codec = codec; Encoding = encoding; HasTimeout = hasTimeout; Timeout = timeout }
+        elif not sawContentType then
+            { Valid = false; ErrorStatus = GrpcStatus.GrpcInvalidArgument; PathOff = safePathOff; PathLen = safePathLen; AuthorityOff = safeAuthOff; AuthorityLen = safeAuthLen; Codec = codec; Encoding = encoding; HasTimeout = hasTimeout; Timeout = timeout }
+        elif not sawTeTrailers then
+            { Valid = false; ErrorStatus = GrpcStatus.GrpcInvalidArgument; PathOff = safePathOff; PathLen = safePathLen; AuthorityOff = safeAuthOff; AuthorityLen = safeAuthLen; Codec = codec; Encoding = encoding; HasTimeout = hasTimeout; Timeout = timeout }
+        else
+            { Valid = true; ErrorStatus = GrpcStatus.GrpcOk; PathOff = safePathOff; PathLen = safePathLen; AuthorityOff = safeAuthOff; AuthorityLen = safeAuthLen; Codec = codec; Encoding = encoding; HasTimeout = hasTimeout; Timeout = timeout }
+
+    /// Parse native HTTP/2 response HEADERS (B06: explicit grpc-status takes precedence over HTTP status fallback;
+    /// M02: duplicate grpc-status headers are strictly rejected).
+    let parseDecodedResponseHeaders (decodedBuf: ReadOnlyView<int>) (hdrs: HpackHeaderTable) (hdrCount: int) (endStream: bool) : GrpcResponseHeadMeta =
+        let cap = if hdrs.Cap > 0 then hdrs.Cap else 0
+        let safeCnt = if hdrCount <= 0 then 0 elif hdrCount > cap then cap else hdrCount
+        let mutable httpStatus = 0
+        let mutable sawStatus = false
+        let mutable badHttpStatus = false
+        let mutable sawContentType = false
+        let mutable ctErr = GrpcStatus.GrpcOk
+        let mutable codec = GrpcCodecKind.CodecProto
+        let mutable encErr = GrpcStatus.GrpcOk
+        let mutable encoding = GrpcCompression.CompIdentity
+        let mutable hasGrpcStatus = false
+        let mutable badGrpcStatus = false
+        let mutable trailerStatus = GrpcStatus.GrpcInternal
+        let mutable msgOff = 0
+        let mutable msgLen = 0
+        let mutable i = 0
+        while i < safeCnt do
+            invariant (0 <= i && i <= safeCnt)
+            decreases (safeCnt - i)
+            let nOff = hdrs.NameOff.[i]
+            let nLen = hdrs.NameLen.[i]
+            let vOff = hdrs.ValOff.[i]
+            let vLen = hdrs.ValLen.[i]
+            if nOff >= 0 && nLen >= 0 && vOff >= 0 && vLen >= 0 then
+                if viewEqStr decodedBuf nOff nLen ":status" then
+                    let st = parseThreeDigitStatus decodedBuf vOff vLen
+                    if st >= 100 && st <= 599 then
+                        sawStatus <- true
+                        httpStatus <- st
+                    else
+                        badHttpStatus <- true
+                elif viewEqStr decodedBuf nOff nLen "content-type" then
+                    sawContentType <- true
+                    match parseNativeContentType decodedBuf vOff vLen with
+                    | Ok c -> codec <- c
+                    | Error st -> ctErr <- st
+                elif viewEqStr decodedBuf nOff nLen "grpc-encoding" then
+                    match GrpcFraming.parseGrpcEncoding decodedBuf vOff vLen with
+                    | Ok enc -> encoding <- enc
+                    | Error st -> encErr <- st
+                elif viewEqStr decodedBuf nOff nLen "grpc-status" then
+                    if hasGrpcStatus then
+                        // M02: Reject duplicate grpc-status headers instead of silently overwriting
+                        badGrpcStatus <- true
+                    else
+                        match GrpcFraming.parseStatusDecimal decodedBuf vOff vLen with
+                        | Ok gs ->
+                            hasGrpcStatus <- true
+                            trailerStatus <- gs
+                        | Error _ ->
+                            badGrpcStatus <- true
+                elif viewEqStr decodedBuf nOff nLen "grpc-message" then
+                    msgOff <- vOff
+                    msgLen <- vLen
+            i <- i + 1
+
+        let safeHttp = if httpStatus >= 0 && httpStatus <= 999 then httpStatus else 0
+        let safeMsgOff = if msgOff >= 0 then msgOff else 0
+        let safeMsgLen = if msgLen >= 0 then msgLen else 0
+        if not sawStatus || badHttpStatus then
+            { Valid = false; DeferHttpFallback = false; ErrorStatus = GrpcStatus.GrpcInternal; HttpStatus = 0; Codec = codec; Encoding = encoding; IsTrailersOnly = endStream; HasGrpcStatus = hasGrpcStatus; TrailerStatus = GrpcStatus.GrpcInternal; MessageOff = safeMsgOff; MessageLen = safeMsgLen }
+        elif badGrpcStatus then
+            { Valid = false; DeferHttpFallback = false; ErrorStatus = GrpcStatus.GrpcInternal; HttpStatus = safeHttp; Codec = codec; Encoding = encoding; IsTrailersOnly = endStream; HasGrpcStatus = false; TrailerStatus = GrpcStatus.GrpcInternal; MessageOff = safeMsgOff; MessageLen = safeMsgLen }
+        elif safeHttp <> 200 then
+            // B06: Per HTTP-to-gRPC status mapping spec, an explicit valid grpc-status MUST take precedence
+            // over httpStatusToGrpcStatus; when END_STREAM = false and grpc-status is absent, defer fallback
+            // until the terminal boundary so subsequent trailing HEADERS with explicit grpc-status still win.
+            let resolved =
+                if hasGrpcStatus then trailerStatus
+                else GrpcFraming.httpStatusToGrpcStatus safeHttp
+            let deferFallback = (not hasGrpcStatus) && (not endStream)
+            { Valid = false; DeferHttpFallback = deferFallback; ErrorStatus = resolved; HttpStatus = safeHttp; Codec = codec; Encoding = encoding; IsTrailersOnly = endStream; HasGrpcStatus = hasGrpcStatus; TrailerStatus = resolved; MessageOff = safeMsgOff; MessageLen = safeMsgLen }
+        elif ctErr <> GrpcStatus.GrpcOk then
+            { Valid = false; DeferHttpFallback = false; ErrorStatus = ctErr; HttpStatus = safeHttp; Codec = codec; Encoding = encoding; IsTrailersOnly = endStream; HasGrpcStatus = hasGrpcStatus; TrailerStatus = ctErr; MessageOff = safeMsgOff; MessageLen = safeMsgLen }
+        elif encErr <> GrpcStatus.GrpcOk then
+            { Valid = false; DeferHttpFallback = false; ErrorStatus = encErr; HttpStatus = safeHttp; Codec = codec; Encoding = encoding; IsTrailersOnly = endStream; HasGrpcStatus = hasGrpcStatus; TrailerStatus = encErr; MessageOff = safeMsgOff; MessageLen = safeMsgLen }
+        elif not sawContentType then
+            { Valid = false; DeferHttpFallback = false; ErrorStatus = GrpcStatus.GrpcInvalidArgument; HttpStatus = safeHttp; Codec = codec; Encoding = encoding; IsTrailersOnly = endStream; HasGrpcStatus = hasGrpcStatus; TrailerStatus = GrpcStatus.GrpcInvalidArgument; MessageOff = safeMsgOff; MessageLen = safeMsgLen }
+        elif endStream && not hasGrpcStatus then
+            { Valid = false; DeferHttpFallback = false; ErrorStatus = GrpcStatus.GrpcInternal; HttpStatus = safeHttp; Codec = codec; Encoding = encoding; IsTrailersOnly = true; HasGrpcStatus = false; TrailerStatus = GrpcStatus.GrpcInternal; MessageOff = safeMsgOff; MessageLen = safeMsgLen }
+        else
+            { Valid = true; DeferHttpFallback = false; ErrorStatus = GrpcStatus.GrpcOk; HttpStatus = safeHttp; Codec = codec; Encoding = encoding; IsTrailersOnly = endStream; HasGrpcStatus = hasGrpcStatus; TrailerStatus = trailerStatus; MessageOff = safeMsgOff; MessageLen = safeMsgLen }
+
+    /// Parse trailing HEADERS (M02: rejects duplicate grpc-status headers).
+    let parseDecodedTrailers (decodedBuf: ReadOnlyView<int>) (hdrs: HpackHeaderTable) (hdrCount: int) : GrpcTrailersMeta =
+        let cap = if hdrs.Cap > 0 then hdrs.Cap else 0
+        let safeCnt = if hdrCount <= 0 then 0 elif hdrCount > cap then cap else hdrCount
+        let mutable hasStatus = false
+        let mutable status = GrpcStatus.GrpcInternal
+        let mutable badStatus = false
+        let mutable msgOff = 0
+        let mutable msgLen = 0
+        let mutable i = 0
+        while i < safeCnt do
+            invariant (0 <= i && i <= safeCnt)
+            decreases (safeCnt - i)
+            let nOff = hdrs.NameOff.[i]
+            let nLen = hdrs.NameLen.[i]
+            let vOff = hdrs.ValOff.[i]
+            let vLen = hdrs.ValLen.[i]
+            if nOff >= 0 && nLen >= 0 && vOff >= 0 && vLen >= 0 then
+                if viewEqStr decodedBuf nOff nLen "grpc-status" then
+                    if hasStatus then
+                        // M02: Duplicate grpc-status trailer rejected
+                        badStatus <- true
+                    else
+                        match GrpcFraming.parseStatusDecimal decodedBuf vOff vLen with
+                        | Ok gs ->
+                            hasStatus <- true
+                            status <- gs
+                        | Error _ ->
+                            badStatus <- true
+                elif viewEqStr decodedBuf nOff nLen "grpc-message" then
+                    msgOff <- vOff
+                    msgLen <- vLen
+            i <- i + 1
+        let safeMsgOff = if msgOff >= 0 then msgOff else 0
+        let safeMsgLen = if msgLen >= 0 then msgLen else 0
+        if badStatus || not hasStatus then
+            { HasGrpcStatus = false; Status = GrpcStatus.GrpcInternal; MessageOff = safeMsgOff; MessageLen = safeMsgLen }
+        else
+            { HasGrpcStatus = true; Status = status; MessageOff = safeMsgOff; MessageLen = safeMsgLen }
+
+    let startClientCallInto
+        (ledger: GrpcResourceLedger)
+        (conn: H2ConnectionState)
+        (streams: H2StreamTable)
+        (encSt: HpackDynamicTableState)
+        (encStorage: HpackDynamicStorage)
+        (desc: GrpcMethodDescriptor)
+        (scheme: string)
+        (authority: string)
+        (codec: GrpcCodecKind)
+        (sendEncoding: GrpcCompression)
+        (hasTimeout: bool)
+        (timeout: GrpcTimeout)
+        (nowMs: int)
+        (maxMessageBytes: int)
+        (scratch: View<int>)
+        (hpackDst: View<int>)
+        (txDst: View<int>)
+        (txCur: Cursor) : Result<GrpcH2CallState * H2ConnectionState * HpackDynamicTableState * Cursor, GrpcStatus> =
+        match GrpcFraming.createFrameDecoder maxMessageBytes false false with
+        | Error st -> Error st
+        | Ok dec0 ->
+            let deadlineRes : Result<int, GrpcStatus> =
+                if hasTimeout then GrpcFraming.timeoutToDeadlineMs nowMs timeout
+                else Ok 0
+            match deadlineRes with
+            | Error st -> Error st
+            | Ok dlMs ->
+                match H2Connection.openLocalStream conn streams with
+                | Error h2Err -> Error (h2ErrorToGrpcStatus h2Err)
+                | Ok (sid, conn1) ->
+                    if sid <= 0 || sid > 2147483647 then
+                        Error GrpcStatus.GrpcInternal
+                    else
+                        let hCur0 = Faults.create (View.length hpackDst)
+                        let (encStatus, conn2, enc1, hCur1) =
+                            encodeRequestHeadersInto conn1 encSt encStorage scheme authority desc.FullPath codec sendEncoding hasTimeout timeout scratch hpackDst hCur0
+                        if encStatus <> GrpcStatus.GrpcOk then
+                            Error encStatus
+                        else
+                            let hbRo = View.asReadOnly hpackDst
+                            let (wErr, conn3, txCur1) =
+                                H2Connection.sendRequestHeadersInto conn2 streams enc1 encStorage sid false false false false hbRo 0 hCur1.Offset txDst txCur
+                            if wErr <> H2ErrorCode.H2NoError then
+                                Error (h2ErrorToGrpcStatus wErr)
+                            else
+                                acquireResources ledger
+                                let call : GrpcH2CallState = {
+                                    Role = H2Role.H2RoleClient
+                                    Shape = rpcShapeFromDescriptor desc
+                                    Codec = codec
+                                    StreamId = sid
+                                    Phase = GrpcCallPhase.CallRequestSent
+                                    SendEncoding = sendEncoding
+                                    RecvEncoding = GrpcCompression.CompIdentity
+                                    HasDeadline = hasTimeout
+                                    DeadlineMs = if dlMs < 0 then 0 else dlMs
+                                    MessagesSent = 0
+                                    MessagesReceived = 0
+                                    SawResponseHeaders = false
+                                    SawTrailers = false
+                                    TrailersOnly = false
+                                    HttpStatus = 0
+                                    PendingHttpStatus = 0
+                                    FinalStatus = GrpcStatus.GrpcOk
+                                    Decoder = dec0
+                                    Fault = FaultKind.FaultNone
+                                    ContinuationActive = true
+                                    ArenaReserved = true
+                                    StreamReleased = false
+                                }
+                                Ok (call, conn3, enc1, txCur1)
+
+    let acceptServerCall
+        (ledger: GrpcResourceLedger)
+        (streamId: int)
+        (shape: GrpcRpcShape)
+        (decodedBuf: ReadOnlyView<int>)
+        (hdrs: HpackHeaderTable)
+        (hdrCount: int)
+        (endStream: bool)
+        (nowMs: int)
+        (maxMessageBytes: int) : Result<GrpcH2CallState * GrpcRequestMeta, GrpcStatus> =
+        if streamId <= 0 || streamId > 2147483647 then
+            Error GrpcStatus.GrpcInternal
+        elif endStream && isSingleRecvShape H2Role.H2RoleServer shape then
+            // B05: Unary or ServerStreaming request ended in HEADERS with 0 request messages
+            Error GrpcStatus.GrpcUnimplemented
+        else
+            let meta = parseDecodedRequestHeaders decodedBuf hdrs hdrCount
+            if not meta.Valid then
+                Error meta.ErrorStatus
+            else
+                match GrpcFraming.createFrameDecoder maxMessageBytes false false with
+                | Error st -> Error st
+                | Ok dec0 ->
+                    let dlRes : Result<int, GrpcStatus> =
+                        if meta.HasTimeout then GrpcFraming.timeoutToDeadlineMs nowMs meta.Timeout
+                        else Ok 0
+                    match dlRes with
+                    | Error st -> Error st
+                    | Ok dlMs ->
+                        if meta.HasTimeout && GrpcFraming.isDeadlineExpiredMs nowMs dlMs true then
+                            Error GrpcStatus.GrpcDeadlineExceeded
+                        else
+                            acquireResources ledger
+                            let call : GrpcH2CallState = {
+                                Role = H2Role.H2RoleServer
+                                Shape = shape
+                                Codec = meta.Codec
+                                StreamId = streamId
+                                Phase = GrpcCallPhase.CallRequestRecv
+                                SendEncoding = GrpcCompression.CompIdentity
+                                RecvEncoding = meta.Encoding
+                                HasDeadline = meta.HasTimeout
+                                DeadlineMs = if dlMs < 0 then 0 else dlMs
+                                MessagesSent = 0
+                                MessagesReceived = 0
+                                SawResponseHeaders = false
+                                SawTrailers = false
+                                TrailersOnly = false
+                                HttpStatus = 0
+                                PendingHttpStatus = 0
+                                FinalStatus = GrpcStatus.GrpcOk
+                                Decoder = dec0
+                                Fault = FaultKind.FaultNone
+                                ContinuationActive = true
+                                ArenaReserved = true
+                                StreamReleased = false
+                            }
+                            Ok (call, meta)
+
+    let stickyFailCurH2 (c: Cursor) (reason: FaultKind) : Cursor =
+        ensure (fun r ->
+            r.Offset = c.Offset && r.Limit = c.Limit &&
+            (c.Fault = FaultKind.FaultNone || r.Fault = c.Fault) &&
+            r.Fault <> FaultKind.FaultNone)
+        if c.Fault <> FaultKind.FaultNone then
+            c
+        elif reason = FaultKind.FaultNone then
+            { Offset = c.Offset; Limit = c.Limit; Fault = FaultKind.FaultProtocolViolation }
+        else
+            { Offset = c.Offset; Limit = c.Limit; Fault = reason }
+
+    let callFaulted (call: GrpcH2CallState) (ledger: GrpcResourceLedger) (st: GrpcStatus) (fk: FaultKind) (dec: GrpcFrameDecoderState) : GrpcH2CallState =
+        ensure (fun r ->
+            r.Phase = GrpcCallPhase.CallFaulted &&
+            (call.Fault = FaultKind.FaultNone || r.Fault = call.Fault) &&
+            r.Fault <> FaultKind.FaultNone)
+        if call.Fault <> FaultKind.FaultNone then
+            let faultedDec = GrpcFraming.faultFrameDecoder dec st call.Fault
+            let raw = {
+                Role = call.Role; Shape = call.Shape; Codec = call.Codec; StreamId = call.StreamId
+                Phase = GrpcCallPhase.CallFaulted
+                SendEncoding = call.SendEncoding; RecvEncoding = call.RecvEncoding
+                HasDeadline = call.HasDeadline; DeadlineMs = call.DeadlineMs
+                MessagesSent = call.MessagesSent; MessagesReceived = call.MessagesReceived
+                SawResponseHeaders = call.SawResponseHeaders; SawTrailers = call.SawTrailers
+                TrailersOnly = call.TrailersOnly; HttpStatus = call.HttpStatus; PendingHttpStatus = call.PendingHttpStatus
+                FinalStatus = st; Decoder = faultedDec; Fault = call.Fault
+                ContinuationActive = call.ContinuationActive; ArenaReserved = call.ArenaReserved; StreamReleased = call.StreamReleased
+            }
+            releaseCallResources raw ledger
+        elif fk = FaultKind.FaultNone then
+            let faultedDec = GrpcFraming.faultFrameDecoder dec st FaultKind.FaultProtocolViolation
+            let raw = {
+                Role = call.Role; Shape = call.Shape; Codec = call.Codec; StreamId = call.StreamId
+                Phase = GrpcCallPhase.CallFaulted
+                SendEncoding = call.SendEncoding; RecvEncoding = call.RecvEncoding
+                HasDeadline = call.HasDeadline; DeadlineMs = call.DeadlineMs
+                MessagesSent = call.MessagesSent; MessagesReceived = call.MessagesReceived
+                SawResponseHeaders = call.SawResponseHeaders; SawTrailers = call.SawTrailers
+                TrailersOnly = call.TrailersOnly; HttpStatus = call.HttpStatus; PendingHttpStatus = call.PendingHttpStatus
+                FinalStatus = st; Decoder = faultedDec; Fault = FaultKind.FaultProtocolViolation
+                ContinuationActive = call.ContinuationActive; ArenaReserved = call.ArenaReserved; StreamReleased = call.StreamReleased
+            }
+            releaseCallResources raw ledger
+        else
+            let faultedDec = GrpcFraming.faultFrameDecoder dec st fk
+            let raw = {
+                Role = call.Role; Shape = call.Shape; Codec = call.Codec; StreamId = call.StreamId
+                Phase = GrpcCallPhase.CallFaulted
+                SendEncoding = call.SendEncoding; RecvEncoding = call.RecvEncoding
+                HasDeadline = call.HasDeadline; DeadlineMs = call.DeadlineMs
+                MessagesSent = call.MessagesSent; MessagesReceived = call.MessagesReceived
+                SawResponseHeaders = call.SawResponseHeaders; SawTrailers = call.SawTrailers
+                TrailersOnly = call.TrailersOnly; HttpStatus = call.HttpStatus; PendingHttpStatus = call.PendingHttpStatus
+                FinalStatus = st; Decoder = faultedDec; Fault = fk
+                ContinuationActive = call.ContinuationActive; ArenaReserved = call.ArenaReserved; StreamReleased = call.StreamReleased
+            }
+            releaseCallResources raw ledger
+
+    let callCancelled (call: GrpcH2CallState) (ledger: GrpcResourceLedger) (fk: FaultKind) (dec: GrpcFrameDecoderState) : GrpcH2CallState =
+        ensure (fun r ->
+            r.Phase = GrpcCallPhase.CallCancelled &&
+            (call.Fault = FaultKind.FaultNone || r.Fault = call.Fault))
+        if call.Fault <> FaultKind.FaultNone then
+            let nextDec = GrpcFraming.faultFrameDecoder dec GrpcStatus.GrpcCancelled call.Fault
+            let raw = {
+                Role = call.Role; Shape = call.Shape; Codec = call.Codec; StreamId = call.StreamId
+                Phase = GrpcCallPhase.CallCancelled
+                SendEncoding = call.SendEncoding; RecvEncoding = call.RecvEncoding
+                HasDeadline = call.HasDeadline; DeadlineMs = call.DeadlineMs
+                MessagesSent = call.MessagesSent; MessagesReceived = call.MessagesReceived
+                SawResponseHeaders = call.SawResponseHeaders; SawTrailers = call.SawTrailers
+                TrailersOnly = call.TrailersOnly; HttpStatus = call.HttpStatus; PendingHttpStatus = call.PendingHttpStatus
+                FinalStatus = GrpcStatus.GrpcCancelled; Decoder = nextDec; Fault = call.Fault
+                ContinuationActive = call.ContinuationActive; ArenaReserved = call.ArenaReserved; StreamReleased = call.StreamReleased
+            }
+            releaseCallResources raw ledger
+        else
+            let nextDec =
+                if fk <> FaultKind.FaultNone then GrpcFraming.faultFrameDecoder dec GrpcStatus.GrpcCancelled fk
+                else dec
+            let raw = {
+                Role = call.Role; Shape = call.Shape; Codec = call.Codec; StreamId = call.StreamId
+                Phase = GrpcCallPhase.CallCancelled
+                SendEncoding = call.SendEncoding; RecvEncoding = call.RecvEncoding
+                HasDeadline = call.HasDeadline; DeadlineMs = call.DeadlineMs
+                MessagesSent = call.MessagesSent; MessagesReceived = call.MessagesReceived
+                SawResponseHeaders = call.SawResponseHeaders; SawTrailers = call.SawTrailers
+                TrailersOnly = call.TrailersOnly; HttpStatus = call.HttpStatus; PendingHttpStatus = call.PendingHttpStatus
+                FinalStatus = GrpcStatus.GrpcCancelled; Decoder = nextDec; Fault = fk
+                ContinuationActive = call.ContinuationActive; ArenaReserved = call.ArenaReserved; StreamReleased = call.StreamReleased
+            }
+            releaseCallResources raw ledger
+
+    let checkCallDeadline (call: GrpcH2CallState) (ledger: GrpcResourceLedger) (nowMs: int) : GrpcH2CallState =
+        ensure (fun r ->
+            (call.Fault = FaultKind.FaultNone || r.Fault = call.Fault) &&
+            (call.Phase <> GrpcCallPhase.CallCompleted || r.Phase = GrpcCallPhase.CallCompleted) &&
+            (call.Phase <> GrpcCallPhase.CallCancelled || r.Phase = GrpcCallPhase.CallCancelled) &&
+            (call.Phase <> GrpcCallPhase.CallFaulted || r.Phase = GrpcCallPhase.CallFaulted))
+        if call.Phase = GrpcCallPhase.CallCompleted || call.Phase = GrpcCallPhase.CallCancelled || call.Phase = GrpcCallPhase.CallFaulted then
+            call
+        elif GrpcFraming.isDeadlineExpiredMs nowMs call.DeadlineMs call.HasDeadline then
+            callFaulted call ledger GrpcStatus.GrpcDeadlineExceeded FaultKind.FaultProtocolViolation call.Decoder
+        else
+            call
+
+    let sendServerResponseHeadersInto
+        (call: GrpcH2CallState)
+        (conn: H2ConnectionState)
+        (streams: H2StreamTable)
+        (encSt: HpackDynamicTableState)
+        (encStorage: HpackDynamicStorage)
+        (sendEncoding: GrpcCompression)
+        (nowMs: int)
+        (scratch: View<int>)
+        (hpackDst: View<int>)
+        (txDst: View<int>)
+        (txCur: Cursor) : Result<GrpcH2CallState * H2ConnectionState * HpackDynamicTableState * Cursor, GrpcStatus> =
+        if call.Role <> H2Role.H2RoleServer || call.Phase <> GrpcCallPhase.CallRequestRecv then
+            Error GrpcStatus.GrpcFailedPrecondition
+        elif GrpcFraming.isDeadlineExpiredMs nowMs call.DeadlineMs call.HasDeadline then
+            Error GrpcStatus.GrpcDeadlineExceeded
+        else
+            let hCur0 = Faults.create (View.length hpackDst)
+            let (eSt, conn1, enc1, hCur1) = encodeResponseHeadersInto conn encSt encStorage call.Codec sendEncoding scratch hpackDst hCur0
+            if eSt <> GrpcStatus.GrpcOk then
+                Error eSt
+            else
+                let hbRo = View.asReadOnly hpackDst
+                let (wErr, conn2, txCur1) =
+                    H2Connection.sendResponseHeadersInto conn1 streams enc1 encStorage call.StreamId 200 false hbRo 0 hCur1.Offset txDst txCur
+                if wErr <> H2ErrorCode.H2NoError then
+                    Error (h2ErrorToGrpcStatus wErr)
+                else
+                    let nextCall : GrpcH2CallState = {
+                        Role = call.Role; Shape = call.Shape; Codec = call.Codec; StreamId = call.StreamId
+                        Phase = GrpcCallPhase.CallResponseHeadersSent
+                        SendEncoding = sendEncoding; RecvEncoding = call.RecvEncoding
+                        HasDeadline = call.HasDeadline; DeadlineMs = call.DeadlineMs
+                        MessagesSent = call.MessagesSent; MessagesReceived = call.MessagesReceived
+                        SawResponseHeaders = true; SawTrailers = call.SawTrailers
+                        TrailersOnly = false; HttpStatus = 200; PendingHttpStatus = 0
+                        FinalStatus = call.FinalStatus; Decoder = call.Decoder; Fault = call.Fault
+                        ContinuationActive = call.ContinuationActive; ArenaReserved = call.ArenaReserved; StreamReleased = call.StreamReleased
+                    }
+                    Ok (nextCall, conn2, enc1, txCur1)
+
+    /// Send one gRPC message over HTTP/2 DATA frames (B02: enforces compressed vs SendEncoding consistency;
+    /// B03: validates NativeH2 flags; enforces send-side RPC cardinality).
+    let sendCallMessageInto
+        (call: GrpcH2CallState)
+        (conn: H2ConnectionState)
+        (streams: H2StreamTable)
+        (payload: ReadOnlyView<int>)
+        (payloadOff: int)
+        (payloadLen: int)
+        (compressed: bool)
+        (endStream: bool)
+        (nowMs: int)
+        (frameScratch: View<int>)
+        (txDst: View<int>)
+        (txCur: Cursor) : Result<GrpcH2CallState * H2ConnectionState * Cursor, GrpcStatus> =
+        if isTerminalPhase call.Phase then
+            Error (if call.FinalStatus <> GrpcStatus.GrpcOk then call.FinalStatus else GrpcStatus.GrpcFailedPrecondition)
+        elif GrpcFraming.isDeadlineExpiredMs nowMs call.DeadlineMs call.HasDeadline then
+            Error GrpcStatus.GrpcDeadlineExceeded
+        elif compressed && call.SendEncoding = GrpcCompression.CompIdentity then
+            // B02: Sending compressed=true when SendEncoding=CompIdentity MUST fail closed!
+            Error GrpcStatus.GrpcInvalidArgument
+        elif call.Role = H2Role.H2RoleServer && call.Phase <> GrpcCallPhase.CallResponseHeadersSent then
+            Error GrpcStatus.GrpcFailedPrecondition
+        elif call.Role = H2Role.H2RoleServer && endStream then
+            // Native HTTP/2 gRPC server must end stream with trailing HEADERS carrying grpc-status, not DATA END_STREAM.
+            Error GrpcStatus.GrpcFailedPrecondition
+        elif call.Role = H2Role.H2RoleClient && (call.Shape = GrpcRpcShape.RpcUnary || call.Shape = GrpcRpcShape.RpcServerStreaming) && call.MessagesSent >= 1 then
+            Error GrpcStatus.GrpcFailedPrecondition
+        elif call.Role = H2Role.H2RoleServer && (call.Shape = GrpcRpcShape.RpcUnary || call.Shape = GrpcRpcShape.RpcClientStreaming) && call.MessagesSent >= 1 then
+            Error GrpcStatus.GrpcFailedPrecondition
+        else
+            let flag = if compressed then GRPC_FLAG_COMPRESSED else GRPC_FLAG_UNCOMPRESSED
+            let fCur0 = Faults.create (View.length frameScratch)
+            let encRes = GrpcFraming.encodeFrameInto GrpcWireMode.ModeNativeH2 flag payload payloadOff payloadLen call.Decoder.MaxMessageBytes frameScratch fCur0
+            if encRes.Status <> GrpcStatus.GrpcOk then
+                Error encRes.Status
+            else
+                let frameRo = View.asReadOnly frameScratch
+                let totalLen = encRes.NextCur.Offset
+                let maxChunk = conn.RemoteMaxFrameSize
+                let mutable sent = 0
+                let mutable cConn = conn
+                let mutable cTx = txCur
+                let mutable h2Err = H2ErrorCode.H2NoError
+                if maxChunk <= 0 || totalLen < 0 then
+                    h2Err <- H2ErrorCode.H2FrameSizeError
+                else
+                    while sent < totalLen && h2Err = H2ErrorCode.H2NoError do
+                        let rem = totalLen - sent
+                        let take = if rem <= maxChunk then rem else maxChunk
+                        let isLast = (sent + take = totalLen)
+                        let (wErr, nextConn, nextTx) =
+                            H2Connection.sendDataFrameInto cConn streams call.StreamId (endStream && isLast) frameRo sent take txDst cTx
+                        h2Err <- wErr
+                        cConn <- nextConn
+                        cTx <- nextTx
+                        sent <- sent + take
+                if h2Err <> H2ErrorCode.H2NoError then
+                    Error (h2ErrorToGrpcStatus h2Err)
+                else
+                    let nextCall : GrpcH2CallState = {
+                        Role = call.Role; Shape = call.Shape; Codec = call.Codec; StreamId = call.StreamId
+                        Phase = call.Phase
+                        SendEncoding = call.SendEncoding; RecvEncoding = call.RecvEncoding
+                        HasDeadline = call.HasDeadline; DeadlineMs = call.DeadlineMs
+                        MessagesSent = call.MessagesSent + 1; MessagesReceived = call.MessagesReceived
+                        SawResponseHeaders = call.SawResponseHeaders; SawTrailers = call.SawTrailers
+                        TrailersOnly = call.TrailersOnly; HttpStatus = call.HttpStatus; PendingHttpStatus = call.PendingHttpStatus
+                        FinalStatus = call.FinalStatus; Decoder = call.Decoder; Fault = call.Fault
+                        ContinuationActive = call.ContinuationActive; ArenaReserved = call.ArenaReserved; StreamReleased = call.StreamReleased
+                    }
+                    Ok (nextCall, cConn, cTx)
+
+    let sendServerTrailersInto
+        (call: GrpcH2CallState)
+        (ledger: GrpcResourceLedger)
+        (conn: H2ConnectionState)
+        (streams: H2StreamTable)
+        (encSt: HpackDynamicTableState)
+        (encStorage: HpackDynamicStorage)
+        (status: GrpcStatus)
+        (msgSrc: ReadOnlyView<int>)
+        (msgOff: int)
+        (msgLen: int)
+        (scratch: View<int>)
+        (hpackDst: View<int>)
+        (txDst: View<int>)
+        (txCur: Cursor) : Result<GrpcH2CallState * H2ConnectionState * HpackDynamicTableState * Cursor, GrpcStatus> =
+        if call.Role <> H2Role.H2RoleServer || call.Phase <> GrpcCallPhase.CallResponseHeadersSent then
+            Error GrpcStatus.GrpcFailedPrecondition
+        else
+            let hCur0 = Faults.create (View.length hpackDst)
+            let (eSt, conn1, enc1, hCur1) = encodeTrailersInto conn encSt encStorage status msgSrc msgOff msgLen scratch hpackDst hCur0
+            if eSt <> GrpcStatus.GrpcOk then
+                Error eSt
+            else
+                let hbRo = View.asReadOnly hpackDst
+                let (wErr, conn2, txCur1) =
+                    H2Connection.sendHeadersFrameInto conn1 streams enc1 encStorage call.StreamId true hbRo 0 hCur1.Offset txDst txCur
+                if wErr <> H2ErrorCode.H2NoError then
+                    Error (h2ErrorToGrpcStatus wErr)
+                else
+                    let doneRaw : GrpcH2CallState = {
+                        Role = call.Role; Shape = call.Shape; Codec = call.Codec; StreamId = call.StreamId
+                        Phase = GrpcCallPhase.CallCompleted
+                        SendEncoding = call.SendEncoding; RecvEncoding = call.RecvEncoding
+                        HasDeadline = call.HasDeadline; DeadlineMs = call.DeadlineMs
+                        MessagesSent = call.MessagesSent; MessagesReceived = call.MessagesReceived
+                        SawResponseHeaders = true; SawTrailers = true
+                        TrailersOnly = false; HttpStatus = 200; PendingHttpStatus = 0
+                        FinalStatus = status; Decoder = call.Decoder; Fault = call.Fault
+                        ContinuationActive = call.ContinuationActive; ArenaReserved = call.ArenaReserved; StreamReleased = call.StreamReleased
+                    }
+                    Ok (releaseCallResources doneRaw ledger, conn2, enc1, txCur1)
+
+    let sendServerTrailersOnlyInto
+        (call: GrpcH2CallState)
+        (ledger: GrpcResourceLedger)
+        (conn: H2ConnectionState)
+        (streams: H2StreamTable)
+        (encSt: HpackDynamicTableState)
+        (encStorage: HpackDynamicStorage)
+        (status: GrpcStatus)
+        (msgSrc: ReadOnlyView<int>)
+        (msgOff: int)
+        (msgLen: int)
+        (scratch: View<int>)
+        (hpackDst: View<int>)
+        (txDst: View<int>)
+        (txCur: Cursor) : Result<GrpcH2CallState * H2ConnectionState * HpackDynamicTableState * Cursor, GrpcStatus> =
+        if call.Role <> H2Role.H2RoleServer || call.Phase <> GrpcCallPhase.CallRequestRecv then
+            Error GrpcStatus.GrpcFailedPrecondition
+        else
+            let hCur0 = Faults.create (View.length hpackDst)
+            let (eSt, conn1, enc1, hCur1) = encodeTrailersOnlyResponseInto conn encSt encStorage call.Codec status msgSrc msgOff msgLen scratch hpackDst hCur0
+            if eSt <> GrpcStatus.GrpcOk then
+                Error eSt
+            else
+                let hbRo = View.asReadOnly hpackDst
+                let (wErr, conn2, txCur1) =
+                    H2Connection.sendResponseHeadersInto conn1 streams enc1 encStorage call.StreamId 200 true hbRo 0 hCur1.Offset txDst txCur
+                if wErr <> H2ErrorCode.H2NoError then
+                    Error (h2ErrorToGrpcStatus wErr)
+                else
+                    let doneRaw : GrpcH2CallState = {
+                        Role = call.Role; Shape = call.Shape; Codec = call.Codec; StreamId = call.StreamId
+                        Phase = GrpcCallPhase.CallCompleted
+                        SendEncoding = call.SendEncoding; RecvEncoding = call.RecvEncoding
+                        HasDeadline = call.HasDeadline; DeadlineMs = call.DeadlineMs
+                        MessagesSent = call.MessagesSent; MessagesReceived = call.MessagesReceived
+                        SawResponseHeaders = true; SawTrailers = true
+                        TrailersOnly = true; HttpStatus = 200; PendingHttpStatus = 0
+                        FinalStatus = status; Decoder = call.Decoder; Fault = call.Fault
+                        ContinuationActive = call.ContinuationActive; ArenaReserved = call.ArenaReserved; StreamReleased = call.StreamReleased
+                    }
+                    Ok (releaseCallResources doneRaw ledger, conn2, enc1, txCur1)
+
+    let cancelCallInto
+        (call: GrpcH2CallState)
+        (ledger: GrpcResourceLedger)
+        (conn: H2ConnectionState)
+        (streams: H2StreamTable)
+        (txDst: View<int>)
+        (txCur: Cursor) : Result<GrpcH2CallState * H2ConnectionState * Cursor, GrpcStatus> =
+        if call.Phase = GrpcCallPhase.CallCompleted || call.Phase = GrpcCallPhase.CallCancelled then
+            Error GrpcStatus.GrpcFailedPrecondition
+        else
+            let (wErr, conn1, txCur1) = H2Connection.sendRstStreamInto conn streams call.StreamId H2ErrorCode.H2Cancel txDst txCur
+            if wErr <> H2ErrorCode.H2NoError then
+                Error (h2ErrorToGrpcStatus wErr)
+            else
+                let cancelled = callCancelled call ledger FaultKind.FaultNone call.Decoder
+                Ok (cancelled, conn1, txCur1)
+
+    /// Propagate unexpected mid-stream transport EOF through the active RPC lifecycle (B04):
+    /// emits RST_STREAM(CANCEL) if the H2 stream is still open, tears down continuation/arena/stream ledger
+    /// reservations to 0, and transitions to CallCancelled with sticky FaultTruncated.
+    let onCallTransportEofInto
+        (call: GrpcH2CallState)
+        (ledger: GrpcResourceLedger)
+        (conn: H2ConnectionState)
+        (streams: H2StreamTable)
+        (txDst: View<int>)
+        (txCur: Cursor) : GrpcH2CallEvent * GrpcH2CallState * H2ConnectionState * Cursor =
+        if isTerminalPhase call.Phase then
+            (GrpcCallNone, call, conn, txCur)
+        else
+            let st = H2Connection.getStreamState streams call.StreamId
+            let (conn1, txCur1) =
+                if st <> H2StreamState.StreamClosed && st <> H2StreamState.StreamIdle then
+                    let (_, cNext, tNext) = H2Connection.sendRstStreamInto conn streams call.StreamId H2ErrorCode.H2Cancel txDst txCur
+                    (cNext, tNext)
+                else
+                    (conn, txCur)
+            let cancelled = callCancelled call ledger FaultKind.FaultTruncated call.Decoder
+            (GrpcCallCancelled FaultKind.FaultTruncated, cancelled, conn1, txCur1)
+
+    let mkH2Step (ev: GrpcH2CallEvent) (c: GrpcH2CallState) (cur: Cursor) : GrpcH2StepResult =
+        ensure (fun r ->
+            r.Call.Fault = c.Fault && r.Call.Phase = c.Phase &&
+            r.CallFault = r.Call.Fault && r.CallPhase = r.Call.Phase &&
+            r.NextCur.Offset = cur.Offset && r.NextCur.Limit = cur.Limit && r.NextCur.Fault = cur.Fault &&
+            r.NextOffset = r.NextCur.Offset && r.NextLimit = r.NextCur.Limit && r.NextCurFault = r.NextCur.Fault &&
+            r.NextLimit = cur.Limit)
+        {
+            Event = ev
+            Call = c
+            NextCur = cur
+            CallFault = c.Fault
+            CallPhase = c.Phase
+            NextOffset = cur.Offset
+            NextLimit = cur.Limit
+            NextCurFault = cur.Fault
+        }
+
+    let mkH2FailStep (call: GrpcH2CallState) (ledger: GrpcResourceLedger) (st: GrpcStatus) (fk: FaultKind) (dec: GrpcFrameDecoderState) (cur: Cursor) : GrpcH2StepResult =
+        ensure (fun r ->
+            r.Call.Phase = GrpcCallPhase.CallFaulted &&
+            (call.Fault = FaultKind.FaultNone || r.Call.Fault = call.Fault) &&
+            r.Call.Fault <> FaultKind.FaultNone &&
+            r.CallFault = r.Call.Fault && r.CallPhase = r.Call.Phase &&
+            r.NextCur.Offset = cur.Offset && r.NextCur.Limit = cur.Limit &&
+            (cur.Fault = FaultKind.FaultNone || r.NextCur.Fault = cur.Fault) &&
+            r.NextCur.Fault <> FaultKind.FaultNone &&
+            r.NextOffset = r.NextCur.Offset && r.NextLimit = r.NextCur.Limit && r.NextCurFault = r.NextCur.Fault)
+        if call.Fault <> FaultKind.FaultNone then
+            let fc = callFaulted call ledger st call.Fault dec
+            if cur.Fault <> FaultKind.FaultNone then
+                mkH2Step (GrpcCallFailed (st, fk)) fc cur
+            else
+                let fCur = stickyFailCurH2 cur fk
+                mkH2Step (GrpcCallFailed (st, fk)) fc fCur
+        else
+            let fc = callFaulted call ledger st fk dec
+            if cur.Fault <> FaultKind.FaultNone then
+                mkH2Step (GrpcCallFailed (st, fk)) fc cur
+            else
+                let fCur = stickyFailCurH2 cur fk
+                mkH2Step (GrpcCallFailed (st, fk)) fc fCur
+
+    let mkH2CancelStep (call: GrpcH2CallState) (ledger: GrpcResourceLedger) (fk: FaultKind) (dec: GrpcFrameDecoderState) (cur: Cursor) : GrpcH2StepResult =
+        ensure (fun r ->
+            r.Call.Phase = GrpcCallPhase.CallCancelled &&
+            (call.Fault = FaultKind.FaultNone || r.Call.Fault = call.Fault) &&
+            r.CallFault = r.Call.Fault && r.CallPhase = r.Call.Phase &&
+            r.NextCur.Offset = cur.Offset && r.NextCur.Limit = cur.Limit &&
+            (cur.Fault = FaultKind.FaultNone || r.NextCur.Fault = cur.Fault) &&
+            (fk = FaultKind.FaultNone || r.NextCur.Fault <> FaultKind.FaultNone) &&
+            r.NextOffset = r.NextCur.Offset && r.NextLimit = r.NextCur.Limit && r.NextCurFault = r.NextCur.Fault)
+        if call.Fault <> FaultKind.FaultNone then
+            let cc = callCancelled call ledger fk dec
+            if fk = FaultKind.FaultNone then
+                mkH2Step (GrpcCallCancelled fk) cc cur
+            elif cur.Fault <> FaultKind.FaultNone then
+                mkH2Step (GrpcCallCancelled fk) cc cur
+            else
+                let fCur = stickyFailCurH2 cur fk
+                mkH2Step (GrpcCallCancelled fk) cc fCur
+        else
+            let cc = callCancelled call ledger fk dec
+            if fk = FaultKind.FaultNone then
+                mkH2Step (GrpcCallCancelled fk) cc cur
+            elif cur.Fault <> FaultKind.FaultNone then
+                mkH2Step (GrpcCallCancelled fk) cc cur
+            else
+                let fCur = stickyFailCurH2 cur fk
+                mkH2Step (GrpcCallCancelled fk) cc fCur
+
+    let mkH2CompletedStep (call: GrpcH2CallState) (ledger: GrpcResourceLedger) (doneRaw: GrpcH2CallState) (st: GrpcStatus) (mOff: int) (mLen: int) (cur: Cursor) : GrpcH2StepResult =
+        require (doneRaw.Fault = call.Fault && doneRaw.Phase = GrpcCallPhase.CallCompleted)
+        ensure (fun r ->
+            r.Call.Phase = GrpcCallPhase.CallCompleted &&
+            r.Call.Fault = call.Fault &&
+            r.CallFault = r.Call.Fault && r.CallPhase = r.Call.Phase &&
+            r.NextCur.Offset = cur.Offset && r.NextCur.Limit = cur.Limit && r.NextCur.Fault = cur.Fault &&
+            r.NextOffset = r.NextCur.Offset && r.NextLimit = r.NextCur.Limit && r.NextCurFault = r.NextCur.Fault)
+        let doneCall = releaseCallResources doneRaw ledger
+        mkH2Step (GrpcCallCompleted (st, mOff, mLen)) doneCall cur
+
+    /// Step one envelope out of an HTTP/2 DATA chunk cursor (B01, B02, B04, B05, B06, B16):
+    /// - Preserves & returns the unread suffix Cursor so coalesced DATA frames deliver every complete message
+    ///   and buffer trailing partial envelopes cleanly across arbitrary DATA boundaries (B01).
+    /// - Validates compressed flag vs negotiated RecvEncoding and performs bounded gzip decompression
+    ///   into msgBuf directly inside the native receive path (B02).
+    /// - Propagates mid-stream truncation on END_STREAM as CallCancelled + sticky FaultTruncated + full
+    ///   resource teardown (B04).
+    /// - Enforces receive-side RPC cardinality for Unary/Streaming shapes (B05).
+    /// - Applies deferred HTTP-to-gRPC fallback at END_STREAM when PendingHttpStatus != 0 (B06).
+    /// - Proves cursor monotonicity, bounded consumption, terminal-state and sticky-fault preservation (B16).
+    let onH2DataStep
+        (call: GrpcH2CallState)
+        (ledger: GrpcResourceLedger)
+        (sid: int)
+        (rxSrc: ReadOnlyView<int>)
+        (dataCur: Cursor)
+        (endStream: bool)
+        (assemblyBuf: View<int>)
+        (msgBuf: View<int>)
+        (nowMs: int) : GrpcH2StepResult =
+        ensure (fun r ->
+            r.NextCur.Offset = r.NextOffset &&
+            r.NextCur.Limit = r.NextLimit &&
+            r.NextCur.Fault = r.NextCurFault &&
+            r.Call.Fault = r.CallFault &&
+            r.Call.Phase = r.CallPhase &&
+            (call.Fault = FaultKind.FaultNone || r.Call.Fault = call.Fault) &&
+            (call.Phase <> GrpcCallPhase.CallCompleted || r.Call.Phase = GrpcCallPhase.CallCompleted) &&
+            (call.Phase <> GrpcCallPhase.CallCancelled || r.Call.Phase = GrpcCallPhase.CallCancelled) &&
+            (call.Phase <> GrpcCallPhase.CallFaulted || r.Call.Phase = GrpcCallPhase.CallFaulted) &&
+            (dataCur.Fault = FaultKind.FaultNone || (r.NextCur.Fault = dataCur.Fault && r.NextCur.Offset = dataCur.Offset)) &&
+            r.NextCur.Limit = dataCur.Limit &&
+            r.NextLimit = dataCur.Limit &&
+            (dataCur.Limit > View.length rxSrc || r.NextCur.Limit <= View.length rxSrc) &&
+            dataCur.Offset <= r.NextCur.Offset && r.NextCur.Offset <= dataCur.Limit)
+        if call.Phase = GrpcCallPhase.CallCompleted || call.Phase = GrpcCallPhase.CallCancelled || call.Phase = GrpcCallPhase.CallFaulted || sid <> call.StreamId then
+            mkH2Step GrpcCallNone call dataCur
+        elif GrpcFraming.isDeadlineExpiredMs nowMs call.DeadlineMs call.HasDeadline then
+            mkH2FailStep call ledger GrpcStatus.GrpcDeadlineExceeded FaultKind.FaultProtocolViolation call.Decoder dataCur
+        elif dataCur.Fault <> FaultKind.FaultNone then
+            mkH2FailStep call ledger GrpcStatus.GrpcInternal dataCur.Fault call.Decoder dataCur
+        elif call.Role = H2Role.H2RoleClient && call.PendingHttpStatus <> 0 then
+            // B06: Non-200 HTTP response lacking grpc-status with END_STREAM = false;
+            // skip gRPC frame decoding on intervening non-gRPC HTTP error body DATA so
+            // trailing HEADERS carrying an explicit grpc-status still take precedence.
+            let endCur : Cursor = { Offset = dataCur.Limit; Limit = dataCur.Limit; Fault = FaultKind.FaultNone }
+            if endStream then
+                mkH2FailStep call ledger (GrpcFraming.httpStatusToGrpcStatus call.PendingHttpStatus) FaultKind.FaultProtocolViolation call.Decoder endCur
+            else
+                mkH2Step GrpcCallNone call endCur
+        else
+            let stepRes = GrpcFraming.stepFrameDecoder call.Decoder rxSrc dataCur assemblyBuf
+            let dec1 = stepRes.State
+            let nextCur = stepRes.NextCur
+            if call.Phase = GrpcCallPhase.CallCompleted || call.Phase = GrpcCallPhase.CallCancelled || call.Phase = GrpcCallPhase.CallFaulted then
+                mkH2Step GrpcCallNone call dataCur
+            elif dataCur.Fault <> FaultKind.FaultNone then
+                mkH2FailStep call ledger GrpcStatus.GrpcInternal dataCur.Fault dec1 dataCur
+            elif nextCur.Offset < dataCur.Offset || nextCur.Offset > dataCur.Limit || nextCur.Limit <> dataCur.Limit then
+                mkH2FailStep call ledger GrpcStatus.GrpcInternal FaultKind.FaultBoundsExceeded dec1 dataCur
+            else
+                match stepRes.Outcome with
+                | FrameError (st, fk) ->
+                    if call.Role = H2Role.H2RoleClient && endStream && call.PendingHttpStatus <> 0 then
+                        mkH2FailStep call ledger (GrpcFraming.httpStatusToGrpcStatus call.PendingHttpStatus) FaultKind.FaultProtocolViolation dec1 nextCur
+                    else
+                        mkH2FailStep call ledger st fk dec1 nextCur
+                | FrameReady rawFrame ->
+                    // B05: Enforce receive-side RPC cardinality (at most 1 message on unary receive side)
+                    if isSingleRecvShape call.Role call.Shape && call.MessagesReceived >= 1 then
+                        mkH2FailStep call ledger GrpcStatus.GrpcUnimplemented FaultKind.FaultProtocolViolation dec1 nextCur
+                    // B02: Reject compressed frame when negotiated RecvEncoding is CompIdentity
+                    elif rawFrame.Compressed && call.RecvEncoding = GrpcCompression.CompIdentity then
+                        mkH2FailStep call ledger GrpcStatus.GrpcInternal FaultKind.FaultProtocolViolation dec1 nextCur
+                    else
+                        // B02: Decompress (with bounded gzip cap) or copy validated payload directly into msgBuf
+                        let asmRo = View.asReadOnly assemblyBuf
+                        let outCur0 = Faults.create (View.length msgBuf)
+                        let decompRes = GrpcFraming.decompressFramePayloadInto rawFrame asmRo call.RecvEncoding call.Decoder.MaxMessageBytes msgBuf outCur0
+                        if call.Phase = GrpcCallPhase.CallCompleted || call.Phase = GrpcCallPhase.CallCancelled || call.Phase = GrpcCallPhase.CallFaulted then
+                            mkH2Step GrpcCallNone call dataCur
+                        elif dataCur.Fault <> FaultKind.FaultNone then
+                            mkH2FailStep call ledger GrpcStatus.GrpcInternal dataCur.Fault dec1 dataCur
+                        elif nextCur.Offset < dataCur.Offset || nextCur.Offset > dataCur.Limit || nextCur.Limit <> dataCur.Limit then
+                            mkH2FailStep call ledger GrpcStatus.GrpcInternal FaultKind.FaultBoundsExceeded dec1 dataCur
+                        else
+                            match decompRes with
+                            | Error st ->
+                                let fk = if st = GrpcStatus.GrpcResourceExhausted then FaultKind.FaultDecompressionLimit else FaultKind.FaultProtocolViolation
+                                mkH2FailStep call ledger st fk dec1 nextCur
+                            | Ok outCur1 ->
+                                let safeFlags = if rawFrame.Flags >= 0 && rawFrame.Flags <= 255 then rawFrame.Flags else 0
+                                if outCur1.Offset < 0 || outCur1.Offset > GRPC_MAX_MESSAGE_HARD_CAP then
+                                    mkH2FailStep call ledger GrpcStatus.GrpcInternal FaultKind.FaultBoundsExceeded dec1 nextCur
+                                elif call.Role = H2Role.H2RoleClient && endStream && nextCur.Offset = nextCur.Limit then
+                                    // B06: Client saw END_STREAM on DATA without trailing HEADERS carrying grpc-status;
+                                    // apply deferred HTTP status fallback if PendingHttpStatus != 0, else Internal!
+                                    let fallbackSt =
+                                        if call.PendingHttpStatus <> 0 then GrpcFraming.httpStatusToGrpcStatus call.PendingHttpStatus
+                                        else GrpcStatus.GrpcInternal
+                                    mkH2FailStep call ledger fallbackSt FaultKind.FaultProtocolViolation dec1 nextCur
+                                elif call.MessagesReceived < 0 || call.MessagesReceived >= 2147483647 ||
+                                     call.StreamId < 0 || call.StreamId > 2147483647 ||
+                                     call.DeadlineMs < 0 || call.MessagesSent < 0 ||
+                                     call.HttpStatus < 0 || call.HttpStatus > 999 ||
+                                     call.PendingHttpStatus < 0 || call.PendingHttpStatus > 999 then
+                                    mkH2FailStep call ledger GrpcStatus.GrpcResourceExhausted FaultKind.FaultBoundsExceeded dec1 nextCur
+                                else
+                                    let delivered : GrpcDecodedFrame = {
+                                        Flags = safeFlags
+                                        Compressed = rawFrame.Compressed
+                                        IsTrailerOrEnd = rawFrame.IsTrailerOrEnd
+                                        PayloadOff = 0
+                                        PayloadLen = outCur1.Offset
+                                    }
+                                    let nextCall : GrpcH2CallState = {
+                                        Role = call.Role; Shape = call.Shape; Codec = call.Codec; StreamId = call.StreamId
+                                        Phase = call.Phase
+                                        SendEncoding = call.SendEncoding; RecvEncoding = call.RecvEncoding
+                                        HasDeadline = call.HasDeadline; DeadlineMs = call.DeadlineMs
+                                        MessagesSent = call.MessagesSent; MessagesReceived = call.MessagesReceived + 1
+                                        SawResponseHeaders = call.SawResponseHeaders; SawTrailers = call.SawTrailers
+                                        TrailersOnly = call.TrailersOnly; HttpStatus = call.HttpStatus; PendingHttpStatus = call.PendingHttpStatus
+                                        FinalStatus = call.FinalStatus; Decoder = dec1; Fault = call.Fault
+                                        ContinuationActive = call.ContinuationActive; ArenaReserved = call.ArenaReserved; StreamReleased = call.StreamReleased
+                                    }
+                                    mkH2Step (GrpcCallMessage delivered) nextCall nextCur
+                | FrameNeedMore ->
+                    if endStream && nextCur.Offset = nextCur.Limit then
+                        if call.Role = H2Role.H2RoleClient && call.PendingHttpStatus <> 0 then
+                            // B06: Stream terminated on DATA END_STREAM with deferred non-200 HTTP status and no trailers!
+                            mkH2FailStep call ledger (GrpcFraming.httpStatusToGrpcStatus call.PendingHttpStatus) FaultKind.FaultProtocolViolation dec1 nextCur
+                        else
+                            match GrpcFraming.finishFrameDecoderEof dec1 with
+                            | Error (st, fk) ->
+                                if fk = FaultKind.FaultTruncated then
+                                    // B04: Mid-stream truncation propagates cancellation, tears down continuation/arena/stream,
+                                    // and preserves sticky FaultTruncated.
+                                    mkH2CancelStep call ledger FaultKind.FaultTruncated dec1 nextCur
+                                else
+                                    mkH2FailStep call ledger st fk dec1 nextCur
+                            | Ok () ->
+                                if call.Role = H2Role.H2RoleClient then
+                                    // Missing grpc-status trailer on HTTP 200 stream close -> Internal!
+                                    mkH2FailStep call ledger GrpcStatus.GrpcInternal FaultKind.FaultProtocolViolation dec1 nextCur
+                                elif isSingleRecvShape H2Role.H2RoleServer call.Shape && call.MessagesReceived = 0 then
+                                    // B05: Server received 0 request messages before END_STREAM on Unary / ServerStreaming!
+                                    mkH2FailStep call ledger GrpcStatus.GrpcUnimplemented FaultKind.FaultProtocolViolation dec1 nextCur
+                                else
+                                    let nextCall : GrpcH2CallState = {
+                                        Role = call.Role; Shape = call.Shape; Codec = call.Codec; StreamId = call.StreamId
+                                        Phase = call.Phase
+                                        SendEncoding = call.SendEncoding; RecvEncoding = call.RecvEncoding
+                                        HasDeadline = call.HasDeadline; DeadlineMs = call.DeadlineMs
+                                        MessagesSent = call.MessagesSent; MessagesReceived = call.MessagesReceived
+                                        SawResponseHeaders = call.SawResponseHeaders; SawTrailers = call.SawTrailers
+                                        TrailersOnly = call.TrailersOnly; HttpStatus = call.HttpStatus; PendingHttpStatus = call.PendingHttpStatus
+                                        FinalStatus = call.FinalStatus; Decoder = dec1; Fault = call.Fault
+                                        ContinuationActive = call.ContinuationActive; ArenaReserved = call.ArenaReserved; StreamReleased = call.StreamReleased
+                                    }
+                                    mkH2Step GrpcCallNone nextCall nextCur
+                    else
+                        let nextCall : GrpcH2CallState = {
+                            Role = call.Role; Shape = call.Shape; Codec = call.Codec; StreamId = call.StreamId
+                            Phase = call.Phase
+                            SendEncoding = call.SendEncoding; RecvEncoding = call.RecvEncoding
+                            HasDeadline = call.HasDeadline; DeadlineMs = call.DeadlineMs
+                            MessagesSent = call.MessagesSent; MessagesReceived = call.MessagesReceived
+                            SawResponseHeaders = call.SawResponseHeaders; SawTrailers = call.SawTrailers
+                            TrailersOnly = call.TrailersOnly; HttpStatus = call.HttpStatus; PendingHttpStatus = call.PendingHttpStatus
+                            FinalStatus = call.FinalStatus; Decoder = dec1; Fault = call.Fault
+                            ContinuationActive = call.ContinuationActive; ArenaReserved = call.ArenaReserved; StreamReleased = call.StreamReleased
+                        }
+                        mkH2Step GrpcCallNone nextCall nextCur
+
+    let mkZeroCurFor (src: ReadOnlyView<int>) : Cursor =
+        ensure (fun r -> r.Offset = 0 && r.Limit = 0 && r.Limit <= View.length src && r.Fault = FaultKind.FaultNone)
+        { Offset = 0; Limit = 0; Fault = FaultKind.FaultNone }
+
+    let mkDataCurFor (src: ReadOnlyView<int>) (off: int) (lim: int) : Cursor =
+        require (0 <= off && off <= lim && lim <= View.length src)
+        ensure (fun r -> r.Offset = off && r.Limit = lim && r.Limit <= View.length src && r.Fault = FaultKind.FaultNone)
+        { Offset = off; Limit = lim; Fault = FaultKind.FaultNone }
+
+    let onH2DataBounded
+        (call: GrpcH2CallState)
+        (ledger: GrpcResourceLedger)
+        (sid: int)
+        (rxSrc: ReadOnlyView<int>)
+        (dCur: Cursor)
+        (endStream: bool)
+        (assemblyBuf: View<int>)
+        (msgBuf: View<int>)
+        (nowMs: int) : GrpcH2StepResult =
+        require (dCur.Limit <= View.length rxSrc)
+        ensure (fun r -> r.NextCur.Offset = r.NextOffset && r.NextCur.Limit = r.NextLimit && r.NextCur.Fault = r.NextCurFault)
+        ensure (fun r -> r.Call.Fault = r.CallFault && r.Call.Phase = r.CallPhase)
+        ensure (fun r -> call.Fault = FaultKind.FaultNone || r.Call.Fault = call.Fault)
+        ensure (fun r ->
+            (call.Phase <> GrpcCallPhase.CallCompleted || r.Call.Phase = GrpcCallPhase.CallCompleted) &&
+            (call.Phase <> GrpcCallPhase.CallCancelled || r.Call.Phase = GrpcCallPhase.CallCancelled) &&
+            (call.Phase <> GrpcCallPhase.CallFaulted || r.Call.Phase = GrpcCallPhase.CallFaulted))
+        ensure (fun r -> dCur.Offset <= r.NextCur.Offset && r.NextCur.Offset <= dCur.Limit && r.NextCur.Limit = dCur.Limit)
+        onH2DataStep call ledger sid rxSrc dCur endStream assemblyBuf msgBuf nowMs
+
+    let mkH2ZeroStep (ev: GrpcH2CallEvent) (c: GrpcH2CallState) : GrpcH2StepResult =
+        ensure (fun r ->
+            r.Call.Fault = c.Fault && r.Call.Phase = c.Phase &&
+            r.CallFault = r.Call.Fault && r.CallPhase = r.Call.Phase &&
+            r.NextCur.Offset = 0 && r.NextCur.Limit = 0 && r.NextCur.Fault = FaultKind.FaultNone &&
+            r.NextOffset = 0 && r.NextLimit = 0 && r.NextCurFault = FaultKind.FaultNone)
+        let z : Cursor = { Offset = 0; Limit = 0; Fault = FaultKind.FaultNone }
+        mkH2Step ev c z
+
+    let mkH2ZeroFailStep (call: GrpcH2CallState) (ledger: GrpcResourceLedger) (st: GrpcStatus) (fk: FaultKind) (dec: GrpcFrameDecoderState) : GrpcH2StepResult =
+        ensure (fun r ->
+            r.Call.Phase = GrpcCallPhase.CallFaulted &&
+            (call.Fault = FaultKind.FaultNone || r.Call.Fault = call.Fault) &&
+            r.Call.Fault <> FaultKind.FaultNone &&
+            r.CallFault = r.Call.Fault && r.CallPhase = r.Call.Phase &&
+            r.NextCur.Offset = 0 && r.NextCur.Limit = 0 &&
+            r.NextCur.Fault <> FaultKind.FaultNone &&
+            r.NextOffset = 0 && r.NextLimit = 0 && r.NextCurFault = r.NextCur.Fault)
+        let z : Cursor = { Offset = 0; Limit = 0; Fault = FaultKind.FaultNone }
+        mkH2FailStep call ledger st fk dec z
+
+    let mkDataFallbackStep (call: GrpcH2CallState) (rxSrc: ReadOnlyView<int>) (dataOff: int) (dataLen: int) : GrpcH2StepResult =
+        require (0 <= dataOff && 0 <= dataLen && dataOff <= View.length rxSrc && dataLen <= View.length rxSrc - dataOff)
+        ensure (fun r -> r.NextCur.Offset = r.NextOffset && r.NextCur.Limit = r.NextLimit && r.NextCur.Fault = r.NextCurFault)
+        ensure (fun r -> r.Call.Fault = r.CallFault && r.Call.Phase = r.CallPhase)
+        ensure (fun r -> call.Fault = FaultKind.FaultNone || r.Call.Fault = call.Fault)
+        ensure (fun r ->
+            (call.Phase <> GrpcCallPhase.CallCompleted || r.Call.Phase = GrpcCallPhase.CallCompleted) &&
+            (call.Phase <> GrpcCallPhase.CallCancelled || r.Call.Phase = GrpcCallPhase.CallCancelled) &&
+            (call.Phase <> GrpcCallPhase.CallFaulted || r.Call.Phase = GrpcCallPhase.CallFaulted))
+        ensure (fun r -> 0 <= r.NextCur.Offset && r.NextCur.Offset <= r.NextCur.Limit)
+        ensure (fun r -> dataOff <= r.NextCur.Offset && r.NextCur.Offset <= dataOff + dataLen && r.NextCur.Limit = dataOff + dataLen)
+        let lim = dataOff + dataLen
+        let c = mkDataCurFor rxSrc dataOff lim
+        mkH2Step GrpcCallNone call c
+
+    let dispatchValidH2Data
+        (call: GrpcH2CallState)
+        (ledger: GrpcResourceLedger)
+        (sid: int)
+        (dataOff: int)
+        (dataLen: int)
+        (rxLen: int)
+        (endStream: bool)
+        (rxSrc: ReadOnlyView<int>)
+        (assemblyBuf: View<int>)
+        (msgBuf: View<int>)
+        (nowMs: int) : GrpcH2StepResult =
+        require (rxLen = View.length rxSrc)
+        ensure (fun r -> r.NextCur.Offset = r.NextOffset && r.NextCur.Limit = r.NextLimit && r.NextCur.Fault = r.NextCurFault)
+        ensure (fun r -> r.Call.Fault = r.CallFault && r.Call.Phase = r.CallPhase)
+        ensure (fun r -> call.Fault = FaultKind.FaultNone || r.Call.Fault = call.Fault)
+        ensure (fun r ->
+            (call.Phase <> GrpcCallPhase.CallCompleted || r.Call.Phase = GrpcCallPhase.CallCompleted) &&
+            (call.Phase <> GrpcCallPhase.CallCancelled || r.Call.Phase = GrpcCallPhase.CallCancelled) &&
+            (call.Phase <> GrpcCallPhase.CallFaulted || r.Call.Phase = GrpcCallPhase.CallFaulted))
+        ensure (fun r -> 0 <= r.NextCur.Offset && r.NextCur.Offset <= r.NextCur.Limit)
+        ensure (fun r ->
+            (r.NextCur.Offset = 0 && r.NextCur.Limit = 0) ||
+            (dataOff <= r.NextCur.Offset && r.NextCur.Offset <= dataOff + dataLen && r.NextCur.Limit = dataOff + dataLen))
+        ensure (fun r ->
+            dataOff < 0 || dataLen < 0 ||
+            dataOff > rxLen || dataLen > rxLen - dataOff ||
+            dataOff <= r.NextCur.Offset)
+        ensure (fun r ->
+            dataOff < 0 || dataLen < 0 ||
+            dataOff > rxLen || dataLen > rxLen - dataOff ||
+            r.NextCur.Offset <= dataOff + dataLen)
+        ensure (fun r ->
+            dataOff < 0 || dataLen < 0 ||
+            dataOff > rxLen || dataLen > rxLen - dataOff ||
+            r.NextCur.Limit = dataOff + dataLen)
+        if dataOff < 0 || dataLen < 0 || dataOff > rxLen || dataLen > rxLen - dataOff then
+            mkH2ZeroStep GrpcCallNone call
+        else
+            let lim = dataOff + dataLen
+            let dCur = mkDataCurFor rxSrc dataOff lim
+            let res = onH2DataBounded call ledger sid rxSrc dCur endStream assemblyBuf msgBuf nowMs
+            if res.NextCur.Offset >= dataOff && res.NextCur.Offset <= dataOff + dataLen && res.NextCur.Limit = dataOff + dataLen then
+                res
+            elif dataOff < 0 || dataLen < 0 || dataOff > View.length rxSrc || dataLen > View.length rxSrc - dataOff then
+                mkH2ZeroStep GrpcCallNone call
+            else
+                mkDataFallbackStep call rxSrc dataOff dataLen
+
+    /// Dispatch a DATA event with explicit scalar bounds so ProofKernel discharges
+    /// full event-level cursor monotonicity directly on the exported signature (B16 Gap 2).
+    let onH2EventData
+        (call: GrpcH2CallState)
+        (ledger: GrpcResourceLedger)
+        (sid: int)
+        (dataOff: int)
+        (dataLen: int)
+        (endStream: bool)
+        (rxSrc: ReadOnlyView<int>)
+        (assemblyBuf: View<int>)
+        (msgBuf: View<int>)
+        (nowMs: int) : GrpcH2StepResult =
+        ensure (fun r -> r.NextCur.Offset = r.NextOffset && r.NextCur.Limit = r.NextLimit && r.NextCur.Fault = r.NextCurFault)
+        ensure (fun r -> r.Call.Fault = r.CallFault && r.Call.Phase = r.CallPhase)
+        ensure (fun r -> call.Fault = FaultKind.FaultNone || r.Call.Fault = call.Fault)
+        ensure (fun r ->
+            (call.Phase <> GrpcCallPhase.CallCompleted || r.Call.Phase = GrpcCallPhase.CallCompleted) &&
+            (call.Phase <> GrpcCallPhase.CallCancelled || r.Call.Phase = GrpcCallPhase.CallCancelled) &&
+            (call.Phase <> GrpcCallPhase.CallFaulted || r.Call.Phase = GrpcCallPhase.CallFaulted))
+        ensure (fun r -> 0 <= r.NextCur.Offset && r.NextCur.Offset <= r.NextCur.Limit)
+        ensure (fun r ->
+            (r.NextCur.Offset = 0 && r.NextCur.Limit = 0) ||
+            (dataOff <= r.NextCur.Offset &&
+             r.NextCur.Offset <= dataOff + dataLen &&
+             r.NextCur.Limit = dataOff + dataLen))
+        ensure (fun r ->
+            call.Phase = GrpcCallPhase.CallCompleted ||
+            call.Phase = GrpcCallPhase.CallCancelled ||
+            call.Phase = GrpcCallPhase.CallFaulted ||
+            call.HasDeadline = true ||
+            sid <> call.StreamId ||
+            dataOff < 0 || dataLen < 0 ||
+            dataOff > View.length rxSrc ||
+            dataLen > View.length rxSrc - dataOff ||
+            dataOff <= r.NextCur.Offset)
+        ensure (fun r ->
+            call.Phase = GrpcCallPhase.CallCompleted ||
+            call.Phase = GrpcCallPhase.CallCancelled ||
+            call.Phase = GrpcCallPhase.CallFaulted ||
+            nowMs >= call.DeadlineMs ||
+            sid <> call.StreamId ||
+            dataOff < 0 || dataLen < 0 ||
+            dataOff > View.length rxSrc ||
+            dataLen > View.length rxSrc - dataOff ||
+            dataOff <= r.NextCur.Offset)
+        ensure (fun r ->
+            call.Phase = GrpcCallPhase.CallCompleted ||
+            call.Phase = GrpcCallPhase.CallCancelled ||
+            call.Phase = GrpcCallPhase.CallFaulted ||
+            call.HasDeadline = true ||
+            sid <> call.StreamId ||
+            dataOff < 0 || dataLen < 0 ||
+            dataOff > View.length rxSrc ||
+            dataLen > View.length rxSrc - dataOff ||
+            r.NextCur.Offset <= dataOff + dataLen)
+        ensure (fun r ->
+            call.Phase = GrpcCallPhase.CallCompleted ||
+            call.Phase = GrpcCallPhase.CallCancelled ||
+            call.Phase = GrpcCallPhase.CallFaulted ||
+            nowMs >= call.DeadlineMs ||
+            sid <> call.StreamId ||
+            dataOff < 0 || dataLen < 0 ||
+            dataOff > View.length rxSrc ||
+            dataLen > View.length rxSrc - dataOff ||
+            r.NextCur.Offset <= dataOff + dataLen)
+        ensure (fun r ->
+            call.Phase = GrpcCallPhase.CallCompleted ||
+            call.Phase = GrpcCallPhase.CallCancelled ||
+            call.Phase = GrpcCallPhase.CallFaulted ||
+            call.HasDeadline = true ||
+            sid <> call.StreamId ||
+            dataOff < 0 || dataLen < 0 ||
+            dataOff > View.length rxSrc ||
+            dataLen > View.length rxSrc - dataOff ||
+            r.NextCur.Limit = dataOff + dataLen)
+        ensure (fun r ->
+            call.Phase = GrpcCallPhase.CallCompleted ||
+            call.Phase = GrpcCallPhase.CallCancelled ||
+            call.Phase = GrpcCallPhase.CallFaulted ||
+            nowMs >= call.DeadlineMs ||
+            sid <> call.StreamId ||
+            dataOff < 0 || dataLen < 0 ||
+            dataOff > View.length rxSrc ||
+            dataLen > View.length rxSrc - dataOff ||
+            r.NextCur.Limit = dataOff + dataLen)
+        ensure (fun r -> dataOff >= 0 || (r.NextCur.Offset = 0 && r.NextCur.Limit = 0))
+        ensure (fun r -> dataLen >= 0 || (r.NextCur.Offset = 0 && r.NextCur.Limit = 0))
+        ensure (fun r -> dataOff <= View.length rxSrc || (r.NextCur.Offset = 0 && r.NextCur.Limit = 0))
+        ensure (fun r -> dataLen <= View.length rxSrc - dataOff || (r.NextCur.Offset = 0 && r.NextCur.Limit = 0))
+        if call.Phase = GrpcCallPhase.CallCompleted then
+            mkH2ZeroStep GrpcCallNone call
+        elif call.Phase = GrpcCallPhase.CallCancelled then
+            mkH2ZeroStep GrpcCallNone call
+        elif call.Phase = GrpcCallPhase.CallFaulted then
+            mkH2ZeroStep GrpcCallNone call
+        elif call.HasDeadline = true && nowMs >= call.DeadlineMs then
+            mkH2ZeroFailStep call ledger GrpcStatus.GrpcDeadlineExceeded FaultKind.FaultProtocolViolation call.Decoder
+        elif sid <> call.StreamId then
+            mkH2ZeroStep GrpcCallNone call
+        elif dataOff < 0 then
+            mkH2ZeroFailStep call ledger GrpcStatus.GrpcInternal FaultKind.FaultBoundsExceeded call.Decoder
+        elif dataLen < 0 then
+            mkH2ZeroFailStep call ledger GrpcStatus.GrpcInternal FaultKind.FaultBoundsExceeded call.Decoder
+        elif dataOff > View.length rxSrc then
+            mkH2ZeroFailStep call ledger GrpcStatus.GrpcInternal FaultKind.FaultBoundsExceeded call.Decoder
+        elif dataLen > View.length rxSrc - dataOff then
+            mkH2ZeroFailStep call ledger GrpcStatus.GrpcInternal FaultKind.FaultBoundsExceeded call.Decoder
+        else
+            dispatchValidH2Data call ledger sid dataOff dataLen (View.length rxSrc) endStream rxSrc assemblyBuf msgBuf nowMs
+
+    /// Feed an H2RecvEvent into GrpcH2CallState (B01, B02, B04, B05, B06, B16).
+    /// For H2EventData, delegates directly to onH2EventData (which proves event-level cursor
+    /// monotonicity relative to (dataOff, dataLen)), returning the unread suffix Cursor so callers
+    /// drain all coalesced envelopes via onH2DataStep.
+    let onH2Event
+        (call: GrpcH2CallState)
+        (ledger: GrpcResourceLedger)
+        (ev: H2RecvEvent)
+        (rxSrc: ReadOnlyView<int>)
+        (decodedBuf: ReadOnlyView<int>)
+        (decodedHeaders: HpackHeaderTable)
+        (assemblyBuf: View<int>)
+        (msgBuf: View<int>)
+        (nowMs: int) : GrpcH2StepResult =
+        ensure (fun r -> r.NextCur.Offset = r.NextOffset && r.NextCur.Limit = r.NextLimit && r.NextCur.Fault = r.NextCurFault)
+        ensure (fun r -> r.Call.Fault = r.CallFault && r.Call.Phase = r.CallPhase)
+        ensure (fun r -> call.Fault = FaultKind.FaultNone || r.Call.Fault = call.Fault)
+        ensure (fun r ->
+            (call.Phase <> GrpcCallPhase.CallCompleted || r.Call.Phase = GrpcCallPhase.CallCompleted) &&
+            (call.Phase <> GrpcCallPhase.CallCancelled || r.Call.Phase = GrpcCallPhase.CallCancelled) &&
+            (call.Phase <> GrpcCallPhase.CallFaulted || r.Call.Phase = GrpcCallPhase.CallFaulted))
+        ensure (fun r -> 0 <= r.NextCur.Offset && r.NextCur.Offset <= r.NextCur.Limit)
+        let zeroCur = mkZeroCurFor rxSrc
+        if call.Phase = GrpcCallPhase.CallCompleted || call.Phase = GrpcCallPhase.CallCancelled || call.Phase = GrpcCallPhase.CallFaulted then
+            mkH2Step GrpcCallNone call zeroCur
+        elif call.HasDeadline = true && nowMs >= call.DeadlineMs then
+            mkH2FailStep call ledger GrpcStatus.GrpcDeadlineExceeded FaultKind.FaultProtocolViolation call.Decoder zeroCur
+        else
+            match ev with
+            | H2EventHeaders (sid, hdrCount, endStream) ->
+                if sid <> call.StreamId then
+                    mkH2Step GrpcCallNone call zeroCur
+                elif call.Role = H2Role.H2RoleClient then
+                    let rm = parseDecodedResponseHeaders decodedBuf decodedHeaders hdrCount endStream
+                    if rm.DeferHttpFallback then
+                        // B06: Non-200 HTTP status with END_STREAM = false and absent grpc-status:
+                        // defer HTTP-to-gRPC fallback until terminal boundary so trailing HEADERS
+                        // carrying explicit grpc-status still take precedence!
+                        let nextCall : GrpcH2CallState = {
+                            Role = call.Role; Shape = call.Shape; Codec = rm.Codec; StreamId = call.StreamId
+                            Phase = GrpcCallPhase.CallResponseHeadersRecv
+                            SendEncoding = call.SendEncoding; RecvEncoding = rm.Encoding
+                            HasDeadline = call.HasDeadline; DeadlineMs = call.DeadlineMs
+                            MessagesSent = call.MessagesSent; MessagesReceived = call.MessagesReceived
+                            SawResponseHeaders = true; SawTrailers = false
+                            TrailersOnly = false; HttpStatus = rm.HttpStatus; PendingHttpStatus = rm.HttpStatus
+                            FinalStatus = GrpcStatus.GrpcOk; Decoder = call.Decoder; Fault = call.Fault
+                            ContinuationActive = call.ContinuationActive; ArenaReserved = call.ArenaReserved; StreamReleased = call.StreamReleased
+                        }
+                        mkH2Step (GrpcCallResponseHeaders (rm.HttpStatus, rm.Codec, rm.Encoding)) nextCall zeroCur
+                    elif not rm.Valid then
+                        mkH2FailStep call ledger rm.ErrorStatus FaultKind.FaultProtocolViolation call.Decoder zeroCur
+                    elif rm.IsTrailersOnly then
+                        if rm.TrailerStatus = GrpcStatus.GrpcOk && isSingleRecvShape H2Role.H2RoleClient call.Shape && call.MessagesReceived = 0 then
+                            // B05: Completing unary/client-streaming RPC with grpc-status: 0 and 0 messages MUST fail!
+                            mkH2FailStep call ledger GrpcStatus.GrpcUnimplemented FaultKind.FaultProtocolViolation call.Decoder zeroCur
+                        else
+                            let doneRaw : GrpcH2CallState = {
+                                Role = call.Role; Shape = call.Shape; Codec = rm.Codec; StreamId = call.StreamId
+                                Phase = GrpcCallPhase.CallCompleted
+                                SendEncoding = call.SendEncoding; RecvEncoding = rm.Encoding
+                                HasDeadline = call.HasDeadline; DeadlineMs = call.DeadlineMs
+                                MessagesSent = call.MessagesSent; MessagesReceived = call.MessagesReceived
+                                SawResponseHeaders = true; SawTrailers = true
+                                TrailersOnly = true; HttpStatus = rm.HttpStatus; PendingHttpStatus = 0
+                                FinalStatus = rm.TrailerStatus; Decoder = call.Decoder; Fault = call.Fault
+                                ContinuationActive = call.ContinuationActive; ArenaReserved = call.ArenaReserved; StreamReleased = call.StreamReleased
+                            }
+                            mkH2CompletedStep call ledger doneRaw rm.TrailerStatus rm.MessageOff rm.MessageLen zeroCur
+                    else
+                        let nextCall : GrpcH2CallState = {
+                            Role = call.Role; Shape = call.Shape; Codec = rm.Codec; StreamId = call.StreamId
+                            Phase = GrpcCallPhase.CallResponseHeadersRecv
+                            SendEncoding = call.SendEncoding; RecvEncoding = rm.Encoding
+                            HasDeadline = call.HasDeadline; DeadlineMs = call.DeadlineMs
+                            MessagesSent = call.MessagesSent; MessagesReceived = call.MessagesReceived
+                            SawResponseHeaders = true; SawTrailers = false
+                            TrailersOnly = false; HttpStatus = rm.HttpStatus; PendingHttpStatus = 0
+                            FinalStatus = GrpcStatus.GrpcOk; Decoder = call.Decoder; Fault = call.Fault
+                            ContinuationActive = call.ContinuationActive; ArenaReserved = call.ArenaReserved; StreamReleased = call.StreamReleased
+                        }
+                        mkH2Step (GrpcCallResponseHeaders (rm.HttpStatus, rm.Codec, rm.Encoding)) nextCall zeroCur
+                else
+                    mkH2Step GrpcCallNone call zeroCur
+
+            | H2EventData (sid, dataOff, dataLen, endStream) ->
+                onH2EventData call ledger sid dataOff dataLen endStream rxSrc assemblyBuf msgBuf nowMs
+
+            | H2EventTrailers (sid, hdrCount) ->
+                if sid <> call.StreamId then
+                    mkH2Step GrpcCallNone call zeroCur
+                else
+                    match GrpcFraming.finishFrameDecoderEof call.Decoder with
+                    | Error (st, fk) ->
+                        if fk = FaultKind.FaultTruncated then
+                            // B04: Trailers arrived mid-envelope -> propagate cancellation + FaultTruncated + resource release
+                            mkH2CancelStep call ledger FaultKind.FaultTruncated call.Decoder zeroCur
+                        else
+                            mkH2FailStep call ledger st fk call.Decoder zeroCur
+                    | Ok () ->
+                        let tm = parseDecodedTrailers decodedBuf decodedHeaders hdrCount
+                        if not tm.HasGrpcStatus then
+                            // B06: Terminal trailers lacked explicit grpc-status -> apply deferred HTTP fallback if pending!
+                            let fallbackSt =
+                                if call.PendingHttpStatus <> 0 then GrpcFraming.httpStatusToGrpcStatus call.PendingHttpStatus
+                                else GrpcStatus.GrpcInternal
+                            mkH2FailStep call ledger fallbackSt FaultKind.FaultProtocolViolation call.Decoder zeroCur
+                        elif tm.Status = GrpcStatus.GrpcOk && isSingleRecvShape call.Role call.Shape && call.MessagesReceived = 0 then
+                            // B05: Completing unary/client-streaming RPC with grpc-status: 0 and 0 messages MUST fail!
+                            mkH2FailStep call ledger GrpcStatus.GrpcUnimplemented FaultKind.FaultProtocolViolation call.Decoder zeroCur
+                        else
+                            // B06: Explicit valid grpc-status in trailers ALWAYS wins over deferred PendingHttpStatus!
+                            let doneRaw : GrpcH2CallState = {
+                                Role = call.Role; Shape = call.Shape; Codec = call.Codec; StreamId = call.StreamId
+                                Phase = GrpcCallPhase.CallCompleted
+                                SendEncoding = call.SendEncoding; RecvEncoding = call.RecvEncoding
+                                HasDeadline = call.HasDeadline; DeadlineMs = call.DeadlineMs
+                                MessagesSent = call.MessagesSent; MessagesReceived = call.MessagesReceived
+                                SawResponseHeaders = call.SawResponseHeaders; SawTrailers = true
+                                TrailersOnly = false; HttpStatus = call.HttpStatus; PendingHttpStatus = 0
+                                FinalStatus = tm.Status; Decoder = call.Decoder; Fault = call.Fault
+                                ContinuationActive = call.ContinuationActive; ArenaReserved = call.ArenaReserved; StreamReleased = call.StreamReleased
+                            }
+                            mkH2CompletedStep call ledger doneRaw tm.Status tm.MessageOff tm.MessageLen zeroCur
+
+            | H2EventRstStream (sid, errCode) ->
+                if sid <> call.StreamId then
+                    mkH2Step GrpcCallNone call zeroCur
+                elif errCode = H2ErrorCode.H2Cancel then
+                    mkH2CancelStep call ledger FaultKind.FaultNone call.Decoder zeroCur
+                else
+                    let st = h2ErrorToGrpcStatus errCode
+                    mkH2FailStep call ledger st FaultKind.FaultProtocolViolation call.Decoder zeroCur
+
+            | _ ->
+                mkH2Step GrpcCallNone call zeroCur

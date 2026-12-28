@@ -1,0 +1,2225 @@
+///{ Executable Pure-NTU test suite for Stratum 6 Fidelity.Transport.Http.Grpc (Fidelity.Transport #28).
+     Covers ALL Cycle 1 audit controls (B01-B16, M01-M06):
+     - Suite 1: Core Framing, 17 Status Codes, Connect Taxonomy ("canceled", 504, 400, "ok" rejected),
+                noncanonical leading-zero status rejection (M01), encoder wire-mode flag validation (B03),
+                6-Unit Timeouts + 10-digit Connect-Timeout-Ms, best-effort percent-decoding (B07),
+                strict single-entity + independently padded streaming Base64 (B08, M05), and streaming decoder.
+     - Suite 2: End-to-End Native HTTP/2 gRPC over real H2Connection + HpackCodec across ALL 4 RPC shapes,
+                coalesced DATA frames delivering 2 complete + partial 3rd + continuation DATA (B01),
+                send/recv compression consistency + native bounded gzip decompression (B02),
+                receive-side RPC cardinality (B05), HTTP 404 + explicit grpc-status precedence (B06),
+                duplicate grpc-status rejection (M02), case-insensitive parameterized media types (M04),
+                and zero resource ledger leaks.
+     - Suite 3: End-to-End gRPC-Web (binary + Base64 text, +proto and +bare) over Http/Http1,
+                independently padded Base64 streaming chunks (B08), per-message span ordering [empty,2B] vs [2B,empty] (B09),
+                malformed percent-escape preservation (B07), compressed 0x81 trailer (M05),
+                strict lowercase & duplicate trailer checks (M02, M03), and parameterized media types (M04).
+     - Suite 4: End-to-End ConnectRPC Unary (504/400/canceled/"ok" rejected B10, HTTP 503 empty/malformed JSON
+                fallback B11, RFC 8259 escaped key "\u0065rror" + UTF-16 surrogate pairs + lone surrogate +
+                garbage skipped value B12), ConnectRPC Streaming (full request/response header+envelope lifecycle +
+                >10-digit Connect-Timeout-Ms rejection on encode+decode B14, per-message ordering B09,
+                compressed 0x03 EndStreamResponse M05), TR-022 zero silent wire-mode substitution (B13),
+                and compile-time static GrpcServiceRouter.
+     - Suite 5: Exact-reason negative controls including dedicated un-overwritten Connect missing-EndStream buffer (B15).
+     - Suite 6: Fault-injection negative controls: sticky FaultTruncated + active RPC mid-stream truncation &
+                unexpected EOF cancellation with zero stream/continuation/arena leaks (B04), 100x RST_STREAM(CANCEL)
+                with zero ledger/stream leaks, and gzip zip-bomb with dest capacity (4096) > expansion cap (128) (M06).
+}///
+module Fidelity.Transport.GrpcTests
+
+open BAREWire.Cursor
+open BAREWire.Primitives
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Contracts.Lifecycle
+open Fidelity.Transport.Http.Core.HttpTypes
+open Fidelity.Transport.Http.Http1.Http1Parser
+open Fidelity.Transport.Http.Http2.HpackHuffman
+open Fidelity.Transport.Http.Http2.HpackCodec
+open Fidelity.Transport.Http.Http2.H2FrameCodec
+open Fidelity.Transport.Http.Http2.H2Connection
+open Fidelity.Transport.Protocols.Protobuf.ProtoWireCodec
+open Fidelity.Transport.Protocols.Protobuf.ProtoCodegen
+open Fidelity.Transport.Http.Grpc.GrpcFraming
+open Fidelity.Transport.Http.Grpc.GrpcNativeH2
+open Fidelity.Transport.Http.Grpc.GrpcWebAndConnect
+
+let strToOctets (s: string) : int array =
+    let a : int array = Array.zeroCreate s.Length
+    let mutable i = 0
+    while i < s.Length do
+        a.[i] <- (int s.[i]) &&& 255
+        i <- i + 1
+    a
+
+let octetsEqStr (buf: int array) (off: int) (len: int) (expected: string) : bool =
+    if off < 0 || len < 0 || len <> expected.Length || off + len > buf.Length then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while i < len && ok do
+            if buf.[off + i] <> ((int expected.[i]) &&& 255) then ok <- false
+            i <- i + 1
+        ok
+
+let arraysEqPrefix (a: int array) (b: int array) (len: int) : bool =
+    if len < 0 || len > a.Length || len > b.Length then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while i < len && ok do
+            if a.[i] <> b.[i] then ok <- false
+            i <- i + 1
+        ok
+
+// Golden RFC 1952 gzip vector ("Hello, Fidelity.Transport!")
+let gzHelloVec : int array =
+    [ 31; 139; 8; 0; 0; 0; 0; 0; 4; 255; 1; 26; 0; 229; 255
+      72; 101; 108; 108; 111; 44; 32; 70; 105; 100; 101; 108; 105; 116; 121; 46
+      84; 114; 97; 110; 115; 112; 111; 114; 116; 33; 145; 203; 116; 123; 26; 0; 0; 0 ]
+
+// Golden RFC 1952 gzip vector ("grpc-status: 0\r\n") for compressed gRPC-Web 0x81 trailer (M05)
+let gzWebTrailerOk : int array =
+    [ 31; 139; 8; 0; 0; 0; 0; 0; 2; 255; 75; 47; 42; 72; 214; 45; 46; 73; 44; 41; 45; 182
+      82; 48; 224; 229; 2; 0; 253; 108; 36; 171; 16; 0; 0; 0 ]
+
+// Golden RFC 1952 gzip vector ("{}") for compressed Connect 0x03 EndStreamResponse (M05)
+let gzConnectEndOk : int array =
+    [ 31; 139; 8; 0; 0; 0; 0; 0; 2; 255; 171; 174; 5; 0; 67; 191; 166; 163; 2; 0; 0; 0 ]
+
+// Golden RFC 1952 gzip vector expanding to 256 'A' bytes (strictly between 128 and 4096 for M06)
+let gz256Vec : int array =
+    [ 31; 139; 8; 0; 0; 0; 0; 0; 2; 255; 115; 116; 28; 217; 0; 0; 19; 91; 151; 73; 0; 1; 0; 0 ]
+
+// Golden RFC 1952 gzip zip-bomb expanding to 65,536 zero bytes
+let gzBombVec : int array =
+    [ 31; 139; 8; 0; 0; 0; 0; 0; 2; 255; 237; 193; 1; 1; 0; 0; 0; 128; 144; 254
+      175; 238; 8; 10; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0
+      0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0
+      0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0; 0
+      0; 0; 0; 0; 0; 0; 0; 106; 235; 142; 151; 215; 0; 0; 1; 0 ]
+
+// Helper: encode a real Protobuf message (field 1: varint id, field 2: string text) via ProtoWireCodec
+let encodeDemoProto (idVal: int) (text: string) (dst: int array) : int =
+    let v = View.ofArray dst
+    let c0 = Faults.create dst.Length
+    let (e1, c1) = ProtoWireCodec.encodeTagInto v c0 1 ProtoWireType.WireVarint
+    let (e2, c2) = ProtoWireCodec.encodeVarintU32Into v c1 idVal
+    let (e3, c3) = ProtoWireCodec.encodeTagInto v c2 2 ProtoWireType.WireLengthDelimited
+    let txtArr = strToOctets text
+    let txtRo = View.asReadOnly (View.ofArray txtArr)
+    let (e4, c4) = ProtoWireCodec.encodeStringInto v c3 txtRo 0 txtArr.Length
+    if e1 = ProtoErrNone && e2 = ProtoErrNone && e3 = ProtoErrNone && e4 = ProtoErrNone then c4.Offset
+    else -1
+
+// Helper: decode demo Protobuf message returning (ok, idVal, textOff, textLen)
+let decodeDemoProto (buf: int array) (len: int) : bool * int * int * int =
+    let ro = View.asReadOnly (View.ofArray buf)
+    let mutable c = Faults.create len
+    let mutable idVal = 0
+    let mutable txtOff = 0
+    let mutable txtLen = 0
+    let mutable ok = true
+    while c.Offset < c.Limit && ok do
+        let (fn, wt, eTag, c1) = ProtoWireCodec.decodeTag ro c
+        if eTag <> ProtoErrNone then
+            ok <- false
+        elif fn = 1 && wt = ProtoWireType.WireVarint then
+            let (v, ev, c2) = ProtoWireCodec.decodeVarintU32 ro c1
+            if ev <> ProtoErrNone then ok <- false
+            else
+                idVal <- v
+                c <- c2
+        elif fn = 2 && wt = ProtoWireType.WireLengthDelimited then
+            let (sOff, sLen, es, c2) = ProtoWireCodec.decodeStringSlice ro c1
+            if es <> ProtoErrNone then ok <- false
+            else
+                txtOff <- sOff
+                txtLen <- sLen
+                c <- c2
+        else
+            ok <- false
+    (ok, idVal, txtOff, txtLen)
+
+// Helper: create Hpack dynamic table pair
+let makeDynTable () : HpackDynamicTableState * HpackDynamicStorage =
+    let stg = HpackCodec.createDynamicStorage 128 4096
+    match HpackCodec.createDynamicTable 4096 4096 stg with
+    | Ok s -> (s, stg)
+    | Error _ ->
+        let stg2 = HpackCodec.createDynamicStorage 128 4096
+        match HpackCodec.createDynamicTable 4096 4096 stg2 with
+        | Ok s2 -> (s2, stg2)
+        | Error _ ->
+            ({
+                MaxTableBytes = 0; ProtocolMaxBytes = 0; HardCapBytes = 0; CurrentBytes = 0
+                EntryCap = 1; HeadIdx = 0; Count = 0; ByteBufCap = 1; ByteWritePos = 0
+                HasPendingSizeUpdate = false; PendingMinSize = 0; PendingTargetSize = 0
+                RequireLeadingSizeUpdate = false; RequiredMaxTableSize = 0
+            }, stg2)
+
+// Helper: build an HpackHeaderTable directly from (name, value) string pairs for unit testing header parsers
+let buildHeaderTableFromPairs (pairs: (string * string) array) (buf: int array) (tbl: HpackHeaderTable) : int =
+    let mutable pos = 0
+    let mutable i = 0
+    while i < pairs.Length do
+        let (nm, vl) = pairs.[i]
+        let nOff = pos
+        let mutable k = 0
+        while k < nm.Length do
+            buf.[pos] <- (int nm.[k]) &&& 255
+            pos <- pos + 1
+            k <- k + 1
+        let vOff = pos
+        let mutable m = 0
+        while m < vl.Length do
+            buf.[pos] <- (int vl.[m]) &&& 255
+            pos <- pos + 1
+            m <- m + 1
+        tbl.NameOff.[i] <- nOff
+        tbl.NameLen.[i] <- nm.Length
+        tbl.ValOff.[i] <- vOff
+        tbl.ValLen.[i] <- vl.Length
+        i <- i + 1
+    pairs.Length
+
+// Helper: complete H2 client/server handshake (preface + SETTINGS + SETTINGS ACK)
+let handshakeH2Pair () : bool * H2ConnectionState * H2StreamTable * H2ConnectionState * H2StreamTable * HpackDynamicTableState * HpackDynamicStorage * HpackDynamicTableState * HpackDynamicStorage * HpackDynamicTableState * HpackDynamicStorage * HpackDynamicTableState * HpackDynamicStorage =
+    let dos = H2Connection.defaultDosLimits ()
+    let hlim = HpackCodec.defaultDecodeLimits ()
+    let mutable cConn = H2Connection.createConnection H2Role.H2RoleClient 64 false
+    let cStreams = H2Connection.createStreamTable 64
+    let mutable sConn = H2Connection.createConnection H2Role.H2RoleServer 64 false
+    let sStreams = H2Connection.createStreamTable 64
+    let (cEnc, cEncStg) = makeDynTable ()
+    let (cDec0, cDecStg) = makeDynTable ()
+    let mutable cDec = cDec0
+    let (sEnc, sEncStg) = makeDynTable ()
+    let (sDec0, sDecStg) = makeDynTable ()
+    let mutable sDec = sDec0
+
+    let cTxBuf : int array = Array.zeroCreate 2048
+    let sTxBuf : int array = Array.zeroCreate 2048
+    let hdrBlkBuf : int array = Array.zeroCreate 4096
+    let decBuf : int array = Array.zeroCreate 4096
+    let decHdrs = HpackCodec.createHeaderTable 64
+
+    let (eCInit, cConn1, cTxCur1) = H2Connection.writeClientInitInto cConn (View.ofArray cTxBuf) (Faults.create cTxBuf.Length)
+    cConn <- cConn1
+    let (eSInit, sConn1, sTxCur1) = H2Connection.writeServerInitInto sConn (View.ofArray sTxBuf) (Faults.create sTxBuf.Length)
+    sConn <- sConn1
+
+    let mutable ok = (eCInit = H2ErrorCode.H2NoError && eSInit = H2ErrorCode.H2NoError)
+
+    let sAckBuf : int array = Array.zeroCreate 1024
+    let mutable sAckCur = Faults.create sAckBuf.Length
+    let mutable rxC = Faults.create cTxCur1.Offset
+    let cTxRo = View.asReadOnly (View.ofArray cTxBuf)
+    while rxC.Offset < rxC.Limit && ok do
+        let (ev, scNext, sdNext, rxNext, txNext) =
+            H2Connection.stepRecv sConn sStreams dos hlim sDec sDecStg (View.ofArray hdrBlkBuf) (View.ofArray decBuf) decHdrs cTxRo rxC (View.ofArray sAckBuf) sAckCur 100
+        sConn <- scNext
+        sDec <- sdNext
+        rxC <- rxNext
+        sAckCur <- txNext
+        match ev with
+        | H2EventPrefaceOk | H2EventSettingsReceived | H2EventSettingsAcked -> ()
+        | _ -> ok <- false
+
+    let cAckBuf : int array = Array.zeroCreate 1024
+    let mutable cAckCur = Faults.create cAckBuf.Length
+    let mutable rxS = Faults.create sTxCur1.Offset
+    let sTxRo = View.asReadOnly (View.ofArray sTxBuf)
+    while rxS.Offset < rxS.Limit && ok do
+        let (ev, ccNext, cdNext, rxNext, txNext) =
+            H2Connection.stepRecv cConn cStreams dos hlim cDec cDecStg (View.ofArray hdrBlkBuf) (View.ofArray decBuf) decHdrs sTxRo rxS (View.ofArray cAckBuf) cAckCur 100
+        cConn <- ccNext
+        cDec <- cdNext
+        rxS <- rxNext
+        cAckCur <- txNext
+        match ev with
+        | H2EventSettingsReceived | H2EventSettingsAcked -> ()
+        | _ -> ok <- false
+
+    let mutable rxSAck = Faults.create sAckCur.Offset
+    let sAckRo = View.asReadOnly (View.ofArray sAckBuf)
+    while rxSAck.Offset < rxSAck.Limit && ok do
+        let (ev, ccNext, cdNext, rxNext, txNext) =
+            H2Connection.stepRecv cConn cStreams dos hlim cDec cDecStg (View.ofArray hdrBlkBuf) (View.ofArray decBuf) decHdrs sAckRo rxSAck (View.ofArray cAckBuf) cAckCur 100
+        cConn <- ccNext
+        cDec <- cdNext
+        rxSAck <- rxNext
+        cAckCur <- txNext
+        match ev with
+        | H2EventSettingsAcked -> ()
+        | _ -> ok <- false
+
+    let dummyBuf : int array = Array.zeroCreate 256
+    let mutable rxCAck = Faults.create cAckCur.Offset
+    let cAckRo = View.asReadOnly (View.ofArray cAckBuf)
+    while rxCAck.Offset < rxCAck.Limit && ok do
+        let (ev, scNext, sdNext, rxNext, _) =
+            H2Connection.stepRecv sConn sStreams dos hlim sDec sDecStg (View.ofArray hdrBlkBuf) (View.ofArray decBuf) decHdrs cAckRo rxCAck (View.ofArray dummyBuf) (Faults.create dummyBuf.Length) 100
+        sConn <- scNext
+        sDec <- sdNext
+        rxCAck <- rxNext
+        match ev with
+        | H2EventSettingsAcked -> ()
+        | _ -> ok <- false
+
+    (ok && cConn.LocalSettingsAcked && sConn.LocalSettingsAcked,
+     cConn, cStreams, sConn, sStreams, cEnc, cEncStg, cDec, cDecStg, sEnc, sEncStg, sDec, sDecStg)
+
+// ---- Suite 1: Status Taxonomy, Timeouts, Percent-Encoding, Base64, Encoder Flags, Streaming Decoder ----
+
+let testSuite1CoreFraming () : int =
+    let mutable fails = 0
+
+    // 1a. All 17 canonical gRPC status codes + Connect names (B10: "canceled", "ok" rejected as error code) + HTTP mappings
+    if GrpcFraming.statusToConnectCode GrpcStatus.GrpcCancelled <> "canceled" then fails <- fails + 1
+    let badSpelling = strToOctets "cancelled"
+    match GrpcFraming.tryConnectCodeToStatus (View.asReadOnly (View.ofArray badSpelling)) 0 badSpelling.Length with
+    | Error _ -> ()
+    | Ok _ -> fails <- fails + 1
+    let okCodeArr = strToOctets "ok"
+    match GrpcFraming.tryConnectCodeToStatus (View.asReadOnly (View.ofArray okCodeArr)) 0 okCodeArr.Length with
+    | Error _ -> ()
+    | Ok _ -> fails <- fails + 1
+
+    let mutable code = 0
+    while code <= 16 do
+        match GrpcFraming.tryIntToStatus code with
+        | Error _ -> fails <- fails + 1
+        | Ok st ->
+            if GrpcFraming.statusToInt st <> code then fails <- fails + 1
+            if code > 0 then
+                let cname = GrpcFraming.statusToConnectCode st
+                let cnameArr = strToOctets cname
+                match GrpcFraming.tryConnectCodeToStatus (View.asReadOnly (View.ofArray cnameArr)) 0 cnameArr.Length with
+                | Ok st2 -> if st2 <> st then fails <- fails + 1
+                | Error _ -> fails <- fails + 1
+            let httpCode = GrpcFraming.grpcStatusToConnectHttpStatus st
+            if httpCode < 200 || httpCode > 599 then fails <- fails + 1
+        code <- code + 1
+
+    // M01: Reject noncanonical leading-zero grpc-status ("00", "07") while accepting canonical "0", "7", "10", "16"
+    let badZero1 = strToOctets "00"
+    let badZero2 = strToOctets "07"
+    let goodZero = strToOctets "0"
+    let goodTen = strToOctets "10"
+    let goodSixteen = strToOctets "16"
+    let badSeventeen = strToOctets "17"
+    match GrpcFraming.parseStatusDecimal (View.asReadOnly (View.ofArray badZero1)) 0 badZero1.Length,
+          GrpcFraming.parseStatusDecimal (View.asReadOnly (View.ofArray badZero2)) 0 badZero2.Length,
+          GrpcFraming.parseStatusDecimal (View.asReadOnly (View.ofArray badSeventeen)) 0 badSeventeen.Length with
+    | Error _, Error _, Error _ -> ()
+    | _ -> fails <- fails + 1
+    match GrpcFraming.parseStatusDecimal (View.asReadOnly (View.ofArray goodZero)) 0 goodZero.Length,
+          GrpcFraming.parseStatusDecimal (View.asReadOnly (View.ofArray goodTen)) 0 goodTen.Length,
+          GrpcFraming.parseStatusDecimal (View.asReadOnly (View.ofArray goodSixteen)) 0 goodSixteen.Length with
+    | Ok GrpcStatus.GrpcOk, Ok GrpcStatus.GrpcAborted, Ok GrpcStatus.GrpcUnauthenticated -> ()
+    | _ -> fails <- fails + 1
+
+    // Out-of-range status codes rejected
+    match GrpcFraming.tryIntToStatus 17, GrpcFraming.tryIntToStatus (-1) with
+    | Error _, Error _ -> ()
+    | _ -> fails <- fails + 1
+
+    // HTTP-to-gRPC & HTTP-to-Connect status mapping
+    if GrpcFraming.httpStatusToGrpcStatus 400 <> GrpcStatus.GrpcInternal then fails <- fails + 1
+    if GrpcFraming.httpStatusToGrpcStatus 401 <> GrpcStatus.GrpcUnauthenticated then fails <- fails + 1
+    if GrpcFraming.httpStatusToGrpcStatus 403 <> GrpcStatus.GrpcPermissionDenied then fails <- fails + 1
+    if GrpcFraming.httpStatusToGrpcStatus 404 <> GrpcStatus.GrpcUnimplemented then fails <- fails + 1
+    if GrpcFraming.httpStatusToGrpcStatus 429 <> GrpcStatus.GrpcUnavailable then fails <- fails + 1
+    if GrpcFraming.httpStatusToGrpcStatus 502 <> GrpcStatus.GrpcUnavailable then fails <- fails + 1
+    if GrpcFraming.httpStatusToGrpcStatus 503 <> GrpcStatus.GrpcUnavailable then fails <- fails + 1
+    if GrpcFraming.httpStatusToGrpcStatus 504 <> GrpcStatus.GrpcUnavailable then fails <- fails + 1
+    if GrpcFraming.httpStatusToGrpcStatus 418 <> GrpcStatus.GrpcUnknown then fails <- fails + 1
+    if GrpcFraming.httpStatusToConnectGrpcStatus 503 <> GrpcStatus.GrpcUnavailable then fails <- fails + 1
+    if GrpcFraming.httpStatusToConnectGrpcStatus 404 <> GrpcStatus.GrpcUnimplemented then fails <- fails + 1
+
+    // B03: Encoder strictly validates flags per GrpcWireMode (rejects 0x04 and cross-mode flags)
+    let tinyPay : int array = [ 65; 66 ]
+    let encTmp : int array = Array.zeroCreate 32
+    let eBad04a = GrpcFraming.encodeFrameInto GrpcWireMode.ModeNativeH2 4 (View.asReadOnly (View.ofArray tinyPay)) 0 2 1024 (View.ofArray encTmp) (Faults.create encTmp.Length)
+    let eBad04b = GrpcFraming.encodeFrameInto GrpcWireMode.ModeGrpcWebBinary 4 (View.asReadOnly (View.ofArray tinyPay)) 0 2 1024 (View.ofArray encTmp) (Faults.create encTmp.Length)
+    let eBad04c = GrpcFraming.encodeFrameInto GrpcWireMode.ModeConnectStream 4 (View.asReadOnly (View.ofArray tinyPay)) 0 2 1024 (View.ofArray encTmp) (Faults.create encTmp.Length)
+    let eBadWebOnH2 = GrpcFraming.encodeFrameInto GrpcWireMode.ModeNativeH2 GRPC_FLAG_WEB_TRAILER (View.asReadOnly (View.ofArray tinyPay)) 0 2 1024 (View.ofArray encTmp) (Faults.create encTmp.Length)
+    let eBadConnOnH2 = GrpcFraming.encodeFrameInto GrpcWireMode.ModeNativeH2 GRPC_FLAG_CONNECT_END_STREAM (View.asReadOnly (View.ofArray tinyPay)) 0 2 1024 (View.ofArray encTmp) (Faults.create encTmp.Length)
+    let eBadUnary = GrpcFraming.encodeFrameInto GrpcWireMode.ModeConnectUnary GRPC_FLAG_UNCOMPRESSED (View.asReadOnly (View.ofArray tinyPay)) 0 2 1024 (View.ofArray encTmp) (Faults.create encTmp.Length)
+    if eBad04a.Status <> GrpcStatus.GrpcUnimplemented || eBad04b.Status <> GrpcStatus.GrpcUnimplemented ||
+       eBad04c.Status <> GrpcStatus.GrpcUnimplemented || eBadWebOnH2.Status <> GrpcStatus.GrpcUnimplemented ||
+       eBadConnOnH2.Status <> GrpcStatus.GrpcUnimplemented || eBadUnary.Status <> GrpcStatus.GrpcUnimplemented then
+        fails <- fails + 1
+
+    // 1b. grpc-timeout parsing & formatting across ALL 6 units (H, M, S, m, u, n) + Connect-Timeout-Ms
+    let toCases : string array = [ "2H"; "15M"; "30S"; "250m"; "5000u"; "999999n" ]
+    let expNs : int array = [ 7200000000000; 900000000000; 30000000000; 250000000; 5000000; 999999 ]
+    let expMs : int array = [ 7200000; 900000; 30000; 250; 5; 1 ]
+    let fmtBuf : int array = Array.zeroCreate 32
+    let mutable ti = 0
+    while ti < toCases.Length do
+        let raw = strToOctets toCases.[ti]
+        match GrpcFraming.parseGrpcTimeout (View.asReadOnly (View.ofArray raw)) 0 raw.Length with
+        | Error _ -> fails <- fails + 1
+        | Ok t ->
+            if t.DurationNs <> expNs.[ti] || t.DurationMs <> expMs.[ti] then fails <- fails + 1
+            match GrpcFraming.formatGrpcTimeoutInto t (View.ofArray fmtBuf) (Faults.create fmtBuf.Length) with
+            | Error _ -> fails <- fails + 1
+            | Ok fc ->
+                if not (octetsEqStr fmtBuf 0 fc.Offset toCases.[ti]) then fails <- fails + 1
+            match GrpcFraming.timeoutToDeadlineNs 1000 t with
+            | Error _ -> fails <- fails + 1
+            | Ok dl -> if dl.TargetNs <> 1000 + expNs.[ti] || not dl.Armed then fails <- fails + 1
+        ti <- ti + 1
+
+    let ctRaw = strToOctets "15000"
+    match GrpcFraming.parseConnectTimeoutMs (View.asReadOnly (View.ofArray ctRaw)) 0 ctRaw.Length with
+    | Ok ct -> if ct.DurationMs <> 15000 || ct.DurationNs <> 15000000000 then fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+    // B14: Reject >10-digit Connect-Timeout-Ms on decode
+    let ctTooLong = strToOctets "10000000000"
+    match GrpcFraming.parseConnectTimeoutMs (View.asReadOnly (View.ofArray ctTooLong)) 0 ctTooLong.Length with
+    | Error GrpcStatus.GrpcInvalidArgument -> ()
+    | _ -> fails <- fails + 1
+
+    // 1c. Percent-encoding / percent-decoding round-trip + B07 malformed percent-escape preservation
+    let rawMsg : int array = [ 98; 97; 100; 32; 49; 48; 48; 37; 32; 10; 195; 169 ] // "bad 100% \n\xC3\xA9"
+    let pctBuf : int array = Array.zeroCreate 128
+    let decMsgBuf : int array = Array.zeroCreate 128
+    match GrpcFraming.percentEncodeMessageInto (View.asReadOnly (View.ofArray rawMsg)) 0 rawMsg.Length (View.ofArray pctBuf) (Faults.create pctBuf.Length) with
+    | Error _ -> fails <- fails + 1
+    | Ok pc ->
+        if not (octetsEqStr pctBuf 0 pc.Offset "bad 100%25 %0A%C3%A9") then fails <- fails + 1
+        match GrpcFraming.percentDecodeMessageInto (View.asReadOnly (View.ofArray pctBuf)) 0 pc.Offset (View.ofArray decMsgBuf) (Faults.create decMsgBuf.Length) with
+        | Error _ -> fails <- fails + 1
+        | Ok dc ->
+            if dc.Offset <> rawMsg.Length || not (arraysEqPrefix decMsgBuf rawMsg rawMsg.Length) then
+                fails <- fails + 1
+
+    // B07: Malformed percent-escapes MUST NOT error or discard status message; preserve literal '%' verbatim!
+    let badPct1 = strToOctets "abc%2"
+    let badPct2 = strToOctets "abc%ZZ"
+    let mixedPct = strToOctets "hi%20%ZZ%21"
+    match GrpcFraming.percentDecodeMessageInto (View.asReadOnly (View.ofArray badPct1)) 0 badPct1.Length (View.ofArray decMsgBuf) (Faults.create decMsgBuf.Length) with
+    | Ok dc -> if not (octetsEqStr decMsgBuf 0 dc.Offset "abc%2") then fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+    match GrpcFraming.percentDecodeMessageInto (View.asReadOnly (View.ofArray badPct2)) 0 badPct2.Length (View.ofArray decMsgBuf) (Faults.create decMsgBuf.Length) with
+    | Ok dc -> if not (octetsEqStr decMsgBuf 0 dc.Offset "abc%ZZ") then fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+    match GrpcFraming.percentDecodeMessageInto (View.asReadOnly (View.ofArray mixedPct)) 0 mixedPct.Length (View.ofArray decMsgBuf) (Faults.create decMsgBuf.Length) with
+    | Ok dc -> if not (octetsEqStr decMsgBuf 0 dc.Offset "hi %ZZ!") then fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    // 1d. Strict RFC 4648 Base64 round-trip across lengths 0..17 + corrupt padding, single-pad noncanonical bits (M05),
+    //     whitespace rejection (M05), and independently padded streaming chunks (B08)
+    let b64EncBuf : int array = Array.zeroCreate 128
+    let b64DecBuf : int array = Array.zeroCreate 128
+    let mutable blen = 0
+    while blen <= 17 do
+        let srcArr : int array = Array.zeroCreate blen
+        let mutable k = 0
+        while k < blen do
+            srcArr.[k] <- (k * 37 + 11) &&& 255
+            k <- k + 1
+        match GrpcWebAndConnect.base64EncodeInto (View.asReadOnly (View.ofArray srcArr)) 0 blen (View.ofArray b64EncBuf) (Faults.create b64EncBuf.Length) with
+        | Error _ -> fails <- fails + 1
+        | Ok ec ->
+            if ec.Offset <> GrpcWebAndConnect.base64EncodedLen blen then fails <- fails + 1
+            match GrpcWebAndConnect.base64DecodeInto (View.asReadOnly (View.ofArray b64EncBuf)) 0 ec.Offset (View.ofArray b64DecBuf) (Faults.create b64DecBuf.Length) with
+            | Error _ -> fails <- fails + 1
+            | Ok dc ->
+                if dc.Offset <> blen || not (arraysEqPrefix b64DecBuf srcArr blen) then fails <- fails + 1
+        blen <- blen + 1
+
+    // Corrupt Base64: "AB==" (double-pad noncanonical), "AAB=" (single-pad noncanonical, M05),
+    // "A=AA" (mid-quantum '='), "ABC" (len%4<>0), "AA=B", "A===",
+    // "QUJ DREV" & "QUJD\nREV" (exact 8-byte multiples of 4 so ONLY whitespace rejection catches them, M05)
+    let badB64s : string array = [ "AB=="; "AAB="; "A=AA"; "ABC"; "AA=B"; "A==="; "!!!!"; "QUJ DREV"; "QUJD\nREV" ]
+    let mutable bi = 0
+    while bi < badB64s.Length do
+        let ba = strToOctets badB64s.[bi]
+        match GrpcWebAndConnect.base64DecodeInto (View.asReadOnly (View.ofArray ba)) 0 ba.Length (View.ofArray b64DecBuf) (Faults.create b64DecBuf.Length) with
+        | Error GrpcStatus.GrpcInvalidArgument -> ()
+        | _ -> fails <- fails + 1
+        match GrpcWebAndConnect.base64DecodeStreamChunksInto (View.asReadOnly (View.ofArray ba)) 0 ba.Length (View.ofArray b64DecBuf) (Faults.create b64DecBuf.Length) with
+        | Error GrpcStatus.GrpcInvalidArgument -> ()
+        | _ -> fails <- fails + 1
+        bi <- bi + 1
+
+    // B08: Independently padded Base64 chunks ("SGk=" = "Hi" + "IQ==" = "!") rejected by single-entity decoder
+    //      but accepted by gRPC-Web streaming chunk decoder!
+    let twoChunks = strToOctets "SGk=IQ=="
+    match GrpcWebAndConnect.base64DecodeInto (View.asReadOnly (View.ofArray twoChunks)) 0 twoChunks.Length (View.ofArray b64DecBuf) (Faults.create b64DecBuf.Length) with
+    | Error GrpcStatus.GrpcInvalidArgument -> ()
+    | _ -> fails <- fails + 1
+    match GrpcWebAndConnect.base64DecodeStreamChunksInto (View.asReadOnly (View.ofArray twoChunks)) 0 twoChunks.Length (View.ofArray b64DecBuf) (Faults.create b64DecBuf.Length) with
+    | Ok dc -> if not (octetsEqStr b64DecBuf 0 dc.Offset "Hi!") then fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    // 1e. Incremental GrpcFrameDecoder: feed 1 byte at a time across partial 5-byte header + payload
+    let payloadArr = strToOctets "stream-chunk-payload"
+    let wireBuf : int array = Array.zeroCreate 64
+    let encRes = GrpcFraming.encodeFrameInto GrpcWireMode.ModeNativeH2 GRPC_FLAG_UNCOMPRESSED (View.asReadOnly (View.ofArray payloadArr)) 0 payloadArr.Length 1024 (View.ofArray wireBuf) (Faults.create wireBuf.Length)
+    if encRes.Status <> GrpcStatus.GrpcOk || encRes.NextCur.Offset <> 5 + payloadArr.Length then
+        fails <- fails + 1
+    else
+        match GrpcFraming.createFrameDecoder 1024 false false with
+        | Error _ -> fails <- fails + 1
+        | Ok decInit ->
+            let mutable decSt = decInit
+            let payOut : int array = Array.zeroCreate 64
+            let mutable gotFrame = false
+            let mutable idx = 0
+            while idx < encRes.NextCur.Offset do
+                let chunkCur = Faults.createAt idx (idx + 1)
+                let stepR = GrpcFraming.stepFrameDecoder decSt (View.asReadOnly (View.ofArray wireBuf)) chunkCur (View.ofArray payOut)
+                decSt <- stepR.State
+                match stepR.Outcome with
+                | FrameNeedMore -> if idx = encRes.NextCur.Offset - 1 then fails <- fails + 1
+                | FrameReady fr ->
+                    gotFrame <- true
+                    if fr.PayloadLen <> payloadArr.Length || fr.Compressed || not (octetsEqStr payOut 0 fr.PayloadLen "stream-chunk-payload") then
+                        fails <- fails + 1
+                | FrameError (_, _) -> fails <- fails + 1
+                idx <- idx + 1
+            if not gotFrame then fails <- fails + 1
+            match GrpcFraming.finishFrameDecoderEof decSt with
+            | Ok () -> ()
+            | Error _ -> fails <- fails + 1
+
+    fails
+
+// ---- Suite 2: End-to-End Native HTTP/2 gRPC (All 4 Shapes, B01 Coalesced DATA, B02 Gzip/Encoding, B05 Cardinality, B06 HTTP+Status, M02/M04) ----
+
+let testSuite2NativeH2 () : int =
+    let mutable fails = 0
+    let (hsOk, cConn0, cStreams, sConn0, sStreams, cEnc0, cEncStg, cDec0, cDecStg, sEnc0, sEncStg, sDec0, sDecStg) = handshakeH2Pair ()
+    if not hsOk then
+        fails + 1
+    else
+        let dos = H2Connection.defaultDosLimits ()
+        let hlim = HpackCodec.defaultDecodeLimits ()
+        let mutable cConn = cConn0
+        let mutable sConn = sConn0
+        let mutable cEnc = cEnc0
+        let mutable cDec = cDec0
+        let mutable sEnc = sEnc0
+        let mutable sDec = sDec0
+        let cLedger = GrpcNativeH2.createResourceLedger ()
+        let sLedger = GrpcNativeH2.createResourceLedger ()
+
+        let scratch : int array = Array.zeroCreate 1024
+        let hpackBuf : int array = Array.zeroCreate 2048
+        let frameBuf : int array = Array.zeroCreate 4096
+        let cTxBuf : int array = Array.zeroCreate 8192
+        let sTxBuf : int array = Array.zeroCreate 8192
+        let hdrBlkBuf : int array = Array.zeroCreate 4096
+        let decBuf : int array = Array.zeroCreate 4096
+        let decHdrs = HpackCodec.createHeaderTable 64
+        let sAsmBuf : int array = Array.zeroCreate 4096
+        let cAsmBuf : int array = Array.zeroCreate 4096
+        let sMsgBuf : int array = Array.zeroCreate 4096
+        let cMsgBuf : int array = Array.zeroCreate 4096
+        let dummyTx : int array = Array.zeroCreate 512
+        let emptyArr : int array = Array.zeroCreate 1
+        let emptyRo = View.asReadOnly (View.ofArray emptyArr)
+        let zeroTo : GrpcTimeout = { Value = 5; UnitCode = GRPC_TIMEOUT_UNIT_SECOND; DurationNs = 5000000000; DurationMs = 5000 }
+
+        // --- 2a. Unary RPC with real Protocols/Protobuf (+proto) + B02 send-side identity+compressed rejection ---
+        let unaryDesc : GrpcMethodDescriptor = {
+            ServiceName = "Greeter"; MethodName = "SayHello"; FullPath = "/demo.Greeter/SayHello"
+            RequestType = "HelloReq"; ResponseType = "HelloResp"
+            ClientStreaming = false; ServerStreaming = false
+        }
+        let reqProto : int array = Array.zeroCreate 128
+        let reqProtoLen = encodeDemoProto 42 "hello-proto" reqProto
+        if reqProtoLen <= 0 then fails <- fails + 1
+
+        match GrpcNativeH2.startClientCallInto cLedger cConn cStreams cEnc cEncStg unaryDesc "https" "api.example.com" GrpcCodecKind.CodecProto GrpcCompression.CompIdentity true zeroTo 1000 65536 (View.ofArray scratch) (View.ofArray hpackBuf) (View.ofArray cTxBuf) (Faults.create cTxBuf.Length) with
+        | Error _ -> fails <- fails + 1
+        | Ok (cCall0, cc1, ce1, cTx1) ->
+            cConn <- cc1
+            cEnc <- ce1
+            // B02 negative: sending compressed=true when SendEncoding=CompIdentity MUST fail closed!
+            match GrpcNativeH2.sendCallMessageInto cCall0 cConn cStreams (View.asReadOnly (View.ofArray reqProto)) 0 reqProtoLen true true 1000 (View.ofArray frameBuf) (View.ofArray cTxBuf) cTx1 with
+            | Error GrpcStatus.GrpcInvalidArgument -> ()
+            | _ -> fails <- fails + 1
+
+            match GrpcNativeH2.sendCallMessageInto cCall0 cConn cStreams (View.asReadOnly (View.ofArray reqProto)) 0 reqProtoLen false true 1000 (View.ofArray frameBuf) (View.ofArray cTxBuf) cTx1 with
+            | Error _ -> fails <- fails + 1
+            | Ok (cCall1, cc2, cTx2) ->
+                cConn <- cc2
+                let mutable cCall = cCall1
+                let mutable rx = Faults.create cTx2.Offset
+                let cTxRo = View.asReadOnly (View.ofArray cTxBuf)
+                let mutable sCallOpt : option<GrpcH2CallState> = None
+                let mutable sGotProto = false
+                while rx.Offset < rx.Limit do
+                    let (ev, sc1, sd1, rx1, _) =
+                        H2Connection.stepRecv sConn sStreams dos hlim sDec sDecStg (View.ofArray hdrBlkBuf) (View.ofArray decBuf) decHdrs cTxRo rx (View.ofArray dummyTx) (Faults.create dummyTx.Length) 1010
+                    sConn <- sc1
+                    sDec <- sd1
+                    rx <- rx1
+                    match ev with
+                    | H2EventHeaders (sid, hcnt, es) ->
+                        match GrpcNativeH2.acceptServerCall sLedger sid GrpcRpcShape.RpcUnary (View.asReadOnly (View.ofArray decBuf)) decHdrs hcnt es 1010 65536 with
+                        | Ok (scInit, meta) ->
+                            if not (octetsEqStr decBuf meta.PathOff meta.PathLen "/demo.Greeter/SayHello") || meta.Codec <> GrpcCodecKind.CodecProto then
+                                fails <- fails + 1
+                            sCallOpt <- Some scInit
+                        | Error _ -> fails <- fails + 1
+                    | H2EventData (_, _, _, _) ->
+                        match sCallOpt with
+                        | Some sc ->
+                            let sr = GrpcNativeH2.onH2Event sc sLedger ev cTxRo (View.asReadOnly (View.ofArray decBuf)) decHdrs (View.ofArray sAsmBuf) (View.ofArray sMsgBuf) 1010
+                            sCallOpt <- Some sr.Call
+                            match sr.Event with
+                            | GrpcCallMessage fr ->
+                                let (dok, did, toff, tlen) = decodeDemoProto sMsgBuf fr.PayloadLen
+                                if dok && did = 42 && octetsEqStr sMsgBuf toff tlen "hello-proto" then
+                                    sGotProto <- true
+                            | _ -> ()
+                        | None -> fails <- fails + 1
+                    | _ -> ()
+                if not sGotProto then fails <- fails + 1
+
+                match sCallOpt with
+                | None -> fails <- fails + 1
+                | Some sc0 ->
+                    match GrpcNativeH2.sendServerResponseHeadersInto sc0 sConn sStreams sEnc sEncStg GrpcCompression.CompIdentity 1020 (View.ofArray scratch) (View.ofArray hpackBuf) (View.ofArray sTxBuf) (Faults.create sTxBuf.Length) with
+                    | Error _ -> fails <- fails + 1
+                    | Ok (sc1, s1, se1, sTx1) ->
+                        sConn <- s1
+                        sEnc <- se1
+                        let respProto : int array = Array.zeroCreate 128
+                        let respProtoLen = encodeDemoProto 99 "world-proto" respProto
+                        match GrpcNativeH2.sendCallMessageInto sc1 sConn sStreams (View.asReadOnly (View.ofArray respProto)) 0 respProtoLen false false 1020 (View.ofArray frameBuf) (View.ofArray sTxBuf) sTx1 with
+                        | Error _ -> fails <- fails + 1
+                        | Ok (sc2, s2, sTx2) ->
+                            sConn <- s2
+                            match GrpcNativeH2.sendServerTrailersInto sc2 sLedger sConn sStreams sEnc sEncStg GrpcStatus.GrpcOk emptyRo 0 0 (View.ofArray scratch) (View.ofArray hpackBuf) (View.ofArray sTxBuf) sTx2 with
+                            | Error _ -> fails <- fails + 1
+                            | Ok (_, s3, se2, sTx3) ->
+                                sConn <- s3
+                                sEnc <- se2
+                                let mutable crx = Faults.create sTx3.Offset
+                                let sTxRo = View.asReadOnly (View.ofArray sTxBuf)
+                                let mutable cGotResp = false
+                                let mutable cCompletedOk = false
+                                while crx.Offset < crx.Limit do
+                                    let (ev, cc3, cd1, crx1, _) =
+                                        H2Connection.stepRecv cConn cStreams dos hlim cDec cDecStg (View.ofArray hdrBlkBuf) (View.ofArray decBuf) decHdrs sTxRo crx (View.ofArray dummyTx) (Faults.create dummyTx.Length) 1030
+                                    cConn <- cc3
+                                    cDec <- cd1
+                                    crx <- crx1
+                                    let cr = GrpcNativeH2.onH2Event cCall cLedger ev sTxRo (View.asReadOnly (View.ofArray decBuf)) decHdrs (View.ofArray cAsmBuf) (View.ofArray cMsgBuf) 1030
+                                    cCall <- cr.Call
+                                    match cr.Event with
+                                    | GrpcCallMessage fr ->
+                                        let (dok, did, toff, tlen) = decodeDemoProto cMsgBuf fr.PayloadLen
+                                        if dok && did = 99 && octetsEqStr cMsgBuf toff tlen "world-proto" then cGotResp <- true
+                                    | GrpcCallCompleted (st, _, _) ->
+                                        if st = GrpcStatus.GrpcOk then cCompletedOk <- true
+                                    | _ -> ()
+                                if not cGotResp || not cCompletedOk then fails <- fails + 1
+                                if H2Connection.activeStreamCount cStreams <> 0 || H2Connection.activeStreamCount sStreams <> 0 then
+                                    fails <- fails + 1
+                                if cLedger.ActiveStreams <> 0 || cLedger.ActiveContinuations <> 0 || cLedger.ActiveArenas <> 0 ||
+                                   sLedger.ActiveStreams <> 0 || sLedger.ActiveContinuations <> 0 || sLedger.ActiveArenas <> 0 then
+                                    fails <- fails + 1
+
+        // --- 2b. Unary RPC with BAREWire (+bare) + Trailers-Only non-OK response (still valid with 0 messages!) ---
+        let bareDesc : GrpcMethodDescriptor = {
+            ServiceName = "Kv"; MethodName = "Put"; FullPath = "/bare.Kv/Put"
+            RequestType = "PutReq"; ResponseType = "PutResp"
+            ClientStreaming = false; ServerStreaming = false
+        }
+        let bareReq : int array = Array.zeroCreate 128
+        let b1 = writeUInt bareReq 0 777
+        let b2 = writeString bareReq b1 "bare-payload"
+        if b2 < 0 then fails <- fails + 1
+
+        match GrpcNativeH2.startClientCallInto cLedger cConn cStreams cEnc cEncStg bareDesc "https" "api.example.com" GrpcCodecKind.CodecBare GrpcCompression.CompIdentity false zeroTo 1100 65536 (View.ofArray scratch) (View.ofArray hpackBuf) (View.ofArray cTxBuf) (Faults.create cTxBuf.Length) with
+        | Error _ -> fails <- fails + 1
+        | Ok (cCall0, cc1, ce1, cTx1) ->
+            cConn <- cc1
+            cEnc <- ce1
+            match GrpcNativeH2.sendCallMessageInto cCall0 cConn cStreams (View.asReadOnly (View.ofArray bareReq)) 0 b2 false true 1100 (View.ofArray frameBuf) (View.ofArray cTxBuf) cTx1 with
+            | Error _ -> fails <- fails + 1
+            | Ok (cCall1, cc2, cTx2) ->
+                cConn <- cc2
+                let mutable cCall = cCall1
+                let mutable rx = Faults.create cTx2.Offset
+                let cTxRo = View.asReadOnly (View.ofArray cTxBuf)
+                let mutable sCallOpt : option<GrpcH2CallState> = None
+                let mutable sGotBare = false
+                while rx.Offset < rx.Limit do
+                    let (ev, sc1, sd1, rx1, _) =
+                        H2Connection.stepRecv sConn sStreams dos hlim sDec sDecStg (View.ofArray hdrBlkBuf) (View.ofArray decBuf) decHdrs cTxRo rx (View.ofArray dummyTx) (Faults.create dummyTx.Length) 1110
+                    sConn <- sc1
+                    sDec <- sd1
+                    rx <- rx1
+                    match ev with
+                    | H2EventHeaders (sid, hcnt, es) ->
+                        match GrpcNativeH2.acceptServerCall sLedger sid GrpcRpcShape.RpcUnary (View.asReadOnly (View.ofArray decBuf)) decHdrs hcnt es 1110 65536 with
+                        | Ok (scInit, meta) ->
+                            if meta.Codec <> GrpcCodecKind.CodecBare then fails <- fails + 1
+                            sCallOpt <- Some scInit
+                        | Error _ -> fails <- fails + 1
+                    | H2EventData (_, _, _, _) ->
+                        match sCallOpt with
+                        | Some sc ->
+                            let sr = GrpcNativeH2.onH2Event sc sLedger ev cTxRo (View.asReadOnly (View.ofArray decBuf)) decHdrs (View.ofArray sAsmBuf) (View.ofArray sMsgBuf) 1110
+                            sCallOpt <- Some sr.Call
+                            match sr.Event with
+                            | GrpcCallMessage fr ->
+                                let (kVal, o1) = readUInt sMsgBuf 0
+                                let (sVal, o2) = readString sMsgBuf o1
+                                if o2 >= 0 && o2 = fr.PayloadLen && kVal = 777 && sVal = "bare-payload" then
+                                    sGotBare <- true
+                            | _ -> ()
+                        | None -> fails <- fails + 1
+                    | _ -> ()
+                if not sGotBare then fails <- fails + 1
+                match sCallOpt with
+                | None -> fails <- fails + 1
+                | Some sc0 ->
+                    let errMsg = strToOctets "access denied 100%"
+                    match GrpcNativeH2.sendServerTrailersOnlyInto sc0 sLedger sConn sStreams sEnc sEncStg GrpcStatus.GrpcPermissionDenied (View.asReadOnly (View.ofArray errMsg)) 0 errMsg.Length (View.ofArray scratch) (View.ofArray hpackBuf) (View.ofArray sTxBuf) (Faults.create sTxBuf.Length) with
+                    | Error _ -> fails <- fails + 1
+                    | Ok (_, s1, se1, sTx1) ->
+                        sConn <- s1
+                        sEnc <- se1
+                        let mutable crx = Faults.create sTx1.Offset
+                        let sTxRo = View.asReadOnly (View.ofArray sTxBuf)
+                        let mutable gotTrailersOnly = false
+                        while crx.Offset < crx.Limit do
+                            let (ev, cc3, cd1, crx1, _) =
+                                H2Connection.stepRecv cConn cStreams dos hlim cDec cDecStg (View.ofArray hdrBlkBuf) (View.ofArray decBuf) decHdrs sTxRo crx (View.ofArray dummyTx) (Faults.create dummyTx.Length) 1120
+                            cConn <- cc3
+                            cDec <- cd1
+                            crx <- crx1
+                            let cr = GrpcNativeH2.onH2Event cCall cLedger ev sTxRo (View.asReadOnly (View.ofArray decBuf)) decHdrs (View.ofArray cAsmBuf) (View.ofArray cMsgBuf) 1120
+                            cCall <- cr.Call
+                            match cr.Event with
+                            | GrpcCallCompleted (st, mOff, mLen) ->
+                                let decMsg : int array = Array.zeroCreate 64
+                                match GrpcFraming.percentDecodeMessageInto (View.asReadOnly (View.ofArray decBuf)) mOff mLen (View.ofArray decMsg) (Faults.create decMsg.Length) with
+                                | Ok mc ->
+                                    if st = GrpcStatus.GrpcPermissionDenied && cCall.TrailersOnly && octetsEqStr decMsg 0 mc.Offset "access denied 100%" then
+                                        gotTrailersOnly <- true
+                                | Error _ -> fails <- fails + 1
+                            | _ -> ()
+                        if not gotTrailersOnly then fails <- fails + 1
+
+        // --- 2c. Server-Streaming RPC with automatic native gzip decompression (B02) AND coalesced DATA frame (B01) ---
+        //     B01: Single HTTP/2 DATA frame delivers TWO complete envelopes + partial 3rd envelope,
+        //          followed by second DATA frame carrying remainder of 3rd envelope!
+        let ssDesc : GrpcMethodDescriptor = {
+            ServiceName = "Feed"; MethodName = "Watch"; FullPath = "/demo.Feed/Watch"
+            RequestType = "WatchReq"; ResponseType = "WatchEvent"
+            ClientStreaming = false; ServerStreaming = true
+        }
+        match GrpcNativeH2.startClientCallInto cLedger cConn cStreams cEnc cEncStg ssDesc "https" "api.example.com" GrpcCodecKind.CodecProto GrpcCompression.CompIdentity false zeroTo 1200 65536 (View.ofArray scratch) (View.ofArray hpackBuf) (View.ofArray cTxBuf) (Faults.create cTxBuf.Length) with
+        | Error _ -> fails <- fails + 1
+        | Ok (cCall0, cc1, ce1, cTx1) ->
+            cConn <- cc1
+            cEnc <- ce1
+            match GrpcNativeH2.sendCallMessageInto cCall0 cConn cStreams (View.asReadOnly (View.ofArray reqProto)) 0 reqProtoLen false true 1200 (View.ofArray frameBuf) (View.ofArray cTxBuf) cTx1 with
+            | Error _ -> fails <- fails + 1
+            | Ok (cCall1, cc2, cTx2) ->
+                cConn <- cc2
+                let mutable cCall = cCall1
+                let mutable rx = Faults.create cTx2.Offset
+                let cTxRo = View.asReadOnly (View.ofArray cTxBuf)
+                let mutable sCallOpt : option<GrpcH2CallState> = None
+                while rx.Offset < rx.Limit do
+                    let (ev, sc1, sd1, rx1, _) =
+                        H2Connection.stepRecv sConn sStreams dos hlim sDec sDecStg (View.ofArray hdrBlkBuf) (View.ofArray decBuf) decHdrs cTxRo rx (View.ofArray dummyTx) (Faults.create dummyTx.Length) 1210
+                    sConn <- sc1
+                    sDec <- sd1
+                    rx <- rx1
+                    match ev with
+                    | H2EventHeaders (sid, hcnt, es) ->
+                        match GrpcNativeH2.acceptServerCall sLedger sid GrpcRpcShape.RpcServerStreaming (View.asReadOnly (View.ofArray decBuf)) decHdrs hcnt es 1210 65536 with
+                        | Ok (scInit, _) -> sCallOpt <- Some scInit
+                        | Error _ -> fails <- fails + 1
+                    | H2EventData (_, _, _, _) ->
+                        match sCallOpt with
+                        | Some sc ->
+                            let sr = GrpcNativeH2.onH2Event sc sLedger ev cTxRo (View.asReadOnly (View.ofArray decBuf)) decHdrs (View.ofArray sAsmBuf) (View.ofArray sMsgBuf) 1210
+                            sCallOpt <- Some sr.Call
+                        | None -> ()
+                    | _ -> ()
+
+                match sCallOpt with
+                | None -> fails <- fails + 1
+                | Some sc0 ->
+                    // Server responds with grpc-encoding: gzip
+                    match GrpcNativeH2.sendServerResponseHeadersInto sc0 sConn sStreams sEnc sEncStg GrpcCompression.CompGzip 1220 (View.ofArray scratch) (View.ofArray hpackBuf) (View.ofArray sTxBuf) (Faults.create sTxBuf.Length) with
+                    | Error _ -> fails <- fails + 1
+                    | Ok (sc1, s1, se1, sTx1) ->
+                        sConn <- s1
+                        sEnc <- se1
+                        // Build 3 envelopes in one contiguous raw buffer:
+                        // Envelope 1: uncompressed proto (1, "ev1")
+                        // Envelope 2: gzip-compressed "Hello, Fidelity.Transport!" (B02 native auto-decompression!)
+                        // Envelope 3: uncompressed proto (3, "split-third-message")
+                        let ev1 : int array = Array.zeroCreate 64
+                        let ev1Len = encodeDemoProto 1 "ev1" ev1
+                        let ev3 : int array = Array.zeroCreate 64
+                        let ev3Len = encodeDemoProto 3 "split-third-message" ev3
+                        let coalBuf : int array = Array.zeroCreate 512
+                        let e1r = GrpcFraming.encodeFrameInto GrpcWireMode.ModeNativeH2 GRPC_FLAG_UNCOMPRESSED (View.asReadOnly (View.ofArray ev1)) 0 ev1Len 65536 (View.ofArray coalBuf) (Faults.create coalBuf.Length)
+                        let e2r = GrpcFraming.encodeFrameInto GrpcWireMode.ModeNativeH2 GRPC_FLAG_COMPRESSED (View.asReadOnly (View.ofArray gzHelloVec)) 0 gzHelloVec.Length 65536 (View.ofArray coalBuf) e1r.NextCur
+                        let e3Start = e2r.NextCur.Offset
+                        let e3r = GrpcFraming.encodeFrameInto GrpcWireMode.ModeNativeH2 GRPC_FLAG_UNCOMPRESSED (View.asReadOnly (View.ofArray ev3)) 0 ev3Len 65536 (View.ofArray coalBuf) e2r.NextCur
+                        let totalCoal = e3r.NextCur.Offset
+                        // Split right in the middle of Envelope 3!
+                        let splitAt = e3Start + 7
+                        if e1r.Status <> GrpcStatus.GrpcOk || e2r.Status <> GrpcStatus.GrpcOk || e3r.Status <> GrpcStatus.GrpcOk || splitAt >= totalCoal then
+                            fails <- fails + 1
+                        // Send DATA #1 = [Envelope 1 | Envelope 2 | first 7 bytes of Envelope 3]
+                        let (wD1, s2, sTx2) = H2Connection.sendDataFrameInto sConn sStreams sc1.StreamId false (View.asReadOnly (View.ofArray coalBuf)) 0 splitAt (View.ofArray sTxBuf) sTx1
+                        // Send DATA #2 = [remaining bytes of Envelope 3]
+                        let (wD2, s3, sTx3) = H2Connection.sendDataFrameInto s2 sStreams sc1.StreamId false (View.asReadOnly (View.ofArray coalBuf)) splitAt (totalCoal - splitAt) (View.ofArray sTxBuf) sTx2
+                        sConn <- s3
+                        if wD1 <> H2ErrorCode.H2NoError || wD2 <> H2ErrorCode.H2NoError then fails <- fails + 1
+                        match GrpcNativeH2.sendServerTrailersInto sc1 sLedger sConn sStreams sEnc sEncStg GrpcStatus.GrpcOk emptyRo 0 0 (View.ofArray scratch) (View.ofArray hpackBuf) (View.ofArray sTxBuf) sTx3 with
+                        | Error _ -> fails <- fails + 1
+                        | Ok (_, s4, se2, sTx4) ->
+                            sConn <- s4
+                            sEnc <- se2
+                            let mutable crx = Faults.create sTx4.Offset
+                            let sTxRo = View.asReadOnly (View.ofArray sTxBuf)
+                            let mutable msgSeen = 0
+                            let mutable m1Ok = false
+                            let mutable m2GzOk = false
+                            let mutable m3SplitOk = false
+                            let mutable doneOk = false
+                            while crx.Offset < crx.Limit do
+                                let (ev, cc3, cd1, crx1, _) =
+                                    H2Connection.stepRecv cConn cStreams dos hlim cDec cDecStg (View.ofArray hdrBlkBuf) (View.ofArray decBuf) decHdrs sTxRo crx (View.ofArray dummyTx) (Faults.create dummyTx.Length) 1230
+                                cConn <- cc3
+                                cDec <- cd1
+                                crx <- crx1
+                                match ev with
+                                | H2EventData (sid, dOff, dLen, es) ->
+                                    // B01: Drain EVERY envelope in the coalesced DATA chunk via onH2DataStep!
+                                    let mutable dCur = Faults.createAt dOff (dOff + dLen)
+                                    let mutable keepDraining = true
+                                    while keepDraining do
+                                        let sr = GrpcNativeH2.onH2DataStep cCall cLedger sid sTxRo dCur es (View.ofArray cAsmBuf) (View.ofArray cMsgBuf) 1230
+                                        cCall <- sr.Call
+                                        dCur <- sr.NextCur
+                                        match sr.Event with
+                                        | GrpcCallMessage fr ->
+                                            msgSeen <- msgSeen + 1
+                                            if msgSeen = 1 then
+                                                let (dok, did, toff, tlen) = decodeDemoProto cMsgBuf fr.PayloadLen
+                                                if dok && did = 1 && octetsEqStr cMsgBuf toff tlen "ev1" then m1Ok <- true
+                                            elif msgSeen = 2 then
+                                                // B02: Native receive path ALREADY decompressed gzip into cMsgBuf!
+                                                if fr.Compressed && octetsEqStr cMsgBuf 0 fr.PayloadLen "Hello, Fidelity.Transport!" then m2GzOk <- true
+                                            elif msgSeen = 3 then
+                                                let (dok, did, toff, tlen) = decodeDemoProto cMsgBuf fr.PayloadLen
+                                                if dok && did = 3 && octetsEqStr cMsgBuf toff tlen "split-third-message" then m3SplitOk <- true
+                                        | GrpcCallFailed (_, _) | GrpcCallCancelled _ -> keepDraining <- false
+                                        | _ -> ()
+                                        if dCur.Offset >= dCur.Limit then keepDraining <- false
+                                | _ ->
+                                    let cr = GrpcNativeH2.onH2Event cCall cLedger ev sTxRo (View.asReadOnly (View.ofArray decBuf)) decHdrs (View.ofArray cAsmBuf) (View.ofArray cMsgBuf) 1230
+                                    cCall <- cr.Call
+                                    match cr.Event with
+                                    | GrpcCallCompleted (st, _, _) -> if st = GrpcStatus.GrpcOk then doneOk <- true
+                                    | _ -> ()
+                            if msgSeen <> 3 || not m1Ok || not m2GzOk || not m3SplitOk || not doneOk then fails <- fails + 1
+
+        // --- 2d. Client-Streaming RPC (3 client requests -> 1 server response) ---
+        let csDesc : GrpcMethodDescriptor = {
+            ServiceName = "Upload"; MethodName = "Push"; FullPath = "/demo.Upload/Push"
+            RequestType = "Chunk"; ResponseType = "Summary"
+            ClientStreaming = true; ServerStreaming = false
+        }
+        match GrpcNativeH2.startClientCallInto cLedger cConn cStreams cEnc cEncStg csDesc "https" "api.example.com" GrpcCodecKind.CodecProto GrpcCompression.CompIdentity false zeroTo 1300 65536 (View.ofArray scratch) (View.ofArray hpackBuf) (View.ofArray cTxBuf) (Faults.create cTxBuf.Length) with
+        | Error _ -> fails <- fails + 1
+        | Ok (cCall0, cc1, ce1, cTx1) ->
+            cConn <- cc1
+            cEnc <- ce1
+            let m1 : int array = Array.zeroCreate 64
+            let m1L = encodeDemoProto 10 "c1" m1
+            let m2 : int array = Array.zeroCreate 64
+            let m2L = encodeDemoProto 20 "c2" m2
+            let m3 : int array = Array.zeroCreate 64
+            let m3L = encodeDemoProto 30 "c3" m3
+            match GrpcNativeH2.sendCallMessageInto cCall0 cConn cStreams (View.asReadOnly (View.ofArray m1)) 0 m1L false false 1300 (View.ofArray frameBuf) (View.ofArray cTxBuf) cTx1 with
+            | Error _ -> fails <- fails + 1
+            | Ok (cCall1, cc2, cTx2) ->
+                cConn <- cc2
+                match GrpcNativeH2.sendCallMessageInto cCall1 cConn cStreams (View.asReadOnly (View.ofArray m2)) 0 m2L false false 1300 (View.ofArray frameBuf) (View.ofArray cTxBuf) cTx2 with
+                | Error _ -> fails <- fails + 1
+                | Ok (cCall2, cc3, cTx3) ->
+                    cConn <- cc3
+                    match GrpcNativeH2.sendCallMessageInto cCall2 cConn cStreams (View.asReadOnly (View.ofArray m3)) 0 m3L false true 1300 (View.ofArray frameBuf) (View.ofArray cTxBuf) cTx3 with
+                    | Error _ -> fails <- fails + 1
+                    | Ok (cCall3, cc4, cTx4) ->
+                        cConn <- cc4
+                        let mutable cCall = cCall3
+                        let mutable rx = Faults.create cTx4.Offset
+                        let cTxRo = View.asReadOnly (View.ofArray cTxBuf)
+                        let mutable sCallOpt : option<GrpcH2CallState> = None
+                        let mutable idSum = 0
+                        while rx.Offset < rx.Limit do
+                            let (ev, sc1, sd1, rx1, _) =
+                                H2Connection.stepRecv sConn sStreams dos hlim sDec sDecStg (View.ofArray hdrBlkBuf) (View.ofArray decBuf) decHdrs cTxRo rx (View.ofArray dummyTx) (Faults.create dummyTx.Length) 1310
+                            sConn <- sc1
+                            sDec <- sd1
+                            rx <- rx1
+                            match ev with
+                            | H2EventHeaders (sid, hcnt, es) ->
+                                match GrpcNativeH2.acceptServerCall sLedger sid GrpcRpcShape.RpcClientStreaming (View.asReadOnly (View.ofArray decBuf)) decHdrs hcnt es 1310 65536 with
+                                | Ok (scInit, _) -> sCallOpt <- Some scInit
+                                | Error _ -> fails <- fails + 1
+                            | H2EventData (_, _, _, _) ->
+                                match sCallOpt with
+                                | Some sc ->
+                                    let sr = GrpcNativeH2.onH2Event sc sLedger ev cTxRo (View.asReadOnly (View.ofArray decBuf)) decHdrs (View.ofArray sAsmBuf) (View.ofArray sMsgBuf) 1310
+                                    sCallOpt <- Some sr.Call
+                                    match sr.Event with
+                                    | GrpcCallMessage fr ->
+                                        let (dok, did, _, _) = decodeDemoProto sMsgBuf fr.PayloadLen
+                                        if dok then idSum <- idSum + did
+                                    | _ -> ()
+                                | None -> ()
+                            | _ -> ()
+                        if idSum <> 60 then fails <- fails + 1
+                        match sCallOpt with
+                        | None -> fails <- fails + 1
+                        | Some sc0 ->
+                            match GrpcNativeH2.sendServerResponseHeadersInto sc0 sConn sStreams sEnc sEncStg GrpcCompression.CompIdentity 1320 (View.ofArray scratch) (View.ofArray hpackBuf) (View.ofArray sTxBuf) (Faults.create sTxBuf.Length) with
+                            | Error _ -> fails <- fails + 1
+                            | Ok (sc1, s1, se1, sTx1) ->
+                                sConn <- s1
+                                sEnc <- se1
+                                let sumBuf : int array = Array.zeroCreate 64
+                                let sumLen = encodeDemoProto idSum "sum" sumBuf
+                                match GrpcNativeH2.sendCallMessageInto sc1 sConn sStreams (View.asReadOnly (View.ofArray sumBuf)) 0 sumLen false false 1320 (View.ofArray frameBuf) (View.ofArray sTxBuf) sTx1 with
+                                | Error _ -> fails <- fails + 1
+                                | Ok (sc2, s2, sTx2) ->
+                                    sConn <- s2
+                                    match GrpcNativeH2.sendServerTrailersInto sc2 sLedger sConn sStreams sEnc sEncStg GrpcStatus.GrpcOk emptyRo 0 0 (View.ofArray scratch) (View.ofArray hpackBuf) (View.ofArray sTxBuf) sTx2 with
+                                    | Error _ -> fails <- fails + 1
+                                    | Ok (_, s3, se2, sTx3) ->
+                                        sConn <- s3
+                                        sEnc <- se2
+                                        let mutable crx = Faults.create sTx3.Offset
+                                        let sTxRo = View.asReadOnly (View.ofArray sTxBuf)
+                                        let mutable gotSum60 = false
+                                        while crx.Offset < crx.Limit do
+                                            let (ev, cc5, cd1, crx1, _) =
+                                                H2Connection.stepRecv cConn cStreams dos hlim cDec cDecStg (View.ofArray hdrBlkBuf) (View.ofArray decBuf) decHdrs sTxRo crx (View.ofArray dummyTx) (Faults.create dummyTx.Length) 1330
+                                            cConn <- cc5
+                                            cDec <- cd1
+                                            crx <- crx1
+                                            let cr = GrpcNativeH2.onH2Event cCall cLedger ev sTxRo (View.asReadOnly (View.ofArray decBuf)) decHdrs (View.ofArray cAsmBuf) (View.ofArray cMsgBuf) 1330
+                                            cCall <- cr.Call
+                                            match cr.Event with
+                                            | GrpcCallMessage fr ->
+                                                let (dok, did, _, _) = decodeDemoProto cMsgBuf fr.PayloadLen
+                                                if dok && did = 60 then gotSum60 <- true
+                                            | _ -> ()
+                                        if not gotSum60 || cCall.Phase <> GrpcCallPhase.CallCompleted then fails <- fails + 1
+
+        // --- 2e. Bidi-Streaming RPC (interleaved ping/pong frames) ---
+        let bidiDesc : GrpcMethodDescriptor = {
+            ServiceName = "Chat"; MethodName = "Talk"; FullPath = "/demo.Chat/Talk"
+            RequestType = "Msg"; ResponseType = "Msg"
+            ClientStreaming = true; ServerStreaming = true
+        }
+        match GrpcNativeH2.startClientCallInto cLedger cConn cStreams cEnc cEncStg bidiDesc "https" "api.example.com" GrpcCodecKind.CodecProto GrpcCompression.CompIdentity false zeroTo 1400 65536 (View.ofArray scratch) (View.ofArray hpackBuf) (View.ofArray cTxBuf) (Faults.create cTxBuf.Length) with
+        | Error _ -> fails <- fails + 1
+        | Ok (cCall0, cc1, ce1, cTx1) ->
+            cConn <- cc1
+            cEnc <- ce1
+            let p1 : int array = Array.zeroCreate 64
+            let p1L = encodeDemoProto 1 "ping1" p1
+            match GrpcNativeH2.sendCallMessageInto cCall0 cConn cStreams (View.asReadOnly (View.ofArray p1)) 0 p1L false false 1400 (View.ofArray frameBuf) (View.ofArray cTxBuf) cTx1 with
+            | Error _ -> fails <- fails + 1
+            | Ok (cCall1, cc2, cTx2) ->
+                cConn <- cc2
+                let mutable cCall = cCall1
+                let mutable sCallOpt : option<GrpcH2CallState> = None
+                let mutable rx = Faults.create cTx2.Offset
+                let cTxRo = View.asReadOnly (View.ofArray cTxBuf)
+                while rx.Offset < rx.Limit do
+                    let (ev, sc1, sd1, rx1, _) =
+                        H2Connection.stepRecv sConn sStreams dos hlim sDec sDecStg (View.ofArray hdrBlkBuf) (View.ofArray decBuf) decHdrs cTxRo rx (View.ofArray dummyTx) (Faults.create dummyTx.Length) 1410
+                    sConn <- sc1
+                    sDec <- sd1
+                    rx <- rx1
+                    match ev with
+                    | H2EventHeaders (sid, hcnt, es) ->
+                        match GrpcNativeH2.acceptServerCall sLedger sid GrpcRpcShape.RpcBidiStreaming (View.asReadOnly (View.ofArray decBuf)) decHdrs hcnt es 1410 65536 with
+                        | Ok (scInit, _) -> sCallOpt <- Some scInit
+                        | Error _ -> fails <- fails + 1
+                    | H2EventData (_, _, _, _) ->
+                        match sCallOpt with
+                        | Some sc ->
+                            let sr = GrpcNativeH2.onH2Event sc sLedger ev cTxRo (View.asReadOnly (View.ofArray decBuf)) decHdrs (View.ofArray sAsmBuf) (View.ofArray sMsgBuf) 1410
+                            sCallOpt <- Some sr.Call
+                        | None -> ()
+                    | _ -> ()
+
+                match sCallOpt with
+                | None -> fails <- fails + 1
+                | Some sc0 ->
+                    match GrpcNativeH2.sendServerResponseHeadersInto sc0 sConn sStreams sEnc sEncStg GrpcCompression.CompIdentity 1420 (View.ofArray scratch) (View.ofArray hpackBuf) (View.ofArray sTxBuf) (Faults.create sTxBuf.Length) with
+                    | Error _ -> fails <- fails + 1
+                    | Ok (sc1, s1, se1, sTx1) ->
+                        sConn <- s1
+                        sEnc <- se1
+                        let r1 : int array = Array.zeroCreate 64
+                        let r1L = encodeDemoProto 101 "pong1" r1
+                        match GrpcNativeH2.sendCallMessageInto sc1 sConn sStreams (View.asReadOnly (View.ofArray r1)) 0 r1L false false 1420 (View.ofArray frameBuf) (View.ofArray sTxBuf) sTx1 with
+                        | Error _ -> fails <- fails + 1
+                        | Ok (sc2, s2, sTx2) ->
+                            sConn <- s2
+                            let mutable crx = Faults.create sTx2.Offset
+                            let sTxRo = View.asReadOnly (View.ofArray sTxBuf)
+                            let mutable gotPong1 = false
+                            while crx.Offset < crx.Limit do
+                                let (ev, cc3, cd1, crx1, _) =
+                                    H2Connection.stepRecv cConn cStreams dos hlim cDec cDecStg (View.ofArray hdrBlkBuf) (View.ofArray decBuf) decHdrs sTxRo crx (View.ofArray dummyTx) (Faults.create dummyTx.Length) 1430
+                                cConn <- cc3
+                                cDec <- cd1
+                                crx <- crx1
+                                let cr = GrpcNativeH2.onH2Event cCall cLedger ev sTxRo (View.asReadOnly (View.ofArray decBuf)) decHdrs (View.ofArray cAsmBuf) (View.ofArray cMsgBuf) 1430
+                                cCall <- cr.Call
+                                match cr.Event with
+                                | GrpcCallMessage fr ->
+                                    let (dok, did, _, _) = decodeDemoProto cMsgBuf fr.PayloadLen
+                                    if dok && did = 101 then gotPong1 <- true
+                                | _ -> ()
+                            if not gotPong1 then fails <- fails + 1
+
+                            let p2 : int array = Array.zeroCreate 64
+                            let p2L = encodeDemoProto 2 "ping2" p2
+                            match GrpcNativeH2.sendCallMessageInto cCall cConn cStreams (View.asReadOnly (View.ofArray p2)) 0 p2L false true 1440 (View.ofArray frameBuf) (View.ofArray cTxBuf) (Faults.create cTxBuf.Length) with
+                            | Error _ -> fails <- fails + 1
+                            | Ok (cCall2, cc4, cTx3) ->
+                                cConn <- cc4
+                                cCall <- cCall2
+                                let mutable sCall = sc2
+                                let mutable rx2 = Faults.create cTx3.Offset
+                                let mutable gotPing2 = false
+                                while rx2.Offset < rx2.Limit do
+                                    let (ev, s3, sd2, rx2Next, _) =
+                                        H2Connection.stepRecv sConn sStreams dos hlim sDec sDecStg (View.ofArray hdrBlkBuf) (View.ofArray decBuf) decHdrs cTxRo rx2 (View.ofArray dummyTx) (Faults.create dummyTx.Length) 1450
+                                    sConn <- s3
+                                    sDec <- sd2
+                                    rx2 <- rx2Next
+                                    let sr = GrpcNativeH2.onH2Event sCall sLedger ev cTxRo (View.asReadOnly (View.ofArray decBuf)) decHdrs (View.ofArray sAsmBuf) (View.ofArray sMsgBuf) 1450
+                                    sCall <- sr.Call
+                                    match sr.Event with
+                                    | GrpcCallMessage fr ->
+                                        let (dok, did, _, _) = decodeDemoProto sMsgBuf fr.PayloadLen
+                                        if dok && did = 2 then gotPing2 <- true
+                                    | _ -> ()
+                                if not gotPing2 then fails <- fails + 1
+
+                                let r2 : int array = Array.zeroCreate 64
+                                let r2L = encodeDemoProto 102 "pong2" r2
+                                match GrpcNativeH2.sendCallMessageInto sCall sConn sStreams (View.asReadOnly (View.ofArray r2)) 0 r2L false false 1460 (View.ofArray frameBuf) (View.ofArray sTxBuf) (Faults.create sTxBuf.Length) with
+                                | Error _ -> fails <- fails + 1
+                                | Ok (sCall2, s4, sTx3) ->
+                                    sConn <- s4
+                                    match GrpcNativeH2.sendServerTrailersInto sCall2 sLedger sConn sStreams sEnc sEncStg GrpcStatus.GrpcOk emptyRo 0 0 (View.ofArray scratch) (View.ofArray hpackBuf) (View.ofArray sTxBuf) sTx3 with
+                                    | Error _ -> fails <- fails + 1
+                                    | Ok (_, s5, se2, sTx4) ->
+                                        sConn <- s5
+                                        sEnc <- se2
+                                        let mutable crx2 = Faults.create sTx4.Offset
+                                        let mutable gotPong2 = false
+                                        while crx2.Offset < crx2.Limit do
+                                            let (ev, cc5, cd2, crx2Next, _) =
+                                                H2Connection.stepRecv cConn cStreams dos hlim cDec cDecStg (View.ofArray hdrBlkBuf) (View.ofArray decBuf) decHdrs sTxRo crx2 (View.ofArray dummyTx) (Faults.create dummyTx.Length) 1470
+                                            cConn <- cc5
+                                            cDec <- cd2
+                                            crx2 <- crx2Next
+                                            let cr = GrpcNativeH2.onH2Event cCall cLedger ev sTxRo (View.asReadOnly (View.ofArray decBuf)) decHdrs (View.ofArray cAsmBuf) (View.ofArray cMsgBuf) 1470
+                                            cCall <- cr.Call
+                                            match cr.Event with
+                                            | GrpcCallMessage fr ->
+                                                let (dok, did, _, _) = decodeDemoProto cMsgBuf fr.PayloadLen
+                                                if dok && did = 102 then gotPong2 <- true
+                                            | _ -> ()
+                                        if not gotPong2 || cCall.Phase <> GrpcCallPhase.CallCompleted || cCall.MessagesReceived <> 2 then
+                                            fails <- fails + 1
+                                        if H2Connection.activeStreamCount cStreams <> 0 || H2Connection.activeStreamCount sStreams <> 0 then
+                                            fails <- fails + 1
+
+        // --- 2f. B06: HTTP 404 + explicit grpc-status: 7 -> PERMISSION_DENIED; HTTP 404 without grpc-status -> UNIMPLEMENTED ---
+        let hBuf : int array = Array.zeroCreate 512
+        let hTbl = HpackCodec.createHeaderTable 16
+        let cnt404WithStatus = buildHeaderTableFromPairs [ (":status", "404"); ("grpc-status", "7"); ("grpc-message", "denied") ] hBuf hTbl
+        let rm1 = GrpcNativeH2.parseDecodedResponseHeaders (View.asReadOnly (View.ofArray hBuf)) hTbl cnt404WithStatus true
+        if rm1.ErrorStatus <> GrpcStatus.GrpcPermissionDenied || not rm1.HasGrpcStatus || rm1.TrailerStatus <> GrpcStatus.GrpcPermissionDenied then
+            fails <- fails + 1
+
+        let cnt404NoStatus = buildHeaderTableFromPairs [ (":status", "404"); ("content-type", "text/plain") ] hBuf hTbl
+        let rm2 = GrpcNativeH2.parseDecodedResponseHeaders (View.asReadOnly (View.ofArray hBuf)) hTbl cnt404NoStatus true
+        if rm2.ErrorStatus <> GrpcStatus.GrpcUnimplemented || rm2.HasGrpcStatus then
+            fails <- fails + 1
+
+        // B06 2-event test 1: Event 1 = initial HEADERS HTTP 404 (END_STREAM = false, no grpc-status),
+        // Event 2 = trailing HEADERS grpc-status: 7 (END_STREAM = true) -> explicit GrpcPermissionDenied MUST win!
+        match GrpcNativeH2.startClientCallInto cLedger cConn cStreams cEnc cEncStg unaryDesc "https" "api.example.com" GrpcCodecKind.CodecProto GrpcCompression.CompIdentity false zeroTo 1480 65536 (View.ofArray scratch) (View.ofArray hpackBuf) (View.ofArray cTxBuf) (Faults.create cTxBuf.Length) with
+        | Error _ -> fails <- fails + 1
+        | Ok (b06Call1, cc1, ce1, _) ->
+            cConn <- cc1
+            cEnc <- ce1
+            let cnt404Open = buildHeaderTableFromPairs [ (":status", "404"); ("content-type", "text/plain") ] hBuf hTbl
+            let rB06_1 = GrpcNativeH2.onH2Event b06Call1 cLedger (H2EventHeaders (b06Call1.StreamId, cnt404Open, false)) emptyRo (View.asReadOnly (View.ofArray hBuf)) hTbl (View.ofArray cAsmBuf) (View.ofArray cMsgBuf) 1485
+            if rB06_1.Call.Phase <> GrpcCallPhase.CallResponseHeadersRecv || rB06_1.Call.PendingHttpStatus <> 404 then
+                fails <- fails + 1
+            let cntTrPerm = buildHeaderTableFromPairs [ ("grpc-status", "7"); ("grpc-message", "denied-in-trailers") ] hBuf hTbl
+            let rB06_2 = GrpcNativeH2.onH2Event rB06_1.Call cLedger (H2EventTrailers (b06Call1.StreamId, cntTrPerm)) emptyRo (View.asReadOnly (View.ofArray hBuf)) hTbl (View.ofArray cAsmBuf) (View.ofArray cMsgBuf) 1486
+            match rB06_2.Event with
+            | GrpcCallCompleted (GrpcStatus.GrpcPermissionDenied, _, _) ->
+                if rB06_2.Call.Phase <> GrpcCallPhase.CallCompleted || rB06_2.Call.FinalStatus <> GrpcStatus.GrpcPermissionDenied then
+                    fails <- fails + 1
+            | _ -> fails <- fails + 1
+            let (_, cConnRst, _) = H2Connection.sendRstStreamInto cConn cStreams b06Call1.StreamId H2ErrorCode.H2Cancel (View.ofArray dummyTx) (Faults.create dummyTx.Length)
+            cConn <- cConnRst
+
+        // B06 2-event test 2: Event 1 = initial HEADERS HTTP 404 (END_STREAM = false, no grpc-status),
+        // Event 2 = empty DATA (END_STREAM = true, no grpc-status) -> deferred HTTP fallback yields GrpcUnimplemented!
+        match GrpcNativeH2.startClientCallInto cLedger cConn cStreams cEnc cEncStg unaryDesc "https" "api.example.com" GrpcCodecKind.CodecProto GrpcCompression.CompIdentity false zeroTo 1490 65536 (View.ofArray scratch) (View.ofArray hpackBuf) (View.ofArray cTxBuf) (Faults.create cTxBuf.Length) with
+        | Error _ -> fails <- fails + 1
+        | Ok (b06Call2, cc1, ce1, _) ->
+            cConn <- cc1
+            cEnc <- ce1
+            let cnt404Open = buildHeaderTableFromPairs [ (":status", "404"); ("content-type", "text/plain") ] hBuf hTbl
+            let rB06_a = GrpcNativeH2.onH2Event b06Call2 cLedger (H2EventHeaders (b06Call2.StreamId, cnt404Open, false)) emptyRo (View.asReadOnly (View.ofArray hBuf)) hTbl (View.ofArray cAsmBuf) (View.ofArray cMsgBuf) 1492
+            if rB06_a.Call.Phase <> GrpcCallPhase.CallResponseHeadersRecv || rB06_a.Call.PendingHttpStatus <> 404 then
+                fails <- fails + 1
+            let rB06_b = GrpcNativeH2.onH2Event rB06_a.Call cLedger (H2EventData (b06Call2.StreamId, 0, 0, true)) emptyRo (View.asReadOnly (View.ofArray hBuf)) hTbl (View.ofArray cAsmBuf) (View.ofArray cMsgBuf) 1493
+            match rB06_b.Event with
+            | GrpcCallFailed (GrpcStatus.GrpcUnimplemented, FaultKind.FaultProtocolViolation) ->
+                if rB06_b.Call.Phase <> GrpcCallPhase.CallFaulted || rB06_b.Call.FinalStatus <> GrpcStatus.GrpcUnimplemented then
+                    fails <- fails + 1
+            | _ -> fails <- fails + 1
+            let (_, cConnRst, _) = H2Connection.sendRstStreamInto cConn cStreams b06Call2.StreamId H2ErrorCode.H2Cancel (View.ofArray dummyTx) (Faults.create dummyTx.Length)
+            cConn <- cConnRst
+
+        // B06 2-event test 3: Event 1 = initial HEADERS HTTP 404 (END_STREAM = false),
+        // Event 2 = trailing HEADERS WITHOUT grpc-status -> deferred HTTP fallback yields GrpcUnimplemented!
+        match GrpcNativeH2.startClientCallInto cLedger cConn cStreams cEnc cEncStg unaryDesc "https" "api.example.com" GrpcCodecKind.CodecProto GrpcCompression.CompIdentity false zeroTo 1495 65536 (View.ofArray scratch) (View.ofArray hpackBuf) (View.ofArray cTxBuf) (Faults.create cTxBuf.Length) with
+        | Error _ -> fails <- fails + 1
+        | Ok (b06Call3, cc1, ce1, _) ->
+            cConn <- cc1
+            cEnc <- ce1
+            let cnt404Open = buildHeaderTableFromPairs [ (":status", "404"); ("content-type", "text/plain") ] hBuf hTbl
+            let rB06_c = GrpcNativeH2.onH2Event b06Call3 cLedger (H2EventHeaders (b06Call3.StreamId, cnt404Open, false)) emptyRo (View.asReadOnly (View.ofArray hBuf)) hTbl (View.ofArray cAsmBuf) (View.ofArray cMsgBuf) 1496
+            let cntTrNoStatus = buildHeaderTableFromPairs [ ("x-proxy", "edge") ] hBuf hTbl
+            let rB06_d = GrpcNativeH2.onH2Event rB06_c.Call cLedger (H2EventTrailers (b06Call3.StreamId, cntTrNoStatus)) emptyRo (View.asReadOnly (View.ofArray hBuf)) hTbl (View.ofArray cAsmBuf) (View.ofArray cMsgBuf) 1497
+            match rB06_d.Event with
+            | GrpcCallFailed (GrpcStatus.GrpcUnimplemented, FaultKind.FaultProtocolViolation) -> ()
+            | _ -> fails <- fails + 1
+            let (_, cConnRst, _) = H2Connection.sendRstStreamInto cConn cStreams b06Call3.StreamId H2ErrorCode.H2Cancel (View.ofArray dummyTx) (Faults.create dummyTx.Length)
+            cConn <- cConnRst
+
+        // B06 3-event test 4: Event 1 = initial HEADERS HTTP 404 text/plain (END_STREAM = false),
+        // Event 2 = non-terminal non-gRPC HTTP error body DATA "error" (0x65..., END_STREAM = false) at non-zero offset 8,
+        // Event 3 = trailing HEADERS grpc-status: 7 -> MUST NOT fault on DATA; explicit GrpcPermissionDenied MUST win!
+        let errTextBody = [ 0; 0; 0; 0; 0; 0; 0; 0; 101; 114; 114; 111; 114 ] // 8-byte prefix + ASCII "error" (0x65 first byte)
+        match GrpcNativeH2.startClientCallInto cLedger cConn cStreams cEnc cEncStg unaryDesc "https" "api.example.com" GrpcCodecKind.CodecProto GrpcCompression.CompIdentity false zeroTo 1500 65536 (View.ofArray scratch) (View.ofArray hpackBuf) (View.ofArray cTxBuf) (Faults.create cTxBuf.Length) with
+        | Error _ -> fails <- fails + 1
+        | Ok (b06Call4, cc1, ce1, _) ->
+            cConn <- cc1
+            cEnc <- ce1
+            let cnt404Open = buildHeaderTableFromPairs [ (":status", "404"); ("content-type", "text/plain") ] hBuf hTbl
+            let rB06_e1 = GrpcNativeH2.onH2Event b06Call4 cLedger (H2EventHeaders (b06Call4.StreamId, cnt404Open, false)) emptyRo (View.asReadOnly (View.ofArray hBuf)) hTbl (View.ofArray cAsmBuf) (View.ofArray cMsgBuf) 1501
+            let rB06_e2 = GrpcNativeH2.onH2EventData rB06_e1.Call cLedger b06Call4.StreamId 8 5 false (View.asReadOnly (View.ofArray errTextBody)) (View.ofArray cAsmBuf) (View.ofArray cMsgBuf) 1502
+            if rB06_e2.Call.Phase <> GrpcCallPhase.CallResponseHeadersRecv || rB06_e2.Call.PendingHttpStatus <> 404 || rB06_e2.NextCur.Offset <> 13 || rB06_e2.NextCur.Limit <> 13 then
+                fails <- fails + 1
+            let cntTrPerm = buildHeaderTableFromPairs [ ("grpc-status", "7"); ("grpc-message", "denied-after-body") ] hBuf hTbl
+            let rB06_e3 = GrpcNativeH2.onH2Event rB06_e2.Call cLedger (H2EventTrailers (b06Call4.StreamId, cntTrPerm)) emptyRo (View.asReadOnly (View.ofArray hBuf)) hTbl (View.ofArray cAsmBuf) (View.ofArray cMsgBuf) 1503
+            match rB06_e3.Event with
+            | GrpcCallCompleted (GrpcStatus.GrpcPermissionDenied, _, _) ->
+                if rB06_e3.Call.Phase <> GrpcCallPhase.CallCompleted || rB06_e3.Call.FinalStatus <> GrpcStatus.GrpcPermissionDenied then
+                    fails <- fails + 1
+            | _ -> fails <- fails + 1
+            let (_, cConnRst, _) = H2Connection.sendRstStreamInto cConn cStreams b06Call4.StreamId H2ErrorCode.H2Cancel (View.ofArray dummyTx) (Faults.create dummyTx.Length)
+            cConn <- cConnRst
+
+        // B06 test 5: Event 1 = initial HEADERS HTTP 404 text/plain (END_STREAM = false),
+        // Event 2 = terminal non-gRPC HTTP error body DATA "error" (END_STREAM = true) -> deferred HTTP fallback yields GrpcUnimplemented!
+        match GrpcNativeH2.startClientCallInto cLedger cConn cStreams cEnc cEncStg unaryDesc "https" "api.example.com" GrpcCodecKind.CodecProto GrpcCompression.CompIdentity false zeroTo 1505 65536 (View.ofArray scratch) (View.ofArray hpackBuf) (View.ofArray cTxBuf) (Faults.create cTxBuf.Length) with
+        | Error _ -> fails <- fails + 1
+        | Ok (b06Call5, cc1, ce1, _) ->
+            cConn <- cc1
+            cEnc <- ce1
+            let cnt404Open = buildHeaderTableFromPairs [ (":status", "404"); ("content-type", "text/plain") ] hBuf hTbl
+            let rB06_f1 = GrpcNativeH2.onH2Event b06Call5 cLedger (H2EventHeaders (b06Call5.StreamId, cnt404Open, false)) emptyRo (View.asReadOnly (View.ofArray hBuf)) hTbl (View.ofArray cAsmBuf) (View.ofArray cMsgBuf) 1506
+            let rB06_f2 = GrpcNativeH2.onH2Event rB06_f1.Call cLedger (H2EventData (b06Call5.StreamId, 8, 5, true)) (View.asReadOnly (View.ofArray errTextBody)) (View.asReadOnly (View.ofArray hBuf)) hTbl (View.ofArray cAsmBuf) (View.ofArray cMsgBuf) 1507
+            match rB06_f2.Event with
+            | GrpcCallFailed (GrpcStatus.GrpcUnimplemented, FaultKind.FaultProtocolViolation) ->
+                if rB06_f2.Call.Phase <> GrpcCallPhase.CallFaulted || rB06_f2.Call.FinalStatus <> GrpcStatus.GrpcUnimplemented || rB06_f2.NextCur.Offset <> 13 || rB06_f2.NextCur.Limit <> 13 then
+                    fails <- fails + 1
+            | _ -> fails <- fails + 1
+            let (_, cConnRst, _) = H2Connection.sendRstStreamInto cConn cStreams b06Call5.StreamId H2ErrorCode.H2Cancel (View.ofArray dummyTx) (Faults.create dummyTx.Length)
+            cConn <- cConnRst
+
+        // --- 2g. M02: Duplicate grpc-status rejected in both response headers and trailers ---
+        let cntDupHdr = buildHeaderTableFromPairs [ (":status", "200"); ("content-type", "application/grpc+proto"); ("grpc-status", "0"); ("grpc-status", "7") ] hBuf hTbl
+        let rmDup = GrpcNativeH2.parseDecodedResponseHeaders (View.asReadOnly (View.ofArray hBuf)) hTbl cntDupHdr true
+        if rmDup.Valid || rmDup.ErrorStatus <> GrpcStatus.GrpcInternal then fails <- fails + 1
+
+        let cntDupTr = buildHeaderTableFromPairs [ ("grpc-status", "0"); ("grpc-status", "13") ] hBuf hTbl
+        let tmDup = GrpcNativeH2.parseDecodedTrailers (View.asReadOnly (View.ofArray hBuf)) hTbl cntDupTr
+        if tmDup.HasGrpcStatus then fails <- fails + 1
+
+        // --- 2h. M04: Case-insensitive native content-type with valid parameters ---
+        let ctParam1 = strToOctets "Application/gRPC+proto; charset=utf-8"
+        let ctParam2 = strToOctets "APPLICATION/GRPC+BARE; proto=\"v1\""
+        let ctBadTrailingSemi = strToOctets "application/grpc+proto;"
+        match GrpcNativeH2.parseNativeContentType (View.asReadOnly (View.ofArray ctParam1)) 0 ctParam1.Length,
+              GrpcNativeH2.parseNativeContentType (View.asReadOnly (View.ofArray ctParam2)) 0 ctParam2.Length,
+              GrpcNativeH2.parseNativeContentType (View.asReadOnly (View.ofArray ctBadTrailingSemi)) 0 ctBadTrailingSemi.Length with
+        | Ok GrpcCodecKind.CodecProto, Ok GrpcCodecKind.CodecBare, Error GrpcStatus.GrpcInvalidArgument -> ()
+        | _ -> fails <- fails + 1
+
+        // --- 2i. B02 receive negative (compressed flag=1 with RecvEncoding=CompIdentity -> GrpcInternal) ---
+        //     & B05 receive cardinality negatives (2 messages on unary, 0 messages with grpc-status: 0 on unary)
+        match GrpcNativeH2.startClientCallInto cLedger cConn cStreams cEnc cEncStg unaryDesc "https" "api.example.com" GrpcCodecKind.CodecProto GrpcCompression.CompIdentity false zeroTo 1500 65536 (View.ofArray scratch) (View.ofArray hpackBuf) (View.ofArray cTxBuf) (Faults.create cTxBuf.Length) with
+        | Error _ -> fails <- fails + 1
+        | Ok (uCallComp, cc1, ce1, _) ->
+            cConn <- cc1
+            cEnc <- ce1
+            // Feed compressed frame while RecvEncoding = CompIdentity -> MUST fail closed with GrpcInternal!
+            let badCompWire : int array = Array.zeroCreate 128
+            let bcEnc = GrpcFraming.encodeFrameInto GrpcWireMode.ModeNativeH2 GRPC_FLAG_COMPRESSED (View.asReadOnly (View.ofArray gzHelloVec)) 0 gzHelloVec.Length 65536 (View.ofArray badCompWire) (Faults.create badCompWire.Length)
+            let compRes = GrpcNativeH2.onH2DataStep uCallComp cLedger uCallComp.StreamId (View.asReadOnly (View.ofArray badCompWire)) (Faults.create bcEnc.NextCur.Offset) false (View.ofArray cAsmBuf) (View.ofArray cMsgBuf) 1505
+            match compRes.Event with
+            | GrpcCallFailed (GrpcStatus.GrpcInternal, FaultKind.FaultProtocolViolation) -> ()
+            | _ -> fails <- fails + 1
+            let (_, cConnRst, _) = H2Connection.sendRstStreamInto cConn cStreams uCallComp.StreamId H2ErrorCode.H2Cancel (View.ofArray dummyTx) (Faults.create dummyTx.Length)
+            cConn <- cConnRst
+
+        // B05a: Unary client receiving 2 messages -> MUST fail with GrpcUnimplemented!
+        match GrpcNativeH2.startClientCallInto cLedger cConn cStreams cEnc cEncStg unaryDesc "https" "api.example.com" GrpcCodecKind.CodecProto GrpcCompression.CompIdentity false zeroTo 1510 65536 (View.ofArray scratch) (View.ofArray hpackBuf) (View.ofArray cTxBuf) (Faults.create cTxBuf.Length) with
+        | Error _ -> fails <- fails + 1
+        | Ok (uCall2Msg, cc1, ce1, _) ->
+            cConn <- cc1
+            cEnc <- ce1
+            let twoMsgWire : int array = Array.zeroCreate 256
+            let tm1 = GrpcFraming.encodeFrameInto GrpcWireMode.ModeNativeH2 GRPC_FLAG_UNCOMPRESSED (View.asReadOnly (View.ofArray reqProto)) 0 reqProtoLen 65536 (View.ofArray twoMsgWire) (Faults.create twoMsgWire.Length)
+            let tm2 = GrpcFraming.encodeFrameInto GrpcWireMode.ModeNativeH2 GRPC_FLAG_UNCOMPRESSED (View.asReadOnly (View.ofArray reqProto)) 0 reqProtoLen 65536 (View.ofArray twoMsgWire) tm1.NextCur
+            let r1 = GrpcNativeH2.onH2DataStep uCall2Msg cLedger uCall2Msg.StreamId (View.asReadOnly (View.ofArray twoMsgWire)) (Faults.create tm2.NextCur.Offset) false (View.ofArray cAsmBuf) (View.ofArray cMsgBuf) 1515
+            match r1.Event with
+            | GrpcCallMessage _ -> ()
+            | _ -> fails <- fails + 1
+            let r2 = GrpcNativeH2.onH2DataStep r1.Call cLedger uCall2Msg.StreamId (View.asReadOnly (View.ofArray twoMsgWire)) r1.NextCur false (View.ofArray cAsmBuf) (View.ofArray cMsgBuf) 1515
+            match r2.Event with
+            | GrpcCallFailed (GrpcStatus.GrpcUnimplemented, _) -> ()
+            | _ -> fails <- fails + 1
+            let (_, cConnRst, _) = H2Connection.sendRstStreamInto cConn cStreams uCall2Msg.StreamId H2ErrorCode.H2Cancel (View.ofArray dummyTx) (Faults.create dummyTx.Length)
+            cConn <- cConnRst
+
+        // B05b: Unary client completing with grpc-status: 0 and 0 messages (Trailers-Only OK) -> MUST fail with GrpcUnimplemented!
+        match GrpcNativeH2.startClientCallInto cLedger cConn cStreams cEnc cEncStg unaryDesc "https" "api.example.com" GrpcCodecKind.CodecProto GrpcCompression.CompIdentity false zeroTo 1520 65536 (View.ofArray scratch) (View.ofArray hpackBuf) (View.ofArray cTxBuf) (Faults.create cTxBuf.Length) with
+        | Error _ -> fails <- fails + 1
+        | Ok (uCallZeroTo, cc1, ce1, _) ->
+            cConn <- cc1
+            cEnc <- ce1
+            let cntOkTo = buildHeaderTableFromPairs [ (":status", "200"); ("content-type", "application/grpc+proto"); ("grpc-status", "0") ] hBuf hTbl
+            let rZero = GrpcNativeH2.onH2Event uCallZeroTo cLedger (H2EventHeaders (uCallZeroTo.StreamId, cntOkTo, true)) emptyRo (View.asReadOnly (View.ofArray hBuf)) hTbl (View.ofArray cAsmBuf) (View.ofArray cMsgBuf) 1525
+            match rZero.Event with
+            | GrpcCallFailed (GrpcStatus.GrpcUnimplemented, _) -> ()
+            | _ -> fails <- fails + 1
+            let (_, cConnRst, _) = H2Connection.sendRstStreamInto cConn cStreams uCallZeroTo.StreamId H2ErrorCode.H2Cancel (View.ofArray dummyTx) (Faults.create dummyTx.Length)
+            cConn <- cConnRst
+
+        // B05c: Unary client completing via trailing HEADERS with grpc-status: 0 and 0 messages -> MUST fail with GrpcUnimplemented!
+        match GrpcNativeH2.startClientCallInto cLedger cConn cStreams cEnc cEncStg unaryDesc "https" "api.example.com" GrpcCodecKind.CodecProto GrpcCompression.CompIdentity false zeroTo 1530 65536 (View.ofArray scratch) (View.ofArray hpackBuf) (View.ofArray cTxBuf) (Faults.create cTxBuf.Length) with
+        | Error _ -> fails <- fails + 1
+        | Ok (uCallZeroTr, cc1, ce1, _) ->
+            cConn <- cc1
+            cEnc <- ce1
+            let cntOkTr = buildHeaderTableFromPairs [ ("grpc-status", "0") ] hBuf hTbl
+            let rZeroTr = GrpcNativeH2.onH2Event uCallZeroTr cLedger (H2EventTrailers (uCallZeroTr.StreamId, cntOkTr)) emptyRo (View.asReadOnly (View.ofArray hBuf)) hTbl (View.ofArray cAsmBuf) (View.ofArray cMsgBuf) 1535
+            match rZeroTr.Event with
+            | GrpcCallFailed (GrpcStatus.GrpcUnimplemented, _) -> ()
+            | _ -> fails <- fails + 1
+            let (_, cConnRst, _) = H2Connection.sendRstStreamInto cConn cStreams uCallZeroTr.StreamId H2ErrorCode.H2Cancel (View.ofArray dummyTx) (Faults.create dummyTx.Length)
+            cConn <- cConnRst
+
+        // B05d: Server unary request with 0 messages (HEADERS END_STREAM) -> Error GrpcUnimplemented!
+        let cntReq = buildHeaderTableFromPairs [ (":method", "POST"); (":path", "/demo.Greeter/SayHello"); (":authority", "a"); ("content-type", "application/grpc+proto"); ("te", "trailers") ] hBuf hTbl
+        match GrpcNativeH2.acceptServerCall sLedger 99 GrpcRpcShape.RpcUnary (View.asReadOnly (View.ofArray hBuf)) hTbl cntReq true 1540 65536 with
+        | Error GrpcStatus.GrpcUnimplemented -> ()
+        | _ -> fails <- fails + 1
+
+        if cLedger.ActiveStreams <> 0 || cLedger.ActiveContinuations <> 0 || cLedger.ActiveArenas <> 0 ||
+           sLedger.ActiveStreams <> 0 || sLedger.ActiveContinuations <> 0 || sLedger.ActiveArenas <> 0 then
+            fails <- fails + 1
+
+        fails
+
+// ---- Suite 3: End-to-End gRPC-Web (Binary + Base64 Text, B07, B08, B09, M02, M03, M04, M05) ----
+
+let testSuite3GrpcWeb () : int =
+    let mutable fails = 0
+    let limits = Http1Parser.defaultLimits ()
+    let hdrTbl = Http1Parser.createHeaderTable 32
+    let reqPay : int array = Array.zeroCreate 128
+    let reqPayLen = encodeDemoProto 55 "web-req" reqPay
+    let respPay : int array = Array.zeroCreate 128
+    let respPayLen = encodeDemoProto 88 "web-resp" respPay
+
+    let rawScr : int array = Array.zeroCreate 1024
+    let trScr : int array = Array.zeroCreate 512
+    let bodyBuf : int array = Array.zeroCreate 1024
+    let httpBuf : int array = Array.zeroCreate 2048
+    let wireScr : int array = Array.zeroCreate 1024
+    let payDst : int array = Array.zeroCreate 1024
+    let msgOffs : int array = Array.zeroCreate 16
+    let msgLens : int array = Array.zeroCreate 16
+    let msgDst : int array = Array.zeroCreate 256
+    let okMsg = strToOctets "ok 100%"
+
+    // 3a. Binary gRPC-Web (+proto) over HTTP/1.1
+    let encF = GrpcFraming.encodeFrameInto GrpcWireMode.ModeGrpcWebBinary GRPC_FLAG_UNCOMPRESSED (View.asReadOnly (View.ofArray reqPay)) 0 reqPayLen 65536 (View.ofArray bodyBuf) (Faults.create bodyBuf.Length)
+    if encF.Status <> GrpcStatus.GrpcOk then fails <- fails + 1
+    match GrpcWebAndConnect.buildHttp1GrpcWebRequestInto GrpcWireMode.ModeGrpcWebBinary GrpcCodecKind.CodecProto "worker.example.com" "/demo.Greeter/SayHello" (View.asReadOnly (View.ofArray bodyBuf)) 0 encF.NextCur.Offset (View.ofArray httpBuf) (Faults.create httpBuf.Length) with
+    | Error _ -> fails <- fails + 1
+    | Ok hCur ->
+        match GrpcWebAndConnect.parseHttp1GrpcWebRequest GrpcWireMode.ModeGrpcWebBinary limits (View.asReadOnly (View.ofArray httpBuf)) (Faults.create hCur.Offset) hdrTbl with
+        | Error _ -> fails <- fails + 1
+        | Ok rMeta ->
+            if rMeta.Codec <> GrpcCodecKind.CodecProto || not (octetsEqStr httpBuf rMeta.PathOff rMeta.PathLen "/demo.Greeter/SayHello") then
+                fails <- fails + 1
+
+    match GrpcWebAndConnect.encodeGrpcWebResponseInto GrpcWireMode.ModeGrpcWebBinary true (View.asReadOnly (View.ofArray respPay)) 0 respPayLen false GrpcStatus.GrpcOk (View.asReadOnly (View.ofArray okMsg)) 0 okMsg.Length 65536 (View.ofArray rawScr) (View.ofArray trScr) (View.ofArray bodyBuf) (Faults.create bodyBuf.Length) with
+    | Error _ -> fails <- fails + 1
+    | Ok bCur ->
+        match GrpcWebAndConnect.buildHttp1GrpcWebResponseInto GrpcWireMode.ModeGrpcWebBinary GrpcCodecKind.CodecProto (View.asReadOnly (View.ofArray bodyBuf)) 0 bCur.Offset (View.ofArray httpBuf) (Faults.create httpBuf.Length) with
+        | Error _ -> fails <- fails + 1
+        | Ok hCur ->
+            let res = GrpcWebAndConnect.parseHttp1GrpcWebResponse GrpcWireMode.ModeGrpcWebBinary 65536 limits (View.asReadOnly (View.ofArray httpBuf)) (Faults.create hCur.Offset) hdrTbl (View.ofArray wireScr) (View.ofArray trScr) (View.ofArray payDst) (View.ofArray msgOffs) (View.ofArray msgLens) (View.ofArray msgDst)
+            let (dok, did, toff, tlen) = decodeDemoProto payDst res.PayloadBytes
+            if not res.Succeeded || res.Status <> GrpcStatus.GrpcOk || res.MessageCount <> 1 || msgOffs.[0] <> 0 || msgLens.[0] <> respPayLen ||
+               not dok || did <> 88 || not (octetsEqStr payDst toff tlen "web-resp") || not (octetsEqStr msgDst 0 res.TrailerMsgBytes "ok 100%") then
+                fails <- fails + 1
+
+    // 3b. Base64 Text gRPC-Web (application/grpc-web-text+proto) over HTTP/1.1
+    match GrpcWebAndConnect.encodeGrpcWebResponseInto GrpcWireMode.ModeGrpcWebText true (View.asReadOnly (View.ofArray respPay)) 0 respPayLen false GrpcStatus.GrpcOk (View.asReadOnly (View.ofArray okMsg)) 0 okMsg.Length 65536 (View.ofArray rawScr) (View.ofArray trScr) (View.ofArray bodyBuf) (Faults.create bodyBuf.Length) with
+    | Error _ -> fails <- fails + 1
+    | Ok bCur ->
+        match GrpcWebAndConnect.buildHttp1GrpcWebResponseInto GrpcWireMode.ModeGrpcWebText GrpcCodecKind.CodecProto (View.asReadOnly (View.ofArray bodyBuf)) 0 bCur.Offset (View.ofArray httpBuf) (Faults.create httpBuf.Length) with
+        | Error _ -> fails <- fails + 1
+        | Ok hCur ->
+            let res = GrpcWebAndConnect.parseHttp1GrpcWebResponse GrpcWireMode.ModeGrpcWebText 65536 limits (View.asReadOnly (View.ofArray httpBuf)) (Faults.create hCur.Offset) hdrTbl (View.ofArray wireScr) (View.ofArray trScr) (View.ofArray payDst) (View.ofArray msgOffs) (View.ofArray msgLens) (View.ofArray msgDst)
+            let (dok, did, toff, tlen) = decodeDemoProto payDst res.PayloadBytes
+            if not res.Succeeded || res.Status <> GrpcStatus.GrpcOk || res.MessageCount <> 1 || not dok || did <> 88 || not (octetsEqStr payDst toff tlen "web-resp") || not (octetsEqStr msgDst 0 res.TrailerMsgBytes "ok 100%") then
+                fails <- fails + 1
+
+    // 3c. B08: Independently padded Base64 chunks concatenated in ONE application/grpc-web-text body!
+    //     Chunk 1: 5-byte header + 2-byte payload "AB" = 7 bytes -> Base64 ends with "=="
+    //     Chunk 2: 5-byte trailer header + 16-byte "grpc-status: 0\r\n" = 21 bytes (let's use 17 bytes -> ends with "=")
+    let abPay = strToOctets "AB"
+    let tr17 = strToOctets "grpc-status:  0\r\n" // 17 bytes -> frame len 22 -> 22 % 3 = 1 -> ends with "=="
+    let chunk1Raw : int array = Array.zeroCreate 32
+    let chunk2Raw : int array = Array.zeroCreate 64
+    let c1Enc = GrpcFraming.encodeFrameInto GrpcWireMode.ModeGrpcWebText GRPC_FLAG_UNCOMPRESSED (View.asReadOnly (View.ofArray abPay)) 0 2 1024 (View.ofArray chunk1Raw) (Faults.create chunk1Raw.Length)
+    let c2Enc = GrpcFraming.encodeFrameInto GrpcWireMode.ModeGrpcWebText GRPC_FLAG_WEB_TRAILER (View.asReadOnly (View.ofArray tr17)) 0 tr17.Length 1024 (View.ofArray chunk2Raw) (Faults.create chunk2Raw.Length)
+    let concatB64 : int array = Array.zeroCreate 128
+    match GrpcWebAndConnect.base64EncodeInto (View.asReadOnly (View.ofArray chunk1Raw)) 0 c1Enc.NextCur.Offset (View.ofArray concatB64) (Faults.create concatB64.Length) with
+    | Error _ -> fails <- fails + 1
+    | Ok b1Cur ->
+        match GrpcWebAndConnect.base64EncodeInto (View.asReadOnly (View.ofArray chunk2Raw)) 0 c2Enc.NextCur.Offset (View.ofArray concatB64) b1Cur with
+        | Error _ -> fails <- fails + 1
+        | Ok b2Cur ->
+            let rChunk = GrpcWebAndConnect.decodeGrpcWebBodyInto GrpcWireMode.ModeGrpcWebText GrpcCompression.CompIdentity 1024 (View.asReadOnly (View.ofArray concatB64)) 0 b2Cur.Offset (View.ofArray wireScr) (View.ofArray trScr) (View.ofArray payDst) (View.ofArray msgOffs) (View.ofArray msgLens) (View.ofArray msgDst)
+            if not rChunk.Succeeded || rChunk.Status <> GrpcStatus.GrpcOk || rChunk.MessageCount <> 1 ||
+               msgOffs.[0] <> 0 || msgLens.[0] <> 2 || not (octetsEqStr payDst 0 2 "AB") then
+                fails <- fails + 1
+
+    // 3d. B09: Per-message boundaries & ordering in gRPC-Web: [empty, "AB"] vs ["AB", empty]
+    let emptyPay : int array = Array.zeroCreate 1
+    let trOk = strToOctets "grpc-status: 0\r\n"
+    let order1Buf : int array = Array.zeroCreate 128
+    let o1a = GrpcFraming.encodeFrameInto GrpcWireMode.ModeGrpcWebBinary GRPC_FLAG_UNCOMPRESSED (View.asReadOnly (View.ofArray emptyPay)) 0 0 1024 (View.ofArray order1Buf) (Faults.create order1Buf.Length)
+    let o1b = GrpcFraming.encodeFrameInto GrpcWireMode.ModeGrpcWebBinary GRPC_FLAG_UNCOMPRESSED (View.asReadOnly (View.ofArray abPay)) 0 2 1024 (View.ofArray order1Buf) o1a.NextCur
+    let o1c = GrpcFraming.encodeFrameInto GrpcWireMode.ModeGrpcWebBinary GRPC_FLAG_WEB_TRAILER (View.asReadOnly (View.ofArray trOk)) 0 trOk.Length 1024 (View.ofArray order1Buf) o1b.NextCur
+    let rOrd1 = GrpcWebAndConnect.decodeGrpcWebBodyInto GrpcWireMode.ModeGrpcWebBinary GrpcCompression.CompIdentity 1024 (View.asReadOnly (View.ofArray order1Buf)) 0 o1c.NextCur.Offset (View.ofArray wireScr) (View.ofArray trScr) (View.ofArray payDst) (View.ofArray msgOffs) (View.ofArray msgLens) (View.ofArray msgDst)
+    if not rOrd1.Succeeded || rOrd1.MessageCount <> 2 || rOrd1.PayloadBytes <> 2 ||
+       msgOffs.[0] <> 0 || msgLens.[0] <> 0 || msgOffs.[1] <> 0 || msgLens.[1] <> 2 then
+        fails <- fails + 1
+
+    let order2Buf : int array = Array.zeroCreate 128
+    let o2a = GrpcFraming.encodeFrameInto GrpcWireMode.ModeGrpcWebBinary GRPC_FLAG_UNCOMPRESSED (View.asReadOnly (View.ofArray abPay)) 0 2 1024 (View.ofArray order2Buf) (Faults.create order2Buf.Length)
+    let o2b = GrpcFraming.encodeFrameInto GrpcWireMode.ModeGrpcWebBinary GRPC_FLAG_UNCOMPRESSED (View.asReadOnly (View.ofArray emptyPay)) 0 0 1024 (View.ofArray order2Buf) o2a.NextCur
+    let o2c = GrpcFraming.encodeFrameInto GrpcWireMode.ModeGrpcWebBinary GRPC_FLAG_WEB_TRAILER (View.asReadOnly (View.ofArray trOk)) 0 trOk.Length 1024 (View.ofArray order2Buf) o2b.NextCur
+    let rOrd2 = GrpcWebAndConnect.decodeGrpcWebBodyInto GrpcWireMode.ModeGrpcWebBinary GrpcCompression.CompIdentity 1024 (View.asReadOnly (View.ofArray order2Buf)) 0 o2c.NextCur.Offset (View.ofArray wireScr) (View.ofArray trScr) (View.ofArray payDst) (View.ofArray msgOffs) (View.ofArray msgLens) (View.ofArray msgDst)
+    if not rOrd2.Succeeded || rOrd2.MessageCount <> 2 || rOrd2.PayloadBytes <> 2 ||
+       msgOffs.[0] <> 0 || msgLens.[0] <> 2 || msgOffs.[1] <> 2 || msgLens.[1] <> 0 then
+        fails <- fails + 1
+
+    // 3e. B07: gRPC-Web response with malformed percent-escape preserves grpc-status & raw malformed sequence!
+    let badPctTr = strToOctets "grpc-status: 7\r\ngrpc-message: bad%ZZmsg\r\n"
+    let pctWebBuf : int array = Array.zeroCreate 128
+    let pw = GrpcFraming.encodeFrameInto GrpcWireMode.ModeGrpcWebBinary GRPC_FLAG_WEB_TRAILER (View.asReadOnly (View.ofArray badPctTr)) 0 badPctTr.Length 1024 (View.ofArray pctWebBuf) (Faults.create pctWebBuf.Length)
+    let rPct = GrpcWebAndConnect.decodeGrpcWebBodyInto GrpcWireMode.ModeGrpcWebBinary GrpcCompression.CompIdentity 1024 (View.asReadOnly (View.ofArray pctWebBuf)) 0 pw.NextCur.Offset (View.ofArray wireScr) (View.ofArray trScr) (View.ofArray payDst) (View.ofArray msgOffs) (View.ofArray msgLens) (View.ofArray msgDst)
+    if not rPct.Succeeded || rPct.Status <> GrpcStatus.GrpcPermissionDenied || not (octetsEqStr msgDst 0 rPct.TrailerMsgBytes "bad%ZZmsg") then
+        fails <- fails + 1
+
+    // 3f. M05: Compressed gRPC-Web trailer frame 0x81 with gzip encoding!
+    let gzTrBuf : int array = Array.zeroCreate 128
+    let gtw = GrpcFraming.encodeFrameInto GrpcWireMode.ModeGrpcWebBinary GRPC_FLAG_WEB_TRAILER_COMPRESSED (View.asReadOnly (View.ofArray gzWebTrailerOk)) 0 gzWebTrailerOk.Length 1024 (View.ofArray gzTrBuf) (Faults.create gzTrBuf.Length)
+    let rGzTr = GrpcWebAndConnect.decodeGrpcWebBodyInto GrpcWireMode.ModeGrpcWebBinary GrpcCompression.CompGzip 1024 (View.asReadOnly (View.ofArray gzTrBuf)) 0 gtw.NextCur.Offset (View.ofArray wireScr) (View.ofArray trScr) (View.ofArray payDst) (View.ofArray msgOffs) (View.ofArray msgLens) (View.ofArray msgDst)
+    if not rGzTr.Succeeded || rGzTr.Status <> GrpcStatus.GrpcOk then fails <- fails + 1
+
+    // 3g. M02 & M03: Duplicate grpc-status, uppercase trailer field name, and malformed trailer line rejected!
+    let dupWebTr = strToOctets "grpc-status: 0\r\ngrpc-status: 7\r\n"
+    let upperWebTr = strToOctets "Grpc-Status: 0\r\n"
+    let badLineTr = strToOctets "no-colon-line\r\ngrpc-status: 0\r\n"
+    match GrpcWebAndConnect.parseGrpcWebTrailerLines (View.asReadOnly (View.ofArray dupWebTr)) 0 dupWebTr.Length,
+          GrpcWebAndConnect.parseGrpcWebTrailerLines (View.asReadOnly (View.ofArray upperWebTr)) 0 upperWebTr.Length,
+          GrpcWebAndConnect.parseGrpcWebTrailerLines (View.asReadOnly (View.ofArray badLineTr)) 0 badLineTr.Length with
+    | Error _, Error _, Error _ -> ()
+    | _ -> fails <- fails + 1
+
+    // 3h. M04: Case-insensitive parameterized gRPC-Web media type
+    let webCtParam = strToOctets "APPLICATION/GRPC-WEB+PROTO; charset=utf-8"
+    match GrpcWebAndConnect.parseGrpcWebContentType GrpcWireMode.ModeGrpcWebBinary (View.asReadOnly (View.ofArray webCtParam)) 0 webCtParam.Length with
+    | Ok GrpcCodecKind.CodecProto -> ()
+    | _ -> fails <- fails + 1
+
+    fails
+
+// ---- Suite 4: ConnectRPC Unary & Streaming (B09-B14, M04, M05) + Static Router ----
+
+let testSuite4ConnectAndRouter () : int =
+    let mutable fails = 0
+    let limits = Http1Parser.defaultLimits ()
+    let hdrTbl = Http1Parser.createHeaderTable 32
+    let httpBuf : int array = Array.zeroCreate 2048
+    let jsonScr : int array = Array.zeroCreate 512
+    let errMsgDst : int array = Array.zeroCreate 256
+    let payBuf : int array = Array.zeroCreate 128
+    let payLen = encodeDemoProto 123 "connect-unary" payBuf
+
+    // 4a. Connect Unary OK over HTTP/1.1 + B14 reject >10-digit Connect-Timeout-Ms on encode!
+    match GrpcWebAndConnect.buildHttp1ConnectUnaryRequestInto GrpcCodecKind.CodecProto "edge.workers.dev" "/demo.Greeter/SayHello" true 10000000000 (View.asReadOnly (View.ofArray payBuf)) 0 payLen (View.ofArray httpBuf) (Faults.create httpBuf.Length) with
+    | Error GrpcStatus.GrpcInvalidArgument -> ()
+    | _ -> fails <- fails + 1
+
+    match GrpcWebAndConnect.buildHttp1ConnectUnaryRequestInto GrpcCodecKind.CodecProto "edge.workers.dev" "/demo.Greeter/SayHello" true 5000 (View.asReadOnly (View.ofArray payBuf)) 0 payLen (View.ofArray httpBuf) (Faults.create httpBuf.Length) with
+    | Error _ -> fails <- fails + 1
+    | Ok hCur ->
+        match GrpcWebAndConnect.parseHttp1ConnectUnaryRequest limits (View.asReadOnly (View.ofArray httpBuf)) (Faults.create hCur.Offset) hdrTbl 1200 1000 with
+        | Error _ -> fails <- fails + 1
+        | Ok meta ->
+            if meta.Codec <> GrpcCodecKind.CodecProto || not meta.HasTimeout || meta.Timeout.DurationMs <> 5000 || meta.BodyLen <> payLen then
+                fails <- fails + 1
+
+    match GrpcWebAndConnect.buildHttp1ConnectUnaryResponseInto GrpcCodecKind.CodecProto GrpcStatus.GrpcOk (View.asReadOnly (View.ofArray payBuf)) 0 payLen (View.ofArray jsonScr) (View.ofArray httpBuf) (Faults.create httpBuf.Length) with
+    | Error _ -> fails <- fails + 1
+    | Ok hCur ->
+        match GrpcWebAndConnect.parseHttp1ConnectUnaryResponse limits (View.asReadOnly (View.ofArray httpBuf)) (Faults.create hCur.Offset) hdrTbl (View.ofArray errMsgDst) with
+        | Error _ -> fails <- fails + 1
+        | Ok resp ->
+            if resp.HttpStatus <> 200 || resp.Status <> GrpcStatus.GrpcOk || resp.Codec <> GrpcCodecKind.CodecProto || resp.BodyLen <> payLen then
+                fails <- fails + 1
+
+    // 4b. Connect Unary Error HTTP status mapping (B10: DeadlineExceeded=504, FailedPrecondition=400, Cancelled="canceled"/499)
+    let escMsg = strToOctets "denied: \"token\" \\ invalid\nline2"
+    match GrpcWebAndConnect.buildHttp1ConnectUnaryResponseInto GrpcCodecKind.CodecProto GrpcStatus.GrpcPermissionDenied (View.asReadOnly (View.ofArray escMsg)) 0 escMsg.Length (View.ofArray jsonScr) (View.ofArray httpBuf) (Faults.create httpBuf.Length) with
+    | Error _ -> fails <- fails + 1
+    | Ok hCur ->
+        match GrpcWebAndConnect.parseHttp1ConnectUnaryResponse limits (View.asReadOnly (View.ofArray httpBuf)) (Faults.create hCur.Offset) hdrTbl (View.ofArray errMsgDst) with
+        | Error _ -> fails <- fails + 1
+        | Ok resp ->
+            if resp.HttpStatus <> 403 || resp.Status <> GrpcStatus.GrpcPermissionDenied || not (octetsEqStr errMsgDst 0 resp.ErrorMsgBytes "denied: \"token\" \\ invalid\nline2") then
+                fails <- fails + 1
+
+    if GrpcFraming.grpcStatusToConnectHttpStatus GrpcStatus.GrpcInvalidArgument <> 400 then fails <- fails + 1
+    if GrpcFraming.grpcStatusToConnectHttpStatus GrpcStatus.GrpcUnauthenticated <> 401 then fails <- fails + 1
+    if GrpcFraming.grpcStatusToConnectHttpStatus GrpcStatus.GrpcPermissionDenied <> 403 then fails <- fails + 1
+    if GrpcFraming.grpcStatusToConnectHttpStatus GrpcStatus.GrpcNotFound <> 404 then fails <- fails + 1
+    if GrpcFraming.grpcStatusToConnectHttpStatus GrpcStatus.GrpcDeadlineExceeded <> 504 then fails <- fails + 1
+    if GrpcFraming.grpcStatusToConnectHttpStatus GrpcStatus.GrpcAborted <> 409 then fails <- fails + 1
+    if GrpcFraming.grpcStatusToConnectHttpStatus GrpcStatus.GrpcFailedPrecondition <> 400 then fails <- fails + 1
+    if GrpcFraming.grpcStatusToConnectHttpStatus GrpcStatus.GrpcResourceExhausted <> 429 then fails <- fails + 1
+    if GrpcFraming.grpcStatusToConnectHttpStatus GrpcStatus.GrpcCancelled <> 499 then fails <- fails + 1
+    if GrpcFraming.grpcStatusToConnectHttpStatus GrpcStatus.GrpcInternal <> 500 then fails <- fails + 1
+    if GrpcFraming.grpcStatusToConnectHttpStatus GrpcStatus.GrpcUnimplemented <> 501 then fails <- fails + 1
+    if GrpcFraming.grpcStatusToConnectHttpStatus GrpcStatus.GrpcUnavailable <> 503 then fails <- fails + 1
+
+    // B10: Reject {"error":{"code":"ok"}} as invalid error payload (NEVER treat as successful completion!)
+    let errCodeOkJson = strToOctets "{\"error\":{\"code\":\"ok\"}}"
+    match GrpcWebAndConnect.decodeConnectEndStreamJson (View.asReadOnly (View.ofArray errCodeOkJson)) 0 errCodeOkJson.Length (View.ofArray errMsgDst) (Faults.create errMsgDst.Length) with
+    | Error GrpcStatus.GrpcInternal -> ()
+    | _ -> fails <- fails + 1
+
+    // B11: Connect unary non-200 response with application/json and EMPTY or MALFORMED body -> HTTP-to-Connect fallback!
+    let http503Empty = strToOctets "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 0\r\n\r\n"
+    match GrpcWebAndConnect.parseHttp1ConnectUnaryResponse limits (View.asReadOnly (View.ofArray http503Empty)) (Faults.create http503Empty.Length) hdrTbl (View.ofArray errMsgDst) with
+    | Ok resp -> if resp.HttpStatus <> 503 || resp.Status <> GrpcStatus.GrpcUnavailable || resp.ErrorMsgBytes <> 0 then fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    let http503Malformed = strToOctets "HTTP/1.1 503 Service Unavailable\r\nContent-Type: Application/JSON; charset=utf-8\r\nContent-Length: 8\r\n\r\nnot-json"
+    match GrpcWebAndConnect.parseHttp1ConnectUnaryResponse limits (View.asReadOnly (View.ofArray http503Malformed)) (Faults.create http503Malformed.Length) hdrTbl (View.ofArray errMsgDst) with
+    | Ok resp -> if resp.HttpStatus <> 503 || resp.Status <> GrpcStatus.GrpcUnavailable then fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    // B12: RFC 8259 JSON parser controls:
+    //   (a) Escaped key {"\u0065rror":{"code":"internal","message":"esc-key"}} recognized as error (NEVER false OK!)
+    let escKeyJson = strToOctets "{\"\\u0065rror\":{\"code\":\"internal\",\"message\":\"esc-key\"}}"
+    match GrpcWebAndConnect.decodeConnectEndStreamJson (View.asReadOnly (View.ofArray escKeyJson)) 0 escKeyJson.Length (View.ofArray errMsgDst) (Faults.create errMsgDst.Length) with
+    | Ok (GrpcStatus.GrpcInternal, mc) -> if not (octetsEqStr errMsgDst 0 mc.Offset "esc-key") then fails <- fails + 1
+    | _ -> fails <- fails + 1
+
+    //   (b) UTF-16 surrogate pair \uD83D\uDE00 -> exact 4-byte UTF-8 F0 9F 98 80
+    let surrJson = strToOctets "{\"code\":\"canceled\",\"message\":\"\\uD83D\\uDE00\"}"
+    let expectedEmoji : int array = [ 240; 159; 152; 128 ]
+    match GrpcWebAndConnect.decodeConnectErrorJson (View.asReadOnly (View.ofArray surrJson)) 0 surrJson.Length (View.ofArray errMsgDst) (Faults.create errMsgDst.Length) with
+    | Ok (GrpcStatus.GrpcCancelled, mc) ->
+        if mc.Offset <> 4 || not (arraysEqPrefix errMsgDst expectedEmoji 4) then fails <- fails + 1
+    | _ -> fails <- fails + 1
+
+    //   (c) Lone high surrogate & lone low surrogate rejected!
+    let loneHigh = strToOctets "{\"code\":\"internal\",\"message\":\"\\uD83D\"}"
+    let loneLow = strToOctets "{\"code\":\"internal\",\"message\":\"\\uDE00\"}"
+    match GrpcWebAndConnect.decodeConnectErrorJson (View.asReadOnly (View.ofArray loneHigh)) 0 loneHigh.Length (View.ofArray errMsgDst) (Faults.create errMsgDst.Length),
+          GrpcWebAndConnect.decodeConnectErrorJson (View.asReadOnly (View.ofArray loneLow)) 0 loneLow.Length (View.ofArray errMsgDst) (Faults.create errMsgDst.Length) with
+    | Error _, Error _ -> ()
+    | _ -> fails <- fails + 1
+
+    //   (d) Invalid skipped JSON value {"metadata":garbage} rejected!
+    let garbageSkip = strToOctets "{\"metadata\":garbage}"
+    match GrpcWebAndConnect.decodeConnectEndStreamJson (View.asReadOnly (View.ofArray garbageSkip)) 0 garbageSkip.Length (View.ofArray errMsgDst) (Faults.create errMsgDst.Length) with
+    | Error GrpcStatus.GrpcInternal -> ()
+    | _ -> fails <- fails + 1
+
+    //   (e) Valid nested skipped JSON metadata accepted!
+    let validMeta = strToOctets "{\"metadata\":{\"k\":[\"v\",123,true,false,null,-0.5e+2]}}"
+    match GrpcWebAndConnect.decodeConnectEndStreamJson (View.asReadOnly (View.ofArray validMeta)) 0 validMeta.Length (View.ofArray errMsgDst) (Faults.create errMsgDst.Length) with
+    | Ok (GrpcStatus.GrpcOk, _) -> ()
+    | _ -> fails <- fails + 1
+
+    //   (f) B11/B12: Strict RFC 3629 / RFC 8259 §8.1 raw UTF-8 validation in BOTH consumed and skipped JSON strings!
+    //       1. Raw 0xFF inside consumed JSON error message -> MUST fail validation!
+    let badUtf8Msg = strToOctets "{\"code\":\"invalid_argument\",\"message\":\"badX\"}"
+    badUtf8Msg.[badUtf8Msg.Length - 3] <- 255 // replace 'X' with raw 0xFF
+    match GrpcWebAndConnect.decodeConnectErrorJson (View.asReadOnly (View.ofArray badUtf8Msg)) 0 badUtf8Msg.Length (View.ofArray errMsgDst) (Faults.create errMsgDst.Length) with
+    | Error GrpcStatus.GrpcInternal -> ()
+    | _ -> fails <- fails + 1
+
+    //       2. Raw 0xFF inside skipped JSON metadata string {"metadata":{"k":"bad\xFF"}} -> MUST fail validation!
+    let badUtf8Skip = strToOctets "{\"metadata\":{\"k\":\"badX\"}}"
+    badUtf8Skip.[badUtf8Skip.Length - 4] <- 255
+    match GrpcWebAndConnect.decodeConnectEndStreamJson (View.asReadOnly (View.ofArray badUtf8Skip)) 0 badUtf8Skip.Length (View.ofArray errMsgDst) (Faults.create errMsgDst.Length) with
+    | Error GrpcStatus.GrpcInternal -> ()
+    | _ -> fails <- fails + 1
+
+    //       3. Overlong UTF-8 (0xC0 0xAF) and raw UTF-8 surrogate (0xED 0xA0 0x80) rejected!
+    let overlongJson = strToOctets "{\"code\":\"internal\",\"message\":\"XX\"}"
+    overlongJson.[overlongJson.Length - 4] <- 192
+    overlongJson.[overlongJson.Length - 3] <- 175
+    let rawSurrJson = strToOctets "{\"metadata\":{\"k\":\"XXX\"}}"
+    rawSurrJson.[rawSurrJson.Length - 6] <- 237
+    rawSurrJson.[rawSurrJson.Length - 5] <- 160
+    rawSurrJson.[rawSurrJson.Length - 4] <- 128
+    match GrpcWebAndConnect.decodeConnectErrorJson (View.asReadOnly (View.ofArray overlongJson)) 0 overlongJson.Length (View.ofArray errMsgDst) (Faults.create errMsgDst.Length),
+          GrpcWebAndConnect.decodeConnectEndStreamJson (View.asReadOnly (View.ofArray rawSurrJson)) 0 rawSurrJson.Length (View.ofArray errMsgDst) (Faults.create errMsgDst.Length) with
+    | Error GrpcStatus.GrpcInternal, Error GrpcStatus.GrpcInternal -> ()
+    | _ -> fails <- fails + 1
+
+    //       4. Valid raw multi-byte UTF-8 ("caf\xC3\xA9" + 4-byte emoji F0 9F 98 80) accepted in consumed & skipped strings!
+    let validUtf8Json = strToOctets "{\"code\":\"not_found\",\"message\":\"cafXX\",\"meta\":\"YYYY\"}"
+    validUtf8Json.[34] <- 195; validUtf8Json.[35] <- 169 // 'é' (U+00E9)
+    validUtf8Json.[46] <- 240; validUtf8Json.[47] <- 159; validUtf8Json.[48] <- 152; validUtf8Json.[49] <- 128 // U+1F600
+    let expCafe : int array = [ 99; 97; 102; 195; 169 ]
+    match GrpcWebAndConnect.decodeConnectErrorJson (View.asReadOnly (View.ofArray validUtf8Json)) 0 validUtf8Json.Length (View.ofArray errMsgDst) (Faults.create errMsgDst.Length) with
+    | Ok (GrpcStatus.GrpcNotFound, mc) ->
+        if mc.Offset <> 5 || not (arraysEqPrefix errMsgDst expCafe 5) then fails <- fails + 1
+    | _ -> fails <- fails + 1
+
+    //       5. B11/B12: HTTP 503 Connect unary response with application/json body containing raw 0xFF
+    //          MUST fall back to HTTP inference -> GrpcUnavailable (NEVER yielding embedded invalid_argument)!
+    let http503RawFfHead = strToOctets "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 44\r\n\r\n"
+    let http503RawFf : int array = Array.zeroCreate (http503RawFfHead.Length + badUtf8Msg.Length)
+    let mutable hi = 0
+    while hi < http503RawFfHead.Length do
+        http503RawFf.[hi] <- http503RawFfHead.[hi]
+        hi <- hi + 1
+    let mutable bi2 = 0
+    while bi2 < badUtf8Msg.Length do
+        http503RawFf.[http503RawFfHead.Length + bi2] <- badUtf8Msg.[bi2]
+        bi2 <- bi2 + 1
+    match GrpcWebAndConnect.parseHttp1ConnectUnaryResponse limits (View.asReadOnly (View.ofArray http503RawFf)) (Faults.create http503RawFf.Length) hdrTbl (View.ofArray errMsgDst) with
+    | Ok resp ->
+        if resp.HttpStatus <> 503 || resp.Status <> GrpcStatus.GrpcUnavailable || resp.ErrorMsgBytes <> 0 then
+            fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    // B13: TR-022 zero silent wire-mode substitution in content-type formatters!
+    match GrpcWebAndConnect.grpcWebContentTypeString GrpcWireMode.ModeNativeH2 GrpcCodecKind.CodecProto,
+          GrpcWebAndConnect.connectContentTypeString GrpcWireMode.ModeGrpcWebText GrpcCodecKind.CodecProto with
+    | Error GrpcStatus.GrpcInvalidArgument, Error GrpcStatus.GrpcInvalidArgument -> ()
+    | _ -> fails <- fails + 1
+
+    // 4c. Connect Streaming (application/connect+proto): direction-aware request vs response lifecycle (B14) +
+    //     compressed 0x03 EndStreamResponse (M05) + comma-separated Connect-Accept-Encoding (B14) + per-message ordering (B09)
+    let streamBuf : int array = Array.zeroCreate 1024
+    let endScr : int array = Array.zeroCreate 512
+    let payDst : int array = Array.zeroCreate 1024
+    let msgOffs : int array = Array.zeroCreate 16
+    let msgLens : int array = Array.zeroCreate 16
+    let msgDst : int array = Array.zeroCreate 256
+    let e1 = GrpcFraming.encodeFrameInto GrpcWireMode.ModeConnectStream GRPC_FLAG_UNCOMPRESSED (View.asReadOnly (View.ofArray payBuf)) 0 payLen 65536 (View.ofArray streamBuf) (Faults.create streamBuf.Length)
+    let e2 = GrpcFraming.encodeFrameInto GrpcWireMode.ModeConnectStream GRPC_FLAG_COMPRESSED (View.asReadOnly (View.ofArray gzHelloVec)) 0 gzHelloVec.Length 65536 (View.ofArray streamBuf) e1.NextCur
+    // M05: Compressed Connect EndStreamResponse 0x03 (strictly RESPONSE-only!)
+    let e3 = GrpcFraming.encodeFrameInto GrpcWireMode.ModeConnectStream GRPC_FLAG_CONNECT_END_STREAM_COMPRESSED (View.asReadOnly (View.ofArray gzConnectEndOk)) 0 gzConnectEndOk.Length 65536 (View.ofArray streamBuf) e2.NextCur
+    if e1.Status <> GrpcStatus.GrpcOk || e2.Status <> GrpcStatus.GrpcOk || e3.Status <> GrpcStatus.GrpcOk then fails <- fails + 1
+
+    // B14: Reject >10-digit Connect-Timeout-Ms on Connect streaming request encode!
+    match GrpcWebAndConnect.encodeConnectStreamRequestHeaders GrpcCodecKind.CodecProto "edge.dev" "/demo.Feed/Watch" GrpcCompression.CompGzip GrpcCompression.CompGzip true 10000000000 e2.NextCur.Offset (View.ofArray httpBuf) (Faults.create httpBuf.Length) with
+    | Error GrpcStatus.GrpcInvalidArgument -> ()
+    | _ -> fails <- fails + 1
+
+    // B14: Valid Connect streaming REQUEST uses ONLY data frames e2.NextCur.Offset (NO 0x02/0x03 EndStreamResponse!)
+    match GrpcWebAndConnect.buildHttp1ConnectStreamRequestInto GrpcCodecKind.CodecProto "edge.dev" "/demo.Feed/Watch" GrpcCompression.CompGzip GrpcCompression.CompGzip true 9999999999 (View.asReadOnly (View.ofArray streamBuf)) 0 e2.NextCur.Offset (View.ofArray httpBuf) (Faults.create httpBuf.Length) with
+    | Error _ -> fails <- fails + 1
+    | Ok reqCur ->
+        match GrpcWebAndConnect.parseHttp1ConnectStreamRequest limits (View.asReadOnly (View.ofArray httpBuf)) (Faults.create reqCur.Offset) hdrTbl 1200 1000 with
+        | Error _ -> fails <- fails + 1
+        | Ok rmeta ->
+            if rmeta.Codec <> GrpcCodecKind.CodecProto || rmeta.Encoding <> GrpcCompression.CompGzip ||
+               rmeta.AcceptEncoding <> GrpcCompression.CompGzip || not rmeta.HasTimeout || rmeta.Timeout.DurationMs <> 9999999999 then
+                fails <- fails + 1
+            let reqDec = GrpcWebAndConnect.decodeConnectStreamRequestBodyInto rmeta.Encoding 65536 (View.asReadOnly (View.ofArray httpBuf)) rmeta.BodyOff rmeta.BodyLen (View.ofArray payDst) (View.ofArray msgOffs) (View.ofArray msgLens)
+            if not reqDec.Succeeded || reqDec.SawTerminalFrame || reqDec.Status <> GrpcStatus.GrpcOk || reqDec.MessageCount <> 2 ||
+               msgOffs.[0] <> 0 || msgLens.[0] <> payLen || msgOffs.[1] <> payLen || msgLens.[1] <> 26 ||
+               reqDec.PayloadBytes <> payLen + 26 || not (octetsEqStr payDst payLen 26 "Hello, Fidelity.Transport!") then
+                fails <- fails + 1
+
+    // B14 exact-reason negatives: Connect streaming REQUEST MUST reject 0x02 AND 0x03 EndStreamResponse frames!
+    let badReq02 : int array = Array.zeroCreate 128
+    match GrpcWebAndConnect.encodeConnectEndStreamOkInto (View.ofArray badReq02) (Faults.create badReq02.Length) with
+    | Error _ -> fails <- fails + 1
+    | Ok br02Cur ->
+        let rBad02 = GrpcWebAndConnect.decodeConnectStreamRequestBodyInto GrpcCompression.CompIdentity 65536 (View.asReadOnly (View.ofArray badReq02)) 0 br02Cur.Offset (View.ofArray payDst) (View.ofArray msgOffs) (View.ofArray msgLens)
+        if rBad02.Succeeded || rBad02.Status <> GrpcStatus.GrpcInvalidArgument || rBad02.Fault <> FaultKind.FaultProtocolViolation then
+            fails <- fails + 1
+        match GrpcWebAndConnect.buildHttp1ConnectStreamRequestInto GrpcCodecKind.CodecProto "edge.dev" "/demo.Feed/Watch" GrpcCompression.CompIdentity GrpcCompression.CompIdentity false 0 (View.asReadOnly (View.ofArray badReq02)) 0 br02Cur.Offset (View.ofArray httpBuf) (Faults.create httpBuf.Length) with
+        | Error _ -> fails <- fails + 1
+        | Ok badHttp02 ->
+            match GrpcWebAndConnect.parseHttp1ConnectStreamRequest limits (View.asReadOnly (View.ofArray httpBuf)) (Faults.create badHttp02.Offset) hdrTbl 1200 1000 with
+            | Error GrpcStatus.GrpcInvalidArgument -> ()
+            | _ -> fails <- fails + 1
+
+    let rBad03 = GrpcWebAndConnect.decodeConnectStreamRequestBodyInto GrpcCompression.CompGzip 65536 (View.asReadOnly (View.ofArray streamBuf)) 0 e3.NextCur.Offset (View.ofArray payDst) (View.ofArray msgOffs) (View.ofArray msgLens)
+    if rBad03.Succeeded || rBad03.Status <> GrpcStatus.GrpcInvalidArgument || rBad03.Fault <> FaultKind.FaultProtocolViolation then
+        fails <- fails + 1
+    match GrpcWebAndConnect.buildHttp1ConnectStreamRequestInto GrpcCodecKind.CodecProto "edge.dev" "/demo.Feed/Watch" GrpcCompression.CompGzip GrpcCompression.CompGzip false 0 (View.asReadOnly (View.ofArray streamBuf)) 0 e3.NextCur.Offset (View.ofArray httpBuf) (Faults.create httpBuf.Length) with
+    | Error _ -> fails <- fails + 1
+    | Ok badHttp03 ->
+        match GrpcWebAndConnect.parseHttp1ConnectStreamRequest limits (View.asReadOnly (View.ofArray httpBuf)) (Faults.create badHttp03.Offset) hdrTbl 1200 1000 with
+        | Error GrpcStatus.GrpcInvalidArgument -> ()
+        | _ -> fails <- fails + 1
+
+    // B14 positive control: comma-separated Connect-Accept-Encoding ("gzip, identity" and "identity, gzip")!
+    let multiAccReq1 = strToOctets "POST /demo.Feed/Watch HTTP/1.1\r\nHost: edge.dev\r\nContent-Type: application/connect+proto\r\nConnect-Protocol-Version: 1\r\nConnect-Accept-Encoding: gzip, identity\r\nContent-Length: 0\r\n\r\n"
+    match GrpcWebAndConnect.parseHttp1ConnectStreamRequest limits (View.asReadOnly (View.ofArray multiAccReq1)) (Faults.create multiAccReq1.Length) hdrTbl 1200 1000 with
+    | Ok rmeta -> if rmeta.AcceptEncoding <> GrpcCompression.CompGzip then fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    let multiAccReq2 = strToOctets "POST /demo.Feed/Watch HTTP/1.1\r\nHost: edge.dev\r\nContent-Type: application/connect+proto\r\nConnect-Protocol-Version: 1\r\nConnect-Accept-Encoding: identity, gzip\r\nContent-Length: 0\r\n\r\n"
+    match GrpcWebAndConnect.parseHttp1ConnectStreamRequest limits (View.asReadOnly (View.ofArray multiAccReq2)) (Faults.create multiAccReq2.Length) hdrTbl 1200 1000 with
+    | Ok rmeta -> if rmeta.AcceptEncoding <> GrpcCompression.CompGzip then fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    // Valid Connect streaming RESPONSE keeps e3 (with 0x03 compressed EndStreamResponse!)
+    match GrpcWebAndConnect.buildHttp1ConnectStreamResponseInto GrpcCodecKind.CodecProto GrpcCompression.CompGzip (View.asReadOnly (View.ofArray streamBuf)) 0 e3.NextCur.Offset (View.ofArray httpBuf) (Faults.create httpBuf.Length) with
+    | Error _ -> fails <- fails + 1
+    | Ok respCur ->
+        let sr = GrpcWebAndConnect.parseHttp1ConnectStreamResponse 65536 limits (View.asReadOnly (View.ofArray httpBuf)) (Faults.create respCur.Offset) hdrTbl (View.ofArray endScr) (View.ofArray payDst) (View.ofArray msgOffs) (View.ofArray msgLens) (View.ofArray msgDst)
+        if not sr.Succeeded || not sr.SawTerminalFrame || sr.Status <> GrpcStatus.GrpcOk || sr.MessageCount <> 2 ||
+           msgOffs.[0] <> 0 || msgLens.[0] <> payLen || msgOffs.[1] <> payLen || msgLens.[1] <> 26 ||
+           sr.PayloadBytes <> payLen + 26 then
+            fails <- fails + 1
+
+    // B09: Connect streaming per-message ordering: [empty, "AB"] vs ["AB", empty]
+    let emptyPay : int array = Array.zeroCreate 1
+    let abPay = strToOctets "AB"
+    let cOrd1 : int array = Array.zeroCreate 128
+    let co1a = GrpcFraming.encodeFrameInto GrpcWireMode.ModeConnectStream GRPC_FLAG_UNCOMPRESSED (View.asReadOnly (View.ofArray emptyPay)) 0 0 1024 (View.ofArray cOrd1) (Faults.create cOrd1.Length)
+    let co1b = GrpcFraming.encodeFrameInto GrpcWireMode.ModeConnectStream GRPC_FLAG_UNCOMPRESSED (View.asReadOnly (View.ofArray abPay)) 0 2 1024 (View.ofArray cOrd1) co1a.NextCur
+    match GrpcWebAndConnect.encodeConnectEndStreamOkInto (View.ofArray cOrd1) co1b.NextCur with
+    | Error _ -> fails <- fails + 1
+    | Ok co1c ->
+        let r1 = GrpcWebAndConnect.decodeConnectStreamBodyInto GrpcCompression.CompIdentity 1024 (View.asReadOnly (View.ofArray cOrd1)) 0 co1c.Offset (View.ofArray endScr) (View.ofArray payDst) (View.ofArray msgOffs) (View.ofArray msgLens) (View.ofArray msgDst)
+        if not r1.Succeeded || r1.MessageCount <> 2 || msgOffs.[0] <> 0 || msgLens.[0] <> 0 || msgOffs.[1] <> 0 || msgLens.[1] <> 2 then
+            fails <- fails + 1
+
+    let cOrd2 : int array = Array.zeroCreate 128
+    let co2a = GrpcFraming.encodeFrameInto GrpcWireMode.ModeConnectStream GRPC_FLAG_UNCOMPRESSED (View.asReadOnly (View.ofArray abPay)) 0 2 1024 (View.ofArray cOrd2) (Faults.create cOrd2.Length)
+    let co2b = GrpcFraming.encodeFrameInto GrpcWireMode.ModeConnectStream GRPC_FLAG_UNCOMPRESSED (View.asReadOnly (View.ofArray emptyPay)) 0 0 1024 (View.ofArray cOrd2) co2a.NextCur
+    match GrpcWebAndConnect.encodeConnectEndStreamOkInto (View.ofArray cOrd2) co2b.NextCur with
+    | Error _ -> fails <- fails + 1
+    | Ok co2c ->
+        let r2 = GrpcWebAndConnect.decodeConnectStreamBodyInto GrpcCompression.CompIdentity 1024 (View.asReadOnly (View.ofArray cOrd2)) 0 co2c.Offset (View.ofArray endScr) (View.ofArray payDst) (View.ofArray msgOffs) (View.ofArray msgLens) (View.ofArray msgDst)
+        if not r2.Succeeded || r2.MessageCount <> 2 || msgOffs.[0] <> 0 || msgLens.[0] <> 2 || msgOffs.[1] <> 2 || msgLens.[1] <> 0 then
+            fails <- fails + 1
+
+    // Connect Streaming Error EndStreamResponse
+    let errText = strToOctets "quota \"exceeded\""
+    let ce1 = GrpcFraming.encodeFrameInto GrpcWireMode.ModeConnectStream GRPC_FLAG_UNCOMPRESSED (View.asReadOnly (View.ofArray payBuf)) 0 payLen 65536 (View.ofArray streamBuf) (Faults.create streamBuf.Length)
+    if ce1.Status <> GrpcStatus.GrpcOk then fails <- fails + 1
+    match GrpcWebAndConnect.encodeConnectEndStreamErrorInto GrpcStatus.GrpcResourceExhausted (View.asReadOnly (View.ofArray errText)) 0 errText.Length 65536 (View.ofArray jsonScr) (View.ofArray streamBuf) ce1.NextCur with
+    | Error _ -> fails <- fails + 1
+    | Ok ce2 ->
+        let sr = GrpcWebAndConnect.decodeConnectStreamBodyInto GrpcCompression.CompIdentity 65536 (View.asReadOnly (View.ofArray streamBuf)) 0 ce2.Offset (View.ofArray endScr) (View.ofArray payDst) (View.ofArray msgOffs) (View.ofArray msgLens) (View.ofArray msgDst)
+        if not sr.Succeeded || sr.Status <> GrpcStatus.GrpcResourceExhausted || sr.MessageCount <> 1 || not (octetsEqStr msgDst 0 sr.TrailerMsgBytes "quota \"exceeded\"") then
+            fails <- fails + 1
+
+    // M04: Case-insensitive parameterized Connect content-types
+    let ctConnParam1 = strToOctets "Application/Proto; charset=utf-8"
+    let ctConnParam2 = strToOctets "Application/Connect+Proto; charset=utf-8"
+    match GrpcWebAndConnect.parseConnectContentType GrpcWireMode.ModeConnectUnary (View.asReadOnly (View.ofArray ctConnParam1)) 0 ctConnParam1.Length,
+          GrpcWebAndConnect.parseConnectContentType GrpcWireMode.ModeConnectStream (View.asReadOnly (View.ofArray ctConnParam2)) 0 ctConnParam2.Length with
+    | Ok GrpcCodecKind.CodecProto, Ok GrpcCodecKind.CodecProto -> ()
+    | _ -> fails <- fails + 1
+
+    // 4d. Compile-time static GrpcServiceRouter (zero reflection)
+    let router = GrpcWebAndConnect.createRouter 8
+    let d1 : GrpcMethodDescriptor = {
+        ServiceName = "Greeter"; MethodName = "SayHello"; FullPath = "/demo.Greeter/SayHello"
+        RequestType = "HelloReq"; ResponseType = "HelloResp"
+        ClientStreaming = false; ServerStreaming = false
+    }
+    let d2 : GrpcMethodDescriptor = {
+        ServiceName = "Feed"; MethodName = "Watch"; FullPath = "/demo.Feed/Watch"
+        RequestType = "WatchReq"; ResponseType = "WatchEvent"
+        ClientStreaming = false; ServerStreaming = true
+    }
+    match GrpcWebAndConnect.registerProtoMethod router d1 101,
+          GrpcWebAndConnect.registerProtoMethod router d2 102,
+          GrpcWebAndConnect.registerBareMethod router "Kv" "Put" "/bare.Kv/Put" GrpcRpcShape.RpcUnary 201 with
+    | Ok (), Ok (), Ok () -> ()
+    | _ -> fails <- fails + 1
+
+    match GrpcWebAndConnect.registerProtoMethod router d1 999 with
+    | Error GrpcStatus.GrpcAlreadyExists -> ()
+    | _ -> fails <- fails + 1
+
+    let p1Arr = strToOctets "/demo.Feed/Watch"
+    match GrpcWebAndConnect.dispatchPathView router (View.asReadOnly (View.ofArray p1Arr)) 0 p1Arr.Length with
+    | Ok route ->
+        if route.HandlerId <> 102 || route.Shape <> GrpcRpcShape.RpcServerStreaming || route.Codec <> GrpcCodecKind.CodecProto then
+            fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    match GrpcWebAndConnect.dispatchPathString router "/bare.Kv/Put" with
+    | Ok route ->
+        if route.HandlerId <> 201 || route.Codec <> GrpcCodecKind.CodecBare then fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    let unkArr = strToOctets "/demo.Unknown/Nope"
+    match GrpcWebAndConnect.dispatchPathView router (View.asReadOnly (View.ofArray unkArr)) 0 unkArr.Length with
+    | Error GrpcStatus.GrpcUnimplemented -> ()
+    | _ -> fails <- fails + 1
+
+    fails
+
+// ---- Suite 5: Exact-Reason Negative Controls (including B15 dedicated missing-EndStream buffer) ----
+
+let testSuite5ExactNegatives () : int =
+    let mutable fails = 0
+
+    // 5a. Message exceeding MaxMessageBytes -> ResourceExhausted + sticky FaultLengthOverflow
+    let bigFrame : int array = [ 0; 0; 0; 4; 0; 1; 2; 3; 4 ]
+    let decBig = GrpcFraming.decodeFrame (View.asReadOnly (View.ofArray bigFrame)) (Faults.create bigFrame.Length) 512 false false
+    if decBig.Status <> GrpcStatus.GrpcResourceExhausted || decBig.NextCur.Fault <> FaultKind.FaultLengthOverflow then
+        fails <- fails + 1
+
+    match GrpcFraming.createFrameDecoder 512 false false with
+    | Error _ -> fails <- fails + 1
+    | Ok dec0 ->
+        let payTmp : int array = Array.zeroCreate 512
+        let stepR = GrpcFraming.stepFrameDecoder dec0 (View.asReadOnly (View.ofArray bigFrame)) (Faults.create bigFrame.Length) (View.ofArray payTmp)
+        match stepR.Outcome with
+        | FrameError (GrpcStatus.GrpcResourceExhausted, FaultKind.FaultLengthOverflow) ->
+            if stepR.State.Fault <> FaultKind.FaultLengthOverflow then fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+    // 5b. Unsupported grpc-encoding ("snappy", "zstd") & invalid flag byte 0x04 -> Unimplemented
+    let snappy = strToOctets "snappy"
+    let zstd = strToOctets "zstd"
+    match GrpcFraming.parseGrpcEncoding (View.asReadOnly (View.ofArray snappy)) 0 snappy.Length,
+          GrpcFraming.parseGrpcEncoding (View.asReadOnly (View.ofArray zstd)) 0 zstd.Length with
+    | Error GrpcStatus.GrpcUnimplemented, Error GrpcStatus.GrpcUnimplemented -> ()
+    | _ -> fails <- fails + 1
+
+    let badFlagFrame : int array = [ 4; 0; 0; 0; 1; 65 ]
+    let decFlag = GrpcFraming.decodeFrame (View.asReadOnly (View.ofArray badFlagFrame)) (Faults.create badFlagFrame.Length) 1024 true true
+    if decFlag.Status <> GrpcStatus.GrpcUnimplemented then fails <- fails + 1
+
+    let webFlagFrame : int array = [ 128; 0; 0; 0; 0 ]
+    let decWebOnH2 = GrpcFraming.decodeFrame (View.asReadOnly (View.ofArray webFlagFrame)) (Faults.create webFlagFrame.Length) 1024 false false
+    if decWebOnH2.Status <> GrpcStatus.GrpcUnimplemented then fails <- fails + 1
+
+    // 5c. Missing grpc-status trailer on H2 stream close -> Internal
+    let (hsOk, cConn0, cStreams, sConn0, sStreams, cEnc0, cEncStg, cDec0, cDecStg, sEnc0, sEncStg, sDec0, sDecStg) = handshakeH2Pair ()
+    if not hsOk then fails <- fails + 1
+    else
+        let dos = H2Connection.defaultDosLimits ()
+        let hlim = HpackCodec.defaultDecodeLimits ()
+        let mutable cConn = cConn0
+        let mutable sConn = sConn0
+        let mutable cEnc = cEnc0
+        let mutable cDec = cDec0
+        let mutable sEnc = sEnc0
+        let mutable sDec = sDec0
+        let cLedger = GrpcNativeH2.createResourceLedger ()
+        let scratch : int array = Array.zeroCreate 512
+        let hpackBuf : int array = Array.zeroCreate 1024
+        let cTxBuf : int array = Array.zeroCreate 2048
+        let sTxBuf : int array = Array.zeroCreate 2048
+        let hdrBlkBuf : int array = Array.zeroCreate 2048
+        let decBuf : int array = Array.zeroCreate 2048
+        let decHdrs = HpackCodec.createHeaderTable 32
+        let asmBuf : int array = Array.zeroCreate 1024
+        let msgBuf : int array = Array.zeroCreate 1024
+        let dummyTx : int array = Array.zeroCreate 256
+        let zeroTo : GrpcTimeout = { Value = 100; UnitCode = GRPC_TIMEOUT_UNIT_MILLI; DurationNs = 100000000; DurationMs = 100 }
+        let desc : GrpcMethodDescriptor = {
+            ServiceName = "S"; MethodName = "M"; FullPath = "/p.S/M"
+            RequestType = "A"; ResponseType = "B"
+            ClientStreaming = false; ServerStreaming = false
+        }
+        match GrpcNativeH2.startClientCallInto cLedger cConn cStreams cEnc cEncStg desc "https" "h.test" GrpcCodecKind.CodecProto GrpcCompression.CompIdentity true zeroTo 500 65536 (View.ofArray scratch) (View.ofArray hpackBuf) (View.ofArray cTxBuf) (Faults.create cTxBuf.Length) with
+        | Error _ -> fails <- fails + 1
+        | Ok (cCall0, cc1, ce1, cTx1) ->
+            cConn <- cc1
+            cEnc <- ce1
+            // Test expired grpc-timeout -> DeadlineExceeded (use separate throwaway ledger for probe!)
+            let dlLedger = GrpcNativeH2.createResourceLedger ()
+            dlLedger.ActiveStreams <- 1
+            dlLedger.ActiveContinuations <- 1
+            dlLedger.ActiveArenas <- 1
+            let dlCall = GrpcNativeH2.checkCallDeadline cCall0 dlLedger 600
+            if dlCall.Phase <> GrpcCallPhase.CallFaulted || dlCall.FinalStatus <> GrpcStatus.GrpcDeadlineExceeded ||
+               dlLedger.ActiveStreams <> 0 || dlLedger.ActiveContinuations <> 0 || dlLedger.ActiveArenas <> 0 then
+                fails <- fails + 1
+
+            let mutable rx = Faults.create cTx1.Offset
+            while rx.Offset < rx.Limit do
+                let (_, sc1, sd1, rx1, _) = H2Connection.stepRecv sConn sStreams dos hlim sDec sDecStg (View.ofArray hdrBlkBuf) (View.ofArray decBuf) decHdrs (View.asReadOnly (View.ofArray cTxBuf)) rx (View.ofArray dummyTx) (Faults.create dummyTx.Length) 510
+                sConn <- sc1
+                sDec <- sd1
+                rx <- rx1
+
+            let (eResp, s1, se1, hCurResp) = GrpcNativeH2.encodeResponseHeadersInto sConn sEnc sEncStg GrpcCodecKind.CodecProto GrpcCompression.CompIdentity (View.ofArray scratch) (View.ofArray hpackBuf) (Faults.create hpackBuf.Length)
+            if eResp <> GrpcStatus.GrpcOk then fails <- fails + 1
+            let (w1, s2, sTx1) = H2Connection.sendResponseHeadersInto s1 sStreams se1 sEncStg cCall0.StreamId 200 false (View.asReadOnly (View.ofArray hpackBuf)) 0 hCurResp.Offset (View.ofArray sTxBuf) (Faults.create sTxBuf.Length)
+            let blk0 = HpackCodec.beginEncodeBlock ()
+            let nm = strToOctets "x-note"
+            let vl = strToOctets "missing-status"
+            let (_, _, se2, hCurTr) = HpackCodec.encodeBlockHeaderInto blk0 se1 sEncStg (View.ofArray hpackBuf) (Faults.create hpackBuf.Length) (View.asReadOnly (View.ofArray nm)) 0 nm.Length (View.asReadOnly (View.ofArray vl)) 0 vl.Length HpackIndexMode.HpackWithoutIndexing false
+            let (w2, s3, sTx2) = H2Connection.sendHeadersFrameInto s2 sStreams se2 sEncStg cCall0.StreamId true (View.asReadOnly (View.ofArray hpackBuf)) 0 hCurTr.Offset (View.ofArray sTxBuf) sTx1
+            sConn <- s3
+            sEnc <- se2
+            if w1 <> H2ErrorCode.H2NoError || w2 <> H2ErrorCode.H2NoError then fails <- fails + 1
+
+            let mutable cCall = cCall0
+            let mutable crx = Faults.create sTx2.Offset
+            let mutable sawMissingStatusInternal = false
+            while crx.Offset < crx.Limit do
+                let (ev, cc2, cd1, crx1, _) = H2Connection.stepRecv cConn cStreams dos hlim cDec cDecStg (View.ofArray hdrBlkBuf) (View.ofArray decBuf) decHdrs (View.asReadOnly (View.ofArray sTxBuf)) crx (View.ofArray dummyTx) (Faults.create dummyTx.Length) 520
+                cConn <- cc2
+                cDec <- cd1
+                crx <- crx1
+                let cr = GrpcNativeH2.onH2Event cCall cLedger ev (View.asReadOnly (View.ofArray sTxBuf)) (View.asReadOnly (View.ofArray decBuf)) decHdrs (View.ofArray asmBuf) (View.ofArray msgBuf) 520
+                cCall <- cr.Call
+                match cr.Event with
+                | GrpcCallFailed (GrpcStatus.GrpcInternal, _) -> sawMissingStatusInternal <- true
+                | _ -> ()
+            if not sawMissingStatusInternal || cLedger.ActiveStreams <> 0 then fails <- fails + 1
+
+    // 5d. Malformed grpc-timeout & expired Connect-Timeout-Ms
+    let badTimeouts : string array = [ ""; "S"; "123456789S"; "-5S"; "10X"; "99999999H"; "99999999M" ]
+    let mutable bi = 0
+    while bi < badTimeouts.Length do
+        let a = strToOctets badTimeouts.[bi]
+        match GrpcFraming.parseGrpcTimeout (View.asReadOnly (View.ofArray a)) 0 a.Length with
+        | Error GrpcStatus.GrpcInvalidArgument -> ()
+        | _ -> fails <- fails + 1
+        bi <- bi + 1
+
+    let limits = Http1Parser.defaultLimits ()
+    let hdrTbl = Http1Parser.createHeaderTable 32
+    let httpBuf : int array = Array.zeroCreate 512
+    let tinyBody : int array = [ 8; 1 ]
+    match GrpcWebAndConnect.buildHttp1ConnectUnaryRequestInto GrpcCodecKind.CodecProto "edge.dev" "/p.S/M" true 100 (View.asReadOnly (View.ofArray tinyBody)) 0 tinyBody.Length (View.ofArray httpBuf) (Faults.create httpBuf.Length) with
+    | Error _ -> fails <- fails + 1
+    | Ok hCur ->
+        match GrpcWebAndConnect.parseHttp1ConnectUnaryRequest limits (View.asReadOnly (View.ofArray httpBuf)) (Faults.create hCur.Offset) hdrTbl 1150 1000 with
+        | Error GrpcStatus.GrpcDeadlineExceeded -> ()
+        | _ -> fails <- fails + 1
+
+    // 5e. Invalid content-type & cross-mode mixup -> InvalidArgument (ZERO silent downgrade!)
+    let ctGrpcWeb = strToOctets "application/grpc-web+proto"
+    let ctGrpcNative = strToOctets "application/grpc+proto"
+    let ctConnectUnary = strToOctets "application/proto"
+    let ctConnectStream = strToOctets "application/connect+proto"
+    let ctJson = strToOctets "application/json"
+
+    match GrpcNativeH2.parseNativeContentType (View.asReadOnly (View.ofArray ctGrpcWeb)) 0 ctGrpcWeb.Length,
+          GrpcNativeH2.parseNativeContentType (View.asReadOnly (View.ofArray ctConnectUnary)) 0 ctConnectUnary.Length,
+          GrpcNativeH2.parseNativeContentType (View.asReadOnly (View.ofArray ctJson)) 0 ctJson.Length with
+    | Error GrpcStatus.GrpcInvalidArgument, Error GrpcStatus.GrpcInvalidArgument, Error GrpcStatus.GrpcInvalidArgument -> ()
+    | _ -> fails <- fails + 1
+
+    match GrpcWebAndConnect.parseGrpcWebContentType GrpcWireMode.ModeGrpcWebBinary (View.asReadOnly (View.ofArray ctGrpcNative)) 0 ctGrpcNative.Length,
+          GrpcWebAndConnect.parseGrpcWebContentType GrpcWireMode.ModeGrpcWebText (View.asReadOnly (View.ofArray ctGrpcWeb)) 0 ctGrpcWeb.Length with
+    | Error GrpcStatus.GrpcInvalidArgument, Error GrpcStatus.GrpcInvalidArgument -> ()
+    | _ -> fails <- fails + 1
+
+    match GrpcWebAndConnect.parseConnectContentType GrpcWireMode.ModeConnectUnary (View.asReadOnly (View.ofArray ctConnectStream)) 0 ctConnectStream.Length,
+          GrpcWebAndConnect.parseConnectContentType GrpcWireMode.ModeConnectStream (View.asReadOnly (View.ofArray ctConnectUnary)) 0 ctConnectUnary.Length with
+    | Error GrpcStatus.GrpcInvalidArgument, Error GrpcStatus.GrpcInvalidArgument -> ()
+    | _ -> fails <- fails + 1
+
+    // 5f. Data frame AFTER gRPC-Web 0x80 trailer -> Internal+FaultProtocolViolation; missing 0x80 -> Internal+FaultTruncated
+    let wireBuf : int array = Array.zeroCreate 256
+    let wireScr : int array = Array.zeroCreate 256
+    let trScr : int array = Array.zeroCreate 256
+    let payDst : int array = Array.zeroCreate 256
+    let msgOffs : int array = Array.zeroCreate 16
+    let msgLens : int array = Array.zeroCreate 16
+    let msgDst : int array = Array.zeroCreate 256
+    let trBytes = strToOctets "grpc-status: 0\r\n"
+    let dataBytes = strToOctets "extra"
+    let et1 = GrpcFraming.encodeFrameInto GrpcWireMode.ModeGrpcWebBinary GRPC_FLAG_WEB_TRAILER (View.asReadOnly (View.ofArray trBytes)) 0 trBytes.Length 1024 (View.ofArray wireBuf) (Faults.create wireBuf.Length)
+    let et2 = GrpcFraming.encodeFrameInto GrpcWireMode.ModeGrpcWebBinary GRPC_FLAG_UNCOMPRESSED (View.asReadOnly (View.ofArray dataBytes)) 0 dataBytes.Length 1024 (View.ofArray wireBuf) et1.NextCur
+    if et1.Status <> GrpcStatus.GrpcOk || et2.Status <> GrpcStatus.GrpcOk then fails <- fails + 1
+    let rWebAfter = GrpcWebAndConnect.decodeGrpcWebBodyInto GrpcWireMode.ModeGrpcWebBinary GrpcCompression.CompIdentity 1024 (View.asReadOnly (View.ofArray wireBuf)) 0 et2.NextCur.Offset (View.ofArray wireScr) (View.ofArray trScr) (View.ofArray payDst) (View.ofArray msgOffs) (View.ofArray msgLens) (View.ofArray msgDst)
+    if rWebAfter.Succeeded || rWebAfter.Status <> GrpcStatus.GrpcInternal || rWebAfter.Fault <> FaultKind.FaultProtocolViolation then
+        fails <- fails + 1
+
+    let webOnlyDataBuf : int array = Array.zeroCreate 64
+    let cwOnlyData = GrpcFraming.encodeFrameInto GrpcWireMode.ModeGrpcWebBinary GRPC_FLAG_UNCOMPRESSED (View.asReadOnly (View.ofArray dataBytes)) 0 dataBytes.Length 1024 (View.ofArray webOnlyDataBuf) (Faults.create webOnlyDataBuf.Length)
+    let rWebMissing = GrpcWebAndConnect.decodeGrpcWebBodyInto GrpcWireMode.ModeGrpcWebBinary GrpcCompression.CompIdentity 1024 (View.asReadOnly (View.ofArray webOnlyDataBuf)) 0 cwOnlyData.NextCur.Offset (View.ofArray wireScr) (View.ofArray trScr) (View.ofArray payDst) (View.ofArray msgOffs) (View.ofArray msgLens) (View.ofArray msgDst)
+    if rWebMissing.Succeeded || rWebMissing.Status <> GrpcStatus.GrpcInternal || rWebMissing.Fault <> FaultKind.FaultTruncated then
+        fails <- fails + 1
+
+    // 5g. Data frame AFTER Connect 0x02 EndStreamResponse -> Internal+FaultProtocolViolation;
+    //     B15: Dedicated, un-overwritten data-only buffer for Connect missing-EndStream -> exact Internal+FaultTruncated!
+    let connAfterBuf : int array = Array.zeroCreate 128
+    match GrpcWebAndConnect.encodeConnectEndStreamOkInto (View.ofArray connAfterBuf) (Faults.create connAfterBuf.Length) with
+    | Error _ -> fails <- fails + 1
+    | Ok cc1 ->
+        let cc2 = GrpcFraming.encodeFrameInto GrpcWireMode.ModeConnectStream GRPC_FLAG_UNCOMPRESSED (View.asReadOnly (View.ofArray dataBytes)) 0 dataBytes.Length 1024 (View.ofArray connAfterBuf) cc1
+        let rConnAfter = GrpcWebAndConnect.decodeConnectStreamBodyInto GrpcCompression.CompIdentity 1024 (View.asReadOnly (View.ofArray connAfterBuf)) 0 cc2.NextCur.Offset (View.ofArray trScr) (View.ofArray payDst) (View.ofArray msgOffs) (View.ofArray msgLens) (View.ofArray msgDst)
+        if rConnAfter.Succeeded || rConnAfter.Status <> GrpcStatus.GrpcInternal || rConnAfter.Fault <> FaultKind.FaultProtocolViolation then
+            fails <- fails + 1
+
+    let connOnlyDataBuf : int array = Array.zeroCreate 64
+    let cdOnly = GrpcFraming.encodeFrameInto GrpcWireMode.ModeConnectStream GRPC_FLAG_UNCOMPRESSED (View.asReadOnly (View.ofArray dataBytes)) 0 dataBytes.Length 1024 (View.ofArray connOnlyDataBuf) (Faults.create connOnlyDataBuf.Length)
+    if cdOnly.Status <> GrpcStatus.GrpcOk || connOnlyDataBuf.[0] <> 0 || cdOnly.NextCur.Offset <> 10 then fails <- fails + 1
+    let rConnMissing = GrpcWebAndConnect.decodeConnectStreamBodyInto GrpcCompression.CompIdentity 1024 (View.asReadOnly (View.ofArray connOnlyDataBuf)) 0 cdOnly.NextCur.Offset (View.ofArray trScr) (View.ofArray payDst) (View.ofArray msgOffs) (View.ofArray msgLens) (View.ofArray msgDst)
+    if rConnMissing.Succeeded || rConnMissing.Status <> GrpcStatus.GrpcInternal || rConnMissing.Fault <> FaultKind.FaultTruncated then
+        fails <- fails + 1
+
+    fails
+
+// ---- Suite 6: Fault-Injection Controls (B04 Active Truncation/EOF + 100x RST_STREAM Cancel, M06 Gzip Bomb Independent Cap) ----
+
+let testSuite6FaultInjection () : int =
+    let mutable fails = 0
+
+    // 6a. Low-level GrpcFraming preserves sticky FaultTruncated + Internal
+    let truncHdr : int array = [ 0; 0; 0 ]
+    let dTh = GrpcFraming.decodeFrame (View.asReadOnly (View.ofArray truncHdr)) (Faults.create truncHdr.Length) 1024 false false
+    if dTh.Status <> GrpcStatus.GrpcInternal || dTh.NextCur.Fault <> FaultKind.FaultTruncated then fails <- fails + 1
+
+    let truncPay : int array = [ 0; 0; 0; 0; 20; 1; 2; 3; 4; 5; 6; 7 ]
+    let dTp = GrpcFraming.decodeFrame (View.asReadOnly (View.ofArray truncPay)) (Faults.create truncPay.Length) 1024 false false
+    if dTp.Status <> GrpcStatus.GrpcInternal || dTp.NextCur.Fault <> FaultKind.FaultTruncated then fails <- fails + 1
+    let dSticky = GrpcFraming.decodeFrame (View.asReadOnly (View.ofArray truncPay)) dTp.NextCur 1024 false false
+    if dSticky.Status <> GrpcStatus.GrpcInternal || dSticky.NextCur.Fault <> FaultKind.FaultTruncated then fails <- fails + 1
+
+    match GrpcFraming.createFrameDecoder 1024 false false with
+    | Error _ -> fails <- fails + 1
+    | Ok dec0 ->
+        let payTmp : int array = Array.zeroCreate 64
+        let s1 = GrpcFraming.stepFrameDecoder dec0 (View.asReadOnly (View.ofArray truncPay)) (Faults.create truncPay.Length) (View.ofArray payTmp)
+        match s1.Outcome with
+        | FrameNeedMore ->
+            match GrpcFraming.finishFrameDecoderEof s1.State with
+            | Error (GrpcStatus.GrpcInternal, FaultKind.FaultTruncated) -> ()
+            | _ -> fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+    // 6b. B04: Mid-stream truncation AND unexpected transport EOF through the ACTIVE RPC lifecycle ->
+    //     GrpcCancelled + sticky FaultTruncated + ZERO leaked streams/continuations/arenas!
+    let (hsOk, cConn0, cStreams, sConn0, sStreams, cEnc0, cEncStg, cDec0, cDecStg, sEnc0, sEncStg, sDec0, sDecStg) = handshakeH2Pair ()
+    if not hsOk then fails <- fails + 1
+    else
+        let dos = H2Connection.defaultDosLimits ()
+        let hlim = HpackCodec.defaultDecodeLimits ()
+        let mutable cConn = cConn0
+        let mutable sConn = sConn0
+        let mutable cEnc = cEnc0
+        let mutable cDec = cDec0
+        let mutable sEnc = sEnc0
+        let mutable sDec = sDec0
+        let cLedger = GrpcNativeH2.createResourceLedger ()
+        let sLedger = GrpcNativeH2.createResourceLedger ()
+
+        let scratch : int array = Array.zeroCreate 512
+        let hpackBuf : int array = Array.zeroCreate 1024
+        let frameBuf : int array = Array.zeroCreate 512
+        let cTxBuf : int array = Array.zeroCreate 2048
+        let sTxBuf : int array = Array.zeroCreate 2048
+        let hdrBlkBuf : int array = Array.zeroCreate 2048
+        let decBuf : int array = Array.zeroCreate 2048
+        let decHdrs = HpackCodec.createHeaderTable 32
+        let asmBuf : int array = Array.zeroCreate 1024
+        let msgBuf : int array = Array.zeroCreate 1024
+        let dummyTx : int array = Array.zeroCreate 256
+        let reqPay : int array = Array.zeroCreate 64
+        let reqPayLen = encodeDemoProto 7 "sub" reqPay
+        let evPay : int array = Array.zeroCreate 64
+        let evPayLen = encodeDemoProto 8 "tick" evPay
+        let zeroTo : GrpcTimeout = { Value = 10; UnitCode = GRPC_TIMEOUT_UNIT_SECOND; DurationNs = 10000000000; DurationMs = 10000 }
+        let ssDesc : GrpcMethodDescriptor = {
+            ServiceName = "Feed"; MethodName = "Watch"; FullPath = "/demo.Feed/Watch"
+            RequestType = "WatchReq"; ResponseType = "WatchEvent"
+            ClientStreaming = false; ServerStreaming = true
+        }
+
+        // B04 Part 1: Active RPC experiences truncated DATA frame with END_STREAM!
+        match GrpcNativeH2.startClientCallInto cLedger cConn cStreams cEnc cEncStg ssDesc "https" "api.test" GrpcCodecKind.CodecProto GrpcCompression.CompIdentity false zeroTo 1800 65536 (View.ofArray scratch) (View.ofArray hpackBuf) (View.ofArray cTxBuf) (Faults.create cTxBuf.Length) with
+        | Error _ -> fails <- fails + 1
+        | Ok (cCall0, cc1, ce1, cTx1) ->
+            cConn <- cc1
+            cEnc <- ce1
+            if cLedger.ActiveStreams <> 1 || cLedger.ActiveContinuations <> 1 || cLedger.ActiveArenas <> 1 then fails <- fails + 1
+            // Client sends truncated envelope with END_STREAM to server
+            let (wTr, cc2, cTx2) = H2Connection.sendDataFrameInto cConn cStreams cCall0.StreamId true (View.asReadOnly (View.ofArray truncPay)) 0 truncPay.Length (View.ofArray cTxBuf) cTx1
+            cConn <- cc2
+            if wTr <> H2ErrorCode.H2NoError then fails <- fails + 1
+            let mutable rx = Faults.create cTx2.Offset
+            let mutable sCallOpt : option<GrpcH2CallState> = None
+            let mutable serverSawTruncCancel = false
+            while rx.Offset < rx.Limit do
+                let (ev, sc1, sd1, rx1, _) =
+                    H2Connection.stepRecv sConn sStreams dos hlim sDec sDecStg (View.ofArray hdrBlkBuf) (View.ofArray decBuf) decHdrs (View.asReadOnly (View.ofArray cTxBuf)) rx (View.ofArray dummyTx) (Faults.create dummyTx.Length) 1810
+                sConn <- sc1
+                sDec <- sd1
+                rx <- rx1
+                match ev with
+                | H2EventHeaders (sid, hcnt, es) ->
+                    match GrpcNativeH2.acceptServerCall sLedger sid GrpcRpcShape.RpcServerStreaming (View.asReadOnly (View.ofArray decBuf)) decHdrs hcnt es 1810 65536 with
+                    | Ok (scInit, _) -> sCallOpt <- Some scInit
+                    | Error _ -> fails <- fails + 1
+                | H2EventData (_, _, _, _) ->
+                    match sCallOpt with
+                    | Some sc ->
+                        let sr = GrpcNativeH2.onH2Event sc sLedger ev (View.asReadOnly (View.ofArray cTxBuf)) (View.asReadOnly (View.ofArray decBuf)) decHdrs (View.ofArray asmBuf) (View.ofArray msgBuf) 1810
+                        sCallOpt <- Some sr.Call
+                        match sr.Event with
+                        | GrpcCallCancelled FaultKind.FaultTruncated ->
+                            if sr.Call.FinalStatus = GrpcStatus.GrpcCancelled && sr.Call.Fault = FaultKind.FaultTruncated &&
+                               not sr.Call.ContinuationActive && not sr.Call.ArenaReserved && sr.Call.StreamReleased then
+                                serverSawTruncCancel <- true
+                        | _ -> ()
+                    | None -> fails <- fails + 1
+                | _ -> ()
+            if not serverSawTruncCancel then fails <- fails + 1
+            if sLedger.ActiveStreams <> 0 || sLedger.ActiveContinuations <> 0 || sLedger.ActiveArenas <> 0 then fails <- fails + 1
+            // Server sends RST_STREAM(CANCEL) to release H2 stream slot, client experiences unexpected EOF via onCallTransportEofInto!
+            match sCallOpt with
+            | Some sc ->
+                let (_, sConnRst, _) = H2Connection.sendRstStreamInto sConn sStreams sc.StreamId H2ErrorCode.H2Cancel (View.ofArray dummyTx) (Faults.create dummyTx.Length)
+                sConn <- sConnRst
+            | None -> ()
+            let (eofEv, cCallEof, ccEof, _) = GrpcNativeH2.onCallTransportEofInto cCall0 cLedger cConn cStreams (View.ofArray dummyTx) (Faults.create dummyTx.Length)
+            cConn <- ccEof
+            match eofEv with
+            | GrpcCallCancelled FaultKind.FaultTruncated ->
+                if cCallEof.FinalStatus <> GrpcStatus.GrpcCancelled || cCallEof.Fault <> FaultKind.FaultTruncated then fails <- fails + 1
+            | _ -> fails <- fails + 1
+            if cLedger.ActiveStreams <> 0 || cLedger.ActiveContinuations <> 0 || cLedger.ActiveArenas <> 0 ||
+               H2Connection.activeStreamCount cStreams <> 0 || H2Connection.activeStreamCount sStreams <> 0 then
+                fails <- fails + 1
+
+        // B04 Part 2: 100x RST_STREAM(CANCEL) mid-server-streaming -> ZERO stream/continuation/arena leak on BOTH sides!
+        let mutable cycle = 0
+        while cycle < 100 && fails = 0 do
+            let nowMs = 2000 + cycle * 100
+            match GrpcNativeH2.startClientCallInto cLedger cConn cStreams cEnc cEncStg ssDesc "https" "api.test" GrpcCodecKind.CodecProto GrpcCompression.CompIdentity false zeroTo nowMs 65536 (View.ofArray scratch) (View.ofArray hpackBuf) (View.ofArray cTxBuf) (Faults.create cTxBuf.Length) with
+            | Error _ -> fails <- fails + 1
+            | Ok (cCall0, cc1, ce1, cTx1) ->
+                cConn <- cc1
+                cEnc <- ce1
+                match GrpcNativeH2.sendCallMessageInto cCall0 cConn cStreams (View.asReadOnly (View.ofArray reqPay)) 0 reqPayLen false true nowMs (View.ofArray frameBuf) (View.ofArray cTxBuf) cTx1 with
+                | Error _ -> fails <- fails + 1
+                | Ok (cCall1, cc2, cTx2) ->
+                    cConn <- cc2
+                    let mutable rx = Faults.create cTx2.Offset
+                    let mutable sCallOpt : option<GrpcH2CallState> = None
+                    while rx.Offset < rx.Limit do
+                        let (ev, sc1, sd1, rx1, _) =
+                            H2Connection.stepRecv sConn sStreams dos hlim sDec sDecStg (View.ofArray hdrBlkBuf) (View.ofArray decBuf) decHdrs (View.asReadOnly (View.ofArray cTxBuf)) rx (View.ofArray dummyTx) (Faults.create dummyTx.Length) nowMs
+                        sConn <- sc1
+                        sDec <- sd1
+                        rx <- rx1
+                        match ev with
+                        | H2EventHeaders (sid, hcnt, es) ->
+                            match GrpcNativeH2.acceptServerCall sLedger sid GrpcRpcShape.RpcServerStreaming (View.asReadOnly (View.ofArray decBuf)) decHdrs hcnt es nowMs 65536 with
+                            | Ok (scInit, _) -> sCallOpt <- Some scInit
+                            | Error _ -> fails <- fails + 1
+                        | H2EventData (_, _, _, _) ->
+                            match sCallOpt with
+                            | Some sc ->
+                                let sr = GrpcNativeH2.onH2Event sc sLedger ev (View.asReadOnly (View.ofArray cTxBuf)) (View.asReadOnly (View.ofArray decBuf)) decHdrs (View.ofArray asmBuf) (View.ofArray msgBuf) nowMs
+                                sCallOpt <- Some sr.Call
+                            | None -> ()
+                        | _ -> ()
+
+                    match sCallOpt with
+                    | None -> fails <- fails + 1
+                    | Some sc0 ->
+                        match GrpcNativeH2.sendServerResponseHeadersInto sc0 sConn sStreams sEnc sEncStg GrpcCompression.CompIdentity nowMs (View.ofArray scratch) (View.ofArray hpackBuf) (View.ofArray sTxBuf) (Faults.create sTxBuf.Length) with
+                        | Error _ -> fails <- fails + 1
+                        | Ok (sc1, s1, se1, sTx1) ->
+                            sConn <- s1
+                            sEnc <- se1
+                            match GrpcNativeH2.sendCallMessageInto sc1 sConn sStreams (View.asReadOnly (View.ofArray evPay)) 0 evPayLen false false nowMs (View.ofArray frameBuf) (View.ofArray sTxBuf) sTx1 with
+                            | Error _ -> fails <- fails + 1
+                            | Ok (sc2, s2, sTx2) ->
+                                sConn <- s2
+                                let mutable cCall = cCall1
+                                let mutable crx = Faults.create sTx2.Offset
+                                while crx.Offset < crx.Limit do
+                                    let (ev, cc3, cd1, crx1, _) =
+                                        H2Connection.stepRecv cConn cStreams dos hlim cDec cDecStg (View.ofArray hdrBlkBuf) (View.ofArray decBuf) decHdrs (View.asReadOnly (View.ofArray sTxBuf)) crx (View.ofArray dummyTx) (Faults.create dummyTx.Length) nowMs
+                                    cConn <- cc3
+                                    cDec <- cd1
+                                    crx <- crx1
+                                    let cr = GrpcNativeH2.onH2Event cCall cLedger ev (View.asReadOnly (View.ofArray sTxBuf)) (View.asReadOnly (View.ofArray decBuf)) decHdrs (View.ofArray asmBuf) (View.ofArray msgBuf) nowMs
+                                    cCall <- cr.Call
+                                match GrpcNativeH2.cancelCallInto cCall cLedger cConn cStreams (View.ofArray cTxBuf) (Faults.create cTxBuf.Length) with
+                                | Error _ -> fails <- fails + 1
+                                | Ok (cCancelled, cc4, rstCur) ->
+                                    cConn <- cc4
+                                    if cCancelled.Phase <> GrpcCallPhase.CallCancelled || cCancelled.FinalStatus <> GrpcStatus.GrpcCancelled then
+                                        fails <- fails + 1
+                                    let mutable sCall = sc2
+                                    let mutable rrx = Faults.create rstCur.Offset
+                                    let mutable serverSawCancel = false
+                                    while rrx.Offset < rrx.Limit do
+                                        let (ev, s3, sd2, rrx1, _) =
+                                            H2Connection.stepRecv sConn sStreams dos hlim sDec sDecStg (View.ofArray hdrBlkBuf) (View.ofArray decBuf) decHdrs (View.asReadOnly (View.ofArray cTxBuf)) rrx (View.ofArray dummyTx) (Faults.create dummyTx.Length) nowMs
+                                        sConn <- s3
+                                        sDec <- sd2
+                                        rrx <- rrx1
+                                        let sr = GrpcNativeH2.onH2Event sCall sLedger ev (View.asReadOnly (View.ofArray cTxBuf)) (View.asReadOnly (View.ofArray decBuf)) decHdrs (View.ofArray asmBuf) (View.ofArray msgBuf) nowMs
+                                        sCall <- sr.Call
+                                        match sr.Event with
+                                        | GrpcCallCancelled _ -> serverSawCancel <- true
+                                        | _ -> ()
+                                    if not serverSawCancel || sCall.FinalStatus <> GrpcStatus.GrpcCancelled then
+                                        fails <- fails + 1
+                                    if H2Connection.activeStreamCount cStreams <> 0 || H2Connection.activeStreamCount sStreams <> 0 ||
+                                       cLedger.ActiveStreams <> 0 || cLedger.ActiveContinuations <> 0 || cLedger.ActiveArenas <> 0 ||
+                                       sLedger.ActiveStreams <> 0 || sLedger.ActiveContinuations <> 0 || sLedger.ActiveArenas <> 0 then
+                                        fails <- fails + 1
+            cycle <- cycle + 1
+
+    // 6c. M06: Independent decompression cap isolation!
+    //     1. Medium gzip fixture expanding to 256 bytes (strictly between maxDecompressed = 128 and dstCap = 4096):
+    //        - maxDecompressed = 128 with dstCap = 4096 MUST REJECT with ResourceExhausted + FaultDecompressionLimit.
+    //        - Relaxing ONLY maxDecompressed = 512 with the EXACT SAME dstCap = 4096 MUST SUCCEED returning 256 bytes!
+    let medWire : int array = Array.zeroCreate 256
+    let em = GrpcFraming.encodeFrameInto GrpcWireMode.ModeConnectStream GRPC_FLAG_COMPRESSED (View.asReadOnly (View.ofArray gz256Vec)) 0 gz256Vec.Length 128 (View.ofArray medWire) (Faults.create medWire.Length)
+    if em.Status <> GrpcStatus.GrpcOk then fails <- fails + 1
+    let dm = GrpcFraming.decodeFrame (View.asReadOnly (View.ofArray medWire)) (Faults.create em.NextCur.Offset) 128 false true
+    if dm.Status <> GrpcStatus.GrpcOk then fails <- fails + 1
+    let largeOut : int array = Array.zeroCreate 4096
+    match GrpcFraming.decompressFramePayloadInto dm.Frame (View.asReadOnly (View.ofArray medWire)) GrpcCompression.CompGzip 128 (View.ofArray largeOut) (Faults.create largeOut.Length) with
+    | Error GrpcStatus.GrpcResourceExhausted -> ()
+    | _ -> fails <- fails + 1
+    match GrpcFraming.decompressFramePayloadInto dm.Frame (View.asReadOnly (View.ofArray medWire)) GrpcCompression.CompGzip 512 (View.ofArray largeOut) (Faults.create largeOut.Length) with
+    | Ok okCur ->
+        if okCur.Offset <> 256 || largeOut.[0] <> 65 || largeOut.[255] <> 65 then fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    let endScr : int array = Array.zeroCreate 128
+    let msgOffs : int array = Array.zeroCreate 8
+    let msgLens : int array = Array.zeroCreate 8
+    let msgDst : int array = Array.zeroCreate 128
+    match GrpcWebAndConnect.encodeConnectEndStreamOkInto (View.ofArray medWire) em.NextCur with
+    | Error _ -> fails <- fails + 1
+    | Ok mEndCur ->
+        let rMedReject = GrpcWebAndConnect.decodeConnectStreamBodyInto GrpcCompression.CompGzip 128 (View.asReadOnly (View.ofArray medWire)) 0 mEndCur.Offset (View.ofArray endScr) (View.ofArray largeOut) (View.ofArray msgOffs) (View.ofArray msgLens) (View.ofArray msgDst)
+        if rMedReject.Succeeded || rMedReject.Status <> GrpcStatus.GrpcResourceExhausted || rMedReject.Fault <> FaultKind.FaultDecompressionLimit then
+            fails <- fails + 1
+        let rMedAllow = GrpcWebAndConnect.decodeConnectStreamBodyInto GrpcCompression.CompGzip 512 (View.asReadOnly (View.ofArray medWire)) 0 mEndCur.Offset (View.ofArray endScr) (View.ofArray largeOut) (View.ofArray msgOffs) (View.ofArray msgLens) (View.ofArray msgDst)
+        if not rMedAllow.Succeeded || not rMedAllow.SawTerminalFrame || rMedAllow.Status <> GrpcStatus.GrpcOk ||
+           rMedAllow.MessageCount <> 1 || rMedAllow.PayloadBytes <> 256 || msgOffs.[0] <> 0 || msgLens.[0] <> 256 ||
+           largeOut.[0] <> 65 || largeOut.[255] <> 65 then
+            fails <- fails + 1
+
+    //     2. Classic 65,536-byte gzip zip-bomb with dstCap = 4096 and expansion cap = 128
+    let bombWire : int array = Array.zeroCreate 256
+    let eb = GrpcFraming.encodeFrameInto GrpcWireMode.ModeConnectStream GRPC_FLAG_COMPRESSED (View.asReadOnly (View.ofArray gzBombVec)) 0 gzBombVec.Length 128 (View.ofArray bombWire) (Faults.create bombWire.Length)
+    if eb.Status <> GrpcStatus.GrpcOk then fails <- fails + 1
+    let db = GrpcFraming.decodeFrame (View.asReadOnly (View.ofArray bombWire)) (Faults.create eb.NextCur.Offset) 128 false true
+    if db.Status <> GrpcStatus.GrpcOk then fails <- fails + 1
+    match GrpcFraming.decompressFramePayloadInto db.Frame (View.asReadOnly (View.ofArray bombWire)) GrpcCompression.CompGzip 128 (View.ofArray largeOut) (Faults.create largeOut.Length) with
+    | Error GrpcStatus.GrpcResourceExhausted -> ()
+    | _ -> fails <- fails + 1
+
+    match GrpcWebAndConnect.encodeConnectEndStreamOkInto (View.ofArray bombWire) eb.NextCur with
+    | Error _ -> fails <- fails + 1
+    | Ok bEndCur ->
+        let rBomb = GrpcWebAndConnect.decodeConnectStreamBodyInto GrpcCompression.CompGzip 128 (View.asReadOnly (View.ofArray bombWire)) 0 bEndCur.Offset (View.ofArray endScr) (View.ofArray largeOut) (View.ofArray msgOffs) (View.ofArray msgLens) (View.ofArray msgDst)
+        if rBomb.Succeeded || rBomb.Status <> GrpcStatus.GrpcResourceExhausted || rBomb.Fault <> FaultKind.FaultDecompressionLimit then
+            fails <- fails + 1
+
+    fails
+
+[<EntryPoint>]
+let main (_args: string array) : int =
+    let f1 = testSuite1CoreFraming ()
+    let f2 = testSuite2NativeH2 ()
+    let f3 = testSuite3GrpcWeb ()
+    let f4 = testSuite4ConnectAndRouter ()
+    let f5 = testSuite5ExactNegatives ()
+    let f6 = testSuite6FaultInjection ()
+    let total = f1 + f2 + f3 + f4 + f5 + f6
+    if total = 0 then
+        Console.writeln "PASS: Suite 1 (Core Framing, 17 Status Codes, Connect Taxonomy, Leading-Zero/Flag Validation, Best-Effort Percent-Decode, Strict+Chunked Base64)"
+        Console.writeln "PASS: Suite 2 (Native HTTP/2 gRPC E2E: All 4 Shapes, Coalesced DATA Drain, Native Gzip/Encoding Enforcement, Unary Cardinality, HTTP+Status Precedence)"
+        Console.writeln "PASS: Suite 3 (gRPC-Web Binary & Base64 Text: Independently Padded Chunks, Per-Message Spans, Malformed Percent Preservation, 0x81 Compressed Trailer)"
+        Console.writeln "PASS: Suite 4 (ConnectRPC Unary & Streaming: 504/400/canceled, HTTP 503 Fallback, RFC 8259 JSON Escapes+Surrogates+Strict Skip, Full Stream Headers, 0x03 EndStream, TR-022)"
+        Console.writeln "PASS: Suite 5 (Exact-Reason Negatives: MaxMessageBytes, Encoding/Flags, Missing Status, Deadlines, Zero Downgrade, Dedicated Missing-EndStream Buffer)"
+        Console.writeln "PASS: Suite 6 (Fault Injection: Active RPC Truncation/EOF Cancel + Zero Stream/Continuation/Arena Leaks, 100x RST_STREAM Cancel, Independent Gzip Expansion Cap)"
+        Console.writeln "ALL GRPC TESTS PASSED"
+        0
+    else
+        if f1 > 0 then Console.writeln "FAIL: Suite 1"
+        if f2 > 0 then Console.writeln "FAIL: Suite 2"
+        if f3 > 0 then Console.writeln "FAIL: Suite 3"
+        if f4 > 0 then Console.writeln "FAIL: Suite 4"
+        if f5 > 0 then Console.writeln "FAIL: Suite 5"
+        if f6 > 0 then Console.writeln "FAIL: Suite 6"
+        1
