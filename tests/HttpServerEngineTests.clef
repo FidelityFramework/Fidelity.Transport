@@ -1,0 +1,1509 @@
+///{ Executable Pure-NTU test suite for Stratum Http/Server core engine (Fidelity.Transport #21).
+     Covers:
+     1. Positive control (B5): 1,000,000 sequential & pipelined HTTP/1.1 requests through ConnectionTableSoA +
+        TxArenaCoalescer + PerRequestArena + Http1Parser + ContainerLifecycle with 1:1 per-request lifecycle
+        admission/completion (TotalAdmitted = 1,000,000, TotalCompleted = 1,000,000), graceful onSigTerm
+        drain of in-flight requests inside the million-request workload, zero leaked slots/slices, bounded
+        arena high-watermark, exact HTTP/1.1 response coalescing, and flat fixed backing slabs.
+     2. Exact-reason negative controls (B2, B3, M1, M3, M4, M5):
+        - Exceeding MaxConnections -> AdmissionLimitReached (no mutation, 503 + Connection: close).
+        - Clearing Active flag on a live slot via setFlags -> InvalidLayout (M4).
+        - Overflowing PerRequestArena -> ArenaExhausted + independent buffers & full Http1Parser checks
+          for 431 / 413 / 500 status line, headers, Content-Length, Connection: close, and body (M3).
+        - Authoritative live PerRequestArena state (B3): auto-unique monotonic ArenaId, cross-arena
+          rejection -> InvalidLayout, and stale-handle rejection (ArenaEpochExpired) after resetArena +
+          same-range reallocation across BOTH fresh and pre-reset saved arena references (`inref<PerRequestArena>`).
+        - Owned-backing TxSlab + generation-aware live TxSliceBinding (B2): auto-unique monotonic SlabId,
+          cross-slab (Slab A -> Slab B) -> InvalidLayout, cross-owner (Conn 0 -> Conn 1) -> StaleConnectionHandle,
+          and deterministic rejection of replaying a pre-release `TxSliceBinding` AFTER `releaseSlice` and
+          AFTER slot re-reservation at a bumped `ReservationGen` -> TxSliceNotOwned.
+        - Partial-commit compaction threshold (SentLen >= Cap / 2) shifting remaining tail to offset 0 and
+          flushing byte-for-byte intact with subsequent appends (M1).
+        - Sticky Cursor.Fault propagation AND `beginWriteBatch` originating a sticky `FaultBoundsExceeded`
+          on a clean slice that persists across subsequent `beginWriteBatch` and `appendSpan` calls (M5).
+     3. Fault-injection negative controls (B1, M2):
+        - Abrupt peer drop mid-response mid-coalesce recycles exact slot & slice with ReservationGen + 1 while
+          neighboring connections' ENTIRE serialized responses (status line + all headers + CRLFCRLF + body)
+          remain 100% byte-for-byte identical to pre-drop snapshots (M2).
+        - Double-free -> DoubleFree; stale handle/slice after slot reuse -> StaleConnectionHandle / TxSliceNotOwned.
+        - Hard drain deadline precedence: exact-deadline (nowMs = DrainDeadlineMs) and post-deadline
+          (nowMs = DrainDeadlineMs + 1) completeRequest produce Stopped + ExitStatus = 124 identically to
+          pollDrain; pre-deadline (nowMs = DrainDeadlineMs - 1) produces Stopped + ExitStatus = 0 (B1).
+}///
+module Fidelity.Transport.HttpServerEngineTests
+
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Contracts.Lifecycle
+open Fidelity.Transport.Http.Core.HttpTypes
+open Fidelity.Transport.Http.Core.UtcClock
+open Fidelity.Transport.Http.Core.RespSpan
+open Fidelity.Transport.Http.Http1.Http1Parser
+open Fidelity.Transport.Http.Server.ServerHandles
+open Fidelity.Transport.Http.Server.TxArenaCoalescer
+open Fidelity.Transport.Http.Server.ConnectionTableSoA
+open Fidelity.Transport.Http.Server.PerRequestArena
+open Fidelity.Transport.Http.Server.ContainerLifecycle
+
+let fillOctets (dst: int array) (s: string) : unit =
+    let n = if dst.Length < s.Length then dst.Length else s.Length
+    let mutable i = 0
+    while i < n do
+        invariant (0 <= i && i <= n)
+        decreases (n - i)
+        dst.[i] <- (int s.[i]) &&& 255
+        i <- i + 1
+
+let strToOctets (s: string) : int array =
+    let a : int array = Array.zeroCreate s.Length
+    fillOctets a s
+    a
+
+let writeStrToArenaSlice (arena: PerRequestArena) (h: ArenaSliceHandle) (s: string) : bool =
+    if s.Length > h.Len then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while i < s.Length && ok do
+            invariant (0 <= i && i <= s.Length)
+            decreases (s.Length - i)
+            match PerRequestArena.writeByte arena h i ((int s.[i]) &&& 255) with
+            | Ok () -> ()
+            | Error _ -> ok <- false
+            i <- i + 1
+        ok
+
+let octetsEqStr (buf: int array) (off: int) (len: int) (expected: string) : bool =
+    if off < 0 || len < 0 || len <> expected.Length || off > buf.Length || len > buf.Length - off then
+        false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while i < len && ok do
+            invariant (0 <= i && i <= len)
+            decreases (len - i)
+            if buf.[off + i] <> ((int expected.[i]) &&& 255) then
+                ok <- false
+            i <- i + 1
+        ok
+
+let octetsEqSlice (a: int array) (aOff: int) (b: int array) (bOff: int) (len: int) : bool =
+    if aOff < 0 || bOff < 0 || len < 0 || aOff > a.Length || len > a.Length - aOff || bOff > b.Length || len > b.Length - bOff then
+        false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while i < len && ok do
+            invariant (0 <= i && i <= len)
+            decreases (len - i)
+            if a.[aOff + i] <> b.[bOff + i] then
+                ok <- false
+            i <- i + 1
+        ok
+
+let snapshotSlice (src: int array) (off: int) (len: int) : int array =
+    if off < 0 || len <= 0 || off > src.Length || len > src.Length - off then
+        Array.zeroCreate 0
+    else
+        let dst : int array = Array.zeroCreate len
+        let mutable i = 0
+        while i < len do
+            invariant (0 <= i && i <= len)
+            decreases (len - i)
+            dst.[i] <- src.[off + i]
+            i <- i + 1
+        dst
+
+let hasHeaderValue (buf: int array) (tbl: HeaderSpanTable) (nameLower: string) (expectedVal: string) : bool =
+    let ro = View.asReadOnly (View.ofArray buf)
+    let idx = Http1Parser.findHeaderIndex ro tbl nameLower
+    if idx < 0 then false
+    else
+        match Http1Parser.getHeaderSpan tbl idx with
+        | Error _ -> false
+        | Ok sp -> octetsEqStr buf sp.ValOff sp.ValLen expectedVal
+
+let verifyCoalescedResponses
+    (limits: Http1Limits)
+    (buf: int array)
+    (batchOff: int)
+    (batchLen: int)
+    (hdrTbl: HeaderSpanTable)
+    (expectedCount: int)
+    (expectedStatus: int)
+    (expectedBody: string) : bool =
+    let batchEnd = batchOff + batchLen
+    if batchOff < 0 || batchLen < 0 || expectedCount < 0 || batchEnd > buf.Length then
+        false
+    else
+        let mutable pos = batchOff
+        let mutable count = 0
+        let mutable ok = true
+        while count < expectedCount && ok do
+            invariant (0 <= count && count <= expectedCount)
+            decreases (expectedCount - count)
+            let (outcome, _) = Http1Parser.parseResponseHeadArray Get limits buf pos batchEnd hdrTbl
+            match outcome with
+            | RespHeadReady head ->
+                if head.StatusCode <> expectedStatus || head.ContentLength <> expectedBody.Length then
+                    ok <- false
+                elif not (octetsEqStr buf head.BodyStart head.ContentLength expectedBody) then
+                    ok <- false
+                else
+                    pos <- head.BodyStart + head.ContentLength
+            | _ ->
+                ok <- false
+            count <- count + 1
+        ok && pos = batchEnd
+
+let verifyArenaErrorResponse
+    (limits: Http1Limits)
+    (hdrTbl: HeaderSpanTable)
+    (epochSec: int)
+    (dateCache: HttpDateCache)
+    (purpose: ArenaAllocPurpose)
+    (expectedCode: int)
+    (expectedStatusLine: string) : bool =
+    let buf : int array = Array.zeroCreate 512
+    let (code, span, cur) = ContainerLifecycle.formatArenaExhaustedResponse purpose (View.ofArray buf) (Faults.create 512) epochSec dateCache
+    if code <> expectedCode || not span.Ok || not (Faults.isOk cur) then
+        false
+    elif not (octetsEqStr buf span.Off expectedStatusLine.Length expectedStatusLine) then
+        false
+    else
+        let expectedBody = "{\"error\":\"arena exhausted\"}"
+        let (pOut, _) = Http1Parser.parseResponseHeadArray Get limits buf span.Off (span.Off + span.Len) hdrTbl
+        match pOut with
+        | RespHeadReady head ->
+            head.StatusCode = expectedCode
+            && head.ContentLength = expectedBody.Length
+            && hasHeaderValue buf hdrTbl "connection" "close"
+            && hasHeaderValue buf hdrTbl "content-type" "application/json"
+            && octetsEqStr buf head.BodyStart head.ContentLength expectedBody
+            && head.BodyStart + head.ContentLength = span.Off + span.Len
+        | _ -> false
+
+// ============================================================================
+// 1. Positive Control: 1,000,000 Sequential & Pipelined HTTP/1.1 Requests (B5)
+//    1:1 ContainerLifecycle admission & completion + in-flight SIGTERM drain
+// ============================================================================
+
+let testMillionRequests (scale: int) : int =
+    let actualScale = if scale > 0 && scale <= 4 then scale else 1
+    let mutable fails = 0
+    let maxConns = 64
+    let sliceCap = 1024
+    let arenaCap = 4096
+    let epochSec = 784111777
+    let limits = Http1Parser.defaultLimits ()
+    let hdrTbl = Http1Parser.createHeaderTable 16
+    let dateCache = UtcClock.createHttpDateCache ()
+    let noExtras : HttpHeader array = Array.zeroCreate 0
+
+    // Pre-allocated static request/response payloads (zero per-request heap allocation across all 1,000,000 * scale requests!)
+    let bodyOkStr = "{\"ok\":true}"
+    let bodyOk : int array = Array.zeroCreate bodyOkStr.Length
+    fillOctets bodyOk bodyOkStr
+    let bodyOkRo = View.asReadOnly (View.ofArray bodyOk)
+
+    let pipedWireStr =
+        "GET /p0 HTTP/1.1\r\nHost: edge.clef\r\n\r\n"
+        + "GET /p1 HTTP/1.1\r\nHost: edge.clef\r\n\r\n"
+        + "GET /p2 HTTP/1.1\r\nHost: edge.clef\r\n\r\n"
+        + "GET /p3 HTTP/1.1\r\nHost: edge.clef\r\n\r\n"
+    let pipedWire : int array = Array.zeroCreate pipedWireStr.Length
+    fillOctets pipedWire pipedWireStr
+    let pipedWireRo = View.asReadOnly (View.ofArray pipedWire)
+    let seqWireStr = "GET /seq HTTP/1.1\r\nHost: edge.clef\r\n\r\n"
+    let seqWire : int array = Array.zeroCreate seqWireStr.Length
+    fillOctets seqWire seqWireStr
+    let seqWireRo = View.asReadOnly (View.ofArray seqWire)
+    let verifyBuf : int array = Array.zeroCreate sliceCap
+    let verifyView = View.ofArray verifyBuf
+
+    match ConnectionTableSoA.createTable maxConns,
+          TxArenaCoalescer.createTxSlab maxConns sliceCap,
+          PerRequestArena.createPerRequestArena arenaCap,
+          ContainerLifecycle.createContainer maxConns with
+    | Ok tbl, Ok slab, Ok arena, Ok c0 ->
+        match ContainerLifecycle.markReady c0 with
+        | Error _ -> fails <- fails + 1
+        | Ok cReady ->
+            let mutable container = cReady
+            let mutable totalAdmitted = 0
+            let mutable totalCompleted = 0
+            let mutable totalCoalescedBytes = 0
+
+            // Phase A: 200,000 * scale pipelined batches x 4 HTTP/1.1 requests = 800,000 * scale requests.
+            // Every single HTTP request is individually admitted and completed 1:1 through ContainerLifecycle!
+            let pipeBatches = 200000 * actualScale
+            let mutable b = 0
+            while b < pipeBatches && fails = 0 do
+                invariant (0 <= b && b <= pipeBatches)
+                decreases (pipeBatches - b)
+                match ConnectionTableSoA.allocSlot tbl (100 + (b &&& 63)) (b * 10) (b * 10 + 5000) with
+                | Error _ -> fails <- fails + 1
+                | Ok hConn ->
+                    match TxArenaCoalescer.reserveSlice slab hConn with
+                    | Error _ -> fails <- fails + 1
+                    | Ok s0 ->
+                        let mutable curSlice = s0
+                        let mutable rxOff = 0
+                        let mutable rIdx = 0
+                        while rIdx < 4 && fails = 0 do
+                            invariant (0 <= rIdx && rIdx <= 4)
+                            decreases (4 - rIdx)
+                            match ContainerLifecycle.admitRequest container with
+                            | Error _ -> fails <- fails + 1
+                            | Ok cAdm ->
+                                container <- cAdm
+                                totalAdmitted <- totalAdmitted + 1
+                                let (reqOut, _) = Http1Parser.parseRequestHeadArray limits pipedWire rxOff pipedWire.Length hdrTbl
+                                match reqOut with
+                                | ReqHeadReady head ->
+                                    match PerRequestArena.copyIntoArena arena pipedWireRo head.TargetOff head.TargetLen with
+                                    | Error _ -> fails <- fails + 1
+                                    | Ok _ ->
+                                        match PerRequestArena.allocAligned8 arena 16 with
+                                        | Error _ -> fails <- fails + 1
+                                        | Ok aligned ->
+                                            if (aligned.Offset &&& 7) <> 0 then
+                                                fails <- fails + 1
+                                            match TxArenaCoalescer.appendHttp1Response slab hConn curSlice Http11 200 epochSec dateCache "application/json" noExtras bodyOkRo 0 bodyOk.Length with
+                                            | Error _ -> fails <- fails + 1
+                                            | Ok (nextSlice, _) ->
+                                                curSlice <- nextSlice
+                                                rxOff <- rxOff + head.ConsumedHeadBytes
+                                                match ConnectionTableSoA.incrementKeepAlive tbl hConn with
+                                                | Error _ -> fails <- fails + 1
+                                                | Ok _ -> ()
+                                                match PerRequestArena.resetArena arena with
+                                                | Error _ -> fails <- fails + 1
+                                                | Ok () -> ()
+                                | _ -> fails <- fails + 1
+                            rIdx <- rIdx + 1
+
+                        if fails = 0 then
+                            if ContainerLifecycle.inFlight container <> 4 then
+                                fails <- fails + 1
+                            match ConnectionTableSoA.setTxSlice tbl slab hConn curSlice with
+                            | Error _ -> fails <- fails + 1
+                            | Ok _ -> ()
+                            match TxArenaCoalescer.beginWriteBatch slab hConn curSlice with
+                            | Error _ -> fails <- fails + 1
+                            | Ok batch ->
+                                if batch.Len <= 0 then
+                                    fails <- fails + 1
+                                else
+                                    totalCoalescedBytes <- totalCoalescedBytes + batch.Len
+                                    if (b = 0 || b = 99999 || b = pipeBatches - 1) then
+                                        match TxArenaCoalescer.copyBatchTo slab hConn batch verifyView 0 with
+                                        | Ok copied ->
+                                            if copied <> batch.Len || not (verifyCoalescedResponses limits verifyBuf 0 copied hdrTbl 4 200 "{\"ok\":true}") then
+                                                fails <- fails + 1
+                                        | Error _ -> fails <- fails + 1
+                                    match TxArenaCoalescer.commitWrittenBytes slab hConn curSlice batch.Len with
+                                    | Error _ -> fails <- fails + 1
+                                    | Ok drained ->
+                                        if drained.Len <> 0 || drained.SentLen <> 0 then
+                                            fails <- fails + 1
+                                        let mutable cIdx = 0
+                                        while cIdx < 4 && fails = 0 do
+                                            invariant (0 <= cIdx && cIdx <= 4)
+                                            decreases (4 - cIdx)
+                                            match ContainerLifecycle.completeRequest container (b * 10 + 1 + cIdx) with
+                                            | Ok cDone ->
+                                                container <- cDone
+                                                totalCompleted <- totalCompleted + 1
+                                            | Error _ -> fails <- fails + 1
+                                            cIdx <- cIdx + 1
+                                        match TxArenaCoalescer.releaseSlice slab hConn drained with
+                                        | Error _ -> fails <- fails + 1
+                                        | Ok () ->
+                                            match ConnectionTableSoA.freeSlot tbl hConn with
+                                            | Ok () -> ()
+                                            | Error _ -> fails <- fails + 1
+                b <- b + 1
+
+            // Phase B: (200,000 * scale - 4) sequential HTTP/1.1 requests (1:1 admit & complete)
+            let seqCount = 200000 * actualScale - 4
+            let mutable s = 0
+            while s < seqCount && fails = 0 do
+                invariant (0 <= s && s <= seqCount)
+                decreases (seqCount - s)
+                match ContainerLifecycle.admitRequest container with
+                | Error _ -> fails <- fails + 1
+                | Ok c1 ->
+                    match ConnectionTableSoA.allocSlot tbl (200 + (s &&& 63)) (s * 5) (s * 5 + 5000) with
+                    | Error _ -> fails <- fails + 1
+                    | Ok hConn ->
+                        container <- c1
+                        totalAdmitted <- totalAdmitted + 1
+                        match TxArenaCoalescer.reserveSlice slab hConn with
+                        | Error _ -> fails <- fails + 1
+                        | Ok s0 ->
+                            let (reqOut, _) = Http1Parser.parseRequestHeadArray limits seqWire 0 seqWire.Length hdrTbl
+                            match reqOut with
+                            | ReqHeadReady head ->
+                                match PerRequestArena.copyIntoArena arena seqWireRo head.TargetOff head.TargetLen with
+                                | Error _ -> fails <- fails + 1
+                                | Ok _ ->
+                                    match TxArenaCoalescer.appendHttp1Response slab hConn s0 Http11 200 epochSec dateCache "application/json" noExtras bodyOkRo 0 bodyOk.Length with
+                                    | Error _ -> fails <- fails + 1
+                                    | Ok (s1, _) ->
+                                        match TxArenaCoalescer.beginWriteBatch slab hConn s1 with
+                                        | Error _ -> fails <- fails + 1
+                                        | Ok batch ->
+                                            if s = 0 || s = seqCount - 1 then
+                                                match TxArenaCoalescer.copyBatchTo slab hConn batch verifyView 0 with
+                                                | Ok copied ->
+                                                    if copied <> batch.Len || not (verifyCoalescedResponses limits verifyBuf 0 copied hdrTbl 1 200 "{\"ok\":true}") then
+                                                        fails <- fails + 1
+                                                | Error _ -> fails <- fails + 1
+                                            match TxArenaCoalescer.commitWrittenBytes slab hConn s1 batch.Len with
+                                            | Error _ -> fails <- fails + 1
+                                            | Ok drained ->
+                                                if drained.Len <> 0 || drained.SentLen <> 0 then
+                                                    fails <- fails + 1
+                                                match PerRequestArena.resetArena arena with
+                                                | Error _ -> fails <- fails + 1
+                                                | Ok () ->
+                                                    match TxArenaCoalescer.releaseSlice slab hConn drained with
+                                                    | Error _ -> fails <- fails + 1
+                                                    | Ok () ->
+                                                        match ConnectionTableSoA.freeSlot tbl hConn with
+                                                        | Error _ -> fails <- fails + 1
+                                                        | Ok () ->
+                                                            match ContainerLifecycle.completeRequest container (s * 5 + 1) with
+                                                            | Ok cDone ->
+                                                                container <- cDone
+                                                                totalCompleted <- totalCompleted + 1
+                                                            | Error _ -> fails <- fails + 1
+                            | _ -> fails <- fails + 1
+                s <- s + 1
+
+            // Phase C: Final 4 requests admitted in-flight when SIGTERM arrives (graceful drain inside 1M workload!)
+            if fails = 0 then
+                let drainStartMs = 9000000
+                let drainWindowMs = 5000
+                match ConnectionTableSoA.allocSlot tbl 9001 drainStartMs (drainStartMs + 2000),
+                      ConnectionTableSoA.allocSlot tbl 9002 drainStartMs (drainStartMs + 2000),
+                      ConnectionTableSoA.allocSlot tbl 9003 drainStartMs (drainStartMs + 2000),
+                      ConnectionTableSoA.allocSlot tbl 9004 drainStartMs (drainStartMs + 2000) with
+                | Ok h0, Ok h1, Ok h2, Ok h3 ->
+                    match TxArenaCoalescer.reserveSlice slab h0,
+                          TxArenaCoalescer.reserveSlice slab h1,
+                          TxArenaCoalescer.reserveSlice slab h2,
+                          TxArenaCoalescer.reserveSlice slab h3 with
+                    | Ok sl0, Ok sl1, Ok sl2, Ok sl3 ->
+                        if not (TxArenaCoalescer.slicesAreDisjoint sl0 sl1
+                                && TxArenaCoalescer.slicesAreDisjoint sl1 sl2
+                                && TxArenaCoalescer.slicesAreDisjoint sl2 sl3) then
+                            fails <- fails + 1
+                        match ContainerLifecycle.admitRequest container with
+                        | Error _ -> fails <- fails + 1
+                        | Ok ca1 ->
+                            match ContainerLifecycle.admitRequest ca1 with
+                            | Error _ -> fails <- fails + 1
+                            | Ok ca2 ->
+                                match ContainerLifecycle.admitRequest ca2 with
+                                | Error _ -> fails <- fails + 1
+                                | Ok ca3 ->
+                                    match ContainerLifecycle.admitRequest ca3 with
+                                    | Error _ -> fails <- fails + 1
+                                    | Ok ca4 ->
+                                        container <- ca4
+                                        totalAdmitted <- totalAdmitted + 4
+                                        if ContainerLifecycle.inFlight container <> 4 then fails <- fails + 1
+                                        // Fire SIGTERM while 4 requests are actively in flight!
+                                        match ContainerLifecycle.onSigTerm container drainStartMs drainWindowMs with
+                                        | Error _ -> fails <- fails + 1
+                                        | Ok cDrain ->
+                                            container <- cDrain
+                                            if ContainerLifecycle.phase container <> ContainerPhase.Draining then fails <- fails + 1
+                                            if ContainerLifecycle.probeStatusCode container ProbeKind.ProbeReadyz <> 503 then fails <- fails + 1
+                                            match ContainerLifecycle.admitRequest container with
+                                            | Error ServerDraining -> ()
+                                            | _ -> fails <- fails + 1
+                                            // Drain all 4 in-flight requests cleanly before DrainDeadlineMs
+                                            let drainHandles = [ h0; h1; h2; h3 ]
+                                            let drainSlices = [ sl0; sl1; sl2; sl3 ]
+                                            let mutable dIdx = 0
+                                            while dIdx < 4 && fails = 0 do
+                                                invariant (0 <= dIdx && dIdx <= 4)
+                                                decreases (4 - dIdx)
+                                                let dh = drainHandles.[dIdx]
+                                                let ds = drainSlices.[dIdx]
+                                                match PerRequestArena.copyIntoArena arena seqWireRo 0 8,
+                                                      TxArenaCoalescer.appendHttp1Response slab dh ds Http11 200 epochSec dateCache "application/json" noExtras bodyOkRo 0 bodyOk.Length with
+                                                | Ok _, Ok (ds1, _) ->
+                                                    match TxArenaCoalescer.beginWriteBatch slab dh ds1 with
+                                                    | Error _ -> fails <- fails + 1
+                                                    | Ok db ->
+                                                        match TxArenaCoalescer.commitWrittenBytes slab dh ds1 db.Len with
+                                                        | Error _ -> fails <- fails + 1
+                                                        | Ok dDrained ->
+                                                            match PerRequestArena.resetArena arena,
+                                                                  TxArenaCoalescer.releaseSlice slab dh dDrained,
+                                                                  ConnectionTableSoA.freeSlot tbl dh,
+                                                                  ContainerLifecycle.completeRequest container (drainStartMs + 100 + dIdx * 50) with
+                                                            | Ok (), Ok (), Ok (), Ok cNext ->
+                                                                container <- cNext
+                                                                totalCompleted <- totalCompleted + 1
+                                                            | _ -> fails <- fails + 1
+                                                | _ -> fails <- fails + 1
+                                                dIdx <- dIdx + 1
+                    | _ -> fails <- fails + 1
+                | _ -> fails <- fails + 1
+
+            // Final invariants after 1,000,000 * scale requests + graceful in-flight SIGTERM drain
+            let expectedTotal = 1000000 * actualScale
+            if totalAdmitted <> expectedTotal then fails <- fails + 1
+            if totalCompleted <> expectedTotal then fails <- fails + 1
+            if totalCoalescedBytes <= 0 then fails <- fails + 1
+            if ConnectionTableSoA.activeCount tbl <> 0 || ConnectionTableSoA.freeCount tbl <> maxConns then fails <- fails + 1
+            if TxArenaCoalescer.activeSlices slab <> 0 || TxArenaCoalescer.freeSlices slab <> maxConns then fails <- fails + 1
+            if not (ContainerLifecycle.isStopped container) || ContainerLifecycle.exitStatus container <> EXIT_CLEAN then fails <- fails + 1
+            if ContainerLifecycle.inFlight container <> 0 then fails <- fails + 1
+            if PerRequestArena.usedBytes arena <> 0 then fails <- fails + 1
+            if PerRequestArena.currentEpoch arena <> expectedTotal + 1 then fails <- fails + 1
+            if PerRequestArena.highWatermark arena <= 0 || PerRequestArena.highWatermark arena > 64 then fails <- fails + 1
+    | _ -> fails <- fails + 1
+
+    fails
+
+// ============================================================================
+// 2. Exact-Reason Negative Controls (B2, B3, M1, M3, M4, M5)
+// ============================================================================
+
+let testNegativeControls () : int =
+    let mutable fails = 0
+    let limits = Http1Parser.defaultLimits ()
+    let hdrTbl = Http1Parser.createHeaderTable 16
+    let dateCache = UtcClock.createHttpDateCache ()
+    let epochSec = 784111777
+
+    // 2a. Exceeding MaxConnections -> AdmissionLimitReached + M4 setFlags Active=false rejection
+    match ConnectionTableSoA.createTable 4 with
+    | Error _ -> fails <- fails + 1
+    | Ok tbl ->
+        match ConnectionTableSoA.allocSlot tbl 10 100 5100,
+              ConnectionTableSoA.allocSlot tbl 11 101 5101,
+              ConnectionTableSoA.allocSlot tbl 12 102 5102,
+              ConnectionTableSoA.allocSlot tbl 13 103 5103 with
+        | Ok h0, Ok h1, Ok h2, Ok h3 ->
+            if ConnectionTableSoA.activeCount tbl <> 4 || ConnectionTableSoA.freeCount tbl <> 0 then
+                fails <- fails + 1
+            match ConnectionTableSoA.allocSlot tbl 14 104 5104 with
+            | Error AdmissionLimitReached -> ()
+            | _ -> fails <- fails + 1
+            // M4: setFlags MUST reject clearing Active on an allocated slot!
+            match ConnectionTableSoA.setFlags tbl h0 (ConnectionTableSoA.emptyFlags ()) with
+            | Error InvalidLayout -> ()
+            | _ -> fails <- fails + 1
+            match ConnectionTableSoA.getFlags tbl h0 with
+            | Ok f0 -> if not f0.Active then fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+            // Verify valid setFlags with Active = true succeeds
+            match ConnectionTableSoA.setFlags tbl h0 (ConnectionTableSoA.activeReadingFlags true true) with
+            | Ok () -> ()
+            | Error _ -> fails <- fails + 1
+            // Verify zero mutation on admission rejection
+            if ConnectionTableSoA.activeCount tbl <> 4 || ConnectionTableSoA.freeCount tbl <> 0 then
+                fails <- fails + 1
+            if not (ConnectionTableSoA.isHandleLive tbl h0 && ConnectionTableSoA.isHandleLive tbl h1 && ConnectionTableSoA.isHandleLive tbl h2 && ConnectionTableSoA.isHandleLive tbl h3) then
+                fails <- fails + 1
+            // Verify 503 + Connection: close admission-limit HTTP response
+            let respBuf : int array = Array.zeroCreate 512
+            let (adSpan, adCur) = ContainerLifecycle.formatAdmissionLimitResponse (View.ofArray respBuf) (Faults.create 512) epochSec dateCache
+            if not adSpan.Ok || not (Faults.isOk adCur) then
+                fails <- fails + 1
+            else
+                let (out503, _) = Http1Parser.parseResponseHeadArray Get limits respBuf adSpan.Off (adSpan.Off + adSpan.Len) hdrTbl
+                match out503 with
+                | RespHeadReady head ->
+                    if head.StatusCode <> 503 || not (hasHeaderValue respBuf hdrTbl "connection" "close") then
+                        fails <- fails + 1
+                | _ -> fails <- fails + 1
+            // Clean release
+            match ConnectionTableSoA.freeSlot tbl h0, ConnectionTableSoA.freeSlot tbl h1, ConnectionTableSoA.freeSlot tbl h2, ConnectionTableSoA.freeSlot tbl h3 with
+            | Ok (), Ok (), Ok (), Ok () -> ()
+            | _ -> fails <- fails + 1
+            if ConnectionTableSoA.activeCount tbl <> 0 || ConnectionTableSoA.freeCount tbl <> 4 then
+                fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+    // 2b + B3: PerRequestArena overflow -> ArenaExhausted + M3 independent 431/413/500 + B3 authoritative opaque live state
+    match PerRequestArena.createPerRequestArena 64, PerRequestArena.createPerRequestArena 64 with
+    | Ok arena, Ok arenaB ->
+        // B3: Two identical-capacity arenas MUST receive distinct auto-issued monotonic ArenaIds!
+        if PerRequestArena.arenaId arena = PerRequestArena.arenaId arenaB
+           || PerRequestArena.arenaId arenaB <> PerRequestArena.arenaId arena + 1
+           || PerRequestArena.arenaCapacity arena <> 64
+           || PerRequestArena.backingLength arena <> 64
+           || PerRequestArena.arenaFault arena <> FaultKind.FaultNone then
+            fails <- fails + 1
+
+        // Seed tail [40..63] with sentinel 204 via safe opaque API, then O(1) reset (epoch 1 -> 2)
+        // so we can prove zero OOB writes on overflow without exposing mutable Backing!
+        match PerRequestArena.allocBytes arena 64 with
+        | Error _ -> fails <- fails + 1
+        | Ok hSeed ->
+            let mutable si = 40
+            while si < 64 do
+                invariant (40 <= si && si <= 64)
+                decreases (64 - si)
+                match PerRequestArena.writeByte arena hSeed si 204 with
+                | Ok () -> ()
+                | Error _ -> fails <- fails + 1
+                si <- si + 1
+            match PerRequestArena.resetArena arena with
+            | Ok () -> PerRequestArena.resetHighWatermark arena
+            | Error _ -> fails <- fails + 1
+
+        match PerRequestArena.allocBytes arena 40 with
+        | Error _ -> fails <- fails + 1
+        | Ok hLive ->
+            if hLive.BackingLen <> 64 || hLive.Epoch <> 2 || PerRequestArena.usedBytes arena <> 40 || PerRequestArena.highWatermark arena <> 40 then
+                fails <- fails + 1
+            match PerRequestArena.allocBytes arena 25 with
+            | Error ArenaExhausted -> ()
+            | _ -> fails <- fails + 1
+            if PerRequestArena.usedBytes arena <> 40 || PerRequestArena.highWatermark arena <> 40 then
+                fails <- fails + 1
+            match PerRequestArena.allocAligned8 arena 25 with
+            | Error ArenaExhausted -> ()
+            | _ -> fails <- fails + 1
+            if PerRequestArena.usedBytes arena <> 40 then
+                fails <- fails + 1
+            let bigSrcStr = "012345678901234567890123456789" // 30 bytes > 24 remaining
+            let bigSrc : int array = Array.zeroCreate bigSrcStr.Length
+            fillOctets bigSrc bigSrcStr
+            let bigSrcRo = View.asReadOnly (View.ofArray bigSrc)
+            match PerRequestArena.copyIntoArena arena bigSrcRo 0 bigSrc.Length with
+            | Error ArenaExhausted -> ()
+            | _ -> fails <- fails + 1
+            if PerRequestArena.usedBytes arena <> 40 then
+                fails <- fails + 1
+            // Allocate remaining 24 bytes [40..63] and verify zero OOB / partial writes via opaque readByte!
+            match PerRequestArena.allocBytes arena 24 with
+            | Error _ -> fails <- fails + 1
+            | Ok hTail ->
+                if hTail.Offset <> 40 || hTail.Len <> 24 then fails <- fails + 1
+                let mutable gi = 0
+                while gi < 24 do
+                    invariant (0 <= gi && gi <= 24)
+                    decreases (24 - gi)
+                    match PerRequestArena.readByte arena hTail gi with
+                    | Ok 204 -> ()
+                    | _ -> fails <- fails + 1
+                    gi <- gi + 1
+            // M3: Independent buffer & full Http1Parser verification of 431, 413, and 500!
+            if PerRequestArena.exhaustedStatusCode ArenaAllocPurpose.AllocHeaders <> 431 then fails <- fails + 1
+            if PerRequestArena.exhaustedStatusCode ArenaAllocPurpose.AllocBody <> 413 then fails <- fails + 1
+            if PerRequestArena.exhaustedStatusCode ArenaAllocPurpose.AllocScratch <> 500 then fails <- fails + 1
+            if not (verifyArenaErrorResponse limits hdrTbl epochSec dateCache ArenaAllocPurpose.AllocHeaders 431 "HTTP/1.1 431 Request Header Fields Too Large\r\n") then
+                fails <- fails + 1
+            if not (verifyArenaErrorResponse limits hdrTbl epochSec dateCache ArenaAllocPurpose.AllocBody 413 "HTTP/1.1 413 Content Too Large\r\n") then
+                fails <- fails + 1
+            if not (verifyArenaErrorResponse limits hdrTbl epochSec dateCache ArenaAllocPurpose.AllocScratch 500 "HTTP/1.1 500 Internal Server Error\r\n") then
+                fails <- fails + 1
+
+            // B3 Cycle 2/3 Counterexample Regression:
+            // 1. Write "SECRET_A" into hLive at epoch 2 and capture pre-reset opaque handle reference `arenaSavedAtEpoch2`.
+            if not (writeStrToArenaSlice arena hLive "SECRET_A") then
+                fails <- fails + 1
+            let arenaSavedAtEpoch2 = arena
+            let scopedDst : int array = Array.zeroCreate 64
+            match PerRequestArena.readArenaSlice &arenaSavedAtEpoch2 hLive 0 with
+            | Ok 83 -> () // 'S'
+            | _ -> fails <- fails + 1
+            match PerRequestArena.withArenaSlice &arenaSavedAtEpoch2 hLive (View.ofArray scopedDst) 0 with
+            | Ok 40 ->
+                if not (octetsEqStr scopedDst 0 8 "SECRET_A") then fails <- fails + 1
+            | _ -> fails <- fails + 1
+
+            // Disjoint arena copy positive control
+            let disjDst : int array = Array.zeroCreate 16
+            match PerRequestArena.copyDisjointArenaBytes (View.asReadOnly (View.ofArray scopedDst)) 0 (View.ofArray disjDst) 0 8 with
+            | Ok 8 ->
+                if not (octetsEqStr disjDst 0 8 "SECRET_A") then fails <- fails + 1
+            | _ -> fails <- fails + 1
+
+            // B3 Cross-arena negative control: identical capacity 64, distinct auto-issued ArenaId!
+            match PerRequestArena.allocBytes arenaB 40 with
+            | Error _ -> fails <- fails + 1
+            | Ok hLiveB ->
+                match PerRequestArena.writeByte arenaB hLiveB 0 187 with
+                | Ok () -> ()
+                | Error _ -> fails <- fails + 1
+                match PerRequestArena.validateSlice arenaB hLive with
+                | Error InvalidLayout -> ()
+                | _ -> fails <- fails + 1
+                match PerRequestArena.readByte arenaB hLive 0 with
+                | Error InvalidLayout -> ()
+                | _ -> fails <- fails + 1
+                match PerRequestArena.writeByte arenaB hLive 0 77 with
+                | Error InvalidLayout -> ()
+                | _ -> fails <- fails + 1
+                match PerRequestArena.readArenaSlice &arenaB hLive 0 with
+                | Error InvalidLayout -> ()
+                | _ -> fails <- fails + 1
+                match PerRequestArena.withArenaSlice &arenaB hLive (View.ofArray scopedDst) 0 with
+                | Error InvalidLayout -> ()
+                | _ -> fails <- fails + 1
+                // Arena B's owned backing must remain completely untouched (sentinel 187)!
+                match PerRequestArena.readByte arenaB hLiveB 0 with
+                | Ok 187 -> ()
+                | _ -> fails <- fails + 1
+                // Arena B's own handle works cleanly
+                match PerRequestArena.writeByte arenaB hLiveB 0 90 with
+                | Ok () -> ()
+                | Error _ -> fails <- fails + 1
+
+            // 2. Reset arena -> Epoch 3, reallocate exact same range [0..39], write "SECRET_B"!
+            match PerRequestArena.resetArena arena with
+            | Error _ -> fails <- fails + 1
+            | Ok () -> ()
+            if PerRequestArena.usedBytes arena <> 0 || PerRequestArena.currentEpoch arena <> 3 then
+                fails <- fails + 1
+            // Saved reference sees live epoch 3 immediately too!
+            if PerRequestArena.currentEpoch arenaSavedAtEpoch2 <> 3 then
+                fails <- fails + 1
+
+            match PerRequestArena.allocBytes arena 40 with
+            | Error _ -> fails <- fails + 1
+            | Ok hNew ->
+                if hNew.Offset <> 0 || hNew.Epoch <> 3 || hNew.BackingLen <> 64 then fails <- fails + 1
+                if not (writeStrToArenaSlice arena hNew "SECRET_B") then fails <- fails + 1
+
+                // 3. ALL read/write/copy/scoped-inref calls on stale hLive MUST fail with ArenaEpochExpired,
+                //    against BOTH `arena` AND the pre-reset saved `arenaSavedAtEpoch2`!
+                match PerRequestArena.validateSlice arena hLive with
+                | Error ArenaEpochExpired -> ()
+                | _ -> fails <- fails + 1
+                match PerRequestArena.validateSlice arenaSavedAtEpoch2 hLive with
+                | Error ArenaEpochExpired -> ()
+                | _ -> fails <- fails + 1
+                match PerRequestArena.readArenaSlice &arena hLive 0 with
+                | Error ArenaEpochExpired -> ()
+                | _ -> fails <- fails + 1
+                match PerRequestArena.readArenaSlice &arenaSavedAtEpoch2 hLive 0 with
+                | Error ArenaEpochExpired -> ()
+                | _ -> fails <- fails + 1
+                match PerRequestArena.withArenaSlice &arena hLive (View.ofArray scopedDst) 0 with
+                | Error ArenaEpochExpired -> ()
+                | _ -> fails <- fails + 1
+                match PerRequestArena.withArenaSlice &arenaSavedAtEpoch2 hLive (View.ofArray scopedDst) 0 with
+                | Error ArenaEpochExpired -> ()
+                | _ -> fails <- fails + 1
+                match PerRequestArena.readByte arena hLive 0 with
+                | Error ArenaEpochExpired -> ()
+                | _ -> fails <- fails + 1
+                match PerRequestArena.readByte arenaSavedAtEpoch2 hLive 0 with
+                | Error ArenaEpochExpired -> ()
+                | _ -> fails <- fails + 1
+                match PerRequestArena.writeByte arena hLive 0 66 with
+                | Error ArenaEpochExpired -> ()
+                | _ -> fails <- fails + 1
+                let dstOut : int array = Array.zeroCreate 64
+                match PerRequestArena.copyOutSlice arena hLive (View.ofArray dstOut) 0 with
+                | Error ArenaEpochExpired -> ()
+                | _ -> fails <- fails + 1
+                match PerRequestArena.copyOutSlice arenaSavedAtEpoch2 hLive (View.ofArray dstOut) 0 with
+                | Error ArenaEpochExpired -> ()
+                | _ -> fails <- fails + 1
+
+                // Fresh epoch-3 handle reads "SECRET_B" cleanly through scoped inref API!
+                match PerRequestArena.readArenaSlice &arena hNew 7 with
+                | Ok 66 -> () // 'B'
+                | _ -> fails <- fails + 1
+                match PerRequestArena.withArenaSlice &arena hNew (View.ofArray dstOut) 0 with
+                | Ok 40 ->
+                    if not (octetsEqStr dstOut 0 8 "SECRET_B") then fails <- fails + 1
+                | _ -> fails <- fails + 1
+    | _ -> fails <- fails + 1
+
+    // 2d. ContainerLifecycle probes (/healthz, /readyz) & new request after onSigTerm -> 503 + Connection: close
+    let healthPath = strToOctets "/healthz"
+    let readyPath = strToOctets "/readyz"
+    let otherPath = strToOctets "/api/v1"
+    if ContainerLifecycle.classifyProbePath (View.asReadOnly (View.ofArray healthPath)) 0 healthPath.Length <> ProbeKind.ProbeHealthz then fails <- fails + 1
+    if ContainerLifecycle.classifyProbePath (View.asReadOnly (View.ofArray readyPath)) 0 readyPath.Length <> ProbeKind.ProbeReadyz then fails <- fails + 1
+    if ContainerLifecycle.classifyProbePath (View.asReadOnly (View.ofArray otherPath)) 0 otherPath.Length <> ProbeKind.ProbeUnknown then fails <- fails + 1
+
+    match ContainerLifecycle.createContainer 16 with
+    | Error _ -> fails <- fails + 1
+    | Ok cStart ->
+        let probeBuf : int array = Array.zeroCreate 512
+        let probeView = View.ofArray probeBuf
+        let (stH0, spH0, _) = ContainerLifecycle.handleProbe cStart ProbeKind.ProbeHealthz probeView (Faults.create 512) epochSec dateCache
+        let (stR0, spR0, _) = ContainerLifecycle.handleProbe cStart ProbeKind.ProbeReadyz probeView (Faults.create 512) epochSec dateCache
+        if stH0 <> 503 || not spH0.Ok || stR0 <> 503 || not spR0.Ok then fails <- fails + 1
+        match ContainerLifecycle.admitRequest cStart with
+        | Error ServerNotReady -> ()
+        | _ -> fails <- fails + 1
+        match ContainerLifecycle.markReady cStart with
+        | Error _ -> fails <- fails + 1
+        | Ok cReady ->
+            let (stH1, spH1, _) = ContainerLifecycle.handleProbe cReady ProbeKind.ProbeHealthz probeView (Faults.create 512) epochSec dateCache
+            let (stR1, spR1, _) = ContainerLifecycle.handleProbe cReady ProbeKind.ProbeReadyz probeView (Faults.create 512) epochSec dateCache
+            if stH1 <> 200 || not spH1.Ok || stR1 <> 200 || not spR1.Ok then fails <- fails + 1
+            match ContainerLifecycle.onSigTerm cReady 1000 5000 with
+            | Error _ -> fails <- fails + 1
+            | Ok cDrain ->
+                if ContainerLifecycle.phase cDrain <> ContainerPhase.Draining then fails <- fails + 1
+                let (stH2, _, _) = ContainerLifecycle.handleProbe cDrain ProbeKind.ProbeHealthz probeView (Faults.create 512) epochSec dateCache
+                let (stR2, _, _) = ContainerLifecycle.handleProbe cDrain ProbeKind.ProbeReadyz probeView (Faults.create 512) epochSec dateCache
+                if stH2 <> 503 || stR2 <> 503 then fails <- fails + 1
+                match ContainerLifecycle.markReady cDrain with
+                | Error InvalidLifecycleTransition -> ()
+                | _ -> fails <- fails + 1
+                match ContainerLifecycle.admitRequest cDrain with
+                | Error ServerDraining -> ()
+                | _ -> fails <- fails + 1
+                let (drSpan, drCur) = ContainerLifecycle.formatDrainingRejectResponse probeView (Faults.create 512) epochSec dateCache
+                if not drSpan.Ok || not (Faults.isOk drCur) then
+                    fails <- fails + 1
+                else
+                    let (pOut, _) = Http1Parser.parseResponseHeadArray Get limits probeBuf drSpan.Off (drSpan.Off + drSpan.Len) hdrTbl
+                    match pOut with
+                    | RespHeadReady head ->
+                        if head.StatusCode <> 503 || not (hasHeaderValue probeBuf hdrTbl "connection" "close") then
+                            fails <- fails + 1
+                    | _ -> fails <- fails + 1
+                let cStopped = ContainerLifecycle.pollDrain cDrain 1001
+                if not (ContainerLifecycle.isStopped cStopped) || ContainerLifecycle.exitStatus cStopped <> 0 then
+                    fails <- fails + 1
+                if ContainerLifecycle.probeStatusCode cStopped ProbeKind.ProbeReadyz <> 503 then
+                    fails <- fails + 1
+                match ContainerLifecycle.markReady cStopped with
+                | Error InvalidLifecycleTransition -> ()
+                | _ -> fails <- fails + 1
+
+    // 2e + M5: Sticky Cursor.Fault propagation, zero neighbor corruption on TxArenaCoalescer overflow,
+    //          AND `beginWriteBatch` originating a sticky bounds fault on a clean slice!
+    let sentinel32 : int array = Array.zeroCreate 32
+    let mutable fi = 0
+    while fi < 32 do
+        invariant (0 <= fi && fi <= 32)
+        decreases (32 - fi)
+        sentinel32.[fi] <- 170
+        fi <- fi + 1
+    let sentinel32Ro = View.asReadOnly (View.ofArray sentinel32)
+    match ConnectionTableSoA.createTable 4, TxArenaCoalescer.createTxSlab 2 64 with
+    | Ok tblE, Ok slab ->
+        match ConnectionTableSoA.allocSlot tblE 501 10 5010, ConnectionTableSoA.allocSlot tblE 502 11 5011 with
+        | Ok h0, Ok h1 ->
+            match TxArenaCoalescer.reserveSlice slab h0, TxArenaCoalescer.reserveSlice slab h1 with
+            | Ok s0, Ok s1Init ->
+                // Seed neighbor slice 1 [64..95] with 0xAA sentinel via safe opaque appendSpan (leaving [96..127] = 0)
+                match TxArenaCoalescer.appendSpan slab h1 s1Init sentinel32Ro 0 32 with
+                | Error _ -> fails <- fails + 1
+                | Ok s1 ->
+                    let payload40Str = "0123456789012345678901234567890123456789"
+                    let payload40 : int array = Array.zeroCreate payload40Str.Length
+                    fillOctets payload40 payload40Str
+                    let payloadRo = View.asReadOnly (View.ofArray payload40)
+                    match TxArenaCoalescer.appendSpan slab h0 s0 payloadRo 0 40 with
+                    | Error _ -> fails <- fails + 1
+                    | Ok s0a ->
+                        // Overflowing s0 by 30 bytes (> 24 remaining) must fail with FaultBoundsExceeded and NOT touch s1 [64..127]
+                        match TxArenaCoalescer.appendSpan slab h0 s0a payloadRo 0 30 with
+                        | Error (TxFault FaultKind.FaultBoundsExceeded) -> ()
+                        | _ -> fails <- fails + 1
+                        let mutable ni = 64
+                        while ni < 128 do
+                            invariant (64 <= ni && ni <= 128)
+                            decreases (128 - ni)
+                            let expectedByte = if ni < 96 then 170 else 0
+                            match TxArenaCoalescer.readBackingByte slab ni with
+                            | Ok b -> if b <> expectedByte then fails <- fails + 1
+                            | Error _ -> fails <- fails + 1
+                            ni <- ni + 1
+                        // Sticky fault persists on s0a across appendSpan AND beginWriteBatch!
+                        match TxArenaCoalescer.appendSpan slab h0 s0a payloadRo 0 1 with
+                        | Error (TxFault FaultKind.FaultBoundsExceeded) -> ()
+                        | _ -> fails <- fails + 1
+                        match TxArenaCoalescer.beginWriteBatch slab h0 s0a with
+                        | Error (TxFault FaultKind.FaultBoundsExceeded) -> ()
+                        | _ -> fails <- fails + 1
+                        // Pre-faulted Cursor sticks on s1
+                        let faultedCur = Faults.fail (Faults.create 40) FaultKind.FaultTruncated
+                        match TxArenaCoalescer.appendCursorSpan slab h1 s1 payloadRo faultedCur 4 with
+                        | Error (TxFault FaultKind.FaultTruncated) -> ()
+                        | _ -> fails <- fails + 1
+                        match TxArenaCoalescer.appendSpan slab h1 s1 payloadRo 0 1 with
+                        | Error (TxFault FaultKind.FaultTruncated) -> ()
+                        | _ -> fails <- fails + 1
+
+                        // M5: Clean slice (zero prior append fault) causes `beginWriteBatch` ITSELF to originate a sticky bounds fault!
+                        match TxArenaCoalescer.resetSlice slab h0 s0a with
+                        | Error _ -> fails <- fails + 1
+                        | Ok sClean0 ->
+                            match TxArenaCoalescer.appendSpan slab h0 sClean0 payloadRo 0 8 with
+                            | Error _ -> fails <- fails + 1
+                            | Ok sClean ->
+                                // Sanity check: clean slice produces valid batch before corruption
+                                match TxArenaCoalescer.beginWriteBatch slab h0 sClean with
+                                | Ok okBatch ->
+                                    if okBatch.Len <> 8 then fails <- fails + 1
+                                | Error _ -> fails <- fails + 1
+                                // Construct corrupted-bounds slice on same owned live slot (`StartOffset = 128 = backingLength`, so `StartOffset + Cap > BackingLen`)
+                                if sClean.SlabId > 0
+                                   && sClean.OwnerSlot >= 0 && sClean.OwnerSlot < MAX_TABLE_CONNECTIONS
+                                   && sClean.OwnerGen > 0 && sClean.OwnerGen <= MAX_GENERATION
+                                   && sClean.SlotIndex >= 0 && sClean.SlotIndex < MAX_TX_SLICES
+                                   && sClean.ReservationGen > 0 && sClean.ReservationGen <= MAX_TX_GENERATION
+                                   && sClean.SentLen >= 0 && sClean.SentLen <= sClean.Len && sClean.Len <= sClean.Cap
+                                   && sClean.Cap > 0 && sClean.Cap <= MAX_TX_SLICE_CAP
+                                   && sClean.BackingLen > 0 && sClean.BackingLen <= MAX_TX_BACKING then
+                                    let sCorruptBounds : ConnTxSlice = {
+                                        SlabId = sClean.SlabId
+                                        OwnerSlot = sClean.OwnerSlot
+                                        OwnerGen = sClean.OwnerGen
+                                        SlotIndex = sClean.SlotIndex
+                                        ReservationGen = sClean.ReservationGen
+                                        StartOffset = 128
+                                        Len = sClean.Len
+                                        SentLen = sClean.SentLen
+                                        Cap = sClean.Cap
+                                        BackingLen = sClean.BackingLen
+                                        Active = true
+                                        Fault = FaultKind.FaultNone
+                                    }
+                                    // `beginWriteBatch` MUST originate `FaultBoundsExceeded` and persist it as a sticky fault!
+                                    match TxArenaCoalescer.beginWriteBatch slab h0 sCorruptBounds with
+                                    | Error (TxFault FaultKind.FaultBoundsExceeded) -> ()
+                                    | _ -> fails <- fails + 1
+                                    // Subsequent calls even with the ORIGINAL clean `sClean` MUST observe the persisted sticky fault!
+                                    match TxArenaCoalescer.beginWriteBatch slab h0 sClean with
+                                    | Error (TxFault FaultKind.FaultBoundsExceeded) -> ()
+                                    | _ -> fails <- fails + 1
+                                    match TxArenaCoalescer.appendSpan slab h0 sClean payloadRo 0 1 with
+                                    | Error (TxFault FaultKind.FaultBoundsExceeded) -> ()
+                                    | _ -> fails <- fails + 1
+                                else
+                                    fails <- fails + 1
+
+                        match TxArenaCoalescer.releaseSlice slab h0 s0a, TxArenaCoalescer.releaseSlice slab h1 s1 with
+                        | Ok (), Ok () -> ()
+                        | _ -> fails <- fails + 1
+            | _ -> fails <- fails + 1
+        | _ -> fails <- fails + 1
+    | _ -> fails <- fails + 1
+
+    // 2f (B2): Discriminating auto-unique SlabId, opaque owned backing isolation, cross-slab, cross-owner,
+    //          authoritative ConnectionTableSoA.bindTxSlice/setTxSlice, and post-release / post-re-reservation
+    //          TxSliceBinding replay rejection!
+    let tagPayloadStr = "CROSS-CHECK"
+    let tagPayload : int array = Array.zeroCreate tagPayloadStr.Length
+    fillOctets tagPayload tagPayloadStr
+    let tagRo = View.asReadOnly (View.ofArray tagPayload)
+    let bSentArr : int array = [ 66 ]
+    let bSentRo = View.asReadOnly (View.ofArray bSentArr)
+    match ConnectionTableSoA.createTable 4,
+          TxArenaCoalescer.createTxSlab 2 128,
+          TxArenaCoalescer.createTxSlab 2 128 with
+    | Ok tblB2, Ok slabA, Ok slabB ->
+        // B2: Identical-capacity slabs MUST receive distinct auto-issued monotonic SlabIds!
+        if TxArenaCoalescer.slabId slabA = TxArenaCoalescer.slabId slabB
+           || TxArenaCoalescer.slabId slabB <> TxArenaCoalescer.slabId slabA + 1
+           || TxArenaCoalescer.slabMaxSlices slabA <> 2
+           || TxArenaCoalescer.slabSliceCap slabA <> 128 then
+            fails <- fails + 1
+
+        match ConnectionTableSoA.allocSlot tblB2 701 10 5010, ConnectionTableSoA.allocSlot tblB2 702 11 5011 with
+        | Ok hc0, Ok hc1 ->
+            match TxArenaCoalescer.reserveSlice slabA hc0,
+                  TxArenaCoalescer.reserveSlice slabB hc0 with
+            | Ok sliceA, Ok sliceBInit ->
+                match TxArenaCoalescer.appendSpan slabB hc0 sliceBInit bSentRo 0 1 with
+                | Error _ -> fails <- fails + 1
+                | Ok sliceB ->
+                    if sliceA.BackingLen <> 256 || sliceB.BackingLen <> 256 then fails <- fails + 1
+                    // (a) Slab A's slice passed to Slab B releaseSlice / appendSpan / beginWriteBatch / commitWrittenBytes -> InvalidLayout!
+                    match TxArenaCoalescer.releaseSlice slabB hc0 sliceA with
+                    | Error InvalidLayout -> ()
+                    | _ -> fails <- fails + 1
+                    match TxArenaCoalescer.appendSpan slabB hc0 sliceA tagRo 0 tagPayload.Length with
+                    | Error InvalidLayout -> ()
+                    | _ -> fails <- fails + 1
+                    match TxArenaCoalescer.beginWriteBatch slabB hc0 sliceA with
+                    | Error InvalidLayout -> ()
+                    | _ -> fails <- fails + 1
+                    match TxArenaCoalescer.commitWrittenBytes slabB hc0 sliceA 0 with
+                    | Error InvalidLayout -> ()
+                    | _ -> fails <- fails + 1
+                    // Slab B's live reservation & owned backing bytes MUST be completely untouched!
+                    if TxArenaCoalescer.activeSlices slabB <> 1 then fails <- fails + 1
+                    match TxArenaCoalescer.readBackingByte slabB 0 with
+                    | Ok 66 -> ()
+                    | _ -> fails <- fails + 1
+
+                    // (b) Connection 0's slice passed with Connection 1's handle -> StaleConnectionHandle!
+                    match TxArenaCoalescer.appendSpan slabA hc1 sliceA tagRo 0 tagPayload.Length with
+                    | Error StaleConnectionHandle -> ()
+                    | _ -> fails <- fails + 1
+                    match TxArenaCoalescer.beginWriteBatch slabA hc1 sliceA with
+                    | Error StaleConnectionHandle -> ()
+                    | _ -> fails <- fails + 1
+                    match TxArenaCoalescer.releaseSlice slabA hc1 sliceA with
+                    | Error StaleConnectionHandle -> ()
+                    | _ -> fails <- fails + 1
+                    if TxArenaCoalescer.activeSlices slabA <> 1 then fails <- fails + 1
+
+                    // (c) Append to sliceA, build live generation-aware TxSliceBinding, reject wrong-owner / wrong-slab /
+                    //     forged-length attachment via authoritative ConnectionTableSoA.bindTxSlice/setTxSlice,
+                    //     accept valid live attachment, then REJECT replay AFTER releaseSlice AND AFTER re-reservation!
+                    match TxArenaCoalescer.appendSpan slabA hc0 sliceA tagRo 0 tagPayload.Length with
+                    | Error _ -> fails <- fails + 1
+                    | Ok sliceA1 ->
+                        match TxArenaCoalescer.sliceBinding slabA hc0 sliceA1 with
+                        | Error _ -> fails <- fails + 1
+                        | Ok bind0 ->
+                            if bind0.SlabId <> TxArenaCoalescer.slabId slabA
+                               || bind0.ReservationGen <> sliceA1.ReservationGen
+                               || bind0.BackingLen <> TxArenaCoalescer.backingLength slabA then
+                                fails <- fails + 1
+                            if not (TxArenaCoalescer.isBindingLive slabA hc0 bind0) then fails <- fails + 1
+                            // Cross-owner binding rejected!
+                            match ConnectionTableSoA.bindTxSlice tblB2 slabA hc1 bind0 with
+                            | Error StaleConnectionHandle -> ()
+                            | _ -> fails <- fails + 1
+                            // Cross-slab binding rejected (both bindTxSlice and direct setTxSlice)!
+                            match ConnectionTableSoA.bindTxSlice tblB2 slabB hc0 bind0 with
+                            | Error InvalidLayout -> ()
+                            | _ -> fails <- fails + 1
+                            match ConnectionTableSoA.setTxSlice tblB2 slabB hc0 sliceA1 with
+                            | Error InvalidLayout -> ()
+                            | _ -> fails <- fails + 1
+                            // Forged-length binding & slice (`Len = Cap = 128` vs live `SliceLen = 11`) rejected against authoritative slabA!
+                            if bind0.SlabId > 0
+                               && bind0.OwnerSlot >= 0 && bind0.OwnerSlot < MAX_TABLE_CONNECTIONS
+                               && bind0.OwnerGen > 0 && bind0.OwnerGen <= MAX_GENERATION
+                               && bind0.SlotIndex >= 0
+                               && bind0.ReservationGen > 0 && bind0.ReservationGen <= MAX_TX_GENERATION
+                               && bind0.StartOffset >= 0
+                               && bind0.Cap > 0 && bind0.Cap <= bind0.BackingLen - bind0.StartOffset then
+                                let forgedLenBind : TxSliceBinding = {
+                                    SlabId = bind0.SlabId
+                                    OwnerSlot = bind0.OwnerSlot
+                                    OwnerGen = bind0.OwnerGen
+                                    SlotIndex = bind0.SlotIndex
+                                    ReservationGen = bind0.ReservationGen
+                                    StartOffset = bind0.StartOffset
+                                    Len = bind0.Cap
+                                    Cap = bind0.Cap
+                                    BackingLen = bind0.BackingLen
+                                }
+                                match ConnectionTableSoA.bindTxSlice tblB2 slabA hc0 forgedLenBind with
+                                | Error TxSliceNotOwned -> ()
+                                | _ -> fails <- fails + 1
+                                if sliceA1.SlabId > 0
+                                   && sliceA1.OwnerSlot >= 0 && sliceA1.OwnerSlot < MAX_TABLE_CONNECTIONS
+                                   && sliceA1.OwnerGen > 0 && sliceA1.OwnerGen <= MAX_GENERATION
+                                   && sliceA1.SlotIndex >= 0 && sliceA1.SlotIndex < MAX_TX_SLICES
+                                   && sliceA1.ReservationGen > 0 && sliceA1.ReservationGen <= MAX_TX_GENERATION
+                                   && sliceA1.StartOffset >= 0 && sliceA1.StartOffset <= MAX_TX_BACKING
+                                   && sliceA1.SentLen >= 0 && sliceA1.SentLen <= sliceA1.Cap
+                                   && sliceA1.Cap > 0 && sliceA1.Cap <= MAX_TX_SLICE_CAP
+                                   && sliceA1.BackingLen > 0 && sliceA1.BackingLen <= MAX_TX_BACKING then
+                                    let forgedLenSlice : ConnTxSlice = {
+                                        SlabId = sliceA1.SlabId
+                                        OwnerSlot = sliceA1.OwnerSlot
+                                        OwnerGen = sliceA1.OwnerGen
+                                        SlotIndex = sliceA1.SlotIndex
+                                        ReservationGen = sliceA1.ReservationGen
+                                        StartOffset = sliceA1.StartOffset
+                                        Len = sliceA1.Cap
+                                        SentLen = sliceA1.SentLen
+                                        Cap = sliceA1.Cap
+                                        BackingLen = sliceA1.BackingLen
+                                        Active = sliceA1.Active
+                                        Fault = sliceA1.Fault
+                                    }
+                                    match ConnectionTableSoA.setTxSlice tblB2 slabA hc0 forgedLenSlice with
+                                    | Error TxSliceNotOwned -> ()
+                                    | _ -> fails <- fails + 1
+                                else
+                                    fails <- fails + 1
+                            else
+                                fails <- fails + 1
+                            match ConnectionTableSoA.getTxSlabId tblB2 hc1 with
+                            | Ok 0 -> ()
+                            | _ -> fails <- fails + 1
+                            // Valid live attachment succeeds!
+                            match ConnectionTableSoA.bindTxSlice tblB2 slabA hc0 bind0 with
+                            | Ok () -> ()
+                            | Error _ -> fails <- fails + 1
+                            match ConnectionTableSoA.getTxSlabId tblB2 hc0,
+                                  ConnectionTableSoA.getTxSliceGen tblB2 hc0,
+                                  ConnectionTableSoA.getTxSlabLen tblB2 hc0 with
+                            | Ok sid, Ok sgen, Ok slen ->
+                                if sid <> TxArenaCoalescer.slabId slabA || sgen <> bind0.ReservationGen || slen <> 11 then
+                                    fails <- fails + 1
+                            | _ -> fails <- fails + 1
+
+                            // Also test copyBatchTo & copyDisjointRange on live batch
+                            match TxArenaCoalescer.beginWriteBatch slabA hc0 sliceA1 with
+                            | Error _ -> fails <- fails + 1
+                            | Ok batchA1 ->
+                                let sinkA : int array = Array.zeroCreate 32
+                                let sinkB : int array = Array.zeroCreate 32
+                                match TxArenaCoalescer.copyBatchTo slabA hc0 batchA1 (View.ofArray sinkA) 0 with
+                                | Ok 11 ->
+                                    if not (octetsEqStr sinkA 0 11 "CROSS-CHECK") then fails <- fails + 1
+                                    match TxArenaCoalescer.copyDisjointRange (View.asReadOnly (View.ofArray sinkA)) 0 (View.ofArray sinkB) 0 11 with
+                                    | Ok 11 ->
+                                        if not (octetsEqStr sinkB 0 11 "CROSS-CHECK") then fails <- fails + 1
+                                    | _ -> fails <- fails + 1
+                                | _ -> fails <- fails + 1
+
+                            // Release sliceA1 -> immediately invalidates bind0 and sliceA1!
+                            match TxArenaCoalescer.releaseSlice slabA hc0 sliceA1 with
+                            | Error _ -> fails <- fails + 1
+                            | Ok () ->
+                                if TxArenaCoalescer.isBindingLive slabA hc0 bind0 then fails <- fails + 1
+                                // Replaying bind0 OR sliceA1 directly against ConnectionTableSoA AFTER releaseSlice MUST fail with TxSliceNotOwned!
+                                match ConnectionTableSoA.bindTxSlice tblB2 slabA hc0 bind0 with
+                                | Error TxSliceNotOwned -> ()
+                                | _ -> fails <- fails + 1
+                                match ConnectionTableSoA.setTxSlice tblB2 slabA hc0 sliceA1 with
+                                | Error TxSliceNotOwned -> ()
+                                | _ -> fails <- fails + 1
+
+                                // Re-reserve same slot at new ReservationGen = old + 1 -> replaying old bind0 STILL fails!
+                                match TxArenaCoalescer.reserveSlice slabA hc0 with
+                                | Error _ -> fails <- fails + 1
+                                | Ok sliceA2 ->
+                                    if sliceA2.SlotIndex <> sliceA1.SlotIndex
+                                       || sliceA2.ReservationGen <> sliceA1.ReservationGen + 1 then
+                                        fails <- fails + 1
+                                    if TxArenaCoalescer.isBindingLive slabA hc0 bind0 then fails <- fails + 1
+                                    match ConnectionTableSoA.bindTxSlice tblB2 slabA hc0 bind0 with
+                                    | Error TxSliceNotOwned -> ()
+                                    | _ -> fails <- fails + 1
+                                    match ConnectionTableSoA.setTxSlice tblB2 slabA hc0 sliceA1 with
+                                    | Error TxSliceNotOwned -> ()
+                                    | _ -> fails <- fails + 1
+                                    // Attaching fresh sliceA2 succeeds and records bumped ReservationGen!
+                                    match ConnectionTableSoA.setTxSlice tblB2 slabA hc0 sliceA2 with
+                                    | Error _ -> fails <- fails + 1
+                                    | Ok bindNew ->
+                                        if bindNew.ReservationGen <> sliceA2.ReservationGen then fails <- fails + 1
+                                        match ConnectionTableSoA.getTxSliceGen tblB2 hc0 with
+                                        | Ok g -> if g <> sliceA2.ReservationGen then fails <- fails + 1
+                                        | Error _ -> fails <- fails + 1
+                                    match TxArenaCoalescer.releaseSlice slabA hc0 sliceA2 with
+                                    | Ok () -> ()
+                                    | Error _ -> fails <- fails + 1
+
+                        match TxArenaCoalescer.releaseSlice slabB hc0 sliceB with
+                        | Ok () -> ()
+                        | Error _ -> fails <- fails + 1
+            | _ -> fails <- fails + 1
+        | _ -> fails <- fails + 1
+    | _ -> fails <- fails + 1
+
+    // 2g (M1): Partial-commit compaction test exercising SentLen >= Cap / 2 with remaining tail bytes!
+    let tail100Str =
+        "0123456789abcdefghij0123456789abcdefghij0123456789abcdefghij0123456789"
+        + "TAIL-BYTES-0123456789-INTACT!!"
+    let tail100 : int array = Array.zeroCreate tail100Str.Length
+    fillOctets tail100 tail100Str
+    let tail100Ro = View.asReadOnly (View.ofArray tail100)
+    let extra50Str = "EXTRA-AFTER-COMPACT-0123456789-ABCDEFGHIJ-01234567"
+    let extra50 : int array = Array.zeroCreate extra50Str.Length
+    fillOctets extra50 extra50Str
+    let extra50Ro = View.asReadOnly (View.ofArray extra50)
+    let compBuf : int array = Array.zeroCreate 128
+    match ConnectionTableSoA.createTable 2, TxArenaCoalescer.createTxSlab 2 128 with
+    | Ok tblM1, Ok slabM1 ->
+        match ConnectionTableSoA.allocSlot tblM1 801 10 5010 with
+        | Error _ -> fails <- fails + 1
+        | Ok hM1 ->
+            match TxArenaCoalescer.reserveSlice slabM1 hM1 with
+            | Error _ -> fails <- fails + 1
+            | Ok sM0 ->
+                match TxArenaCoalescer.appendSpan slabM1 hM1 sM0 tail100Ro 0 100 with
+                | Error _ -> fails <- fails + 1
+                | Ok sM1 ->
+                    // Commit 70 bytes (>= 64 = Cap / 2) with 30 bytes remaining -> MUST trigger compactSlice!
+                    match TxArenaCoalescer.commitWrittenBytes slabM1 hM1 sM1 70 with
+                    | Error _ -> fails <- fails + 1
+                    | Ok sCompacted ->
+                        if sCompacted.SentLen <> 0 || sCompacted.Len <> 30 then
+                            fails <- fails + 1
+                        match TxArenaCoalescer.beginWriteBatch slabM1 hM1 sCompacted with
+                        | Error _ -> fails <- fails + 1
+                        | Ok bComp ->
+                            if bComp.Offset <> sCompacted.StartOffset || bComp.Len <> 30 then
+                                fails <- fails + 1
+                            match TxArenaCoalescer.copyBatchTo slabM1 hM1 bComp (View.ofArray compBuf) 0 with
+                            | Ok 30 ->
+                                if not (octetsEqStr compBuf 0 30 "TAIL-BYTES-0123456789-INTACT!!") then
+                                    fails <- fails + 1
+                            | _ -> fails <- fails + 1
+                        // Append 50 more bytes (impossible without compaction since 100 + 50 > 128; succeeds because 30 + 50 = 80 <= 128!)
+                        match TxArenaCoalescer.appendSpan slabM1 hM1 sCompacted extra50Ro 0 50 with
+                        | Error _ -> fails <- fails + 1
+                        | Ok sAfter ->
+                            match TxArenaCoalescer.beginWriteBatch slabM1 hM1 sAfter with
+                            | Error _ -> fails <- fails + 1
+                            | Ok bFull ->
+                                if bFull.Len <> 80 then fails <- fails + 1
+                                let expected80 = "TAIL-BYTES-0123456789-INTACT!!EXTRA-AFTER-COMPACT-0123456789-ABCDEFGHIJ-01234567"
+                                match TxArenaCoalescer.copyBatchTo slabM1 hM1 bFull (View.ofArray compBuf) 0 with
+                                | Ok 80 ->
+                                    if not (octetsEqStr compBuf 0 80 expected80) then
+                                        fails <- fails + 1
+                                | _ -> fails <- fails + 1
+                                match TxArenaCoalescer.commitWrittenBytes slabM1 hM1 sAfter 80 with
+                                | Ok sEmpty ->
+                                    if sEmpty.Len <> 0 || sEmpty.SentLen <> 0 then fails <- fails + 1
+                                    match TxArenaCoalescer.releaseSlice slabM1 hM1 sEmpty with
+                                    | Ok () -> ()
+                                    | Error _ -> fails <- fails + 1
+                                | Error _ -> fails <- fails + 1
+    | _ -> fails <- fails + 1
+
+    fails
+
+// ============================================================================
+// 3. Fault-Injection Negative Controls (B1, M2)
+// ============================================================================
+
+let testFaultInjectionControls () : int =
+    let mutable fails = 0
+    let limits = Http1Parser.defaultLimits ()
+    let hdrTbl = Http1Parser.createHeaderTable 16
+    let dateCache = UtcClock.createHttpDateCache ()
+    let epochSec = 784111777
+    let noExtras : HttpHeader array = Array.zeroCreate 0
+
+    // 3a + M2: Abrupt peer disconnect mid-response mid-coalesce with 100% byte-for-byte neighbor verification!
+    let bodyA1Str = "{\"conn\":\"A\",\"seq\":1}"
+    let bodyA1 : int array = Array.zeroCreate bodyA1Str.Length
+    fillOctets bodyA1 bodyA1Str
+    let bodyA1Ro = View.asReadOnly (View.ofArray bodyA1)
+    let bodyA2Str = "{\"conn\":\"A\",\"seq\":2}"
+    let bodyA2 : int array = Array.zeroCreate bodyA2Str.Length
+    fillOctets bodyA2 bodyA2Str
+    let bodyA2Ro = View.asReadOnly (View.ofArray bodyA2)
+    let bodyB1Str = "{\"conn\":\"B\",\"seq\":1}"
+    let bodyB1 : int array = Array.zeroCreate bodyB1Str.Length
+    fillOctets bodyB1 bodyB1Str
+    let bodyB1Ro = View.asReadOnly (View.ofArray bodyB1)
+    let bodyB2Str = "{\"conn\":\"B\",\"seq\":2}"
+    let bodyB2 : int array = Array.zeroCreate bodyB2Str.Length
+    fillOctets bodyB2 bodyB2Str
+    let bodyB2Ro = View.asReadOnly (View.ofArray bodyB2)
+    let bodyC1Str = "{\"conn\":\"C\",\"seq\":1}"
+    let bodyC1 : int array = Array.zeroCreate bodyC1Str.Length
+    fillOctets bodyC1 bodyC1Str
+    let bodyC1Ro = View.asReadOnly (View.ofArray bodyC1)
+    let bodyC2Str = "{\"conn\":\"C\",\"seq\":2}"
+    let bodyC2 : int array = Array.zeroCreate bodyC2Str.Length
+    fillOctets bodyC2 bodyC2Str
+    let bodyC2Ro = View.asReadOnly (View.ofArray bodyC2)
+    let bodyReusedStr = "{\"conn\":\"B-REUSED\",\"seq\":99}"
+    let bodyReused : int array = Array.zeroCreate bodyReusedStr.Length
+    fillOctets bodyReused bodyReusedStr
+    let bodyReusedRo = View.asReadOnly (View.ofArray bodyReused)
+
+    match ConnectionTableSoA.createTable 4, TxArenaCoalescer.createTxSlab 4 512 with
+    | Ok tbl, Ok slab ->
+        match ConnectionTableSoA.allocSlot tbl 1001 10 5010,
+              ConnectionTableSoA.allocSlot tbl 1002 11 5011,
+              ConnectionTableSoA.allocSlot tbl 1003 12 5012 with
+        | Ok hA, Ok hB, Ok hC ->
+            match TxArenaCoalescer.reserveSlice slab hA,
+                  TxArenaCoalescer.reserveSlice slab hB,
+                  TxArenaCoalescer.reserveSlice slab hC with
+            | Ok sA0, Ok sB0, Ok sC0 ->
+                if not (TxArenaCoalescer.slicesAreDisjoint sA0 sB0
+                        && TxArenaCoalescer.slicesAreDisjoint sB0 sC0
+                        && TxArenaCoalescer.slicesAreDisjoint sA0 sC0) then
+                    fails <- fails + 1
+                // Coalesce 2 pipelined responses on A, 2 on B, 2 on C
+                match TxArenaCoalescer.appendHttp1Response slab hA sA0 Http11 200 epochSec dateCache "application/json" noExtras bodyA1Ro 0 bodyA1.Length,
+                      TxArenaCoalescer.appendHttp1Response slab hB sB0 Http11 200 epochSec dateCache "application/json" noExtras bodyB1Ro 0 bodyB1.Length,
+                      TxArenaCoalescer.appendHttp1Response slab hC sC0 Http11 200 epochSec dateCache "application/json" noExtras bodyC1Ro 0 bodyC1.Length with
+                | Ok (sA1, _), Ok (sB1, _), Ok (sC1, _) ->
+                    match TxArenaCoalescer.appendHttp1Response slab hA sA1 Http11 200 epochSec dateCache "application/json" noExtras bodyA2Ro 0 bodyA2.Length,
+                          TxArenaCoalescer.appendHttp1Response slab hB sB1 Http11 200 epochSec dateCache "application/json" noExtras bodyB2Ro 0 bodyB2.Length,
+                          TxArenaCoalescer.appendHttp1Response slab hC sC1 Http11 200 epochSec dateCache "application/json" noExtras bodyC2Ro 0 bodyC2.Length with
+                    | Ok (sA2, _), Ok (sB2, _), Ok (sC2, _) ->
+                        // M2: Snapshot 100% of serialized wire bytes of A and C (status line + ALL headers + CRLFCRLF + body) BEFORE dropping B!
+                        let snapA : int array = Array.zeroCreate 512
+                        let snapC : int array = Array.zeroCreate 512
+                        let mutable snapALen = 0
+                        let mutable snapCLen = 0
+                        match TxArenaCoalescer.beginWriteBatch slab hA sA2,
+                              TxArenaCoalescer.beginWriteBatch slab hC sC2 with
+                        | Ok preBA, Ok preBC ->
+                            match TxArenaCoalescer.copyBatchTo slab hA preBA (View.ofArray snapA) 0,
+                                  TxArenaCoalescer.copyBatchTo slab hC preBC (View.ofArray snapC) 0 with
+                            | Ok nA, Ok nC ->
+                                snapALen <- nA
+                                snapCLen <- nC
+                                if snapALen <> sA2.Len || snapCLen <> sC2.Len then fails <- fails + 1
+                            | _ -> fails <- fails + 1
+                        | _ -> fails <- fails + 1
+
+                        // Simulate partial write of 16 bytes on B before abrupt peer reset mid-response mid-coalesce
+                        match TxArenaCoalescer.commitWrittenBytes slab hB sB2 16 with
+                        | Error _ -> fails <- fails + 1
+                        | Ok sBPartial ->
+                            if sBPartial.SentLen <> 16 || TxArenaCoalescer.pendingBytes sBPartial <= 0 then
+                                fails <- fails + 1
+                            // Abrupt peer drop on B!
+                            match TxArenaCoalescer.releaseSlice slab hB sBPartial, ConnectionTableSoA.freeSlot tbl hB with
+                            | Ok (), Ok () -> ()
+                            | _ -> fails <- fails + 1
+                            if ConnectionTableSoA.activeCount tbl <> 2 || TxArenaCoalescer.activeSlices slab <> 2 then
+                                fails <- fails + 1
+
+                            // 3b. Double-freeing hB and sBPartial MUST deterministically return DoubleFree!
+                            match ConnectionTableSoA.freeSlot tbl hB with
+                            | Error DoubleFree -> ()
+                            | _ -> fails <- fails + 1
+                            match TxArenaCoalescer.releaseSlice slab hB sBPartial with
+                            | Error DoubleFree -> ()
+                            | _ -> fails <- fails + 1
+
+                            // Re-allocate slot & slice: MUST reuse B's exact slot index with Generation/ReservationGen + 1!
+                            match ConnectionTableSoA.allocSlot tbl 2002 20 5020 with
+                            | Error _ -> fails <- fails + 1
+                            | Ok hBNew ->
+                                match TxArenaCoalescer.reserveSlice slab hBNew with
+                                | Error _ -> fails <- fails + 1
+                                | Ok sBNew ->
+                                    if hBNew.Slot <> hB.Slot || hBNew.Generation <> hB.Generation + 1 then
+                                        fails <- fails + 1
+                                    if sBNew.SlotIndex <> sBPartial.SlotIndex || sBNew.ReservationGen <> sBPartial.ReservationGen + 1 then
+                                        fails <- fails + 1
+
+                                    // 3c. Operating on stale hB / sBPartial after slot reuse MUST fail generation guard!
+                                    match ConnectionTableSoA.validateHandle tbl hB with
+                                    | Error StaleConnectionHandle -> ()
+                                    | _ -> fails <- fails + 1
+                                    match ConnectionTableSoA.setState tbl hB ConnSlotState.SlotWriting with
+                                    | Error StaleConnectionHandle -> ()
+                                    | _ -> fails <- fails + 1
+                                    match ConnectionTableSoA.setFlags tbl hB (ConnectionTableSoA.activeReadingFlags true true) with
+                                    | Error StaleConnectionHandle -> ()
+                                    | _ -> fails <- fails + 1
+                                    match ConnectionTableSoA.freeSlot tbl hB with
+                                    | Error StaleConnectionHandle -> ()
+                                    | _ -> fails <- fails + 1
+                                    match TxArenaCoalescer.appendSpan slab hB sBPartial bodyReusedRo 0 bodyReused.Length with
+                                    | Error TxSliceNotOwned -> ()
+                                    | _ -> fails <- fails + 1
+                                    match TxArenaCoalescer.releaseSlice slab hB sBPartial with
+                                    | Error TxSliceNotOwned -> ()
+                                    | _ -> fails <- fails + 1
+
+                                    // Overwrite recycled B slot with fresh response
+                                    match TxArenaCoalescer.appendHttp1Response slab hBNew sBNew Http11 200 epochSec dateCache "application/json" noExtras bodyReusedRo 0 bodyReused.Length with
+                                    | Error _ -> fails <- fails + 1
+                                    | Ok (sBNew1, _) ->
+                                        match TxArenaCoalescer.beginWriteBatch slab hA sA2,
+                                              TxArenaCoalescer.beginWriteBatch slab hC sC2,
+                                              TxArenaCoalescer.beginWriteBatch slab hBNew sBNew1 with
+                                        | Ok bA, Ok bC, Ok bBNew ->
+                                            let afterA : int array = Array.zeroCreate 512
+                                            let afterC : int array = Array.zeroCreate 512
+                                            let afterBNew : int array = Array.zeroCreate 512
+                                            match TxArenaCoalescer.copyBatchTo slab hA bA (View.ofArray afterA) 0,
+                                                  TxArenaCoalescer.copyBatchTo slab hC bC (View.ofArray afterC) 0,
+                                                  TxArenaCoalescer.copyBatchTo slab hBNew bBNew (View.ofArray afterBNew) 0 with
+                                            | Ok gotA, Ok gotC, Ok gotB ->
+                                                // M2: 100% byte-for-byte comparison of ENTIRE serialized wire bytes (status + all headers + CRLFCRLF + body) for A and C!
+                                                if gotA <> snapALen || not (octetsEqSlice afterA 0 snapA 0 snapALen) then
+                                                    fails <- fails + 1
+                                                if gotC <> snapCLen || not (octetsEqSlice afterC 0 snapC 0 snapCLen) then
+                                                    fails <- fails + 1
+
+                                                // Also parse & verify both coalesced responses on A and C
+                                                let (aOut1, _) = Http1Parser.parseResponseHeadArray Get limits afterA 0 gotA hdrTbl
+                                                match aOut1 with
+                                                | RespHeadReady h1 ->
+                                                    if h1.StatusCode <> 200 || not (octetsEqStr afterA h1.BodyStart h1.ContentLength "{\"conn\":\"A\",\"seq\":1}") then
+                                                        fails <- fails + 1
+                                                    let nextOff = h1.BodyStart + h1.ContentLength
+                                                    let (aOut2, _) = Http1Parser.parseResponseHeadArray Get limits afterA nextOff gotA hdrTbl
+                                                    match aOut2 with
+                                                    | RespHeadReady h2 ->
+                                                        if h2.StatusCode <> 200 || not (octetsEqStr afterA h2.BodyStart h2.ContentLength "{\"conn\":\"A\",\"seq\":2}") then
+                                                            fails <- fails + 1
+                                                        if h2.BodyStart + h2.ContentLength <> gotA then
+                                                            fails <- fails + 1
+                                                    | _ -> fails <- fails + 1
+                                                | _ -> fails <- fails + 1
+
+                                                let (cOut1, _) = Http1Parser.parseResponseHeadArray Get limits afterC 0 gotC hdrTbl
+                                                match cOut1 with
+                                                | RespHeadReady h1 ->
+                                                    if h1.StatusCode <> 200 || not (octetsEqStr afterC h1.BodyStart h1.ContentLength "{\"conn\":\"C\",\"seq\":1}") then
+                                                        fails <- fails + 1
+                                                    let nextOff = h1.BodyStart + h1.ContentLength
+                                                    let (cOut2, _) = Http1Parser.parseResponseHeadArray Get limits afterC nextOff gotC hdrTbl
+                                                    match cOut2 with
+                                                    | RespHeadReady h2 ->
+                                                        if h2.StatusCode <> 200 || not (octetsEqStr afterC h2.BodyStart h2.ContentLength "{\"conn\":\"C\",\"seq\":2}") then
+                                                            fails <- fails + 1
+                                                        if h2.BodyStart + h2.ContentLength <> gotC then
+                                                            fails <- fails + 1
+                                                    | _ -> fails <- fails + 1
+                                                | _ -> fails <- fails + 1
+
+                                                if not (verifyCoalescedResponses limits afterBNew 0 gotB hdrTbl 1 200 "{\"conn\":\"B-REUSED\",\"seq\":99}") then
+                                                    fails <- fails + 1
+                                            | _ -> fails <- fails + 1
+
+                                            // Release all live connections & verify zero leaks
+                                            match TxArenaCoalescer.releaseSlice slab hA sA2,
+                                                  TxArenaCoalescer.releaseSlice slab hBNew sBNew1,
+                                                  TxArenaCoalescer.releaseSlice slab hC sC2,
+                                                  ConnectionTableSoA.freeSlot tbl hA,
+                                                  ConnectionTableSoA.freeSlot tbl hBNew,
+                                                  ConnectionTableSoA.freeSlot tbl hC with
+                                            | Ok (), Ok (), Ok (), Ok (), Ok (), Ok () -> ()
+                                            | _ -> fails <- fails + 1
+                                            if ConnectionTableSoA.activeCount tbl <> 0 || TxArenaCoalescer.activeSlices slab <> 0 then
+                                                fails <- fails + 1
+                                        | _ -> fails <- fails + 1
+                    | _ -> fails <- fails + 1
+                | _ -> fails <- fails + 1
+            | _ -> fails <- fails + 1
+        | _ -> fails <- fails + 1
+    | _ -> fails <- fails + 1
+
+    // 3d + B1: Graceful SIGTERM drain & hard deadline precedence (exact-deadline, post-deadline, pre-deadline)!
+    match ContainerLifecycle.createContainer 16 with
+    | Error _ -> fails <- fails + 1
+    | Ok c0 ->
+        match ContainerLifecycle.markReady c0 with
+        | Error _ -> fails <- fails + 1
+        | Ok cReady ->
+            // Scenario A: Clean drain before deadline (ExitStatus = 0)
+            match ContainerLifecycle.admitRequest cReady with
+            | Error _ -> fails <- fails + 1
+            | Ok cIn1 ->
+                match ContainerLifecycle.admitRequest cIn1 with
+                | Error _ -> fails <- fails + 1
+                | Ok cIn2 ->
+                    match ContainerLifecycle.onSigTerm cIn2 10000 5000 with
+                    | Error _ -> fails <- fails + 1
+                    | Ok cDrain ->
+                        if ContainerLifecycle.phase cDrain <> ContainerPhase.Draining || ContainerLifecycle.inFlight cDrain <> 2 then
+                            fails <- fails + 1
+                        match ContainerLifecycle.admitRequest cDrain with
+                        | Error ServerDraining -> ()
+                        | _ -> fails <- fails + 1
+                        match ContainerLifecycle.completeRequest cDrain 11000 with
+                        | Error _ -> fails <- fails + 1
+                        | Ok cDrain1 ->
+                            if ContainerLifecycle.phase cDrain1 <> ContainerPhase.Draining || ContainerLifecycle.inFlight cDrain1 <> 1 then
+                                fails <- fails + 1
+                            let cStill = ContainerLifecycle.pollDrain cDrain1 12000
+                            if ContainerLifecycle.phase cStill <> ContainerPhase.Draining then
+                                fails <- fails + 1
+                            match ContainerLifecycle.completeRequest cStill 13000 with
+                            | Error _ -> fails <- fails + 1
+                            | Ok cCleanStop ->
+                                if not (ContainerLifecycle.isStopped cCleanStop)
+                                   || ContainerLifecycle.exitStatus cCleanStop <> EXIT_CLEAN
+                                   || ContainerLifecycle.inFlight cCleanStop <> 0
+                                   || cCleanStop.Drain.Phase <> DrainPhase.DrainClosed then
+                                    fails <- fails + 1
+
+            // Scenario B (B1): DrainDeadlineMs = 23000 with 1 in-flight request:
+            // Compare exact-deadline (23000), post-deadline (23001), and pre-deadline (22999) for BOTH completeRequest and pollDrain!
+            match ContainerLifecycle.admitRequest cReady with
+            | Error _ -> fails <- fails + 1
+            | Ok cS1 ->
+                match ContainerLifecycle.admitRequest cS1 with
+                | Error _ -> fails <- fails + 1
+                | Ok cS2 ->
+                    match ContainerLifecycle.onSigTerm cS2 20000 3000 with
+                    | Error _ -> fails <- fails + 1
+                    | Ok cSDrain ->
+                        match ContainerLifecycle.completeRequest cSDrain 21000 with
+                        | Error _ -> fails <- fails + 1
+                        | Ok cOneLeft ->
+                            if ContainerLifecycle.phase cOneLeft <> ContainerPhase.Draining
+                               || ContainerLifecycle.inFlight cOneLeft <> 1
+                               || cOneLeft.DrainDeadlineMs <> 23000 then
+                                fails <- fails + 1
+
+                            // B1-pre (nowMs = DrainDeadlineMs - 1 = 22999):
+                            // pollDrain stays Draining; completeRequest cleanly stops with ExitStatus = 0, InFlight = 0!
+                            let cPollPre = ContainerLifecycle.pollDrain cOneLeft 22999
+                            if ContainerLifecycle.phase cPollPre <> ContainerPhase.Draining || ContainerLifecycle.inFlight cPollPre <> 1 then
+                                fails <- fails + 1
+                            match ContainerLifecycle.completeRequest cOneLeft 22999 with
+                            | Error _ -> fails <- fails + 1
+                            | Ok cCompPre ->
+                                if not (ContainerLifecycle.isStopped cCompPre)
+                                   || ContainerLifecycle.exitStatus cCompPre <> EXIT_CLEAN
+                                   || ContainerLifecycle.inFlight cCompPre <> 0
+                                   || cCompPre.Drain.Phase <> DrainPhase.DrainClosed then
+                                    fails <- fails + 1
+
+                            // B1-exact (nowMs = DrainDeadlineMs = 23000):
+                            // BOTH pollDrain and completeRequest MUST produce Stopped + ExitStatus = 124 + InFlight = 1!
+                            let cPollExact = ContainerLifecycle.pollDrain cOneLeft 23000
+                            if not (ContainerLifecycle.isStopped cPollExact)
+                               || ContainerLifecycle.exitStatus cPollExact <> EXIT_DRAIN_TIMEOUT
+                               || ContainerLifecycle.inFlight cPollExact <> 1
+                               || cPollExact.Drain.Phase <> DrainPhase.DrainClosed then
+                                fails <- fails + 1
+                            match ContainerLifecycle.completeRequest cOneLeft 23000 with
+                            | Error _ -> fails <- fails + 1
+                            | Ok cCompExact ->
+                                if not (ContainerLifecycle.isStopped cCompExact)
+                                   || ContainerLifecycle.exitStatus cCompExact <> EXIT_DRAIN_TIMEOUT
+                                   || ContainerLifecycle.inFlight cCompExact <> 1
+                                   || cCompExact.Drain.Phase <> DrainPhase.DrainClosed then
+                                    fails <- fails + 1
+
+                            // B1-post (nowMs = DrainDeadlineMs + 1 = 23001):
+                            // BOTH pollDrain and completeRequest MUST produce Stopped + ExitStatus = 124 + InFlight = 1!
+                            let cPollPost = ContainerLifecycle.pollDrain cOneLeft 23001
+                            if not (ContainerLifecycle.isStopped cPollPost)
+                               || ContainerLifecycle.exitStatus cPollPost <> EXIT_DRAIN_TIMEOUT
+                               || ContainerLifecycle.inFlight cPollPost <> 1
+                               || cPollPost.Drain.Phase <> DrainPhase.DrainClosed then
+                                fails <- fails + 1
+                            match ContainerLifecycle.completeRequest cOneLeft 23001 with
+                            | Error _ -> fails <- fails + 1
+                            | Ok cCompPost ->
+                                if not (ContainerLifecycle.isStopped cCompPost)
+                                   || ContainerLifecycle.exitStatus cCompPost <> EXIT_DRAIN_TIMEOUT
+                                   || ContainerLifecycle.inFlight cCompPost <> 1
+                                   || cCompPost.Drain.Phase <> DrainPhase.DrainClosed then
+                                    fails <- fails + 1
+                                // Further completeRequest on Stopped container rejected!
+                                match ContainerLifecycle.completeRequest cCompPost 23002 with
+                                | Error InvalidLifecycleTransition -> ()
+                                | _ -> fails <- fails + 1
+
+    fails
+
+[<EntryPoint>]
+let main (argv: string array) : int =
+    let scale =
+        if argv.Length >= 1 && argv.[0] = "--2m" then 2
+        else 1
+    let f1 = testMillionRequests scale
+    let f2 = testNegativeControls ()
+    let f3 = testFaultInjectionControls ()
+    let total = f1 + f2 + f3
+    if total = 0 then
+        Console.writeln $"HttpServerEngineTests: ALL PASSED (scale={scale}M millionReqs={f1} negatives={f2} faultInject={f3})"
+        0
+    else
+        Console.ewriteln $"HttpServerEngineTests: FAILED (scale={scale}M millionReqs={f1} negatives={f2} faultInject={f3})"
+        1

@@ -1,0 +1,412 @@
+///{ Stratum 6 (Http/Server): Cloudflare Container lifecycle coordinator wired to Contracts/Lifecycle
+     DrainState, readiness/liveness probe handler (`/healthz`, `/readyz`), `onSigTerm` graceful drain
+     with deterministic hard deadline preceding late request completion, in-flight request accounting,
+     deterministic 503 + `Connection: close` rejection during drain, and inline ProofKernel runtime
+     phase/exit-status contracts (Fidelity.Transport #21, TR-002, TR-003, TR-004, TR-018, TR-023, TR-024, TR-025).
+     Provenance: Aligned with twelve-dollar-server-challenge
+     (git HEAD 1ee7693e17a1e8e2a98fee49901175de05d0f91e,
+      submissions/clef-ubuntu-braidpoint/src/Http.clef emitHealthResponse)
+     and Fidelity.Transport Contracts/Lifecycle DrainState.
+     100% Pure-NTU Zone A Clef: zero FFI, zero OS bindings, zero per-request heap allocations.
+}///
+module Fidelity.Transport.Http.Server.ContainerLifecycle
+
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Contracts.Lifecycle
+open Fidelity.Transport.Http.Core.HttpTypes
+open Fidelity.Transport.Http.Core.UtcClock
+open Fidelity.Transport.Http.Core.RespSpan
+open Fidelity.Transport.Http.Server.ServerHandles
+open Fidelity.Transport.Http.Server.PerRequestArena
+
+let literal NS_PER_MS = 1000000
+let literal MAX_CONTAINER_MS = 1000000000000
+let literal EXIT_CLEAN = 0
+let literal EXIT_DRAIN_TIMEOUT = 124
+
+/// Monotonic Cloudflare Container lifecycle phase (`Starting -> Ready -> Draining -> Stopped`).
+type ContainerPhase =
+    | Starting = 0
+    | Ready = 1
+    | Draining = 2
+    | Stopped = 3
+
+/// Classified container health/readiness probe target.
+type ProbeKind =
+    | ProbeHealthz = 0
+    | ProbeReadyz = 1
+    | ProbeUnknown = 2
+
+/// Immutable value-type container lifecycle state synchronized with `Contracts.Lifecycle.DrainState`.
+type ContainerState : struct = {
+    Phase: ContainerPhase
+    MaxConnections: int
+    InFlightRequests: int
+    DrainDeadlineMs: int
+    ExitStatus: int
+    Drain: DrainState
+}
+    invariant (0 < MaxConnections && MaxConnections <= MAX_TABLE_CONNECTIONS
+               && 0 <= InFlightRequests && InFlightRequests <= MaxConnections
+               && 0 <= DrainDeadlineMs && DrainDeadlineMs <= MAX_CONTAINER_MS
+               && (ExitStatus = EXIT_CLEAN || ExitStatus = EXIT_DRAIN_TIMEOUT))
+
+signature
+    val transitionReady (st: ContainerState) : ContainerState
+    val transitionAdmit (st: ContainerState) (nextDrain: DrainState) : ContainerState
+    val transitionDraining (st: ContainerState) (deadlineMs: int) (drainSt: DrainState) : ContainerState
+    val transitionDrainComplete (st: ContainerState) (nowMs: int) (nextDrain: DrainState) : ContainerState
+    val createContainer (maxConnections: int) : Result<ContainerState, ServerError>
+    val markReady (st: ContainerState) : Result<ContainerState, ServerError>
+    val phase (st: ContainerState) : ContainerPhase
+    val inFlight (st: ContainerState) : int
+    val isAcceptingRequests (st: ContainerState) : bool
+    val isStopped (st: ContainerState) : bool
+    val exitStatus (st: ContainerState) : int
+    val classifyProbePath (buf: ReadOnlyView<int>) (off: int) (len: int) : ProbeKind
+    val probeStatusCode (st: ContainerState) (kind: ProbeKind) : int
+    val handleProbe (st: ContainerState) (kind: ProbeKind) (dst: View<int>) (cur: Cursor) (epochSec: int) (dateCache: HttpDateCache) : int * RespSpan * Cursor
+    val admitRequest (st: ContainerState) : Result<ContainerState, ServerError>
+    val completeRequest (st: ContainerState) (nowMs: int) : Result<ContainerState, ServerError>
+    val onSigTerm (st: ContainerState) (nowMs: int) (drainWindowMs: int) : Result<ContainerState, ServerError>
+    val pollDrain (st: ContainerState) (nowMs: int) : ContainerState
+    val formatDrainingRejectResponse (dst: View<int>) (cur: Cursor) (epochSec: int) (dateCache: HttpDateCache) : RespSpan * Cursor
+    val formatAdmissionLimitResponse (dst: View<int>) (cur: Cursor) (epochSec: int) (dateCache: HttpDateCache) : RespSpan * Cursor
+    val formatArenaExhaustedResponse (purpose: ArenaAllocPurpose) (dst: View<int>) (cur: Cursor) (epochSec: int) (dateCache: HttpDateCache) : int * RespSpan * Cursor
+end
+module ContainerLifecycle : gradeZero =
+    // Pre-allocated static header & JSON body constants (zero per-request heap allocations).
+    let noExtraHeaders : HttpHeader array = Array.zeroCreate 0
+    let connCloseHeaders : HttpHeader array = [ { Name = "Connection"; Value = "close" } ]
+
+    // `{"status":"ok"}` (15 bytes)
+    let bodyHealthOk : int array =
+        [ 123; 34; 115; 116; 97; 116; 117; 115; 34; 58; 34; 111; 107; 34; 125 ]
+
+    // `{"status":"ready"}` (18 bytes)
+    let bodyReadyOk : int array =
+        [ 123; 34; 115; 116; 97; 116; 117; 115; 34; 58; 34; 114; 101; 97; 100; 121; 34; 125 ]
+
+    // `{"status":"unavailable"}` (24 bytes)
+    let bodyUnavailable : int array =
+        [ 123; 34; 115; 116; 97; 116; 117; 115; 34; 58; 34; 117; 110; 97; 118; 97; 105; 108; 97; 98; 108; 101; 34; 125 ]
+
+    // `{"error":"not found"}` (21 bytes)
+    let bodyNotFound : int array =
+        [ 123; 34; 101; 114; 114; 111; 114; 34; 58; 34; 110; 111; 116; 32; 102; 111; 117; 110; 100; 34; 125 ]
+
+    // `{"error":"server draining"}` (27 bytes)
+    let bodyDraining : int array =
+        [ 123; 34; 101; 114; 114; 111; 114; 34; 58; 34; 115; 101; 114; 118; 101; 114; 32; 100; 114; 97; 105; 110; 105; 110; 103; 34; 125 ]
+
+    // `{"error":"admission limit reached"}` (35 bytes)
+    let bodyAdmissionLimit : int array =
+        [ 123; 34; 101; 114; 114; 111; 114; 34; 58; 34; 97; 100; 109; 105; 115; 115; 105; 111; 110; 32; 108; 105; 109; 105; 116; 32; 114; 101; 97; 99; 104; 101; 100; 34; 125 ]
+
+    // `{"error":"arena exhausted"}` (27 bytes)
+    let bodyArenaExhausted : int array =
+        [ 123; 34; 101; 114; 114; 111; 114; 34; 58; 34; 97; 114; 101; 110; 97; 32; 101; 120; 104; 97; 117; 115; 116; 101; 100; 34; 125 ]
+
+    /// Runtime `Starting -> Ready` transition proved directly by ProofKernel.
+    let transitionReady (st: ContainerState) : ContainerState =
+        require (st.Phase = ContainerPhase.Starting)
+        ensure (fun r ->
+            r.Phase = ContainerPhase.Ready
+            && int r.Phase > int st.Phase
+            && r.MaxConnections = st.MaxConnections
+            && r.InFlightRequests = st.InFlightRequests)
+        {
+            Phase = ContainerPhase.Ready
+            MaxConnections = st.MaxConnections
+            InFlightRequests = st.InFlightRequests
+            DrainDeadlineMs = st.DrainDeadlineMs
+            ExitStatus = st.ExitStatus
+            Drain = st.Drain
+        }
+
+    /// Runtime in-flight admission transition proved directly by ProofKernel.
+    let transitionAdmit (st: ContainerState) (nextDrain: DrainState) : ContainerState =
+        require (st.Phase = ContainerPhase.Ready && st.InFlightRequests < st.MaxConnections)
+        ensure (fun r ->
+            r.Phase = ContainerPhase.Ready
+            && r.InFlightRequests = st.InFlightRequests + 1
+            && r.InFlightRequests <= r.MaxConnections)
+        let nextInFlight = st.InFlightRequests + 1
+        {
+            Phase = ContainerPhase.Ready
+            MaxConnections = st.MaxConnections
+            InFlightRequests = nextInFlight
+            DrainDeadlineMs = st.DrainDeadlineMs
+            ExitStatus = st.ExitStatus
+            Drain = nextDrain
+        }
+
+    /// Runtime `Starting|Ready -> Draining` transition proved directly by ProofKernel.
+    let transitionDraining (st: ContainerState) (deadlineMs: int) (drainSt: DrainState) : ContainerState =
+        require ((st.Phase = ContainerPhase.Starting || st.Phase = ContainerPhase.Ready)
+                 && 0 <= deadlineMs && deadlineMs <= MAX_CONTAINER_MS)
+        ensure (fun r ->
+            r.Phase = ContainerPhase.Draining
+            && int r.Phase > int st.Phase
+            && r.DrainDeadlineMs = deadlineMs
+            && r.InFlightRequests = st.InFlightRequests
+            && r.ExitStatus = EXIT_CLEAN)
+        {
+            Phase = ContainerPhase.Draining
+            MaxConnections = st.MaxConnections
+            InFlightRequests = st.InFlightRequests
+            DrainDeadlineMs = deadlineMs
+            ExitStatus = EXIT_CLEAN
+            Drain = drainSt
+        }
+
+    /// Runtime draining completion transition proved directly by ProofKernel (TR-024):
+    /// evaluates hard deadline expiry (`nowMs >= st.DrainDeadlineMs`) BEFORE decrementing `InFlightRequests`,
+    /// guaranteeing identical timeout (`Stopped`, `ExitStatus = 124`) vs clean drain (`Stopped`, `ExitStatus = 0`)
+    /// semantics regardless of whether `completeRequest` or `pollDrain` runs first.
+    let transitionDrainComplete (st: ContainerState) (nowMs: int) (nextDrain: DrainState) : ContainerState =
+        require (st.Phase = ContainerPhase.Draining && st.InFlightRequests > 0 && 0 <= nowMs)
+        ensure (fun r ->
+            int r.Phase >= int st.Phase
+            && ((nowMs >= st.DrainDeadlineMs
+                 && r.Phase = ContainerPhase.Stopped
+                 && r.ExitStatus = EXIT_DRAIN_TIMEOUT
+                 && r.InFlightRequests = st.InFlightRequests)
+                || (nowMs < st.DrainDeadlineMs && st.InFlightRequests = 1
+                    && r.Phase = ContainerPhase.Stopped
+                    && r.ExitStatus = EXIT_CLEAN
+                    && r.InFlightRequests = 0)
+                || (nowMs < st.DrainDeadlineMs && st.InFlightRequests > 1
+                    && r.Phase = ContainerPhase.Draining
+                    && r.InFlightRequests = st.InFlightRequests - 1)))
+        if nowMs >= st.DrainDeadlineMs then
+            {
+                Phase = ContainerPhase.Stopped
+                MaxConnections = st.MaxConnections
+                InFlightRequests = st.InFlightRequests
+                DrainDeadlineMs = st.DrainDeadlineMs
+                ExitStatus = EXIT_DRAIN_TIMEOUT
+                Drain = Lifecycle.finishClose st.Drain
+            }
+        else
+            let nextInFlight = st.InFlightRequests - 1
+            if nextInFlight = 0 then
+                {
+                    Phase = ContainerPhase.Stopped
+                    MaxConnections = st.MaxConnections
+                    InFlightRequests = 0
+                    DrainDeadlineMs = st.DrainDeadlineMs
+                    ExitStatus = EXIT_CLEAN
+                    Drain = Lifecycle.finishClose nextDrain
+                }
+            else
+                {
+                    Phase = ContainerPhase.Draining
+                    MaxConnections = st.MaxConnections
+                    InFlightRequests = nextInFlight
+                    DrainDeadlineMs = st.DrainDeadlineMs
+                    ExitStatus = st.ExitStatus
+                    Drain = nextDrain
+                }
+
+    let createContainer (maxConnections: int) : Result<ContainerState, ServerError> =
+        if maxConnections <= 0 || maxConnections > MAX_TABLE_CONNECTIONS then
+            Error InvalidArgument
+        else
+            Ok {
+                Phase = ContainerPhase.Starting
+                MaxConnections = maxConnections
+                InFlightRequests = 0
+                DrainDeadlineMs = 0
+                ExitStatus = EXIT_CLEAN
+                Drain = Lifecycle.openDrain ()
+            }
+
+    let markReady (st: ContainerState) : Result<ContainerState, ServerError> =
+        if st.Phase <> ContainerPhase.Starting then
+            Error InvalidLifecycleTransition
+        else
+            Ok (transitionReady st)
+
+    let phase (st: ContainerState) : ContainerPhase =
+        st.Phase
+
+    let inFlight (st: ContainerState) : int =
+        ensure (fun r -> 0 <= r && r <= st.MaxConnections)
+        st.InFlightRequests
+
+    let isAcceptingRequests (st: ContainerState) : bool =
+        st.Phase = ContainerPhase.Ready && st.InFlightRequests < st.MaxConnections
+
+    let isStopped (st: ContainerState) : bool =
+        st.Phase = ContainerPhase.Stopped
+
+    let exitStatus (st: ContainerState) : int =
+        ensure (fun r -> r = EXIT_CLEAN || r = EXIT_DRAIN_TIMEOUT)
+        st.ExitStatus
+
+    let bytesEqLiteral (buf: ReadOnlyView<int>) (off: int) (len: int) (lit: string) : bool =
+        if off < 0 || len < 0 || len <> lit.Length || off > View.length buf || len > View.length buf - off then
+            false
+        else
+            let mutable eq = true
+            let mutable i = 0
+            while i < len && eq do
+                invariant (0 <= i && i <= len)
+                decreases (len - i)
+                if buf.[off + i] <> int lit.[i] then
+                    eq <- false
+                i <- i + 1
+            eq
+
+    let classifyProbePath (buf: ReadOnlyView<int>) (off: int) (len: int) : ProbeKind =
+        if bytesEqLiteral buf off len "/healthz" then
+            ProbeKind.ProbeHealthz
+        elif bytesEqLiteral buf off len "/readyz" then
+            ProbeKind.ProbeReadyz
+        else
+            ProbeKind.ProbeUnknown
+
+    let probeStatusCode (st: ContainerState) (kind: ProbeKind) : int =
+        ensure (fun r -> r = 200 || r = 503 || r = 404)
+        match kind with
+        | ProbeKind.ProbeHealthz | ProbeKind.ProbeReadyz ->
+            if st.Phase = ContainerPhase.Ready then 200 else 503
+        | _ -> 404
+
+    let handleProbe (st: ContainerState) (kind: ProbeKind) (dst: View<int>) (cur: Cursor) (epochSec: int) (dateCache: HttpDateCache) : int * RespSpan * Cursor =
+        let code = probeStatusCode st kind
+        if code = 200 then
+            let bodyArr =
+                match kind with
+                | ProbeKind.ProbeReadyz -> bodyReadyOk
+                | _ -> bodyHealthOk
+            let bodyRo = View.asReadOnly (View.ofArray bodyArr)
+            let (span, nextCur) =
+                RespSpan.formatResponse dst cur Http11 200 epochSec dateCache "application/json" noExtraHeaders bodyRo 0 bodyArr.Length
+            (200, span, nextCur)
+        elif code = 503 then
+            let bodyRo = View.asReadOnly (View.ofArray bodyUnavailable)
+            let (span, nextCur) =
+                RespSpan.formatResponse dst cur Http11 503 epochSec dateCache "application/json" connCloseHeaders bodyRo 0 bodyUnavailable.Length
+            (503, span, nextCur)
+        else
+            let bodyRo = View.asReadOnly (View.ofArray bodyNotFound)
+            let (span, nextCur) =
+                RespSpan.formatResponse dst cur Http11 404 epochSec dateCache "application/json" noExtraHeaders bodyRo 0 bodyNotFound.Length
+            (404, span, nextCur)
+
+    let admitRequest (st: ContainerState) : Result<ContainerState, ServerError> =
+        if st.Phase = ContainerPhase.Draining then
+            Error ServerDraining
+        elif st.Phase <> ContainerPhase.Ready then
+            Error ServerNotReady
+        elif st.InFlightRequests >= st.MaxConnections then
+            Error AdmissionLimitReached
+        else
+            match Lifecycle.admitWork st.Drain with
+            | Error _ -> Error ServerDraining
+            | Ok nextDrain ->
+                Ok (transitionAdmit st nextDrain)
+
+    /// Completes an in-flight request. During `Draining`, checks hard deadline expiry (`nowMs >= DrainDeadlineMs`)
+    /// FIRST before decrementing `InFlightRequests`, producing `Stopped` + `EXIT_DRAIN_TIMEOUT (124)` on expiry
+    /// and `Stopped` + `EXIT_CLEAN (0)` only when the last request completes strictly before `DrainDeadlineMs`.
+    let completeRequest (st: ContainerState) (nowMs: int) : Result<ContainerState, ServerError> =
+        if nowMs < 0 then
+            Error InvalidArgument
+        elif st.Phase = ContainerPhase.Stopped || st.InFlightRequests <= 0 then
+            Error InvalidLifecycleTransition
+        elif st.Phase = ContainerPhase.Draining then
+            if nowMs >= st.DrainDeadlineMs then
+                Ok (transitionDrainComplete st nowMs st.Drain)
+            else
+                match Lifecycle.completeWork st.Drain with
+                | Error _ -> Error InvalidLifecycleTransition
+                | Ok nextDrain ->
+                    Ok (transitionDrainComplete st nowMs nextDrain)
+        else
+            match Lifecycle.completeWork st.Drain with
+            | Error _ -> Error InvalidLifecycleTransition
+            | Ok nextDrain ->
+                let nextInFlight = st.InFlightRequests - 1
+                Ok {
+                    Phase = st.Phase
+                    MaxConnections = st.MaxConnections
+                    InFlightRequests = nextInFlight
+                    DrainDeadlineMs = st.DrainDeadlineMs
+                    ExitStatus = st.ExitStatus
+                    Drain = nextDrain
+                }
+
+    /// Transitions `Starting` or `Ready` -> `Draining`, binding `Contracts.Lifecycle.DrainState`
+    /// with a monotonic hard drain deadline `nowMs + drainWindowMs`.
+    let onSigTerm (st: ContainerState) (nowMs: int) (drainWindowMs: int) : Result<ContainerState, ServerError> =
+        if nowMs < 0 || drainWindowMs < 0 || nowMs > MAX_CONTAINER_MS || drainWindowMs > MAX_CONTAINER_MS - nowMs then
+            Error InvalidArgument
+        elif st.Phase = ContainerPhase.Stopped then
+            Error InvalidLifecycleTransition
+        elif st.Phase = ContainerPhase.Draining then
+            Ok st
+        elif st.Phase = ContainerPhase.Starting || st.Phase = ContainerPhase.Ready then
+            let deadlineMs = nowMs + drainWindowMs
+            match Lifecycle.deadlineAfter (nowMs * NS_PER_MS) (drainWindowMs * NS_PER_MS) with
+            | Error _ -> Error InvalidArgument
+            | Ok deadlineNs ->
+                match Lifecycle.beginDrain st.Drain deadlineNs with
+                | Error _ -> Error InvalidLifecycleTransition
+                | Ok drainSt ->
+                    Ok (transitionDraining st deadlineMs drainSt)
+        else
+            Error InvalidLifecycleTransition
+
+    /// Polls graceful drain progress against `nowMs` and `Contracts.Lifecycle.isDrained`.
+    /// Transitions to `Stopped` with `EXIT_CLEAN (0)` once `InFlightRequests = 0`, or
+    /// `EXIT_DRAIN_TIMEOUT (124)` if `nowMs >= DrainDeadlineMs` with stranded requests.
+    let pollDrain (st: ContainerState) (nowMs: int) : ContainerState =
+        ensure (fun r ->
+            int r.Phase >= int st.Phase
+            && ((st.Phase <> ContainerPhase.Draining && r.Phase = st.Phase && r.ExitStatus = st.ExitStatus)
+                || (st.Phase = ContainerPhase.Draining && st.InFlightRequests = 0
+                    && r.Phase = ContainerPhase.Stopped && r.ExitStatus = EXIT_CLEAN && r.InFlightRequests = 0)
+                || (st.Phase = ContainerPhase.Draining && st.InFlightRequests > 0 && nowMs >= st.DrainDeadlineMs
+                    && r.Phase = ContainerPhase.Stopped && r.ExitStatus = EXIT_DRAIN_TIMEOUT && r.InFlightRequests = st.InFlightRequests)
+                || (st.Phase = ContainerPhase.Draining && st.InFlightRequests > 0 && nowMs < st.DrainDeadlineMs
+                    && (r.Phase = ContainerPhase.Draining || (r.Phase = ContainerPhase.Stopped && r.ExitStatus = EXIT_DRAIN_TIMEOUT)))))
+        if st.Phase <> ContainerPhase.Draining then
+            st
+        elif st.InFlightRequests = 0 then
+            {
+                Phase = ContainerPhase.Stopped
+                MaxConnections = st.MaxConnections
+                InFlightRequests = 0
+                DrainDeadlineMs = st.DrainDeadlineMs
+                ExitStatus = EXIT_CLEAN
+                Drain = Lifecycle.finishClose st.Drain
+            }
+        elif nowMs >= st.DrainDeadlineMs || (nowMs >= 0 && nowMs <= MAX_CONTAINER_MS && Lifecycle.isDrained st.Drain (nowMs * NS_PER_MS)) then
+            {
+                Phase = ContainerPhase.Stopped
+                MaxConnections = st.MaxConnections
+                InFlightRequests = st.InFlightRequests
+                DrainDeadlineMs = st.DrainDeadlineMs
+                ExitStatus = EXIT_DRAIN_TIMEOUT
+                Drain = Lifecycle.finishClose st.Drain
+            }
+        else
+            st
+
+    let formatDrainingRejectResponse (dst: View<int>) (cur: Cursor) (epochSec: int) (dateCache: HttpDateCache) : RespSpan * Cursor =
+        let bodyRo = View.asReadOnly (View.ofArray bodyDraining)
+        RespSpan.formatResponse dst cur Http11 503 epochSec dateCache "application/json" connCloseHeaders bodyRo 0 bodyDraining.Length
+
+    let formatAdmissionLimitResponse (dst: View<int>) (cur: Cursor) (epochSec: int) (dateCache: HttpDateCache) : RespSpan * Cursor =
+        let bodyRo = View.asReadOnly (View.ofArray bodyAdmissionLimit)
+        RespSpan.formatResponse dst cur Http11 503 epochSec dateCache "application/json" connCloseHeaders bodyRo 0 bodyAdmissionLimit.Length
+
+    let formatArenaExhaustedResponse (purpose: ArenaAllocPurpose) (dst: View<int>) (cur: Cursor) (epochSec: int) (dateCache: HttpDateCache) : int * RespSpan * Cursor =
+        let code = PerRequestArena.exhaustedStatusCode purpose
+        let bodyRo = View.asReadOnly (View.ofArray bodyArenaExhausted)
+        let (span, nextCur) =
+            RespSpan.formatResponse dst cur Http11 code epochSec dateCache "application/json" connCloseHeaders bodyRo 0 bodyArenaExhausted.Length
+        (code, span, nextCur)

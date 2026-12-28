@@ -1,0 +1,1097 @@
+///{ Stratum 6 (Http/Server): Contiguous TX slab coalescer owning its backing buffer directly
+     with auto-issued monotonically unique `SlabId`, Tier-2 ProofKernel-verified pairwise
+     `View.disjoint` metadata SoA columns (`TxSlabColumnsSoA`), generation-aware live
+     `TxSliceBinding` attachment (`ReservationGen`), disjoint `View.disjoint` copy contracts,
+     pipelined HTTP/1.1 response coalescing, and sticky Cursor.Fault propagation including
+     `beginWriteBatch` bounds faults (Fidelity.Transport #21, TR-002, TR-003, TR-004, TR-007,
+     TR-018, TR-023, TR-025).
+     Provenance: Cherry-picked from twelve-dollar-server-challenge
+     (git HEAD 1ee7693e17a1e8e2a98fee49901175de05d0f91e,
+      submissions/clef-ubuntu-braidpoint/src/IoUring.clef TxArenaState / slab wrap-around protection +
+      submissions/clef-ubuntu-braidpoint/src/Main.clef drainRequestsSlice contiguous pipelined batching +
+      submissions/clef-ubuntu-braidpoint/src/Http.clef RespSpan response formatting).
+     100% Pure-NTU Zone A Clef: zero FFI, zero OS bindings, zero per-request heap allocations.
+}///
+module Fidelity.Transport.Http.Server.TxArenaCoalescer
+
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Http.Core.HttpTypes
+open Fidelity.Transport.Http.Core.UtcClock
+open Fidelity.Transport.Http.Core.RespSpan
+open Fidelity.Transport.Http.Server.ServerHandles
+
+let literal MAX_TX_SLICES = 65536
+let literal MAX_TX_SLICE_CAP = 16777216
+let literal MAX_TX_BACKING = 268435456
+let literal MAX_TX_GENERATION = 1000000000000
+
+/// Per-connection bounded TX slice reservation inside a unique `TxSlab` (`SlabId`) and owning
+/// connection (`OwnerSlot`, `OwnerGen`) at monotonic reservation generation `ReservationGen`.
+/// Statically disjoint from neighboring connections via fixed-stride partitions `[StartOffset .. StartOffset + Cap - 1]`.
+type ConnTxSlice : struct = {
+    SlabId: int
+    OwnerSlot: int
+    OwnerGen: int
+    SlotIndex: int
+    ReservationGen: int
+    StartOffset: int
+    Len: int
+    SentLen: int
+    Cap: int
+    BackingLen: int
+    Active: bool
+    Fault: FaultKind
+}
+    invariant (0 < SlabId && 0 <= OwnerSlot && OwnerSlot < MAX_TABLE_CONNECTIONS
+               && 0 < OwnerGen && OwnerGen <= MAX_GENERATION
+               && 0 <= SlotIndex && SlotIndex < MAX_TX_SLICES
+               && 0 < ReservationGen && ReservationGen <= MAX_TX_GENERATION
+               && 0 <= StartOffset && StartOffset <= MAX_TX_BACKING
+               && 0 <= SentLen && SentLen <= Len && Len <= Cap
+               && 0 < Cap && Cap <= MAX_TX_SLICE_CAP
+               && 0 < BackingLen && BackingLen <= MAX_TX_BACKING)
+
+/// Single contiguous write span produced by `beginWriteBatch` covering all coalesced unsent bytes.
+type TxWriteBatch : struct = {
+    SlabId: int
+    OwnerSlot: int
+    OwnerGen: int
+    BackingLen: int
+    Offset: int
+    EndOffset: int
+    Len: int
+    SlotIndex: int
+    ReservationGen: int
+}
+    invariant (0 < SlabId && 0 <= OwnerSlot && OwnerSlot < MAX_TABLE_CONNECTIONS
+               && 0 < OwnerGen && OwnerGen <= MAX_GENERATION
+               && 0 < BackingLen && BackingLen <= MAX_TX_BACKING
+               && 0 <= Offset && Offset <= BackingLen
+               && 0 <= EndOffset && EndOffset <= BackingLen
+               && 0 <= Len && Len <= MAX_TX_SLICE_CAP
+               && 0 <= SlotIndex && SlotIndex < MAX_TX_SLICES
+               && 0 < ReservationGen && ReservationGen <= MAX_TX_GENERATION)
+
+/// Relational ProofKernel slice allocation counts & slab layout metadata.
+type TxSlabCounts : struct = {
+    SlabId: int
+    BackingLen: int
+    TotalCap: int
+    MaxSlices: int
+    SliceCap: int
+    ActiveSlices: int
+    FreeSlices: int
+}
+    invariant (0 < SlabId && 0 < MaxSlices && MaxSlices <= MAX_TX_SLICES
+               && 0 < SliceCap && SliceCap <= MAX_TX_SLICE_CAP
+               && 0 < TotalCap && TotalCap <= BackingLen && BackingLen <= MAX_TX_BACKING
+               && 0 <= ActiveSlices && ActiveSlices <= MaxSlices
+               && FreeSlices = MaxSlices - ActiveSlices)
+
+/// Verified TX slab slice binding associating a live slab reservation (`SlabId`, `SlotIndex`,
+/// `ReservationGen`) with its exact owning connection handle (`OwnerSlot`, `OwnerGen`) and
+/// backing buffer extent (`0 <= StartOffset`, `0 <= Len <= Cap`, `StartOffset + Cap <= BackingLen`).
+type TxSliceBinding : struct = {
+    SlabId: int
+    OwnerSlot: int
+    OwnerGen: int
+    SlotIndex: int
+    ReservationGen: int
+    StartOffset: int
+    Len: int
+    Cap: int
+    BackingLen: int
+}
+    invariant (0 < SlabId && 0 <= OwnerSlot && OwnerSlot < MAX_TABLE_CONNECTIONS
+               && 0 < OwnerGen && OwnerGen <= MAX_GENERATION
+               && 0 <= SlotIndex && 0 < ReservationGen && ReservationGen <= MAX_TX_GENERATION
+               && 0 <= StartOffset && 0 <= Len && Len <= Cap
+               && 0 < Cap && Cap <= BackingLen - StartOffset)
+
+/// Tier-2 ProofKernel-verified SoA metadata columns for `TxSlab` (8 pairwise `View.disjoint` columns).
+type TxSlabColumnsSoA : structOfArrays(alignment = CacheLine) = {
+    SliceActive: View<int>
+    SliceGen: View<int>
+    SliceOwnerSlot: View<int>
+    SliceOwnerGen: View<int>
+    SliceLen: View<int>
+    SliceSent: View<int>
+    SliceFault: View<int>
+    SliceFreeNext: View<int>
+} invariant (
+    (SliceGen.Length = SliceActive.Length
+     && SliceOwnerSlot.Length = SliceActive.Length
+     && SliceOwnerGen.Length = SliceActive.Length
+     && SliceLen.Length = SliceActive.Length
+     && SliceSent.Length = SliceActive.Length
+     && SliceFault.Length = SliceActive.Length
+     && SliceFreeNext.Length = SliceActive.Length)
+    && ((View.disjoint SliceActive SliceGen && View.disjoint SliceActive SliceOwnerSlot
+         && View.disjoint SliceActive SliceOwnerGen && View.disjoint SliceActive SliceLen
+         && View.disjoint SliceActive SliceSent && View.disjoint SliceActive SliceFault
+         && View.disjoint SliceActive SliceFreeNext)
+        && (View.disjoint SliceGen SliceOwnerSlot && View.disjoint SliceGen SliceOwnerGen
+            && View.disjoint SliceGen SliceLen && View.disjoint SliceGen SliceSent
+            && View.disjoint SliceGen SliceFault && View.disjoint SliceGen SliceFreeNext))
+    && ((View.disjoint SliceOwnerSlot SliceOwnerGen && View.disjoint SliceOwnerSlot SliceLen
+         && View.disjoint SliceOwnerSlot SliceSent && View.disjoint SliceOwnerSlot SliceFault
+         && View.disjoint SliceOwnerSlot SliceFreeNext)
+        && (View.disjoint SliceOwnerGen SliceLen && View.disjoint SliceOwnerGen SliceSent
+            && View.disjoint SliceOwnerGen SliceFault && View.disjoint SliceOwnerGen SliceFreeNext))
+    && ((View.disjoint SliceLen SliceSent && View.disjoint SliceLen SliceFault
+         && View.disjoint SliceLen SliceFreeNext)
+        && (View.disjoint SliceSent SliceFault && View.disjoint SliceSent SliceFreeNext
+            && View.disjoint SliceFault SliceFreeNext))
+)
+
+signature
+    type TxSlab
+    val createTxSlab (maxSlices: int) (sliceCap: int) : Result<TxSlab, ServerError>
+    val slabId (slab: TxSlab) : int
+    val slabMaxSlices (slab: TxSlab) : int
+    val slabSliceCap (slab: TxSlab) : int
+    val backingLength (slab: TxSlab) : int
+    val requiredBackingBytes (slab: TxSlab) : int
+    val counts (slab: TxSlab) : TxSlabCounts
+    val activeSlices (slab: TxSlab) : int
+    val freeSlices (slab: TxSlab) : int
+    val pendingBytes (slice: ConnTxSlice) : int
+    val writableBytes (slice: ConnTxSlice) : int
+    val slicesAreDisjoint (a: ConnTxSlice) (b: ConnTxSlice) : bool
+    val txCountsAfterReserve (c: TxSlabCounts) : TxSlabCounts
+    val txCountsAfterRelease (c: TxSlabCounts) : TxSlabCounts
+    val mkReservedSlice (slabId: int) (owner: ConnHandle) (slot: int) (resGen: int) (startOff: int) (sliceCap: int) (backingLen: int) : ConnTxSlice
+    val mkAppendedSlice (slice: ConnTxSlice) (addedLen: int) (backingLen: int) : ConnTxSlice
+    val mkCommittedSlice (slice: ConnTxSlice) (written: int) (backingLen: int) : ConnTxSlice
+    val mkWriteBatch (slice: ConnTxSlice) (backingLen: int) : TxWriteBatch
+    val copyDisjointRange (src: ReadOnlyView<int>) (srcOff: int) (dst: View<int>) (dstOff: int) (len: int) : Result<int, ServerError>
+    val backingReadOnly (slab: TxSlab) : ReadOnlyView<int>
+    val readBackingByte (slab: TxSlab) (index: int) : Result<int, ServerError>
+    val copyBatchTo (slab: TxSlab) (owner: ConnHandle) (batch: TxWriteBatch) (dst: View<int>) (dstOff: int) : Result<int, ServerError>
+    val reserveSlice (slab: TxSlab) (owner: ConnHandle) : Result<ConnTxSlice, ServerError>
+    val releaseSlice (slab: TxSlab) (owner: ConnHandle) (slice: ConnTxSlice) : Result<unit, ServerError>
+    val validateSlice (slab: TxSlab) (owner: ConnHandle) (slice: ConnTxSlice) : Result<unit, ServerError>
+    val sliceBinding (slab: TxSlab) (owner: ConnHandle) (slice: ConnTxSlice) : Result<TxSliceBinding, ServerError>
+    val validateLiveBinding (slab: TxSlab) (owner: ConnHandle) (binding: TxSliceBinding) : Result<unit, ServerError>
+    val isBindingLive (slab: TxSlab) (owner: ConnHandle) (binding: TxSliceBinding) : bool
+    val appendSpan (slab: TxSlab) (owner: ConnHandle) (slice: ConnTxSlice) (src: ReadOnlyView<int>) (srcOff: int) (srcLen: int) : Result<ConnTxSlice, ServerError>
+    val appendCursorSpan (slab: TxSlab) (owner: ConnHandle) (slice: ConnTxSlice) (src: ReadOnlyView<int>) (srcCur: Cursor) (count: int) : Result<ConnTxSlice * Cursor, ServerError>
+    val appendHttp1Response (slab: TxSlab) (owner: ConnHandle) (slice: ConnTxSlice) (version: HttpVersion) (statusCode: int) (epochSec: int) (dateCache: HttpDateCache) (contentType: string) (extraHeaders: HttpHeader array) (body: ReadOnlyView<int>) (bodyOff: int) (bodyLen: int) : Result<ConnTxSlice * RespSpan, ServerError>
+    val beginWriteBatch (slab: TxSlab) (owner: ConnHandle) (slice: ConnTxSlice) : Result<TxWriteBatch, ServerError>
+    val compactSlice (slab: TxSlab) (owner: ConnHandle) (slice: ConnTxSlice) : Result<ConnTxSlice, ServerError>
+    val commitWrittenBytes (slab: TxSlab) (owner: ConnHandle) (slice: ConnTxSlice) (written: int) : Result<ConnTxSlice, ServerError>
+    val resetSlice (slab: TxSlab) (owner: ConnHandle) (slice: ConnTxSlice) : Result<ConnTxSlice, ServerError>
+end
+module TxArenaCoalescer : gradeZero =
+    /// Contiguous TX slab accumulator owning its fixed backing storage (`Backing`) and disjoint SoA
+    /// metadata columns (`Cols`). Sealed abstract type: external callers cannot read, mutate, construct,
+    /// or copy-update (`{ slabA with Backing = slabB.Backing }`) its representation (`CCS8461`).
+    type TxSlab = {
+        SlabId: int
+        BackingLen: int
+        TotalCap: int
+        Backing: int array
+        Cols: TxSlabColumnsSoA
+        mutable Counts: TxSlabCounts
+        mutable FreeHead: int
+    }
+    // Monotonically issued unique SlabId state (allocated once at module init; zero per-request allocation).
+    type SlabIdSeq = { mutable Next: int }
+    let slabIdSeq : SlabIdSeq = { Next = 1 }
+
+    let issueUniqueSlabId () : int =
+        ensure (fun r -> r >= 0)
+        let cur = slabIdSeq.Next
+        if cur <= 0 || cur >= MAX_TX_GENERATION then
+            0
+        else
+            slabIdSeq.Next <- cur + 1
+            cur
+
+    let faultFromInt (code: int) : FaultKind =
+        match code with
+        | 0 -> FaultKind.FaultNone
+        | 1 -> FaultKind.FaultTruncated
+        | 2 -> FaultKind.FaultBoundsExceeded
+        | 3 -> FaultKind.FaultInvalidSyntax
+        | 4 -> FaultKind.FaultLengthOverflow
+        | 5 -> FaultKind.FaultProtocolViolation
+        | 6 -> FaultKind.FaultChecksumMismatch
+        | 7 -> FaultKind.FaultReplayRejected
+        | 8 -> FaultKind.FaultDecompressionLimit
+        | _ -> FaultKind.FaultInvalidOctet
+
+    let slabColumnsSized (slab: TxSlab) (n: int) : bool =
+        let cols = slab.Cols
+        cols.SliceActive.Length >= n
+        && cols.SliceGen.Length >= n
+        && cols.SliceOwnerSlot.Length >= n
+        && cols.SliceOwnerGen.Length >= n
+        && cols.SliceLen.Length >= n
+        && cols.SliceSent.Length >= n
+        && cols.SliceFault.Length >= n
+        && cols.SliceFreeNext.Length >= n
+
+    /// Runtime disjointness check across two actual slice reservations proved directly by ProofKernel.
+    let slicesAreDisjoint (a: ConnTxSlice) (b: ConnTxSlice) : bool =
+        ensure (fun r -> r = false || a.StartOffset + a.Cap <= b.StartOffset || b.StartOffset + b.Cap <= a.StartOffset)
+        if a.StartOffset + a.Cap <= b.StartOffset then
+            true
+        elif b.StartOffset + b.Cap <= a.StartOffset then
+            true
+        else
+            false
+
+    /// Runtime slab reservation count transition proved directly by ProofKernel.
+    let txCountsAfterReserve (c: TxSlabCounts) : TxSlabCounts =
+        require (c.ActiveSlices < c.MaxSlices)
+        ensure (fun r ->
+            r.SlabId = c.SlabId
+            && r.BackingLen = c.BackingLen
+            && r.ActiveSlices = c.ActiveSlices + 1
+            && r.FreeSlices = c.FreeSlices - 1
+            && r.ActiveSlices <= r.MaxSlices
+            && r.FreeSlices = r.MaxSlices - r.ActiveSlices)
+        let nextAct = c.ActiveSlices + 1
+        let nextFree = c.FreeSlices - 1
+        {
+            SlabId = c.SlabId
+            BackingLen = c.BackingLen
+            TotalCap = c.TotalCap
+            MaxSlices = c.MaxSlices
+            SliceCap = c.SliceCap
+            ActiveSlices = nextAct
+            FreeSlices = nextFree
+        }
+
+    /// Runtime slab release count transition proved directly by ProofKernel.
+    let txCountsAfterRelease (c: TxSlabCounts) : TxSlabCounts =
+        require (c.ActiveSlices > 0)
+        ensure (fun r ->
+            r.SlabId = c.SlabId
+            && r.BackingLen = c.BackingLen
+            && r.ActiveSlices = c.ActiveSlices - 1
+            && r.FreeSlices = c.FreeSlices + 1
+            && 0 <= r.ActiveSlices
+            && r.FreeSlices = r.MaxSlices - r.ActiveSlices)
+        let nextAct = c.ActiveSlices - 1
+        let nextFree = c.FreeSlices + 1
+        {
+            SlabId = c.SlabId
+            BackingLen = c.BackingLen
+            TotalCap = c.TotalCap
+            MaxSlices = c.MaxSlices
+            SliceCap = c.SliceCap
+            ActiveSlices = nextAct
+            FreeSlices = nextFree
+        }
+
+    /// Runtime slice reservation constructor proved directly by ProofKernel:
+    /// enforces exact fixed-stride `StartOffset = slot * sliceCap`, `StartOffset + Cap <= backingLen`,
+    /// and binding to `(slabId, owner.Slot, owner.Generation, resGen, backingLen)`.
+    let mkReservedSlice
+        (slabId: int)
+        (owner: ConnHandle)
+        (slot: int)
+        (resGen: int)
+        (startOff: int)
+        (sliceCap: int)
+        (backingLen: int) : ConnTxSlice =
+        require (0 < slabId && 0 <= slot && slot < MAX_TX_SLICES
+                 && 0 < resGen && resGen <= MAX_TX_GENERATION
+                 && 0 < sliceCap && sliceCap <= MAX_TX_SLICE_CAP
+                 && 0 < backingLen && backingLen <= MAX_TX_BACKING
+                 && 0 <= startOff && startOff <= MAX_TX_BACKING && startOff = slot * sliceCap
+                 && startOff + sliceCap <= backingLen)
+        ensure (fun r ->
+            r.SlabId = slabId
+            && r.OwnerSlot = owner.Slot
+            && r.OwnerGen = owner.Generation
+            && r.SlotIndex = slot
+            && r.ReservationGen = resGen
+            && r.StartOffset = slot * sliceCap
+            && r.Len = 0
+            && r.SentLen = 0
+            && r.Cap = sliceCap
+            && r.BackingLen = backingLen
+            && r.StartOffset + r.Cap <= backingLen)
+        {
+            SlabId = slabId
+            OwnerSlot = owner.Slot
+            OwnerGen = owner.Generation
+            SlotIndex = slot
+            ReservationGen = resGen
+            StartOffset = startOff
+            Len = 0
+            SentLen = 0
+            Cap = sliceCap
+            BackingLen = backingLen
+            Active = true
+            Fault = FaultKind.FaultNone
+        }
+
+    /// Runtime append state transition proved directly by ProofKernel:
+    /// preserves ownership, `ReservationGen`, `BackingLen`, `0 <= SentLen <= Len <= Cap`, and backing bounds.
+    let mkAppendedSlice (slice: ConnTxSlice) (addedLen: int) (backingLen: int) : ConnTxSlice =
+        require (0 <= addedLen && addedLen <= slice.Cap - slice.Len
+                 && 0 < backingLen && backingLen <= MAX_TX_BACKING
+                 && slice.BackingLen = backingLen
+                 && slice.StartOffset <= backingLen
+                 && slice.Cap <= backingLen - slice.StartOffset)
+        ensure (fun r ->
+            r.SlabId = slice.SlabId
+            && r.OwnerSlot = slice.OwnerSlot
+            && r.OwnerGen = slice.OwnerGen
+            && r.SlotIndex = slice.SlotIndex
+            && r.ReservationGen = slice.ReservationGen
+            && r.StartOffset = slice.StartOffset
+            && r.SentLen = slice.SentLen
+            && r.Len = slice.Len + addedLen
+            && r.Cap = slice.Cap
+            && r.BackingLen = backingLen
+            && 0 <= r.SentLen && r.SentLen <= r.Len && r.Len <= r.Cap
+            && r.StartOffset + r.Cap <= backingLen)
+        let nextLen = slice.Len + addedLen
+        {
+            SlabId = slice.SlabId
+            OwnerSlot = slice.OwnerSlot
+            OwnerGen = slice.OwnerGen
+            SlotIndex = slice.SlotIndex
+            ReservationGen = slice.ReservationGen
+            StartOffset = slice.StartOffset
+            Len = nextLen
+            SentLen = slice.SentLen
+            Cap = slice.Cap
+            BackingLen = backingLen
+            Active = true
+            Fault = FaultKind.FaultNone
+        }
+
+    /// Runtime commit transition proved directly by ProofKernel:
+    /// full drain resets `(Len = 0, SentLen = 0)` in O(1); partial drain preserves `0 <= SentLen <= Len <= Cap`.
+    let mkCommittedSlice (slice: ConnTxSlice) (written: int) (backingLen: int) : ConnTxSlice =
+        require (0 <= written && written <= slice.Len - slice.SentLen
+                 && 0 < backingLen && backingLen <= MAX_TX_BACKING
+                 && slice.BackingLen = backingLen
+                 && slice.StartOffset <= backingLen
+                 && slice.Cap <= backingLen - slice.StartOffset)
+        ensure (fun r ->
+            r.SlabId = slice.SlabId
+            && r.OwnerSlot = slice.OwnerSlot
+            && r.OwnerGen = slice.OwnerGen
+            && r.ReservationGen = slice.ReservationGen
+            && r.StartOffset = slice.StartOffset
+            && r.Cap = slice.Cap
+            && r.BackingLen = backingLen
+            && 0 <= r.SentLen && r.SentLen <= r.Len && r.Len <= r.Cap
+            && r.StartOffset + r.Cap <= backingLen
+            && ((slice.SentLen + written = slice.Len && r.Len = 0 && r.SentLen = 0)
+                || (slice.SentLen + written < slice.Len && r.Len = slice.Len && r.SentLen = slice.SentLen + written)))
+        let nextSent = slice.SentLen + written
+        if nextSent = slice.Len then
+            {
+                SlabId = slice.SlabId
+                OwnerSlot = slice.OwnerSlot
+                OwnerGen = slice.OwnerGen
+                SlotIndex = slice.SlotIndex
+                ReservationGen = slice.ReservationGen
+                StartOffset = slice.StartOffset
+                Len = 0
+                SentLen = 0
+                Cap = slice.Cap
+                BackingLen = backingLen
+                Active = true
+                Fault = FaultKind.FaultNone
+            }
+        else
+            {
+                SlabId = slice.SlabId
+                OwnerSlot = slice.OwnerSlot
+                OwnerGen = slice.OwnerGen
+                SlotIndex = slice.SlotIndex
+                ReservationGen = slice.ReservationGen
+                StartOffset = slice.StartOffset
+                Len = slice.Len
+                SentLen = nextSent
+                Cap = slice.Cap
+                BackingLen = backingLen
+                Active = true
+                Fault = FaultKind.FaultNone
+            }
+
+    /// Runtime write-batch descriptor constructor proved directly by ProofKernel:
+    /// establishes `Offset = StartOffset + SentLen`, `EndOffset = StartOffset + Len <= backingLen`,
+    /// `Len = EndOffset - Offset`, and exact `ReservationGen` + `BackingLen`.
+    let mkWriteBatch (slice: ConnTxSlice) (backingLen: int) : TxWriteBatch =
+        require (0 < backingLen && backingLen <= MAX_TX_BACKING
+                 && slice.BackingLen = backingLen
+                 && slice.StartOffset <= backingLen
+                 && slice.Cap <= backingLen - slice.StartOffset)
+        ensure (fun r ->
+            r.SlabId = slice.SlabId
+            && r.OwnerSlot = slice.OwnerSlot
+            && r.OwnerGen = slice.OwnerGen
+            && r.BackingLen = backingLen
+            && r.ReservationGen = slice.ReservationGen
+            && r.Offset = slice.StartOffset + slice.SentLen
+            && r.EndOffset = slice.StartOffset + slice.Len
+            && r.Offset <= r.EndOffset
+            && r.EndOffset <= backingLen
+            && r.Len = slice.Len - slice.SentLen
+            && r.Len <= slice.Cap
+            && r.Len = r.EndOffset - r.Offset)
+        let batchOff = slice.StartOffset + slice.SentLen
+        let batchEnd = slice.StartOffset + slice.Len
+        let batchLen = batchEnd - batchOff
+        prove (0 <= batchOff && batchOff <= batchEnd && batchEnd <= backingLen
+               && 0 <= batchLen && batchLen <= slice.Cap && batchLen <= MAX_TX_SLICE_CAP
+               && batchLen = batchEnd - batchOff
+               && batchLen = slice.Len - slice.SentLen)
+        {
+            SlabId = slice.SlabId
+            OwnerSlot = slice.OwnerSlot
+            OwnerGen = slice.OwnerGen
+            BackingLen = backingLen
+            Offset = batchOff
+            EndOffset = batchEnd
+            Len = batchLen
+            SlotIndex = slice.SlotIndex
+            ReservationGen = slice.ReservationGen
+        }
+
+    /// Disjoint byte-range copy helper carrying an explicit ProofKernel `View.disjoint src dst` contract.
+    let copyDisjointRange (src: ReadOnlyView<int>) (srcOff: int) (dst: View<int>) (dstOff: int) (len: int) : Result<int, ServerError> =
+        require (View.disjoint src dst)
+        if srcOff < 0 || dstOff < 0 || len < 0
+           || srcOff > View.length src || len > View.length src - srcOff
+           || dstOff > View.length dst || len > View.length dst - dstOff then
+            Error InvalidArgument
+        else
+            let mutable i = 0
+            while i < len do
+                invariant (0 <= i && i <= len)
+                decreases (len - i)
+                dst.[dstOff + i] <- src.[srcOff + i]
+                i <- i + 1
+            Ok len
+
+    /// Allocates a new `TxSlab` with an internally issued monotonically unique `SlabId`, owning its
+    /// contiguous `Backing` buffer (`maxSlices * sliceCap` octets) and Tier-2 `View.disjoint` metadata
+    /// SoA columns (`TxSlabColumnsSoA`) once at startup.
+    let createTxSlab (maxSlices: int) (sliceCap: int) : Result<TxSlab, ServerError> =
+        if maxSlices <= 0 || maxSlices > MAX_TX_SLICES || sliceCap <= 0 || sliceCap > MAX_TX_SLICE_CAP then
+            Error InvalidArgument
+        elif maxSlices > MAX_TX_BACKING / sliceCap then
+            Error InvalidLayout
+        else
+            let totalCap = maxSlices * sliceCap
+            if totalCap <= 0 || totalCap > MAX_TX_BACKING then
+                Error InvalidLayout
+            else
+                let newSlabId = issueUniqueSlabId ()
+                if newSlabId <= 0 then
+                    Error AdmissionLimitReached
+                else
+                    let backing : int array = Array.zeroCreate totalCap
+                    let sActiveArr : int array = Array.zeroCreate maxSlices
+                    let sGenArr : int array = Array.zeroCreate maxSlices
+                    let sOwnerSlotArr : int array = Array.zeroCreate maxSlices
+                    let sOwnerGenArr : int array = Array.zeroCreate maxSlices
+                    let sLenArr : int array = Array.zeroCreate maxSlices
+                    let sSentArr : int array = Array.zeroCreate maxSlices
+                    let sFaultArr : int array = Array.zeroCreate maxSlices
+                    let sFreeNextArr : int array = Array.zeroCreate maxSlices
+                    let cols : TxSlabColumnsSoA = {
+                        SliceActive = View.ofArray sActiveArr
+                        SliceGen = View.ofArray sGenArr
+                        SliceOwnerSlot = View.ofArray sOwnerSlotArr
+                        SliceOwnerGen = View.ofArray sOwnerGenArr
+                        SliceLen = View.ofArray sLenArr
+                        SliceSent = View.ofArray sSentArr
+                        SliceFault = View.ofArray sFaultArr
+                        SliceFreeNext = View.ofArray sFreeNextArr
+                    }
+                    let mutable i = 0
+                    while i < maxSlices do
+                        invariant (0 <= i && i <= maxSlices)
+                        decreases (maxSlices - i)
+                        cols.SliceActive.[i] <- 0
+                        cols.SliceGen.[i] <- 1
+                        cols.SliceOwnerSlot.[i] <- -1
+                        cols.SliceOwnerGen.[i] <- 0
+                        cols.SliceLen.[i] <- 0
+                        cols.SliceSent.[i] <- 0
+                        cols.SliceFault.[i] <- int FaultKind.FaultNone
+                        cols.SliceFreeNext.[i] <- if i + 1 < maxSlices then i + 1 else -1
+                        i <- i + 1
+                    Ok {
+                        SlabId = newSlabId
+                        BackingLen = totalCap
+                        TotalCap = totalCap
+                        Backing = backing
+                        Cols = cols
+                        Counts = {
+                            SlabId = newSlabId
+                            BackingLen = totalCap
+                            TotalCap = totalCap
+                            MaxSlices = maxSlices
+                            SliceCap = sliceCap
+                            ActiveSlices = 0
+                            FreeSlices = maxSlices
+                        }
+                        FreeHead = 0
+                    }
+
+    let slabId (slab: TxSlab) : int =
+        ensure (fun r -> r > 0)
+        slab.Counts.SlabId
+
+    let slabMaxSlices (slab: TxSlab) : int =
+        ensure (fun r -> 0 < r && r <= MAX_TX_SLICES)
+        slab.Counts.MaxSlices
+
+    let slabSliceCap (slab: TxSlab) : int =
+        ensure (fun r -> 0 < r && r <= MAX_TX_SLICE_CAP)
+        slab.Counts.SliceCap
+
+    let backingLength (slab: TxSlab) : int =
+        ensure (fun r -> r > 0)
+        slab.Counts.BackingLen
+
+    let requiredBackingBytes (slab: TxSlab) : int =
+        ensure (fun r -> r > 0)
+        slab.Counts.TotalCap
+
+    let counts (slab: TxSlab) : TxSlabCounts =
+        slab.Counts
+
+    let activeSlices (slab: TxSlab) : int =
+        ensure (fun r -> 0 <= r && r <= slab.Counts.MaxSlices)
+        slab.Counts.ActiveSlices
+
+    let freeSlices (slab: TxSlab) : int =
+        ensure (fun r -> 0 <= r && r <= slab.Counts.MaxSlices)
+        slab.Counts.FreeSlices
+
+    let pendingBytes (slice: ConnTxSlice) : int =
+        ensure (fun r -> 0 <= r && r <= slice.Cap)
+        slice.Len - slice.SentLen
+
+    let writableBytes (slice: ConnTxSlice) : int =
+        ensure (fun r -> 0 <= r && r <= slice.Cap)
+        slice.Cap - slice.Len
+
+    let backingReadOnly (slab: TxSlab) : ReadOnlyView<int> =
+        View.asReadOnly (View.ofArray slab.Backing)
+
+    let readBackingByte (slab: TxSlab) (index: int) : Result<int, ServerError> =
+        if index < 0 || index >= slab.Backing.Length then
+            Error InvalidArgument
+        else
+            Ok slab.Backing.[index]
+
+    /// Copies a validated `TxWriteBatch` out of `slab`'s owned backing storage into `dst`.
+    let copyBatchTo (slab: TxSlab) (owner: ConnHandle) (batch: TxWriteBatch) (dst: View<int>) (dstOff: int) : Result<int, ServerError> =
+        let c = slab.Counts
+        let cols = slab.Cols
+        let backingLen = slab.Backing.Length
+        let slot = batch.SlotIndex
+        if batch.SlabId <> c.SlabId || slab.SlabId <> c.SlabId || batch.BackingLen <> backingLen || backingLen <> c.BackingLen then
+            Error InvalidLayout
+        elif batch.OwnerSlot <> owner.Slot || batch.OwnerGen <> owner.Generation then
+            Error StaleConnectionHandle
+        elif not (slabColumnsSized slab c.MaxSlices) || slot < 0 || slot >= c.MaxSlices then
+            Error InvalidSlotIndex
+        elif cols.SliceActive.[slot] = 0 || cols.SliceGen.[slot] <> batch.ReservationGen then
+            Error TxSliceNotOwned
+        elif cols.SliceOwnerSlot.[slot] <> owner.Slot || cols.SliceOwnerGen.[slot] <> owner.Generation then
+            Error StaleConnectionHandle
+        elif dstOff < 0 || dstOff > View.length dst || batch.Len > View.length dst - dstOff then
+            Error InvalidArgument
+        elif batch.Offset > backingLen || batch.Len > backingLen - batch.Offset then
+            Error (TxFault FaultKind.FaultBoundsExceeded)
+        else
+            let mutable i = 0
+            while i < batch.Len do
+                invariant (0 <= i && i <= batch.Len)
+                decreases (batch.Len - i)
+                dst.[dstOff + i] <- slab.Backing.[batch.Offset + i]
+                i <- i + 1
+            Ok batch.Len
+
+    let reserveSlice (slab: TxSlab) (owner: ConnHandle) : Result<ConnTxSlice, ServerError> =
+        let c = slab.Counts
+        let cols = slab.Cols
+        let backingLen = slab.Backing.Length
+        if backingLen <> c.BackingLen || slab.SlabId <> c.SlabId || backingLen < c.TotalCap then
+            Error InvalidLayout
+        elif not (slabColumnsSized slab c.MaxSlices) then
+            Error InvalidSlotIndex
+        elif c.ActiveSlices >= c.MaxSlices || c.FreeSlices <= 0 then
+            Error TxSlabExhausted
+        else
+            let slot = slab.FreeHead
+            if slot < 0 || slot >= c.MaxSlices then
+                Error TxSlabExhausted
+            elif cols.SliceActive.[slot] <> 0 then
+                Error TxSlabExhausted
+            else
+                let resGen = cols.SliceGen.[slot]
+                if resGen <= 0 || resGen >= MAX_TX_GENERATION then
+                    Error TxSliceNotOwned
+                else
+                    let sliceCap = c.SliceCap
+                    let startOff = slot * sliceCap
+                    if startOff < 0 || startOff > backingLen || sliceCap > backingLen - startOff then
+                        Error (TxFault FaultKind.FaultBoundsExceeded)
+                    else
+                        let slice = mkReservedSlice c.SlabId owner slot resGen startOff sliceCap backingLen
+                        let nextCounts = txCountsAfterReserve c
+                        prove (slice.SlabId = c.SlabId
+                               && slice.OwnerSlot = owner.Slot
+                               && slice.OwnerGen = owner.Generation
+                               && slice.ReservationGen = resGen
+                               && slice.BackingLen = backingLen
+                               && slice.StartOffset = slot * sliceCap
+                               && slice.StartOffset + slice.Cap <= backingLen)
+                        slab.FreeHead <- cols.SliceFreeNext.[slot]
+                        cols.SliceFreeNext.[slot] <- -1
+                        cols.SliceActive.[slot] <- 1
+                        cols.SliceOwnerSlot.[slot] <- owner.Slot
+                        cols.SliceOwnerGen.[slot] <- owner.Generation
+                        cols.SliceLen.[slot] <- 0
+                        cols.SliceSent.[slot] <- 0
+                        cols.SliceFault.[slot] <- int FaultKind.FaultNone
+                        slab.Counts <- nextCounts
+                        Ok slice
+
+    let releaseSlice (slab: TxSlab) (owner: ConnHandle) (slice: ConnTxSlice) : Result<unit, ServerError> =
+        let c = slab.Counts
+        let cols = slab.Cols
+        let backingLen = slab.Backing.Length
+        let slot = slice.SlotIndex
+        if slice.SlabId <> c.SlabId || slab.SlabId <> c.SlabId || slice.BackingLen <> c.BackingLen || backingLen <> c.BackingLen then
+            Error InvalidLayout
+        elif slice.OwnerSlot <> owner.Slot || slice.OwnerGen <> owner.Generation then
+            Error StaleConnectionHandle
+        elif not (slabColumnsSized slab c.MaxSlices) || slot < 0 || slot >= c.MaxSlices then
+            Error InvalidSlotIndex
+        else
+            let curGen = cols.SliceGen.[slot]
+            if cols.SliceActive.[slot] = 0 then
+                if slice.ReservationGen < MAX_TX_GENERATION && slice.ReservationGen + 1 = curGen then
+                    Error DoubleFree
+                else
+                    Error TxSliceNotOwned
+            elif not slice.Active || curGen <> slice.ReservationGen then
+                Error TxSliceNotOwned
+            elif cols.SliceOwnerSlot.[slot] <> owner.Slot || cols.SliceOwnerGen.[slot] <> owner.Generation then
+                Error StaleConnectionHandle
+            elif c.ActiveSlices <= 0 || curGen <= 0 || curGen >= MAX_TX_GENERATION then
+                Error DoubleFree
+            else
+                let nextCounts = txCountsAfterRelease c
+                cols.SliceGen.[slot] <- curGen + 1
+                cols.SliceActive.[slot] <- 0
+                cols.SliceOwnerSlot.[slot] <- -1
+                cols.SliceOwnerGen.[slot] <- 0
+                cols.SliceLen.[slot] <- 0
+                cols.SliceSent.[slot] <- 0
+                cols.SliceFault.[slot] <- int FaultKind.FaultNone
+                cols.SliceFreeNext.[slot] <- slab.FreeHead
+                slab.FreeHead <- slot
+                slab.Counts <- nextCounts
+                Ok ()
+
+    let recordStickyFault (slab: TxSlab) (slot: int) (reason: FaultKind) : FaultKind =
+        let cols = slab.Cols
+        let actual =
+            if reason = FaultKind.FaultNone then FaultKind.FaultProtocolViolation
+            else reason
+        if slot >= 0 && slot < cols.SliceFault.Length then
+            let cur = faultFromInt cols.SliceFault.[slot]
+            if cur <> FaultKind.FaultNone then
+                cur
+            else
+                cols.SliceFault.[slot] <- int actual
+                actual
+        else
+            actual
+
+    /// Validates slab ownership and live reservation generation without checking slice bounds fields,
+    /// enabling `beginWriteBatch` to originate a sticky fault on owned-slot bounds corruption while
+    /// never mutating live slots on cross-slab / cross-owner / stale-generation probes.
+    let validateSliceOwnership (slab: TxSlab) (owner: ConnHandle) (slice: ConnTxSlice) : Result<unit, ServerError> =
+        let c = slab.Counts
+        let cols = slab.Cols
+        let backingLen = slab.Backing.Length
+        let slot = slice.SlotIndex
+        if slice.SlabId <> c.SlabId || slab.SlabId <> c.SlabId || backingLen <> c.BackingLen then
+            Error InvalidLayout
+        elif slice.OwnerSlot <> owner.Slot || slice.OwnerGen <> owner.Generation then
+            Error StaleConnectionHandle
+        elif not slice.Active || not (slabColumnsSized slab c.MaxSlices) || slot < 0 || slot >= c.MaxSlices then
+            Error TxSliceNotOwned
+        elif cols.SliceActive.[slot] = 0 || cols.SliceGen.[slot] <> slice.ReservationGen then
+            Error TxSliceNotOwned
+        elif cols.SliceOwnerSlot.[slot] <> owner.Slot || cols.SliceOwnerGen.[slot] <> owner.Generation then
+            Error StaleConnectionHandle
+        else
+            let storedFault = faultFromInt cols.SliceFault.[slot]
+            if storedFault <> FaultKind.FaultNone then
+                Error (TxFault storedFault)
+            elif slice.Fault <> FaultKind.FaultNone then
+                Error (TxFault slice.Fault)
+            else
+                Ok ()
+
+    let validateSlice (slab: TxSlab) (owner: ConnHandle) (slice: ConnTxSlice) : Result<unit, ServerError> =
+        match validateSliceOwnership slab owner slice with
+        | Error e -> Error e
+        | Ok () ->
+            let c = slab.Counts
+            let cols = slab.Cols
+            let backingLen = slab.Backing.Length
+            let slot = slice.SlotIndex
+            if slice.BackingLen <> backingLen then
+                Error InvalidLayout
+            elif slice.Cap <> c.SliceCap || slice.StartOffset <> slot * c.SliceCap then
+                Error (TxFault FaultKind.FaultBoundsExceeded)
+            elif slice.StartOffset > backingLen || slice.Cap > backingLen - slice.StartOffset then
+                Error (TxFault FaultKind.FaultBoundsExceeded)
+            elif slice.Len <> cols.SliceLen.[slot] || slice.SentLen <> cols.SliceSent.[slot] then
+                Error TxSliceNotOwned
+            else
+                Ok ()
+
+    /// Produces a generation-aware verified `TxSliceBinding` bound to `slab.SlabId`, `owner`,
+    /// `slice.ReservationGen`, and `slab.Backing.Length`.
+    let sliceBinding (slab: TxSlab) (owner: ConnHandle) (slice: ConnTxSlice) : Result<TxSliceBinding, ServerError> =
+        match validateSlice slab owner slice with
+        | Error e -> Error e
+        | Ok () ->
+            let backingLen = slab.Backing.Length
+            if slice.StartOffset > backingLen || slice.Cap > backingLen - slice.StartOffset then
+                let f = recordStickyFault slab slice.SlotIndex FaultKind.FaultBoundsExceeded
+                Error (TxFault f)
+            else
+                Ok {
+                    SlabId = slice.SlabId
+                    OwnerSlot = owner.Slot
+                    OwnerGen = owner.Generation
+                    SlotIndex = slice.SlotIndex
+                    ReservationGen = slice.ReservationGen
+                    StartOffset = slice.StartOffset
+                    Len = slice.Len
+                    Cap = slice.Cap
+                    BackingLen = backingLen
+                }
+
+    /// Validates a `TxSliceBinding` directly against the authoritative opaque `slab` reservation state,
+    /// checking exact `SlabId`, `BackingLen`, `(OwnerSlot, OwnerGen)`, active slot + exact `ReservationGen`,
+    /// fixed-stride bounds, current slice length, and zero sticky fault. Replaying a previously valid binding
+    /// after `releaseSlice` or slot re-reservation fails deterministically with `TxSliceNotOwned`.
+    let validateLiveBinding (slab: TxSlab) (owner: ConnHandle) (binding: TxSliceBinding) : Result<unit, ServerError> =
+        let c = slab.Counts
+        let cols = slab.Cols
+        let backingLen = slab.Backing.Length
+        let slot = binding.SlotIndex
+        if binding.SlabId <> c.SlabId || slab.SlabId <> c.SlabId || binding.BackingLen <> backingLen || backingLen <> c.BackingLen then
+            Error InvalidLayout
+        elif binding.OwnerSlot <> owner.Slot || binding.OwnerGen <> owner.Generation then
+            Error StaleConnectionHandle
+        elif not (slabColumnsSized slab c.MaxSlices) || slot < 0 || slot >= c.MaxSlices then
+            Error InvalidSlotIndex
+        elif cols.SliceActive.[slot] = 0 || cols.SliceGen.[slot] <> binding.ReservationGen then
+            Error TxSliceNotOwned
+        elif cols.SliceOwnerSlot.[slot] <> owner.Slot || cols.SliceOwnerGen.[slot] <> owner.Generation then
+            Error StaleConnectionHandle
+        elif binding.Cap <> c.SliceCap
+             || binding.StartOffset <> slot * c.SliceCap
+             || binding.StartOffset > backingLen
+             || binding.Len > backingLen - binding.StartOffset then
+            Error InvalidLayout
+        elif binding.Len <> cols.SliceLen.[slot] then
+            Error TxSliceNotOwned
+        else
+            let storedFault = faultFromInt cols.SliceFault.[slot]
+            if storedFault <> FaultKind.FaultNone then
+                Error (TxFault storedFault)
+            else
+                Ok ()
+
+    /// Checks whether `binding` still refers to a live, non-faulted reservation on `slab` owned by `owner`
+    /// at its exact `ReservationGen`. Returns `false` immediately after `releaseSlice` or re-reservation.
+    let isBindingLive (slab: TxSlab) (owner: ConnHandle) (binding: TxSliceBinding) : bool =
+        match validateLiveBinding slab owner binding with
+        | Ok () -> true
+        | Error _ -> false
+
+    /// Coalesces `src.[srcOff .. srcOff + srcLen - 1]` contiguously onto the end of `slice` inside `slab`'s
+    /// owned backing buffer. On bounds overflow or invalid octet, leaves `Len` unchanged, writes zero OOB bytes,
+    /// and records sticky `Fault`.
+    let appendSpan
+        (slab: TxSlab)
+        (owner: ConnHandle)
+        (slice: ConnTxSlice)
+        (src: ReadOnlyView<int>)
+        (srcOff: int)
+        (srcLen: int) : Result<ConnTxSlice, ServerError> =
+        match validateSlice slab owner slice with
+        | Error e -> Error e
+        | Ok () ->
+            let cols = slab.Cols
+            let backing = View.ofArray slab.Backing
+            let backingLen = slab.Backing.Length
+            let slot = slice.SlotIndex
+            if backingLen <= 0 || backingLen > MAX_TX_BACKING || slice.BackingLen <> backingLen
+               || slice.StartOffset > backingLen || slice.Cap > backingLen - slice.StartOffset then
+                let f = recordStickyFault slab slot FaultKind.FaultBoundsExceeded
+                Error (TxFault f)
+            elif srcOff < 0 || srcLen < 0 || srcOff > View.length src || srcLen > View.length src - srcOff then
+                let f = recordStickyFault slab slot FaultKind.FaultBoundsExceeded
+                Error (TxFault f)
+            elif srcLen > slice.Cap - slice.Len then
+                let f = recordStickyFault slab slot FaultKind.FaultBoundsExceeded
+                Error (TxFault f)
+            elif srcLen = 0 then
+                Ok slice
+            else
+                let writeStart = slice.StartOffset + slice.Len
+                let writeLim = slice.StartOffset + slice.Cap
+                let cur0 = Faults.createAt writeStart writeLim
+                let cur1 = Faults.writeFrom backing cur0 src srcOff srcLen
+                if Faults.isFaulted cur1 then
+                    let f = recordStickyFault slab slot cur1.Fault
+                    Error (TxFault f)
+                else
+                    if slot < cols.SliceLen.Length then
+                        let nextSlice = mkAppendedSlice slice srcLen backingLen
+                        cols.SliceLen.[slot] <- nextSlice.Len
+                        Ok nextSlice
+                    else
+                        let f = recordStickyFault slab slot FaultKind.FaultBoundsExceeded
+                        Error (TxFault f)
+
+    /// Coalesces `count` bytes read from `src` via sticky `Cursor`, propagating any pre-existing or new `Cursor.Fault`.
+    let appendCursorSpan
+        (slab: TxSlab)
+        (owner: ConnHandle)
+        (slice: ConnTxSlice)
+        (src: ReadOnlyView<int>)
+        (srcCur: Cursor)
+        (count: int) : Result<ConnTxSlice * Cursor, ServerError> =
+        match validateSlice slab owner slice with
+        | Error e -> Error e
+        | Ok () ->
+            let slot = slice.SlotIndex
+            if Faults.isFaulted srcCur then
+                let f = recordStickyFault slab slot srcCur.Fault
+                Error (TxFault f)
+            elif count < 0 then
+                let f = recordStickyFault slab slot FaultKind.FaultBoundsExceeded
+                Error (TxFault f)
+            elif count > srcCur.Limit - srcCur.Offset then
+                let f = recordStickyFault slab slot FaultKind.FaultTruncated
+                Error (TxFault f)
+            elif srcCur.Limit > View.length src then
+                let f = recordStickyFault slab slot FaultKind.FaultBoundsExceeded
+                Error (TxFault f)
+            else
+                match appendSpan slab owner slice src srcCur.Offset count with
+                | Error e -> Error e
+                | Ok nextSlice ->
+                    let nextCur = Faults.advance srcCur count
+                    if Faults.isFaulted nextCur then
+                        let f = recordStickyFault slab slot nextCur.Fault
+                        Error (TxFault f)
+                    else
+                        Ok (nextSlice, nextCur)
+
+    /// Formats a complete HTTP/1.1 response directly onto the contiguous end of `slice` inside `slab`'s
+    /// owned backing buffer using `RespSpan.formatResponse` with zero intermediate allocations.
+    let appendHttp1Response
+        (slab: TxSlab)
+        (owner: ConnHandle)
+        (slice: ConnTxSlice)
+        (version: HttpVersion)
+        (statusCode: int)
+        (epochSec: int)
+        (dateCache: HttpDateCache)
+        (contentType: string)
+        (extraHeaders: HttpHeader array)
+        (body: ReadOnlyView<int>)
+        (bodyOff: int)
+        (bodyLen: int) : Result<ConnTxSlice * RespSpan, ServerError> =
+        match validateSlice slab owner slice with
+        | Error e -> Error e
+        | Ok () ->
+            let cols = slab.Cols
+            let backing = View.ofArray slab.Backing
+            let backingLen = slab.Backing.Length
+            let slot = slice.SlotIndex
+            if backingLen <= 0 || backingLen > MAX_TX_BACKING || slice.BackingLen <> backingLen
+               || slice.StartOffset > backingLen || slice.Cap > backingLen - slice.StartOffset then
+                let f = recordStickyFault slab slot FaultKind.FaultBoundsExceeded
+                Error (TxFault f)
+            else
+                let writeStart = slice.StartOffset + slice.Len
+                let writeLim = slice.StartOffset + slice.Cap
+                let cur0 = Faults.createAt writeStart writeLim
+                let (span, cur1) =
+                    RespSpan.formatResponse backing cur0 version statusCode epochSec dateCache contentType extraHeaders body bodyOff bodyLen
+                if Faults.isFaulted cur1 then
+                    let f = recordStickyFault slab slot cur1.Fault
+                    Error (TxFault f)
+                elif not span.Ok || span.Off <> writeStart then
+                    let f = recordStickyFault slab slot FaultKind.FaultBoundsExceeded
+                    Error (TxFault f)
+                elif span.Len > slice.Cap - slice.Len then
+                    let f = recordStickyFault slab slot FaultKind.FaultBoundsExceeded
+                    Error (TxFault f)
+                else
+                    if slot < cols.SliceLen.Length then
+                        let nextSlice = mkAppendedSlice slice span.Len backingLen
+                        cols.SliceLen.[slot] <- nextSlice.Len
+                        Ok (nextSlice, span)
+                    else
+                        let f = recordStickyFault slab slot FaultKind.FaultBoundsExceeded
+                        Error (TxFault f)
+
+    /// Returns a single contiguous write span covering `[StartOffset + SentLen .. StartOffset + Len - 1]`.
+    /// When an otherwise owned live slot carries corrupted bounds/layout (`StartOffset`, `Cap`, `BackingLen`,
+    /// or `StartOffset + Cap > BackingLen`), `beginWriteBatch` itself invokes `recordStickyFault` BEFORE
+    /// returning `Error (TxFault FaultBoundsExceeded)` so subsequent calls observe the persisted sticky fault.
+    let beginWriteBatch (slab: TxSlab) (owner: ConnHandle) (slice: ConnTxSlice) : Result<TxWriteBatch, ServerError> =
+        match validateSliceOwnership slab owner slice with
+        | Error e -> Error e
+        | Ok () ->
+            let c = slab.Counts
+            let cols = slab.Cols
+            let backingLen = slab.Backing.Length
+            let slot = slice.SlotIndex
+            if backingLen <= 0 || backingLen > MAX_TX_BACKING
+               || slice.BackingLen <> backingLen
+               || slice.Cap <> c.SliceCap
+               || slice.StartOffset <> slot * c.SliceCap
+               || slice.StartOffset > backingLen
+               || slice.Cap > backingLen - slice.StartOffset then
+                let f = recordStickyFault slab slot FaultKind.FaultBoundsExceeded
+                Error (TxFault f)
+            elif slice.Len <> cols.SliceLen.[slot] || slice.SentLen <> cols.SliceSent.[slot] then
+                Error TxSliceNotOwned
+            else
+                Ok (mkWriteBatch slice backingLen)
+
+    /// Shifts unsent bytes `[StartOffset + SentLen .. StartOffset + Len - 1]` back to `StartOffset`
+    /// inside `slab`'s owned backing buffer so partially-drained slices reclaim full contiguous capacity
+    /// with zero allocation.
+    let compactSlice (slab: TxSlab) (owner: ConnHandle) (slice: ConnTxSlice) : Result<ConnTxSlice, ServerError> =
+        match validateSlice slab owner slice with
+        | Error e -> Error e
+        | Ok () ->
+            let cols = slab.Cols
+            let backingLen = slab.Backing.Length
+            let slot = slice.SlotIndex
+            if backingLen <= 0 || backingLen > MAX_TX_BACKING || slice.BackingLen <> backingLen
+               || slice.StartOffset > backingLen || slice.Cap > backingLen - slice.StartOffset then
+                let f = recordStickyFault slab slot FaultKind.FaultBoundsExceeded
+                Error (TxFault f)
+            elif slice.SentLen = 0 then
+                Ok slice
+            else
+                let rem = slice.Len - slice.SentLen
+                let mutable i = 0
+                while i < rem do
+                    invariant (0 <= i && i <= rem)
+                    decreases (rem - i)
+                    slab.Backing.[slice.StartOffset + i] <- slab.Backing.[slice.StartOffset + slice.SentLen + i]
+                    i <- i + 1
+                if slot < cols.SliceLen.Length && slot < cols.SliceSent.Length then
+                    cols.SliceLen.[slot] <- rem
+                    cols.SliceSent.[slot] <- 0
+                    Ok {
+                        SlabId = slice.SlabId
+                        OwnerSlot = slice.OwnerSlot
+                        OwnerGen = slice.OwnerGen
+                        SlotIndex = slice.SlotIndex
+                        ReservationGen = slice.ReservationGen
+                        StartOffset = slice.StartOffset
+                        Len = rem
+                        SentLen = 0
+                        Cap = slice.Cap
+                        BackingLen = backingLen
+                        Active = true
+                        Fault = FaultKind.FaultNone
+                    }
+                else
+                    Error InvalidSlotIndex
+
+    /// Advances `SentLen` after a wire write completes. On full drain (`SentLen + written = Len`),
+    /// resets `Len <- 0` and `SentLen <- 0` in O(1); on partial drain, compacts when half-consumed
+    /// (`SentLen >= Cap / 2`) or leaves `SentLen` advanced.
+    let commitWrittenBytes (slab: TxSlab) (owner: ConnHandle) (slice: ConnTxSlice) (written: int) : Result<ConnTxSlice, ServerError> =
+        match validateSlice slab owner slice with
+        | Error e -> Error e
+        | Ok () ->
+            let cols = slab.Cols
+            let backingLen = slab.Backing.Length
+            let slot = slice.SlotIndex
+            if backingLen <= 0 || backingLen > MAX_TX_BACKING || slice.BackingLen <> backingLen
+               || slice.StartOffset > backingLen || slice.Cap > backingLen - slice.StartOffset then
+                let f = recordStickyFault slab slot FaultKind.FaultBoundsExceeded
+                Error (TxFault f)
+            elif written < 0 || written > slice.Len - slice.SentLen then
+                Error TxInvalidLength
+            else
+                let committed = mkCommittedSlice slice written backingLen
+                if committed.Len = 0 && committed.SentLen = 0 then
+                    if slot < cols.SliceLen.Length && slot < cols.SliceSent.Length then
+                        cols.SliceLen.[slot] <- 0
+                        cols.SliceSent.[slot] <- 0
+                        Ok committed
+                    else
+                        Error InvalidSlotIndex
+                elif slot < cols.SliceSent.Length then
+                    cols.SliceSent.[slot] <- committed.SentLen
+                    if committed.SentLen >= committed.Cap / 2 then
+                        compactSlice slab owner committed
+                    else
+                        Ok committed
+                else
+                    Error InvalidSlotIndex
+
+    /// O(1) reset of an active slice (clears queued length and sticky fault for reuse on same live connection).
+    let resetSlice (slab: TxSlab) (owner: ConnHandle) (slice: ConnTxSlice) : Result<ConnTxSlice, ServerError> =
+        let c = slab.Counts
+        let cols = slab.Cols
+        let backingLen = slab.Backing.Length
+        let slot = slice.SlotIndex
+        if slice.SlabId <> c.SlabId || slab.SlabId <> c.SlabId || slice.BackingLen <> backingLen || backingLen <> c.BackingLen then
+            Error InvalidLayout
+        elif slice.OwnerSlot <> owner.Slot || slice.OwnerGen <> owner.Generation then
+            Error StaleConnectionHandle
+        elif not slice.Active || not (slabColumnsSized slab c.MaxSlices) || slot < 0 || slot >= c.MaxSlices then
+            Error TxSliceNotOwned
+        elif cols.SliceActive.[slot] = 0 || cols.SliceGen.[slot] <> slice.ReservationGen then
+            Error TxSliceNotOwned
+        elif cols.SliceOwnerSlot.[slot] <> owner.Slot || cols.SliceOwnerGen.[slot] <> owner.Generation then
+            Error StaleConnectionHandle
+        else
+            cols.SliceLen.[slot] <- 0
+            cols.SliceSent.[slot] <- 0
+            cols.SliceFault.[slot] <- int FaultKind.FaultNone
+            Ok {
+                SlabId = slice.SlabId
+                OwnerSlot = slice.OwnerSlot
+                OwnerGen = slice.OwnerGen
+                SlotIndex = slice.SlotIndex
+                ReservationGen = slice.ReservationGen
+                StartOffset = slice.StartOffset
+                Len = 0
+                SentLen = 0
+                Cap = slice.Cap
+                BackingLen = backingLen
+                Active = true
+                Fault = FaultKind.FaultNone
+            }
