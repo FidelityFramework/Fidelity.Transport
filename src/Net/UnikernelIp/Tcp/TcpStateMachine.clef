@@ -1,0 +1,1906 @@
+///{ Stratum 3 (Optional Net/UnikernelIp/Tcp): Bounded RFC 9293 11-state TCP state machine
+     over fixed-capacity SoA connection columns with BitPacked TcpConnFlags, zero-allocation
+     preallocated ISN scratch buffers (Fidelity.Cryptography HMAC_DRBG + SHA-256), RFC 7323
+     window scaling & PAWS (LastAckSent-gated TsRecent + timestamp aging), SND.WL1/SND.WL2
+     window monotonicity, RFC 5961 RST/SYN challenge ACKs, simultaneous open, TIME_WAIT
+     retransmitted-FIN restart, deduplicated & expiring SYN-flood half-open backlog,
+     sequence-bound FIN deferral, and unified integrated TcpStreamConn engine
+     (tcpStepSegment / tcpStepSend / tcpStepTimer) (Fidelity.Transport #14, TR-002..TR-007,
+     TR-012, TR-013, TR-025).
+}///
+module Fidelity.Transport.Net.UnikernelIp.Tcp.TcpStateMachine
+
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Contracts.Stream
+open Fidelity.Cryptography.Hash.Sha256
+open Fidelity.Cryptography.Random.Drbg
+open Fidelity.Transport.Net.UnikernelIp.Tcp.TcpCodec
+open Fidelity.Transport.Net.UnikernelIp.Tcp.TcpRetransmit
+
+/// Full RFC 9293 11-state TCP connection FSM.
+type TcpState =
+    | TcpClosed = 0
+    | TcpListen = 1
+    | TcpSynSent = 2
+    | TcpSynReceived = 3
+    | TcpEstablished = 4
+    | TcpFinWait1 = 5
+    | TcpFinWait2 = 6
+    | TcpCloseWait = 7
+    | TcpClosing = 8
+    | TcpLastAck = 9
+    | TcpTimeWait = 10
+
+/// Register-packed BitPacked per-connection flags (1 machine word; RFC 0008 / TR-004).
+type TcpConnFlags : struct(layout = BitPacked) = {
+    Active: bool
+    IsHalfOpen: bool
+    IsIpv6: bool
+    SackEnabled: bool
+    TsEnabled: bool
+    WsEnabled: bool
+    FinQueued: bool
+    FinSent: bool
+}
+
+/// Action emitted by the sans-IO TCP state machine in response to an incoming segment or local call.
+type TcpStepAction =
+    | TcpActNone
+    | TcpActSendSegment of int * int * int * int * TcpOptions
+    | TcpActDataReady of int * int * int
+    | TcpActDataAndFin of int * int * int * int
+    | TcpActDeferFin of int
+    | TcpActChallengeAck of int * int
+    | TcpActReset
+    | TcpActClosed
+
+/// RFC 6528 / RFC 9293 section 3.4.1 cryptographic ISN generator backed by Fidelity.Cryptography
+/// HMAC_DRBG + SHA-256 with preallocated reusable scratch buffers (zero heap allocation per SYN;
+/// all scratch buffers are zeroized immediately after extracting the 32-bit ISN word).
+/// Policy note (RFC 9293 §3.4.1 / RFC 6528): mixes secret key + 4-tuple + fresh DRBG nonce +
+/// 4-microsecond monotonic clock so rapid back-to-back incarnations on identical 4-tuples are
+/// cryptographically unpredictable and overwhelmingly unlikely to collide within the 32-bit sequence space.
+type TcpIsnGenerator = {
+    DrbgState: Drbg.HmacDrbgState
+    SecretKey: int array
+    SaltBuf: int array
+    EmptyAdd: int array
+    MsgBuf: int array
+    DigestBuf: int array
+}
+
+/// Deeply immutable ProofKernel-verified TCP table counter state enforcing exact relational bounds:
+/// `0 <= HalfOpenCount <= ActiveCount <= MaxConns` and `HalfOpenCount <= MaxHalfOpen <= MaxConns`.
+type TcpTableCounts : struct = {
+    MaxConns: int
+    MaxHalfOpen: int
+    ActiveCount: int
+    HalfOpenCount: int
+}
+    invariant (1 <= MaxConns && MaxConns <= 64 && 1 <= MaxHalfOpen && MaxHalfOpen <= MaxConns && 0 <= HalfOpenCount && HalfOpenCount <= ActiveCount && ActiveCount <= MaxConns && HalfOpenCount <= MaxHalfOpen)
+
+/// Fixed-capacity bounded SoA TCP connection table with BitPacked Flags column and full
+/// backing-array length & verified relational metadata cell (`Counts.[0]: TcpTableCounts`).
+type TcpConnTable = {
+    MaxConns: int
+    MaxHalfOpen: int
+    DefaultMss: int
+    DefaultWindow: int
+    DefaultRcvWscale: int
+    TimeWaitMs: int
+    HalfOpenTimeoutMs: int
+    Counts: TcpTableCounts array
+    Flags: TcpConnFlags array
+    States: int array
+    LocalIp: int array
+    LocalPort: int array
+    RemoteIp: int array
+    RemotePort: int array
+    Iss: int array
+    SndUna: int array
+    SndNxt: int array
+    SndWnd: int array
+    SndWl1: int array
+    SndWl2: int array
+    Irs: int array
+    RcvNxt: int array
+    RcvWnd: int array
+    LastAckSent: int array
+    PeerMss: int array
+    SndWscale: int array
+    RcvWscale: int array
+    TsRecent: int array
+    TsRecentAtMs: int array
+    TimeWaitDeadlineMs: int array
+    HalfOpenExpiresAtMs: int array
+    SynAckRetxCount: int array
+    Generation: int array
+}
+    invariant (1 <= MaxConns && MaxConns <= 64 && 1 <= MaxHalfOpen && MaxHalfOpen <= MaxConns && 536 <= DefaultMss && DefaultMss <= 1460 && 1024 <= DefaultWindow && DefaultWindow <= 65535 && 0 <= DefaultRcvWscale && DefaultRcvWscale <= 14 && 1 <= TimeWaitMs && TimeWaitMs <= 240000 && 1 <= HalfOpenTimeoutMs && HalfOpenTimeoutMs <= 60000 && Counts.Length >= 1 && Flags.Length >= MaxConns && States.Length >= MaxConns && LocalIp.Length >= MaxConns && LocalPort.Length >= MaxConns && RemoteIp.Length >= MaxConns && RemotePort.Length >= MaxConns && Iss.Length >= MaxConns && SndUna.Length >= MaxConns && SndNxt.Length >= MaxConns && SndWnd.Length >= MaxConns && SndWl1.Length >= MaxConns && SndWl2.Length >= MaxConns && Irs.Length >= MaxConns && RcvNxt.Length >= MaxConns && RcvWnd.Length >= MaxConns && LastAckSent.Length >= MaxConns && PeerMss.Length >= MaxConns && SndWscale.Length >= MaxConns && RcvWscale.Length >= MaxConns && TsRecent.Length >= MaxConns && TsRecentAtMs.Length >= MaxConns && TimeWaitDeadlineMs.Length >= MaxConns && HalfOpenExpiresAtMs.Length >= MaxConns && SynAckRetxCount.Length >= MaxConns && Generation.Length >= MaxConns)
+
+/// Unified integrated production ByteStream connection combining TcpConnTable slot,
+/// monotonic ConnGen lifetime token, local FIN tracking, TcpSendRing, TcpRecvReassembly,
+/// and TcpCongestionState (NewReno + Karn + RTO/Persist).
+/// Slot capacity validity (`0 <= Slot < Table.MaxConns`) is enforced directly against
+/// `Table.MaxConns` in runtime guards and ProofKernel contracts (zero uncoupled copied MaxConns).
+type TcpStreamConn = {
+    Table: TcpConnTable
+    Slot: int
+    ConnGen: int
+    LastNowMs: int
+    FinSent: bool
+    FinSeq: int
+    FinAcked: bool
+    SendRing: TcpSendRing
+    RecvRing: TcpRecvReassembly
+    Cc: TcpCongestionState
+}
+    invariant (0 <= Slot && Slot < 64 && 0 <= ConnGen && 0 <= LastNowMs && LastNowMs <= 4611686018427 && 0 <= FinSeq && FinSeq <= 4294967295)
+
+signature
+    val createIsnGenerator (entropy: ReadOnlyView<int>) (nonce: ReadOnlyView<int>) (personalization: ReadOnlyView<int>) : Result<TcpIsnGenerator, TcpError>
+    val generateIsn (gen: TcpIsnGenerator) (localIp: int) (localPort: int) (remoteIp: int) (remotePort: int) (nowMs: int) : Result<int, TcpError>
+    val createConnTable (maxConns: int) (maxHalfOpen: int) (defaultMss: int) (defaultWindow: int) (timeWaitMs: int) (halfOpenTimeoutMs: int) : Result<TcpConnTable, TcpError>
+    val tableCounts (tbl: TcpConnTable) : TcpTableCounts
+    val activeCount (tbl: TcpConnTable) : int
+    val halfOpenCount (tbl: TcpConnTable) : int
+    val connState (tbl: TcpConnTable) (slot: int) : TcpState
+    val connSndUna (tbl: TcpConnTable) (slot: int) : int
+    val connSndNxt (tbl: TcpConnTable) (slot: int) : int
+    val connSndWnd (tbl: TcpConnTable) (slot: int) : int
+    val connRcvNxt (tbl: TcpConnTable) (slot: int) : int
+    val connRcvWnd (tbl: TcpConnTable) (slot: int) : int
+    val connPeerMss (tbl: TcpConnTable) (slot: int) : int
+    val connEffectiveMss (tbl: TcpConnTable) (slot: int) : int
+    val connGeneration (tbl: TcpConnTable) (slot: int) : int
+    val connSndWscale (tbl: TcpConnTable) (slot: int) : int
+    val connRcvWscale (tbl: TcpConnTable) (slot: int) : int
+    val connTsRecent (tbl: TcpConnTable) (slot: int) : int
+    val connWireWindow (tbl: TcpConnTable) (slot: int) : int
+    val tcpListen (tbl: TcpConnTable) (localIp: int) (localPort: int) : Result<int, TcpError>
+    val tcpConnect (tbl: TcpConnTable) (gen: TcpIsnGenerator) (localIp: int) (localPort: int) (remoteIp: int) (remotePort: int) (nowMs: int) : Result<int * TcpStepAction, TcpError>
+    val tcpAcceptSyn (tbl: TcpConnTable) (gen: TcpIsnGenerator) (listenSlot: int) (remoteIp: int) (seg: TcpHeader) (nowMs: int) : Result<int * TcpStepAction, TcpError>
+    val tcpProcessSegment (tbl: TcpConnTable) (slot: int) (seg: TcpHeader) (nowMs: int) : Result<TcpStepAction, TcpError>
+    val tcpApplyContiguousFin (tbl: TcpConnTable) (slot: int) (nowMs: int) : Result<TcpStepAction, TcpError>
+    val tcpClose (tbl: TcpConnTable) (slot: int) (nowMs: int) : Result<TcpStepAction, TcpError>
+    val tcpTickTimeWait (tbl: TcpConnTable) (nowMs: int) : int
+    val tcpTickHalfOpen (tbl: TcpConnTable) (nowMs: int) : int
+    val tcpAdvanceSndNxt (tbl: TcpConnTable) (slot: int) (bytesSent: int) : Result<int, TcpError>
+    val tcpAdvanceRcvNxt (tbl: TcpConnTable) (slot: int) (newRcvNxt: int) (newRcvWnd: int) : Result<unit, TcpError>
+    val createStreamConn (tbl: TcpConnTable) (slot: int) (ringCap: int) (minRtoMs: int) (maxRtoMs: int) : Result<TcpStreamConn, TcpError>
+    val tcpStreamWrite (conn: TcpStreamConn) (src: ReadOnlyView<int>) (srcOff: int) (count: int) : StreamWriteOutcome * TcpStreamConn
+    val tcpStreamRead (conn: TcpStreamConn) (dst: View<int>) (dstOff: int) (maxLen: int) : StreamReadOutcome * TcpStreamConn
+    val tcpStreamClose (conn: TcpStreamConn) (nowMs: int) (payloadScratch: View<int>) (wireOut: View<int>) (cur: Cursor) : Result<TcpStreamConn * int, TcpError> * Cursor
+    val tcpStepSend (conn: TcpStreamConn) (nowMs: int) (payloadScratch: View<int>) (wireOut: View<int>) (cur: Cursor) : Result<TcpStreamConn * int, TcpError> * Cursor
+    val tcpStepSegment (conn: TcpStreamConn) (wireIn: ReadOnlyView<int>) (inCur: Cursor) (nowMs: int) (payloadScratch: View<int>) (wireOut: View<int>) (outCur: Cursor) : Result<TcpStreamConn * int * int, TcpError> * Cursor * Cursor
+    val tcpStepTimer (conn: TcpStreamConn) (nowMs: int) (payloadScratch: View<int>) (wireOut: View<int>) (outCur: Cursor) : Result<TcpStreamConn * int * int, TcpError> * Cursor
+end
+module TcpStateMachine : gradeZero =
+    let literal MAX_CONNS_LIMIT = 64
+    let literal SECRET_KEY_LEN = 32
+    let literal MAX_RESEED = 65536
+    let literal MAX_REQ_BYTES = 1024
+    let literal RFC_DEFAULT_IPV4_MSS = 536
+    let literal RFC_DEFAULT_IPV6_MSS = 1220
+    let literal MIN_EFF_MSS = 68
+    let literal MAX_SCALED_WND = 1073725440
+    let literal PAWS_IDLE_AGE_MS = 2073600000
+    let literal MAX_SAFE_MS = 4611686018427
+    let literal DEFAULT_RCV_WSCALE = 4
+
+    let emptyFlags () : TcpConnFlags =
+        {
+            Active = false
+            IsHalfOpen = false
+            IsIpv6 = false
+            SackEnabled = false
+            TsEnabled = false
+            WsEnabled = false
+            FinQueued = false
+            FinSent = false
+        }
+
+    let stateToInt (st: TcpState) : int = int st
+
+    let intToState (v: int) : TcpState =
+        if v = 1 then TcpState.TcpListen
+        elif v = 2 then TcpState.TcpSynSent
+        elif v = 3 then TcpState.TcpSynReceived
+        elif v = 4 then TcpState.TcpEstablished
+        elif v = 5 then TcpState.TcpFinWait1
+        elif v = 6 then TcpState.TcpFinWait2
+        elif v = 7 then TcpState.TcpCloseWait
+        elif v = 8 then TcpState.TcpClosing
+        elif v = 9 then TcpState.TcpLastAck
+        elif v = 10 then TcpState.TcpTimeWait
+        else TcpState.TcpClosed
+
+    let safeTimeAdd (nowMs: int) (deltaMs: int) : int =
+        require (0 <= deltaMs && deltaMs <= 240000)
+        ensure (fun r -> 0 <= r && r <= 4611686018427)
+        if nowMs < 0 then deltaMs
+        elif nowMs > 4611686018427 - deltaMs then 4611686018427
+        else nowMs + deltaMs
+
+    let scaleIncomingWindow (wireWin: int) (wscale: int) : int =
+        ensure (fun r -> 0 <= r && r <= 1073725440)
+        let w = if wireWin < 0 then 0 elif wireWin > 65535 then 65535 else wireWin
+        let s = if wscale < 0 then 0 elif wscale > 14 then 14 else wscale
+        let scaled = w <<< s
+        if scaled < 0 then 0
+        elif scaled > MAX_SCALED_WND then MAX_SCALED_WND
+        else scaled
+
+    let encodeWireWindow (rcvWnd: int) (rcvWscale: int) : int =
+        ensure (fun r -> 0 <= r && r <= 65535)
+        let w = if rcvWnd < 0 then 0 else rcvWnd
+        let s = if rcvWscale < 0 then 0 elif rcvWscale > 14 then 14 else rcvWscale
+        let shifted = w >>> s
+        if shifted < 0 then 0
+        elif shifted > 65535 then 65535
+        else shifted
+
+    let zeroizeArray (a: int array) (len: int) : unit =
+        require (0 <= len && len <= a.Length)
+        let mutable i = 0
+        while i < len do
+            a.[i] <- 0
+            i <- i + 1
+
+    let createIsnGenerator
+        (entropy: ReadOnlyView<int>)
+        (nonce: ReadOnlyView<int>)
+        (personalization: ReadOnlyView<int>) : Result<TcpIsnGenerator, TcpError> =
+        match Drbg.hmacDrbgInstantiate entropy nonce personalization MAX_RESEED MAX_REQ_BYTES with
+        | Error _ -> Error TcpCryptoError
+        | Ok st ->
+            let key : int array = Array.zeroCreate SECRET_KEY_LEN
+            let emptyAdd : int array = Array.zeroCreate 0
+            match Drbg.hmacDrbgGenerateInto st (View.asReadOnly (View.ofArray emptyAdd)) (View.ofArray key) with
+            | Error _ -> Error TcpCryptoError
+            | Ok () ->
+                let saltBuf : int array = Array.zeroCreate 8
+                let msgBuf : int array = Array.zeroCreate 56
+                let digestBuf : int array = Array.zeroCreate 32
+                if key.Length < 32 || saltBuf.Length < 8 || msgBuf.Length < 56 || digestBuf.Length < 32 then
+                    Error TcpCryptoError
+                else
+                    Ok {
+                        DrbgState = st
+                        SecretKey = key
+                        SaltBuf = saltBuf
+                        EmptyAdd = emptyAdd
+                        MsgBuf = msgBuf
+                        DigestBuf = digestBuf
+                    }
+
+    let writeU32Into (buf: int array) (off: int) (v: int) : unit =
+        require (0 <= off && off + 4 <= buf.Length)
+        buf.[off] <- (v >>> 24) &&& 255
+        buf.[off + 1] <- (v >>> 16) &&& 255
+        buf.[off + 2] <- (v >>> 8) &&& 255
+        buf.[off + 3] <- v &&& 255
+
+    /// Zero-allocation RFC 6528 / RFC 9293 section 3.4.1 cryptographic ISN using preallocated
+    /// scratch buffers inside TcpIsnGenerator (zeroized immediately after extraction).
+    let generateIsn
+        (gen: TcpIsnGenerator)
+        (localIp: int)
+        (localPort: int)
+        (remoteIp: int)
+        (remotePort: int)
+        (nowMs: int) : Result<int, TcpError> =
+        if gen.SecretKey.Length < 32 || gen.SaltBuf.Length < 8 || gen.MsgBuf.Length < 56 || gen.DigestBuf.Length < 32 then
+            Error TcpCryptoError
+        else
+            let saltV = View.ofArray gen.SaltBuf
+            let addRo = View.asReadOnly (View.ofArray gen.EmptyAdd)
+            match Drbg.hmacDrbgGenerateInto gen.DrbgState addRo saltV with
+            | Error _ -> Error TcpCryptoError
+            | Ok () ->
+                let msg = gen.MsgBuf
+                let mutable i = 0
+                while i < SECRET_KEY_LEN do
+                    msg.[i] <- gen.SecretKey.[i]
+                    i <- i + 1
+                writeU32Into msg 32 localIp
+                writeU32Into msg 36 localPort
+                writeU32Into msg 40 remoteIp
+                writeU32Into msg 44 remotePort
+                let mutable j = 0
+                while j < 8 do
+                    msg.[48 + j] <- gen.SaltBuf.[j]
+                    j <- j + 1
+                let digestV = View.ofArray gen.DigestBuf
+                let res = Sha256.hashViewInto (View.asReadOnly (View.ofArray msg)) digestV
+                // Immediately zeroize SaltBuf and MsgBuf
+                zeroizeArray gen.SaltBuf 8
+                zeroizeArray gen.MsgBuf 56
+                match res with
+                | Error _ ->
+                    zeroizeArray gen.DigestBuf 32
+                    Error TcpCryptoError
+                | Ok () ->
+                    let hWord =
+                        ((gen.DigestBuf.[0] &&& 255) <<< 24) |||
+                        ((gen.DigestBuf.[1] &&& 255) <<< 16) |||
+                        ((gen.DigestBuf.[2] &&& 255) <<< 8) |||
+                        (gen.DigestBuf.[3] &&& 255)
+                    zeroizeArray gen.DigestBuf 32
+                    // Exact 4-microsecond clock mod 2^32 without premature modulo discontinuity:
+                    // safeMs <= 4,611,686,018,427 -> safeMs * 250 <= 1.15e15 < 2^62 (zero signed overflow)
+                    let safeMs = if nowMs < 0 then 0 elif nowMs > MAX_SAFE_MS then MAX_SAFE_MS else nowMs
+                    let clock4us = (safeMs * 250) % 4294967296
+                    let safeH = hWord &&& 4294967295
+                    if safeH >= 0 && safeH <= 4294967295 && clock4us >= 0 && clock4us <= 4294967295 then
+                        Ok (TcpCodec.seqAdd safeH clock4us)
+                    else
+                        Error TcpCryptoError
+
+    let createConnTable
+        (maxConns: int)
+        (maxHalfOpen: int)
+        (defaultMss: int)
+        (defaultWindow: int)
+        (timeWaitMs: int)
+        (halfOpenTimeoutMs: int) : Result<TcpConnTable, TcpError> =
+        if maxConns < 1 || maxConns > MAX_CONNS_LIMIT || maxHalfOpen < 1 || maxHalfOpen > maxConns then
+            Error TcpInvalidSlot
+        elif defaultMss < 536 || defaultMss > 1460 || defaultWindow < 1024 || defaultWindow > 65535 then
+            Error TcpInvalidOption
+        elif timeWaitMs < 1 || timeWaitMs > 240000 || halfOpenTimeoutMs < 1 || halfOpenTimeoutMs > 60000 then
+            Error TcpInvalidOption
+        else
+            let initCounts : TcpTableCounts = {
+                MaxConns = maxConns
+                MaxHalfOpen = maxHalfOpen
+                ActiveCount = 0
+                HalfOpenCount = 0
+            }
+            let countsArr : TcpTableCounts array = Array.create 1 initCounts
+            let tbl = {
+                MaxConns = maxConns
+                MaxHalfOpen = maxHalfOpen
+                DefaultMss = defaultMss
+                DefaultWindow = defaultWindow
+                DefaultRcvWscale = DEFAULT_RCV_WSCALE
+                TimeWaitMs = timeWaitMs
+                HalfOpenTimeoutMs = halfOpenTimeoutMs
+                Counts = countsArr
+                Flags = Array.zeroCreate maxConns
+                States = Array.zeroCreate maxConns
+                LocalIp = Array.zeroCreate maxConns
+                LocalPort = Array.zeroCreate maxConns
+                RemoteIp = Array.zeroCreate maxConns
+                RemotePort = Array.zeroCreate maxConns
+                Iss = Array.zeroCreate maxConns
+                SndUna = Array.zeroCreate maxConns
+                SndNxt = Array.zeroCreate maxConns
+                SndWnd = Array.zeroCreate maxConns
+                SndWl1 = Array.zeroCreate maxConns
+                SndWl2 = Array.zeroCreate maxConns
+                Irs = Array.zeroCreate maxConns
+                RcvNxt = Array.zeroCreate maxConns
+                RcvWnd = Array.zeroCreate maxConns
+                LastAckSent = Array.zeroCreate maxConns
+                PeerMss = Array.zeroCreate maxConns
+                SndWscale = Array.zeroCreate maxConns
+                RcvWscale = Array.zeroCreate maxConns
+                TsRecent = Array.zeroCreate maxConns
+                TsRecentAtMs = Array.zeroCreate maxConns
+                TimeWaitDeadlineMs = Array.zeroCreate maxConns
+                HalfOpenExpiresAtMs = Array.zeroCreate maxConns
+                SynAckRetxCount = Array.zeroCreate maxConns
+                Generation = Array.zeroCreate maxConns
+            }
+            Ok tbl
+
+    let countsAddActive (c: TcpTableCounts) : TcpTableCounts =
+        require (c.ActiveCount < c.MaxConns)
+        ensure (fun r -> r.MaxConns = c.MaxConns && r.MaxHalfOpen = c.MaxHalfOpen && r.ActiveCount = c.ActiveCount + 1 && r.HalfOpenCount = c.HalfOpenCount && r.HalfOpenCount <= r.ActiveCount)
+        {
+            MaxConns = c.MaxConns
+            MaxHalfOpen = c.MaxHalfOpen
+            ActiveCount = c.ActiveCount + 1
+            HalfOpenCount = c.HalfOpenCount
+        }
+
+    let countsAddHalfOpen (c: TcpTableCounts) : TcpTableCounts =
+        require (c.ActiveCount < c.MaxConns && c.HalfOpenCount < c.MaxHalfOpen)
+        ensure (fun r -> r.MaxConns = c.MaxConns && r.MaxHalfOpen = c.MaxHalfOpen && r.ActiveCount = c.ActiveCount + 1 && r.HalfOpenCount = c.HalfOpenCount + 1 && r.HalfOpenCount <= r.ActiveCount)
+        {
+            MaxConns = c.MaxConns
+            MaxHalfOpen = c.MaxHalfOpen
+            ActiveCount = c.ActiveCount + 1
+            HalfOpenCount = c.HalfOpenCount + 1
+        }
+
+    let countsPromoteHalfOpen (c: TcpTableCounts) : TcpTableCounts =
+        require (c.HalfOpenCount > 0)
+        ensure (fun r -> r.MaxConns = c.MaxConns && r.MaxHalfOpen = c.MaxHalfOpen && r.ActiveCount = c.ActiveCount && r.HalfOpenCount = c.HalfOpenCount - 1 && r.HalfOpenCount <= r.ActiveCount)
+        {
+            MaxConns = c.MaxConns
+            MaxHalfOpen = c.MaxHalfOpen
+            ActiveCount = c.ActiveCount
+            HalfOpenCount = c.HalfOpenCount - 1
+        }
+
+    let countsRemoveSlot (c: TcpTableCounts) (wasHalfOpen: bool) : TcpTableCounts =
+        ensure (fun r -> r.MaxConns = c.MaxConns && r.MaxHalfOpen = c.MaxHalfOpen && 0 <= r.HalfOpenCount && r.HalfOpenCount <= r.ActiveCount && r.ActiveCount <= r.MaxConns && r.HalfOpenCount <= r.MaxHalfOpen)
+        if wasHalfOpen then
+            if c.HalfOpenCount > 0 && c.ActiveCount > 0 then
+                {
+                    MaxConns = c.MaxConns
+                    MaxHalfOpen = c.MaxHalfOpen
+                    ActiveCount = c.ActiveCount - 1
+                    HalfOpenCount = c.HalfOpenCount - 1
+                }
+            else c
+        else
+            if c.ActiveCount > c.HalfOpenCount then
+                {
+                    MaxConns = c.MaxConns
+                    MaxHalfOpen = c.MaxHalfOpen
+                    ActiveCount = c.ActiveCount - 1
+                    HalfOpenCount = c.HalfOpenCount
+                }
+            else c
+
+    let tableCounts (tbl: TcpConnTable) : TcpTableCounts =
+        ensure (fun r -> r.MaxConns = tbl.MaxConns && r.MaxHalfOpen = tbl.MaxHalfOpen && 0 <= r.HalfOpenCount && r.HalfOpenCount <= r.ActiveCount && r.ActiveCount <= r.MaxConns && r.HalfOpenCount <= r.MaxHalfOpen)
+        let c = tbl.Counts.[0]
+        if c.MaxConns = tbl.MaxConns && c.MaxHalfOpen = tbl.MaxHalfOpen then c
+        else
+            {
+                MaxConns = tbl.MaxConns
+                MaxHalfOpen = tbl.MaxHalfOpen
+                ActiveCount = 0
+                HalfOpenCount = 0
+            }
+
+    let activeCount (tbl: TcpConnTable) : int =
+        ensure (fun r -> 0 <= r && r <= tbl.MaxConns)
+        let c = tableCounts tbl
+        c.ActiveCount
+
+    let halfOpenCount (tbl: TcpConnTable) : int =
+        ensure (fun r -> 0 <= r && r <= tbl.MaxHalfOpen && r <= tbl.MaxConns)
+        let c = tableCounts tbl
+        c.HalfOpenCount
+
+    let tblAddActive (tbl: TcpConnTable) : unit =
+        let c = tableCounts tbl
+        if c.ActiveCount < c.MaxConns then
+            tbl.Counts.[0] <- countsAddActive c
+
+    let tblAddHalfOpen (tbl: TcpConnTable) : unit =
+        let c = tableCounts tbl
+        if c.ActiveCount < c.MaxConns && c.HalfOpenCount < c.MaxHalfOpen then
+            tbl.Counts.[0] <- countsAddHalfOpen c
+
+    let tblPromoteHalfOpen (tbl: TcpConnTable) : unit =
+        let c = tableCounts tbl
+        if c.HalfOpenCount > 0 then
+            tbl.Counts.[0] <- countsPromoteHalfOpen c
+
+    let tblRemoveSlot (tbl: TcpConnTable) (wasHalfOpen: bool) : unit =
+        let c = tableCounts tbl
+        tbl.Counts.[0] <- countsRemoveSlot c wasHalfOpen
+
+    let connState (tbl: TcpConnTable) (slot: int) : TcpState =
+        if slot < 0 || slot >= tbl.MaxConns || not tbl.Flags.[slot].Active then
+            TcpState.TcpClosed
+        else
+            intToState tbl.States.[slot]
+
+    let connSndUna (tbl: TcpConnTable) (slot: int) : int =
+        ensure (fun r -> 0 <= r && r <= 4294967295)
+        if slot < 0 || slot >= tbl.MaxConns then 0
+        else
+            let v = tbl.SndUna.[slot]
+            if v >= 0 && v <= 4294967295 then v else 0
+
+    let connSndNxt (tbl: TcpConnTable) (slot: int) : int =
+        ensure (fun r -> 0 <= r && r <= 4294967295)
+        if slot < 0 || slot >= tbl.MaxConns then 0
+        else
+            let v = tbl.SndNxt.[slot]
+            if v >= 0 && v <= 4294967295 then v else 0
+
+    let connSndWnd (tbl: TcpConnTable) (slot: int) : int =
+        if slot < 0 || slot >= tbl.MaxConns then 0 else tbl.SndWnd.[slot]
+
+    let connRcvNxt (tbl: TcpConnTable) (slot: int) : int =
+        ensure (fun r -> 0 <= r && r <= 4294967295)
+        if slot < 0 || slot >= tbl.MaxConns then 0
+        else
+            let v = tbl.RcvNxt.[slot]
+            if v >= 0 && v <= 4294967295 then v else 0
+
+    let connRcvWnd (tbl: TcpConnTable) (slot: int) : int =
+        if slot < 0 || slot >= tbl.MaxConns then 0 else tbl.RcvWnd.[slot]
+
+    let connPeerMss (tbl: TcpConnTable) (slot: int) : int =
+        if slot < 0 || slot >= tbl.MaxConns then RFC_DEFAULT_IPV4_MSS else tbl.PeerMss.[slot]
+
+    /// RFC 9293 section 3.7.1:
+    /// - Distinguishes absent MSS option (defaults to 536 IPv4 / 1220 IPv6, clamped to local ceiling)
+    ///   from explicitly advertised peer MSS.
+    /// - Preserves supported small explicit peer MSS (clamped ONLY to local ceiling `tbl.DefaultMss`,
+    ///   never silently enlarged to 536!).
+    /// - Explicitly rejects unsupported peer MSS below minimum effective payload floor (`68 + optLen`).
+    let negotiatePeerMss (tbl: TcpConnTable) (opts: TcpOptions) (isV6: bool) : Result<int, TcpError> =
+        let optLen = if opts.HasTimestamp then 12 else 0
+        let minSupported = MIN_EFF_MSS + optLen
+        if opts.HasMss then
+            if opts.Mss < minSupported then
+                Error TcpInvalidOption
+            else
+                let capped = if opts.Mss > tbl.DefaultMss then tbl.DefaultMss else opts.Mss
+                Ok capped
+        else
+            let defMss = if isV6 then RFC_DEFAULT_IPV6_MSS else RFC_DEFAULT_IPV4_MSS
+            let capped = if defMss > tbl.DefaultMss then tbl.DefaultMss else defMss
+            Ok capped
+
+    /// RFC 9293 section 3.7.1 MUST-16 effective MSS subtracting negotiated TCP option overhead
+    /// (12 bytes for RFC 7323 Timestamps + NOP alignment) so IPv4+TCP+Options+Payload <= MTU 1500
+    /// and never exceeds the peer's negotiated MSS.
+    let connEffectiveMss (tbl: TcpConnTable) (slot: int) : int =
+        ensure (fun r -> 68 <= r && r <= 1460)
+        if slot < 0 || slot >= tbl.MaxConns then RFC_DEFAULT_IPV4_MSS
+        else
+            let raw = tbl.PeerMss.[slot]
+            let optLen = if tbl.Flags.[slot].TsEnabled then 12 else 0
+            let baseMss =
+                if raw >= MIN_EFF_MSS + optLen && raw <= tbl.DefaultMss then raw
+                else tbl.DefaultMss
+            let eff = baseMss - optLen
+            if eff < 68 then 68
+            elif eff > 1460 then 1460
+            else eff
+
+    let connGeneration (tbl: TcpConnTable) (slot: int) : int =
+        ensure (fun r -> r >= 0)
+        if slot < 0 || slot >= tbl.MaxConns then 0
+        else
+            let g = tbl.Generation.[slot]
+            if g < 0 then 0 else g
+
+    let connSndWscale (tbl: TcpConnTable) (slot: int) : int =
+        if slot < 0 || slot >= tbl.MaxConns then 0 else tbl.SndWscale.[slot]
+
+    let connRcvWscale (tbl: TcpConnTable) (slot: int) : int =
+        if slot < 0 || slot >= tbl.MaxConns then 0 else tbl.RcvWscale.[slot]
+
+    let connTsRecent (tbl: TcpConnTable) (slot: int) : int =
+        if slot < 0 || slot >= tbl.MaxConns then 0 else tbl.TsRecent.[slot]
+
+    let connWireWindow (tbl: TcpConnTable) (slot: int) : int =
+        ensure (fun r -> 0 <= r && r <= 65535)
+        if slot < 0 || slot >= tbl.MaxConns then 0
+        else
+            let f = tbl.Flags.[slot]
+            if f.WsEnabled then encodeWireWindow tbl.RcvWnd.[slot] tbl.RcvWscale.[slot]
+            else encodeWireWindow tbl.RcvWnd.[slot] 0
+
+    let findFreeSlot (tbl: TcpConnTable) : int =
+        ensure (fun r -> r >= -1 && r < tbl.MaxConns)
+        let cap = tbl.MaxConns
+        let mutable i = 0
+        let mutable found = -1
+        while i < cap && found = -1 do
+            if not tbl.Flags.[i].Active then
+                found <- i
+            i <- i + 1
+        if found >= 0 && found < cap then found else -1
+
+    let bumpGeneration (tbl: TcpConnTable) (slot: int) : unit =
+        require (0 <= slot && slot < tbl.MaxConns)
+        let g = tbl.Generation.[slot]
+        tbl.Generation.[slot] <- if g < 0 || g >= 2147483647 then 1 else g + 1
+
+    let clearSlot (tbl: TcpConnTable) (slot: int) : unit =
+        require (0 <= slot && slot < tbl.MaxConns)
+        let f = tbl.Flags.[slot]
+        if f.Active then
+            tblRemoveSlot tbl f.IsHalfOpen
+        bumpGeneration tbl slot
+        tbl.Flags.[slot] <- emptyFlags ()
+        tbl.States.[slot] <- stateToInt TcpState.TcpClosed
+        tbl.TimeWaitDeadlineMs.[slot] <- 0
+        tbl.HalfOpenExpiresAtMs.[slot] <- 0
+        tbl.SynAckRetxCount.[slot] <- 0
+
+    let modU32NonNeg (x: int) : int =
+        ensure (fun r -> 0 <= r && r <= 4294967295)
+        let v = if x < 0 then 0 else x
+        let m = v % 4294967296
+        if m >= 0 && m <= 4294967295 then m else 0
+
+    let makeSynOptions (mss: int) (offerWs: bool) (ws: int) (offerSack: bool) (offerTs: bool) (nowMs: int) (tsEcr: int) : TcpOptions =
+        let safeMss = if mss < 536 || mss > 65535 then 1460 else mss
+        let safeWs = if ws < 0 then 0 elif ws > 14 then 14 else ws
+        let tsVal = modU32NonNeg nowMs
+        let safeEcr = modU32NonNeg tsEcr
+        {
+            HasMss = true
+            Mss = safeMss
+            HasWindowScale = offerWs
+            WindowScale = if offerWs then safeWs else 0
+            SackPermitted = offerSack
+            HasTimestamp = offerTs
+            TsVal = if offerTs then tsVal else 0
+            TsEcr = if offerTs then safeEcr else 0
+        }
+
+    let makeTsOnlyOptions (nowMs: int) (tsEcr: int) : TcpOptions =
+        let tsVal = modU32NonNeg nowMs
+        let safeEcr = modU32NonNeg tsEcr
+        {
+            HasMss = false
+            Mss = 0
+            HasWindowScale = false
+            WindowScale = 0
+            SackPermitted = false
+            HasTimestamp = true
+            TsVal = tsVal
+            TsEcr = safeEcr
+        }
+
+    let tcpListen (tbl: TcpConnTable) (localIp: int) (localPort: int) : Result<int, TcpError> =
+        if localPort < 1 || localPort > 65535 then
+            Error TcpInvalidOption
+        elif activeCount tbl >= tbl.MaxConns then
+            Error TcpTableFull
+        else
+            let slot = findFreeSlot tbl
+            if slot < 0 then
+                Error TcpTableFull
+            else
+                bumpGeneration tbl slot
+                tbl.Flags.[slot] <- {
+                    Active = true
+                    IsHalfOpen = false
+                    IsIpv6 = false
+                    SackEnabled = false
+                    TsEnabled = false
+                    WsEnabled = false
+                    FinQueued = false
+                    FinSent = false
+                }
+                tbl.States.[slot] <- stateToInt TcpState.TcpListen
+                tbl.LocalIp.[slot] <- localIp
+                tbl.LocalPort.[slot] <- localPort
+                tbl.RemoteIp.[slot] <- 0
+                tbl.RemotePort.[slot] <- 0
+                tbl.RcvWnd.[slot] <- tbl.DefaultWindow
+                tblAddActive tbl
+                Ok slot
+
+    let tcpConnect
+        (tbl: TcpConnTable)
+        (gen: TcpIsnGenerator)
+        (localIp: int)
+        (localPort: int)
+        (remoteIp: int)
+        (remotePort: int)
+        (nowMs: int) : Result<int * TcpStepAction, TcpError> =
+        if localPort < 1 || localPort > 65535 || remotePort < 1 || remotePort > 65535 then
+            Error TcpInvalidOption
+        elif activeCount tbl >= tbl.MaxConns then
+            Error TcpTableFull
+        else
+            let slot = findFreeSlot tbl
+            if slot < 0 then
+                Error TcpTableFull
+            else
+                match generateIsn gen localIp localPort remoteIp remotePort nowMs with
+                | Error e -> Error e
+                | Ok rawIss ->
+                    let iss = modU32NonNeg rawIss
+                    bumpGeneration tbl slot
+                    tbl.Flags.[slot] <- {
+                        Active = true
+                        IsHalfOpen = false
+                        IsIpv6 = false
+                        SackEnabled = false
+                        TsEnabled = false
+                        WsEnabled = false
+                        FinQueued = false
+                        FinSent = false
+                    }
+                    tbl.States.[slot] <- stateToInt TcpState.TcpSynSent
+                    tbl.LocalIp.[slot] <- localIp
+                    tbl.LocalPort.[slot] <- localPort
+                    tbl.RemoteIp.[slot] <- remoteIp
+                    tbl.RemotePort.[slot] <- remotePort
+                    tbl.Iss.[slot] <- iss
+                    tbl.SndUna.[slot] <- iss
+                    tbl.SndNxt.[slot] <- TcpCodec.seqAdd iss 1
+                    tbl.SndWnd.[slot] <- tbl.DefaultWindow
+                    tbl.SndWl1.[slot] <- 0
+                    tbl.SndWl2.[slot] <- iss
+                    tbl.Irs.[slot] <- 0
+                    tbl.RcvNxt.[slot] <- 0
+                    tbl.RcvWnd.[slot] <- tbl.DefaultWindow
+                    tbl.LastAckSent.[slot] <- 0
+                    tbl.PeerMss.[slot] <- RFC_DEFAULT_IPV4_MSS
+                    tbl.SndWscale.[slot] <- 0
+                    tbl.RcvWscale.[slot] <- tbl.DefaultRcvWscale
+                    tbl.TsRecent.[slot] <- 0
+                    tbl.TsRecentAtMs.[slot] <- if nowMs < 0 then 0 else nowMs
+                    tblAddActive tbl
+                    // RFC 7323 section 2.2: SYN window is always unscaled
+                    let synOpts = makeSynOptions tbl.DefaultMss true tbl.DefaultRcvWscale true true nowMs 0
+                    Ok (slot, TcpActSendSegment (iss, 0, TcpCodec.tcpSynFlag (), tbl.DefaultWindow, synOpts))
+
+    /// Expires unresolved half-open SYN_RECEIVED slots past HalfOpenExpiresAtMs so the backlog
+    /// recovers autonomously after a SYN flood without leaking slots.
+    let tcpTickHalfOpen (tbl: TcpConnTable) (nowMs: int) : int =
+        ensure (fun r -> r >= 0 && r <= tbl.MaxConns)
+        let cap = tbl.MaxConns
+        let mutable i = 0
+        let mutable expired = 0
+        while i < cap do
+            let f = tbl.Flags.[i]
+            if f.Active && f.IsHalfOpen && nowMs >= tbl.HalfOpenExpiresAtMs.[i] then
+                clearSlot tbl i
+                expired <- expired + 1
+            i <- i + 1
+        expired
+
+    /// Passive open SYN handler:
+    /// - Deduplicates identical 4-tuple SYNs (retransmits SYN-ACK without consuming a second slot)
+    /// - Enforces strict MaxHalfOpen backlog ceiling (reclaiming expired half-opens first)
+    /// - Negotiates WS/SACK/Timestamps in SYN-ACK ONLY when offered by peer SYN
+    /// - Applies RFC 9293 default MSS (536 IPv4 / 1220 IPv6) when peer omits MSS option.
+    let tcpAcceptSyn
+        (tbl: TcpConnTable)
+        (gen: TcpIsnGenerator)
+        (listenSlot: int)
+        (remoteIp: int)
+        (seg: TcpHeader)
+        (nowMs: int) : Result<int * TcpStepAction, TcpError> =
+        if listenSlot < 0 || listenSlot >= tbl.MaxConns || not tbl.Flags.[listenSlot].Active then
+            Error TcpInvalidSlot
+        elif intToState tbl.States.[listenSlot] <> TcpState.TcpListen then
+            Error TcpInvalidState
+        elif (seg.Flags &&& TcpCodec.tcpSynFlag ()) = 0 || (seg.Flags &&& TcpCodec.tcpAckFlag ()) <> 0 || (seg.Flags &&& TcpCodec.tcpRstFlag ()) <> 0 then
+            Error TcpInvalidState
+        elif seg.DstPort <> tbl.LocalPort.[listenSlot] then
+            Error TcpInvalidSlot
+        else
+            // Reclaim any expired half-open slots first
+            let _ = tcpTickHalfOpen tbl nowMs
+            let lIp = tbl.LocalIp.[listenSlot]
+            let lPort = tbl.LocalPort.[listenSlot]
+            let isV6 = tbl.Flags.[listenSlot].IsIpv6
+            // Deduplicate identical 4-tuple SYN already in SYN_RECEIVED
+            let cap = tbl.MaxConns
+            let mutable di = 0
+            let mutable dupSlot = -1
+            while di < cap && dupSlot = -1 do
+                let df = tbl.Flags.[di]
+                if df.Active && df.IsHalfOpen && tbl.LocalIp.[di] = lIp && tbl.LocalPort.[di] = lPort && tbl.RemoteIp.[di] = remoteIp && tbl.RemotePort.[di] = seg.SrcPort then
+                    dupSlot <- di
+                di <- di + 1
+            if dupSlot >= 0 && dupSlot < cap then
+                // Retransmit SYN-ACK for existing half-open slot without consuming another slot
+                tbl.SynAckRetxCount.[dupSlot] <- tbl.SynAckRetxCount.[dupSlot] + 1
+                let df = tbl.Flags.[dupSlot]
+                let synAckOpts = makeSynOptions tbl.DefaultMss df.WsEnabled tbl.RcvWscale.[dupSlot] df.SackEnabled df.TsEnabled nowMs tbl.TsRecent.[dupSlot]
+                let flags = TcpCodec.tcpSynFlag () ||| TcpCodec.tcpAckFlag ()
+                Ok (dupSlot, TcpActSendSegment (tbl.Iss.[dupSlot], tbl.RcvNxt.[dupSlot], flags, tbl.DefaultWindow, synAckOpts))
+            elif halfOpenCount tbl >= tbl.MaxHalfOpen then
+                Error TcpBacklogFull
+            elif activeCount tbl >= tbl.MaxConns then
+                Error TcpTableFull
+            else
+                match negotiatePeerMss tbl seg.Options isV6 with
+                | Error e -> Error e
+                | Ok peerMss ->
+                    let slot = findFreeSlot tbl
+                    if slot < 0 then
+                        Error TcpTableFull
+                    else
+                        match generateIsn gen lIp lPort remoteIp seg.SrcPort nowMs with
+                        | Error e -> Error e
+                        | Ok rawIss ->
+                            let iss = modU32NonNeg rawIss
+                            bumpGeneration tbl slot
+                            let rcvNxt = TcpCodec.seqAdd seg.SeqNum 1
+                            let wsEnabled = seg.Options.HasWindowScale
+                            let sndWs = if wsEnabled then seg.Options.WindowScale else 0
+                            let rcvWs = if wsEnabled then tbl.DefaultRcvWscale else 0
+                            let sackEn = seg.Options.SackPermitted
+                            let tsEn = seg.Options.HasTimestamp
+                            let tsRec = if tsEn then seg.Options.TsVal else 0
+                            tbl.Flags.[slot] <- {
+                                Active = true
+                                IsHalfOpen = true
+                                IsIpv6 = isV6
+                                SackEnabled = sackEn
+                                TsEnabled = tsEn
+                                WsEnabled = wsEnabled
+                                FinQueued = false
+                                FinSent = false
+                            }
+                            tbl.States.[slot] <- stateToInt TcpState.TcpSynReceived
+                            tbl.LocalIp.[slot] <- lIp
+                            tbl.LocalPort.[slot] <- lPort
+                            tbl.RemoteIp.[slot] <- remoteIp
+                            tbl.RemotePort.[slot] <- seg.SrcPort
+                            tbl.Iss.[slot] <- iss
+                            tbl.SndUna.[slot] <- iss
+                            tbl.SndNxt.[slot] <- TcpCodec.seqAdd iss 1
+                            // RFC 7323 section 2.2: SYN window is unscaled
+                            tbl.SndWnd.[slot] <- seg.Window
+                            tbl.SndWl1.[slot] <- seg.SeqNum
+                            tbl.SndWl2.[slot] <- iss
+                            tbl.Irs.[slot] <- seg.SeqNum
+                            tbl.RcvNxt.[slot] <- rcvNxt
+                            tbl.RcvWnd.[slot] <- tbl.DefaultWindow
+                            tbl.LastAckSent.[slot] <- rcvNxt
+                            tbl.PeerMss.[slot] <- peerMss
+                            tbl.SndWscale.[slot] <- sndWs
+                            tbl.RcvWscale.[slot] <- rcvWs
+                            tbl.TsRecent.[slot] <- tsRec
+                            tbl.TsRecentAtMs.[slot] <- if nowMs < 0 then 0 else nowMs
+                            tbl.HalfOpenExpiresAtMs.[slot] <- safeTimeAdd nowMs tbl.HalfOpenTimeoutMs
+                            tbl.SynAckRetxCount.[slot] <- 0
+                            tblAddHalfOpen tbl
+                            let synAckOpts = makeSynOptions tbl.DefaultMss wsEnabled rcvWs sackEn tsEn nowMs tsRec
+                            let flags = TcpCodec.tcpSynFlag () ||| TcpCodec.tcpAckFlag ()
+                            Ok (slot, TcpActSendSegment (iss, rcvNxt, flags, tbl.DefaultWindow, synAckOpts))
+
+    /// RFC 9293 section 3.10.7.4 send-window update monotonicity:
+    /// - Rejects stale ACKs (`SEG.ACK < SND.UNA`) even with higher `SEG.SEQ`
+    /// - When `SEG.SEQ == SND.WL1 && SEG.ACK == SND.WL2`, accepts window updates unconditionally
+    ///   (including window closure / shrink from 4096 -> 0!).
+    let updateSendWindowMonotonic (tbl: TcpConnTable) (slot: int) (seg: TcpHeader) : unit =
+        require (0 <= slot && slot < tbl.MaxConns)
+        let f = tbl.Flags.[slot]
+        let scaledWnd = if f.WsEnabled then scaleIncomingWindow seg.Window tbl.SndWscale.[slot] else seg.Window
+        let sndUna = modU32NonNeg tbl.SndUna.[slot]
+        let wl1 = modU32NonNeg tbl.SndWl1.[slot]
+        let wl2 = modU32NonNeg tbl.SndWl2.[slot]
+        let shouldUpdate =
+            TcpCodec.seqGe seg.AckNum sndUna &&
+            (TcpCodec.seqLt wl1 seg.SeqNum ||
+             (wl1 = seg.SeqNum && TcpCodec.seqLe wl2 seg.AckNum))
+        if shouldUpdate then
+            tbl.SndWnd.[slot] <- scaledWnd
+            tbl.SndWl1.[slot] <- seg.SeqNum
+            tbl.SndWl2.[slot] <- seg.AckNum
+
+    /// Applies the FSM state transition for a peer FIN once contiguous reassembly reaches FinSeq.
+    let tcpApplyContiguousFin (tbl: TcpConnTable) (slot: int) (nowMs: int) : Result<TcpStepAction, TcpError> =
+        if slot < 0 || slot >= tbl.MaxConns || not tbl.Flags.[slot].Active then
+            Error TcpInvalidSlot
+        else
+            let st = intToState tbl.States.[slot]
+            let f = tbl.Flags.[slot]
+            let ackOpts =
+                if f.TsEnabled then makeTsOnlyOptions nowMs tbl.TsRecent.[slot]
+                else TcpCodec.emptyTcpOptions ()
+            let nextRcv = TcpCodec.seqAdd (modU32NonNeg tbl.RcvNxt.[slot]) 1
+            let wireWin = connWireWindow tbl slot
+            if st = TcpState.TcpEstablished then
+                tbl.RcvNxt.[slot] <- nextRcv
+                tbl.LastAckSent.[slot] <- nextRcv
+                tbl.States.[slot] <- stateToInt TcpState.TcpCloseWait
+                Ok (TcpActSendSegment (tbl.SndNxt.[slot], nextRcv, TcpCodec.tcpAckFlag (), wireWin, ackOpts))
+            elif st = TcpState.TcpFinWait1 then
+                tbl.RcvNxt.[slot] <- nextRcv
+                tbl.LastAckSent.[slot] <- nextRcv
+                tbl.States.[slot] <- stateToInt TcpState.TcpClosing
+                Ok (TcpActSendSegment (tbl.SndNxt.[slot], nextRcv, TcpCodec.tcpAckFlag (), wireWin, ackOpts))
+            elif st = TcpState.TcpFinWait2 then
+                tbl.RcvNxt.[slot] <- nextRcv
+                tbl.LastAckSent.[slot] <- nextRcv
+                tbl.States.[slot] <- stateToInt TcpState.TcpTimeWait
+                tbl.TimeWaitDeadlineMs.[slot] <- safeTimeAdd nowMs tbl.TimeWaitMs
+                Ok (TcpActSendSegment (tbl.SndNxt.[slot], nextRcv, TcpCodec.tcpAckFlag (), wireWin, ackOpts))
+            else
+                Ok TcpActNone
+
+    let tcpProcessSegment
+        (tbl: TcpConnTable)
+        (slot: int)
+        (seg: TcpHeader)
+        (nowMs: int) : Result<TcpStepAction, TcpError> =
+        if slot < 0 || slot >= tbl.MaxConns || not tbl.Flags.[slot].Active then
+            Error TcpInvalidSlot
+        else
+            let st = intToState tbl.States.[slot]
+            let f = tbl.Flags.[slot]
+            let hasSyn = (seg.Flags &&& TcpCodec.tcpSynFlag ()) <> 0
+            let hasAck = (seg.Flags &&& TcpCodec.tcpAckFlag ()) <> 0
+            let hasFin = (seg.Flags &&& TcpCodec.tcpFinFlag ()) <> 0
+            let hasRst = (seg.Flags &&& TcpCodec.tcpRstFlag ()) <> 0
+            if st = TcpState.TcpSynSent then
+                let iss = modU32NonNeg tbl.Iss.[slot]
+                let sndNxt = modU32NonNeg tbl.SndNxt.[slot]
+                if hasAck && (TcpCodec.seqLe seg.AckNum iss || TcpCodec.seqGt seg.AckNum sndNxt) then
+                    Error TcpOutOfWindowAck
+                elif hasRst then
+                    if hasAck && seg.AckNum = sndNxt then
+                        clearSlot tbl slot
+                        Ok TcpActReset
+                    else
+                        Error TcpOutOfWindowAck
+                elif hasSyn && hasAck && seg.AckNum = sndNxt then
+                    match negotiatePeerMss tbl seg.Options f.IsIpv6 with
+                    | Error e -> Error e
+                    | Ok peerMss ->
+                        let rcvNxt = TcpCodec.seqAdd seg.SeqNum 1
+                        let wsEn = seg.Options.HasWindowScale
+                        let tsEn = seg.Options.HasTimestamp
+                        tbl.SndUna.[slot] <- seg.AckNum
+                        // RFC 7323 section 2.2: SYN-ACK window is unscaled
+                        tbl.SndWnd.[slot] <- seg.Window
+                        tbl.SndWl1.[slot] <- seg.SeqNum
+                        tbl.SndWl2.[slot] <- seg.AckNum
+                        tbl.Irs.[slot] <- seg.SeqNum
+                        tbl.RcvNxt.[slot] <- rcvNxt
+                        tbl.LastAckSent.[slot] <- rcvNxt
+                        tbl.PeerMss.[slot] <- peerMss
+                        tbl.SndWscale.[slot] <- if wsEn then seg.Options.WindowScale else 0
+                        tbl.RcvWscale.[slot] <- if wsEn then tbl.DefaultRcvWscale else 0
+                        tbl.TsRecent.[slot] <- if tsEn then seg.Options.TsVal else 0
+                        tbl.TsRecentAtMs.[slot] <- if nowMs < 0 then 0 else nowMs
+                        tbl.Flags.[slot] <- {
+                            Active = true
+                            IsHalfOpen = false
+                            IsIpv6 = f.IsIpv6
+                            SackEnabled = seg.Options.SackPermitted
+                            TsEnabled = tsEn
+                            WsEnabled = wsEn
+                            FinQueued = f.FinQueued
+                            FinSent = f.FinSent
+                        }
+                        tbl.States.[slot] <- stateToInt TcpState.TcpEstablished
+                        let ackOpts =
+                            if tsEn then makeTsOnlyOptions nowMs tbl.TsRecent.[slot]
+                            else TcpCodec.emptyTcpOptions ()
+                        let wireWin = connWireWindow tbl slot
+                        Ok (TcpActSendSegment (tbl.SndNxt.[slot], rcvNxt, TcpCodec.tcpAckFlag (), wireWin, ackOpts))
+                elif hasSyn && not hasAck then
+                    // RFC 9293 section 3.5: Simultaneous Open (SYN_SENT receiving SYN -> SYN_RECEIVED)
+                    match negotiatePeerMss tbl seg.Options f.IsIpv6 with
+                    | Error e -> Error e
+                    | Ok peerMss ->
+                        let rcvNxt = TcpCodec.seqAdd seg.SeqNum 1
+                        let wsEn = seg.Options.HasWindowScale
+                        let tsEn = seg.Options.HasTimestamp
+                        tbl.Irs.[slot] <- seg.SeqNum
+                        tbl.RcvNxt.[slot] <- rcvNxt
+                        tbl.LastAckSent.[slot] <- rcvNxt
+                        tbl.SndWnd.[slot] <- seg.Window
+                        tbl.SndWl1.[slot] <- seg.SeqNum
+                        tbl.SndWl2.[slot] <- tbl.Iss.[slot]
+                        tbl.PeerMss.[slot] <- peerMss
+                        tbl.SndWscale.[slot] <- if wsEn then seg.Options.WindowScale else 0
+                        tbl.RcvWscale.[slot] <- if wsEn then tbl.DefaultRcvWscale else 0
+                        tbl.TsRecent.[slot] <- if tsEn then seg.Options.TsVal else 0
+                        tbl.TsRecentAtMs.[slot] <- if nowMs < 0 then 0 else nowMs
+                        tbl.Flags.[slot] <- {
+                            Active = true
+                            IsHalfOpen = false
+                            IsIpv6 = f.IsIpv6
+                            SackEnabled = seg.Options.SackPermitted
+                            TsEnabled = tsEn
+                            WsEnabled = wsEn
+                            FinQueued = f.FinQueued
+                            FinSent = f.FinSent
+                        }
+                        tbl.States.[slot] <- stateToInt TcpState.TcpSynReceived
+                        let synAckOpts = makeSynOptions tbl.DefaultMss wsEn tbl.RcvWscale.[slot] seg.Options.SackPermitted tsEn nowMs tbl.TsRecent.[slot]
+                        let flags = TcpCodec.tcpSynFlag () ||| TcpCodec.tcpAckFlag ()
+                        Ok (TcpActSendSegment (tbl.Iss.[slot], rcvNxt, flags, tbl.DefaultWindow, synAckOpts))
+                else
+                    Error TcpInvalidState
+            elif st = TcpState.TcpClosed || st = TcpState.TcpListen then
+                Error TcpInvalidState
+            else
+                // Synchronized states: SynReceived, Established, FinWait1, FinWait2, CloseWait, Closing, LastAck, TimeWait
+                let rcvNxt = modU32NonNeg tbl.RcvNxt.[slot]
+                let sndNxt = modU32NonNeg tbl.SndNxt.[slot]
+                let sndUna = modU32NonNeg tbl.SndUna.[slot]
+                let irs = modU32NonNeg tbl.Irs.[slot]
+                let lastAckSent = modU32NonNeg tbl.LastAckSent.[slot]
+                let tsRecCur = modU32NonNeg tbl.TsRecent.[slot]
+                let rcvWnd = tbl.RcvWnd.[slot]
+                let tsIdleExpired = nowMs >= tbl.TsRecentAtMs.[slot] && (nowMs - tbl.TsRecentAtMs.[slot]) >= PAWS_IDLE_AGE_MS
+                // 0. TIME_WAIT retransmitted FIN check BEFORE general window check (RFC 9293 section 3.10.7.4)
+                if st = TcpState.TcpTimeWait && hasFin && not hasRst && not hasSyn && seg.PayloadLen = 0 &&
+                   (seg.SeqNum = TcpCodec.seqAdd rcvNxt (-1) || seg.SeqNum = rcvNxt) then
+                    tbl.TimeWaitDeadlineMs.[slot] <- safeTimeAdd nowMs tbl.TimeWaitMs
+                    let ackOpts =
+                        if f.TsEnabled then makeTsOnlyOptions nowMs tsRecCur
+                        else TcpCodec.emptyTcpOptions ()
+                    let wireWin = connWireWindow tbl slot
+                    Ok (TcpActSendSegment (sndNxt, rcvNxt, TcpCodec.tcpAckFlag (), wireWin, ackOpts))
+                // 1. RFC 5961 section 3.2 RST-in-window verification
+                elif hasRst then
+                    if seg.SeqNum = rcvNxt then
+                        clearSlot tbl slot
+                        Ok TcpActReset
+                    elif TcpCodec.inWindow seg.SeqNum rcvNxt rcvWnd then
+                        Ok (TcpActChallengeAck (sndNxt, rcvNxt))
+                    else
+                        Error TcpOutOfWindowSeq
+                // 2. RFC 9293 section 3.5 Simultaneous Open completion: crossed SYN+ACK in SYN_RECEIVED
+                //    where SEG.SEQ == IRS (RCV.NXT - 1) and SEG.ACK acknowledges our SYN (== SND.NXT)
+                elif st = TcpState.TcpSynReceived && hasSyn && hasAck && not hasFin && seg.PayloadLen = 0 &&
+                     seg.SeqNum = irs && seg.AckNum = sndNxt then
+                    if f.TsEnabled && not seg.Options.HasTimestamp then
+                        Error TcpPawsRejected
+                    elif f.TsEnabled && seg.Options.HasTimestamp && not tsIdleExpired && TcpCodec.seqLt seg.Options.TsVal tsRecCur then
+                        Error TcpPawsRejected
+                    else
+                        if f.TsEnabled && seg.Options.HasTimestamp then
+                            tbl.TsRecent.[slot] <- seg.Options.TsVal
+                            tbl.TsRecentAtMs.[slot] <- if nowMs < 0 then 0 else nowMs
+                        tbl.SndUna.[slot] <- seg.AckNum
+                        // RFC 7323 section 2.2: SYN-ACK window is unscaled
+                        tbl.SndWnd.[slot] <- seg.Window
+                        tbl.SndWl1.[slot] <- seg.SeqNum
+                        tbl.SndWl2.[slot] <- seg.AckNum
+                        tbl.States.[slot] <- stateToInt TcpState.TcpEstablished
+                        if f.IsHalfOpen then
+                            tbl.Flags.[slot] <- {
+                                Active = true
+                                IsHalfOpen = false
+                                IsIpv6 = f.IsIpv6
+                                SackEnabled = f.SackEnabled
+                                TsEnabled = f.TsEnabled
+                                WsEnabled = f.WsEnabled
+                                FinQueued = f.FinQueued
+                                FinSent = f.FinSent
+                            }
+                            tblPromoteHalfOpen tbl
+                        Ok TcpActNone
+                // 3. RFC 5961 section 4.2: unexpected SYN in ANY synchronized state (even out-of-window!)
+                //    MUST emit a Challenge ACK BEFORE ordinary sequence-window rejection!
+                elif hasSyn then
+                    Ok (TcpActChallengeAck (sndNxt, rcvNxt))
+                else
+                    // 4. RFC 7323 PAWS check (with mandatory timestamp presence & 24-day idle aging)
+                    if f.TsEnabled && not seg.Options.HasTimestamp then
+                        // RFC 7323 section 3.2: drop non-RST segments missing timestamp once negotiated
+                        Error TcpPawsRejected
+                    elif f.TsEnabled && seg.Options.HasTimestamp && not tsIdleExpired && TcpCodec.seqLt seg.Options.TsVal tsRecCur then
+                        Error TcpPawsRejected
+                    else
+                        // 5. RFC 9293 section 3.4 Table 5 segment acceptability including FIN sequence length
+                        let segSeqLen = seg.PayloadLen + (if hasFin then 1 else 0)
+                        if not (TcpCodec.segmentAcceptable seg.SeqNum segSeqLen rcvNxt rcvWnd) then
+                            Error TcpOutOfWindowSeq
+                        elif not hasAck then
+                            Error TcpOutOfWindowAck
+                        elif TcpCodec.seqGt seg.AckNum sndNxt then
+                            Error TcpOutOfWindowAck
+                        elif st = TcpState.TcpSynReceived && seg.AckNum <> sndNxt then
+                            // Validate final handshake ACK BEFORE mutating TsRecent/SndUna/SndWnd!
+                            Error TcpOutOfWindowAck
+                        else
+                            // 6. Update TsRecent ONLY when SEG.SEQ <= LastAckSent (RFC 7323 section 4.3)!
+                            if f.TsEnabled && seg.Options.HasTimestamp &&
+                               TcpCodec.seqLe seg.SeqNum lastAckSent &&
+                               (tsIdleExpired || TcpCodec.seqGe seg.Options.TsVal tsRecCur) then
+                                tbl.TsRecent.[slot] <- seg.Options.TsVal
+                                tbl.TsRecentAtMs.[slot] <- if nowMs < 0 then 0 else nowMs
+                            // 7. Advance SndUna and apply RFC 9293 SND.WL1/SND.WL2 monotonic scaled window update
+                            if TcpCodec.seqGt seg.AckNum sndUna then
+                                tbl.SndUna.[slot] <- seg.AckNum
+                            updateSendWindowMonotonic tbl slot seg
+                            let ackOpts =
+                                if f.TsEnabled then makeTsOnlyOptions nowMs (modU32NonNeg tbl.TsRecent.[slot])
+                                else TcpCodec.emptyTcpOptions ()
+                            let wireWin = connWireWindow tbl slot
+                            let finSeq =
+                                if seg.PayloadLen >= 0 && seg.PayloadLen <= 65535 then
+                                    TcpCodec.seqAdd seg.SeqNum seg.PayloadLen
+                                else
+                                    seg.SeqNum
+                            // RFC 9293 section 3.10.7.4: FIN control bit MUST lie strictly inside the original
+                            // receive window [rcvNxt, rcvNxt + rcvWnd) to be recorded, consumed, or trigger CLOSE_WAIT!
+                            let finInWindow = hasFin && TcpCodec.inWindow finSeq rcvNxt rcvWnd
+                            if st = TcpState.TcpSynReceived then
+                                tbl.States.[slot] <- stateToInt TcpState.TcpEstablished
+                                if f.IsHalfOpen then
+                                    tbl.Flags.[slot] <- {
+                                        Active = true
+                                        IsHalfOpen = false
+                                        IsIpv6 = f.IsIpv6
+                                        SackEnabled = f.SackEnabled
+                                        TsEnabled = f.TsEnabled
+                                        WsEnabled = f.WsEnabled
+                                        FinQueued = f.FinQueued
+                                        FinSent = f.FinSent
+                                    }
+                                    tblPromoteHalfOpen tbl
+                                if seg.PayloadLen > 0 && finInWindow then
+                                    Ok (TcpActDataAndFin (seg.SeqNum, seg.PayloadOff, seg.PayloadLen, finSeq))
+                                elif seg.PayloadLen > 0 then
+                                    Ok (TcpActDataReady (seg.SeqNum, seg.PayloadOff, seg.PayloadLen))
+                                elif finInWindow then
+                                    if finSeq = rcvNxt then tcpApplyContiguousFin tbl slot nowMs
+                                    else Ok (TcpActDeferFin finSeq)
+                                else
+                                    Ok TcpActNone
+                            elif st = TcpState.TcpEstablished then
+                                if seg.PayloadLen > 0 && finInWindow then
+                                    // Deliver payload FIRST, defer FIN until RcvNxt == finSeq!
+                                    Ok (TcpActDataAndFin (seg.SeqNum, seg.PayloadOff, seg.PayloadLen, finSeq))
+                                elif finInWindow then
+                                    if finSeq = rcvNxt then tcpApplyContiguousFin tbl slot nowMs
+                                    else Ok (TcpActDeferFin finSeq)
+                                elif seg.PayloadLen > 0 then
+                                    Ok (TcpActDataReady (seg.SeqNum, seg.PayloadOff, seg.PayloadLen))
+                                else
+                                    Ok TcpActNone
+                            elif st = TcpState.TcpFinWait1 then
+                                let finAcked = seg.AckNum = tbl.SndNxt.[slot]
+                                if finAcked then
+                                    tbl.States.[slot] <- stateToInt TcpState.TcpFinWait2
+                                if seg.PayloadLen > 0 && finInWindow then
+                                    Ok (TcpActDataAndFin (seg.SeqNum, seg.PayloadOff, seg.PayloadLen, finSeq))
+                                elif seg.PayloadLen > 0 then
+                                    Ok (TcpActDataReady (seg.SeqNum, seg.PayloadOff, seg.PayloadLen))
+                                elif finInWindow then
+                                    if finSeq = rcvNxt then tcpApplyContiguousFin tbl slot nowMs
+                                    else Ok (TcpActDeferFin finSeq)
+                                else
+                                    Ok TcpActNone
+                            elif st = TcpState.TcpFinWait2 then
+                                if seg.PayloadLen > 0 && finInWindow then
+                                    Ok (TcpActDataAndFin (seg.SeqNum, seg.PayloadOff, seg.PayloadLen, finSeq))
+                                elif finInWindow then
+                                    if finSeq = rcvNxt then tcpApplyContiguousFin tbl slot nowMs
+                                    else Ok (TcpActDeferFin finSeq)
+                                elif seg.PayloadLen > 0 then
+                                    Ok (TcpActDataReady (seg.SeqNum, seg.PayloadOff, seg.PayloadLen))
+                                else
+                                    Ok TcpActNone
+                            elif st = TcpState.TcpClosing then
+                                if seg.AckNum = tbl.SndNxt.[slot] then
+                                    tbl.States.[slot] <- stateToInt TcpState.TcpTimeWait
+                                    tbl.TimeWaitDeadlineMs.[slot] <- safeTimeAdd nowMs tbl.TimeWaitMs
+                                    Ok TcpActNone
+                                else
+                                    Ok TcpActNone
+                            elif st = TcpState.TcpLastAck then
+                                if seg.AckNum = tbl.SndNxt.[slot] then
+                                    clearSlot tbl slot
+                                    Ok TcpActClosed
+                                else
+                                    Ok TcpActNone
+                            elif st = TcpState.TcpTimeWait then
+                                if hasFin then
+                                    tbl.TimeWaitDeadlineMs.[slot] <- safeTimeAdd nowMs tbl.TimeWaitMs
+                                    Ok (TcpActSendSegment (tbl.SndNxt.[slot], rcvNxt, TcpCodec.tcpAckFlag (), wireWin, ackOpts))
+                                else
+                                    Ok TcpActNone
+                            else
+                                Ok TcpActNone
+
+    let tcpClose (tbl: TcpConnTable) (slot: int) (nowMs: int) : Result<TcpStepAction, TcpError> =
+        if slot < 0 || slot >= tbl.MaxConns || not tbl.Flags.[slot].Active then
+            Error TcpInvalidSlot
+        else
+            let st = intToState tbl.States.[slot]
+            let f = tbl.Flags.[slot]
+            let ackOpts =
+                if f.TsEnabled then makeTsOnlyOptions nowMs tbl.TsRecent.[slot]
+                else TcpCodec.emptyTcpOptions ()
+            let wireWin = connWireWindow tbl slot
+            if st = TcpState.TcpEstablished || st = TcpState.TcpSynReceived then
+                if f.IsHalfOpen then
+                    tblPromoteHalfOpen tbl
+                tbl.Flags.[slot] <- {
+                    Active = true
+                    IsHalfOpen = false
+                    IsIpv6 = f.IsIpv6
+                    SackEnabled = f.SackEnabled
+                    TsEnabled = f.TsEnabled
+                    WsEnabled = f.WsEnabled
+                    FinQueued = true
+                    FinSent = true
+                }
+                let finSeq = modU32NonNeg tbl.SndNxt.[slot]
+                tbl.SndNxt.[slot] <- TcpCodec.seqAdd finSeq 1
+                tbl.States.[slot] <- stateToInt TcpState.TcpFinWait1
+                let flags = TcpCodec.tcpFinFlag () ||| TcpCodec.tcpAckFlag ()
+                Ok (TcpActSendSegment (finSeq, modU32NonNeg tbl.RcvNxt.[slot], flags, wireWin, ackOpts))
+            elif st = TcpState.TcpCloseWait then
+                tbl.Flags.[slot] <- {
+                    Active = true
+                    IsHalfOpen = false
+                    IsIpv6 = f.IsIpv6
+                    SackEnabled = f.SackEnabled
+                    TsEnabled = f.TsEnabled
+                    WsEnabled = f.WsEnabled
+                    FinQueued = true
+                    FinSent = true
+                }
+                let finSeq = modU32NonNeg tbl.SndNxt.[slot]
+                tbl.SndNxt.[slot] <- TcpCodec.seqAdd finSeq 1
+                tbl.States.[slot] <- stateToInt TcpState.TcpLastAck
+                let flags = TcpCodec.tcpFinFlag () ||| TcpCodec.tcpAckFlag ()
+                Ok (TcpActSendSegment (finSeq, modU32NonNeg tbl.RcvNxt.[slot], flags, wireWin, ackOpts))
+            elif st = TcpState.TcpListen || st = TcpState.TcpSynSent then
+                clearSlot tbl slot
+                Ok TcpActClosed
+            else
+                Error TcpInvalidState
+
+    let tcpTickTimeWait (tbl: TcpConnTable) (nowMs: int) : int =
+        ensure (fun r -> r >= 0 && r <= tbl.MaxConns)
+        let cap = tbl.MaxConns
+        let mutable i = 0
+        let mutable closed = 0
+        while i < cap do
+            if tbl.Flags.[i].Active && intToState tbl.States.[i] = TcpState.TcpTimeWait && nowMs >= tbl.TimeWaitDeadlineMs.[i] then
+                clearSlot tbl i
+                closed <- closed + 1
+            i <- i + 1
+        closed
+
+    let tcpAdvanceSndNxt (tbl: TcpConnTable) (slot: int) (bytesSent: int) : Result<int, TcpError> =
+        if slot < 0 || slot >= tbl.MaxConns || not tbl.Flags.[slot].Active then
+            Error TcpInvalidSlot
+        elif bytesSent < 0 || bytesSent > 4294967295 then
+            Error TcpInvalidOption
+        else
+            let nextSeq = TcpCodec.seqAdd (modU32NonNeg tbl.SndNxt.[slot]) bytesSent
+            tbl.SndNxt.[slot] <- nextSeq
+            Ok nextSeq
+
+    let tcpAdvanceRcvNxt (tbl: TcpConnTable) (slot: int) (newRcvNxt: int) (newRcvWnd: int) : Result<unit, TcpError> =
+        if slot < 0 || slot >= tbl.MaxConns || not tbl.Flags.[slot].Active then
+            Error TcpInvalidSlot
+        elif newRcvWnd < 0 || newRcvWnd > MAX_SCALED_WND then
+            Error TcpInvalidOption
+        else
+            tbl.RcvNxt.[slot] <- modU32NonNeg newRcvNxt
+            tbl.RcvWnd.[slot] <- newRcvWnd
+            Ok ()
+
+    // =========================================================================
+    // Unified Integrated Production ByteStream Engine (tcpStepSend/Segment/Timer/Close)
+    // =========================================================================
+
+    let clampSafeMs (t: int) : int =
+        ensure (fun r -> 0 <= r && r <= 4611686018427)
+        if t < 0 then 0
+        elif t > MAX_SAFE_MS then MAX_SAFE_MS
+        else t
+
+    let isStreamAliveIn (tbl: TcpConnTable) (slot: int) (connGen: int) : bool =
+        if slot >= 0 && slot < tbl.MaxConns &&
+           tbl.Flags.[slot].Active &&
+           tbl.Generation.[slot] = connGen &&
+           intToState tbl.States.[slot] <> TcpState.TcpClosed then
+            true
+        else
+            false
+
+    let isStreamAlive (conn: TcpStreamConn) : bool =
+        isStreamAliveIn conn.Table conn.Slot conn.ConnGen
+
+    let isStreamSendCapable (conn: TcpStreamConn) : bool =
+        let tbl = conn.Table
+        let slot = conn.Slot
+        if not (isStreamAliveIn tbl slot conn.ConnGen) || conn.FinSent then
+            false
+        elif slot < 0 || slot >= tbl.MaxConns then
+            false
+        else
+            let st = intToState tbl.States.[slot]
+            st = TcpState.TcpEstablished || st = TcpState.TcpCloseWait
+
+    /// Single verified TcpStreamConn constructor enforcing `0 <= slot < tbl.MaxConns`
+    /// directly against the actual `TcpConnTable` (zero uncoupled copied MaxConns field).
+    let withStreamConn
+        (tbl: TcpConnTable)
+        (slot: int)
+        (connGen: int)
+        (lastNowMs: int)
+        (finSent: bool)
+        (finSeq: int)
+        (finAcked: bool)
+        (sr: TcpSendRing)
+        (rr: TcpRecvReassembly)
+        (cc: TcpCongestionState) : TcpStreamConn =
+        require (0 <= slot && slot < tbl.MaxConns && 0 <= connGen && 0 <= lastNowMs && lastNowMs <= 4611686018427 && 0 <= finSeq && finSeq <= 4294967295)
+        ensure (fun r -> 0 <= r.Slot && r.Slot < tbl.MaxConns && r.Slot = slot)
+        {
+            Table = tbl
+            Slot = slot
+            ConnGen = connGen
+            LastNowMs = lastNowMs
+            FinSent = finSent
+            FinSeq = finSeq
+            FinAcked = finAcked
+            SendRing = sr
+            RecvRing = rr
+            Cc = cc
+        }
+
+    let createStreamConn
+        (tbl: TcpConnTable)
+        (slot: int)
+        (ringCap: int)
+        (minRtoMs: int)
+        (maxRtoMs: int) : Result<TcpStreamConn, TcpError> =
+        if slot < 0 || slot >= tbl.MaxConns || not tbl.Flags.[slot].Active then
+            Error TcpInvalidSlot
+        elif intToState tbl.States.[slot] <> TcpState.TcpEstablished then
+            // Reject closed, listening, and incomplete handshake slots
+            Error TcpInvalidState
+        else
+            let initSendSeq = modU32NonNeg tbl.SndNxt.[slot]
+            let initRecvSeq = modU32NonNeg tbl.RcvNxt.[slot]
+            let effMss = connEffectiveMss tbl slot
+            // Preserve PeerSendWindow == 0 cleanly (NEVER replace 0 with DefaultWindow!)
+            let peerWnd = if tbl.SndWnd.[slot] >= 0 then tbl.SndWnd.[slot] else 0
+            let gen = connGeneration tbl slot
+            let initClock = clampSafeMs tbl.TsRecentAtMs.[slot]
+            match TcpRetransmit.createSendRing ringCap initSendSeq,
+                  TcpRetransmit.createRecvReassembly ringCap initRecvSeq,
+                  TcpRetransmit.createCongestionState effMss 32768 peerWnd minRtoMs maxRtoMs with
+            | Ok sr, Ok rr, Ok cc ->
+                tbl.RcvWnd.[slot] <- TcpRetransmit.recvRingWindow rr
+                Ok (withStreamConn tbl slot gen initClock false 0 false sr rr cc)
+            | Error e, _, _ -> Error e
+            | _, Error e, _ -> Error e
+            | _, _, Error e -> Error e
+
+    let tcpStreamWrite
+        (conn: TcpStreamConn)
+        (src: ReadOnlyView<int>)
+        (srcOff: int)
+        (count: int) : StreamWriteOutcome * TcpStreamConn =
+        let tbl = conn.Table
+        let slot = conn.Slot
+        if slot < 0 || slot >= tbl.MaxConns || not (isStreamSendCapable conn) then
+            (WriteClosed, conn)
+        else
+            let (out, nextSr) = TcpRetransmit.sendRingWrite conn.SendRing src srcOff count
+            // RFC 9293 section 3.8.6.1: if PeerRwnd == 0 when application queues data, immediately arm persist!
+            let nextCc =
+                if conn.Cc.PeerRwnd = 0 && TcpRetransmit.sendRingUnsent nextSr > 0 then
+                    TcpRetransmit.tcpUpdatePeerWindow conn.Cc 0 (TcpRetransmit.sendRingHighInFlight nextSr) true conn.LastNowMs
+                else
+                    conn.Cc
+            (out, withStreamConn tbl slot conn.ConnGen conn.LastNowMs conn.FinSent conn.FinSeq conn.FinAcked nextSr conn.RecvRing nextCc)
+
+    /// RFC 9293 section 3.10.7.4: enforce connection lifetime validity (generation/slot/non-RST)
+    /// BEFORE reading buffered receive data so reset or reused-slot streams return ReadFault immediately,
+    /// while normal peer-FIN CLOSE_WAIT/TIME_WAIT streams continue draining cleanly until ReadEof.
+    let tcpStreamRead
+        (conn: TcpStreamConn)
+        (dst: View<int>)
+        (dstOff: int)
+        (maxLen: int) : StreamReadOutcome * TcpStreamConn =
+        let tbl = conn.Table
+        let slot = conn.Slot
+        if slot < 0 || slot >= tbl.MaxConns || not (isStreamAliveIn tbl slot conn.ConnGen) then
+            (ReadFault (ErrFault FaultKind.FaultProtocolViolation), conn)
+        else
+            let (out, nextRr) = TcpRetransmit.recvRingRead conn.RecvRing dst dstOff maxLen
+            tbl.RcvWnd.[slot] <- TcpRetransmit.recvRingWindow nextRr
+            (out, withStreamConn tbl slot conn.ConnGen conn.LastNowMs conn.FinSent conn.FinSeq conn.FinAcked conn.SendRing nextRr conn.Cc)
+
+    let connOptionsForData (tbl: TcpConnTable) (slot: int) (nowMs: int) : TcpOptions =
+        if slot < 0 || slot >= tbl.MaxConns then TcpCodec.emptyTcpOptions ()
+        elif tbl.Flags.[slot].TsEnabled then makeTsOnlyOptions nowMs (modU32NonNeg tbl.TsRecent.[slot])
+        else TcpCodec.emptyTcpOptions ()
+
+    /// Initiates graceful local FIN transmission on an integrated TcpStreamConn:
+    /// - Verifies connection lifetime token and send-capable state (`ESTABLISHED` or `CLOSE_WAIT`)
+    /// - Requires all queued outbound bytes to have been transmitted first
+    /// - Serializes the wire `FIN|ACK` segment BEFORE mutating table/FSM state
+    /// - Records `FinSent = true` and exact `FinSeq` so incoming `ACK = FinSeq + 1` succeeds cleanly.
+    let tcpStreamClose
+        (conn: TcpStreamConn)
+        (nowMs: int)
+        (payloadScratch: View<int>)
+        (wireOut: View<int>)
+        (cur: Cursor) : Result<TcpStreamConn * int, TcpError> * Cursor =
+        let tbl = conn.Table
+        let slot = conn.Slot
+        if not (isStreamSendCapable conn) || slot >= tbl.MaxConns then
+            (Error TcpInvalidState, cur)
+        elif TcpRetransmit.sendRingUnsent conn.SendRing > 0 then
+            (Error TcpInvalidState, cur)
+        else
+            let finSeq = modU32NonNeg tbl.SndNxt.[slot]
+            let rcvNxt = modU32NonNeg tbl.RcvNxt.[slot]
+            let wireWin = connWireWindow tbl slot
+            let opts = connOptionsForData tbl slot nowMs
+            let flags = TcpCodec.tcpFinFlag () ||| TcpCodec.tcpAckFlag ()
+            // Serialize FIRST before mutating table/FSM state
+            let (serRes, cNext) =
+                TcpCodec.serializeTcpSegmentIpv4
+                    tbl.LocalIp.[slot] tbl.RemoteIp.[slot]
+                    tbl.LocalPort.[slot] tbl.RemotePort.[slot]
+                    finSeq rcvNxt flags wireWin opts
+                    (View.asReadOnly payloadScratch) 0 0 wireOut cur
+            match serRes with
+            | Error e -> (Error e, cNext)
+            | Ok wireLen ->
+                match tcpClose tbl slot nowMs with
+                | Error e -> (Error e, cNext)
+                | Ok _ ->
+                    tbl.LastAckSent.[slot] <- rcvNxt
+                    let srEof = TcpRetransmit.sendRingMarkEof conn.SendRing
+                    let ccArmed = if conn.Cc.RtoArmed then conn.Cc else TcpRetransmit.tcpArmRto conn.Cc nowMs
+                    let nextConn = withStreamConn tbl slot conn.ConnGen (clampSafeMs nowMs) true finSeq false srEof conn.RecvRing ccArmed
+                    (Ok (nextConn, wireLen), cNext)
+
+    /// Emits the next wire TCP data segment (new data or post-RTO retransmission) strictly
+    /// governed by effective MSS (`peerMss - optLen`), effective send window, Karn RTT sampling,
+    /// scaled window advertisement, and atomic serialize-before-commit mutation.
+    let tcpStepSend
+        (conn: TcpStreamConn)
+        (nowMs: int)
+        (payloadScratch: View<int>)
+        (wireOut: View<int>)
+        (cur: Cursor) : Result<TcpStreamConn * int, TcpError> * Cursor =
+        let tbl = conn.Table
+        let slot = conn.Slot
+        if not (isStreamSendCapable conn) || slot >= tbl.MaxConns then
+            (Error TcpInvalidState, cur)
+        else
+            let sr = conn.SendRing
+            let cc = conn.Cc
+            let unsent = TcpRetransmit.sendRingUnsent sr
+            let inFlight = TcpRetransmit.sendRingInFlight sr
+            let highInFlight = TcpRetransmit.sendRingHighInFlight sr
+            let effWin = TcpRetransmit.tcpEffectiveSendWindow cc inFlight
+            let safeClock = clampSafeMs nowMs
+            if unsent <= 0 then
+                (Ok (withStreamConn tbl slot conn.ConnGen safeClock conn.FinSent conn.FinSeq conn.FinAcked sr conn.RecvRing cc, 0), cur)
+            elif effWin <= 0 then
+                let ccPersist =
+                    if cc.PeerRwnd = 0 && not cc.PersistArmed && highInFlight = 0 then
+                        TcpRetransmit.tcpUpdatePeerWindow cc 0 0 true nowMs
+                    else
+                        cc
+                (Ok (withStreamConn tbl slot conn.ConnGen safeClock conn.FinSent conn.FinSeq conn.FinAcked sr conn.RecvRing ccPersist, 0), cur)
+            else
+                let effMss = connEffectiveMss tbl slot
+                let mss = if cc.Mss < effMss then cc.Mss else effMss
+                let maxSend =
+                    let a = if effWin < unsent then effWin else unsent
+                    if a < mss then a else mss
+                let relOff = inFlight
+                let segSeq = TcpCodec.seqAdd sr.BaseSeq relOff
+                let isRetx = relOff < sr.HighSentCount
+                match TcpRetransmit.sendRingReadSlice sr relOff maxSend payloadScratch 0 with
+                | Error e -> (Error e, Faults.fail cur FaultKind.FaultBoundsExceeded)
+                | Ok nRead ->
+                    if nRead <= 0 || nRead > maxSend || nRead > 1460 then
+                        (Ok (conn, 0), cur)
+                    else
+                        let rcvWndNow = TcpRetransmit.recvRingWindow conn.RecvRing
+                        let wireWin =
+                            if tbl.Flags.[slot].WsEnabled then encodeWireWindow rcvWndNow tbl.RcvWscale.[slot]
+                            else encodeWireWindow rcvWndNow 0
+                        let rcvNxt = modU32NonNeg tbl.RcvNxt.[slot]
+                        let opts = connOptionsForData tbl slot nowMs
+                        let flags = TcpCodec.tcpAckFlag () ||| TcpCodec.tcpPshFlag ()
+                        // Serialize FIRST; mutate Table.SndNxt & SendRing ONLY after serialization succeeds!
+                        let (serRes, cNext) =
+                            TcpCodec.serializeTcpSegmentIpv4
+                                tbl.LocalIp.[slot] tbl.RemoteIp.[slot]
+                                tbl.LocalPort.[slot] tbl.RemotePort.[slot]
+                                segSeq rcvNxt flags wireWin opts
+                                (View.asReadOnly payloadScratch) 0 nRead wireOut cur
+                        match serRes with
+                        | Error e -> (Error e, cNext)
+                        | Ok wireLen ->
+                            match TcpRetransmit.sendRingAdvanceSent sr nRead with
+                            | Error e -> (Error e, cNext)
+                            | Ok srAdv ->
+                                let newHighSeq = TcpRetransmit.sendRingHighSeq srAdv
+                                tbl.SndNxt.[slot] <- newHighSeq
+                                tbl.RcvWnd.[slot] <- rcvWndNow
+                                tbl.LastAckSent.[slot] <- rcvNxt
+                                let ccArmed = if cc.RtoArmed then cc else TcpRetransmit.tcpArmRto cc nowMs
+                                let ccRtt =
+                                    if isRetx then TcpRetransmit.tcpInvalidateRttSample ccArmed
+                                    else TcpRetransmit.tcpStartRttSample ccArmed (TcpCodec.seqAdd segSeq nRead) nowMs
+                                let nextConn = withStreamConn tbl slot conn.ConnGen safeClock conn.FinSent conn.FinSeq conn.FinAcked srAdv conn.RecvRing ccRtt
+                                (Ok (nextConn, wireLen), cNext)
+
+    /// Processes a real wire TCP segment end-to-end through:
+    /// 1. Connection lifetime token verification (`ConnGen == Table.Generation.[Slot]`)
+    /// 2. Unconditional TCP checksum + header/options parsing + 4-tuple port verification
+    /// 3. Full RFC 9293/7323/5961 FSM validation (`tcpProcessSegment`) + MUST-36 zero-window probe ACK
+    /// 4. Send-ring ACK validation (clamping local FIN phantom byte), real incoming advertised window
+    ///    classification for NewReno CC, Karn RTT sampling, and exact HighSentCount-bounded retx
+    /// 5. Unified single-authoritative receive sequence & atomic once-only FIN consumption
+    /// 6. Emits real wire ACK or Fast/Partial-ACK Retransmission segment into `wireOut`.
+    /// Returns `(nextConn, wireOutLen, eventCode)` where eventCode:
+    ///   0 = normal/ACK-only, 1 = fastRetx emitted, 2 = partialAckRetx emitted, 3 = fin/ACK emitted, 4 = closed/reset
+    let tcpStepSegment
+        (conn: TcpStreamConn)
+        (wireIn: ReadOnlyView<int>)
+        (inCur: Cursor)
+        (nowMs: int)
+        (payloadScratch: View<int>)
+        (wireOut: View<int>)
+        (outCur: Cursor) : Result<TcpStreamConn * int * int, TcpError> * Cursor * Cursor =
+        let tbl = conn.Table
+        let slot = conn.Slot
+        if not (isStreamAlive conn) || slot >= tbl.MaxConns then
+            (Error TcpInvalidState, inCur, outCur)
+        else
+            let safeClock = clampSafeMs nowMs
+            // 1. Parse & unconditionally verify TCP pseudo-header checksum
+            let (parseRes, cInNext) = TcpCodec.parseTcpSegmentIpv4 tbl.RemoteIp.[slot] tbl.LocalIp.[slot] wireIn inCur
+            match parseRes with
+            | Error e -> (Error e, cInNext, outCur)
+            | Ok seg ->
+                // 2. Verify incoming segment ports match this connection's 4-tuple!
+                if seg.SrcPort <> tbl.RemotePort.[slot] || seg.DstPort <> tbl.LocalPort.[slot] then
+                    (Error TcpInvalidSlot, Faults.fail cInNext FaultKind.FaultProtocolViolation, outCur)
+                else
+                    let prevUna = conn.SendRing.BaseSeq
+                    let highSentSeq = TcpRetransmit.sendRingHighSeq conn.SendRing
+                    let effHighSeq =
+                        if conn.FinSent && not conn.FinAcked then TcpCodec.seqAdd conn.FinSeq 1
+                        else highSentSeq
+                    let hasSyn = (seg.Flags &&& TcpCodec.tcpSynFlag ()) <> 0
+                    let hasFin = (seg.Flags &&& TcpCodec.tcpFinFlag ()) <> 0
+                    let replyHdrLen = 20 + (if tbl.Flags.[slot].TsEnabled then 12 else 0)
+                    let effMssPre = connEffectiveMss tbl slot
+                    let mssLimPre = if conn.Cc.Mss < effMssPre then conn.Cc.Mss else effMssPre
+                    let prevUnaU32 = modU32NonNeg prevUna
+                    let segAckU32 = modU32NonNeg seg.AckNum
+                    let recoverU32 = modU32NonNeg conn.Cc.RecoverSeq
+                    let ackDiffPre = TcpCodec.seqDiff segAckU32 prevUnaU32
+                    let mayTriggerRetx =
+                        conn.SendRing.HighSentCount > 0 &&
+                        ((seg.PayloadLen = 0 && not hasSyn && not hasFin && segAckU32 = prevUnaU32 && conn.Cc.DupAckCount >= 2) ||
+                         (conn.Cc.InFastRecovery && ackDiffPre > 0 && TcpCodec.seqLt segAckU32 recoverU32))
+                    let remHighPre =
+                        if ackDiffPre > 0 && ackDiffPre < conn.SendRing.HighSentCount then
+                            conn.SendRing.HighSentCount - ackDiffPre
+                        else
+                            conn.SendRing.HighSentCount
+                    let maxRetxBytesPre =
+                        if not mayTriggerRetx then 0
+                        elif remHighPre < mssLimPre then remHighPre
+                        else mssLimPre
+                    let requiredOutBytes = replyHdrLen + maxRetxBytesPre
+                    // Reserve sufficient output & scratch capacity BEFORE mutating TcpConnTable or RecvRing
+                    // so serialization failure can NEVER diverge mutable Table state from caller's TcpStreamConn!
+                    if Faults.isFaulted outCur then
+                        (Error (TcpCursorFault outCur.Fault), cInNext, outCur)
+                    elif outCur.Limit > View.length wireOut || Faults.remaining outCur < requiredOutBytes || View.length payloadScratch < maxRetxBytesPre then
+                        (Error TcpBufferTooSmall, cInNext, Faults.fail outCur FaultKind.FaultBoundsExceeded)
+                    else
+                        let origRcvNxt = conn.RecvRing.RcvNxt
+                        let origRcvWnd = TcpRetransmit.recvRingWindow conn.RecvRing
+                        // Compute ACTUAL incoming scaled advertised window for RFC 5681 duplicate-ACK check
+                        let incomingRwnd =
+                            if tbl.Flags.[slot].WsEnabled then scaleIncomingWindow seg.Window tbl.SndWscale.[slot]
+                            else seg.Window
+                        // 3. Run FSM validation & transitions
+                        match tcpProcessSegment tbl slot seg nowMs with
+                        | Error TcpPawsRejected ->
+                            // RFC 7323 section 5.3: drop PAWS-rejected non-RST segment and send pure ACK
+                            if (seg.Flags &&& TcpCodec.tcpRstFlag ()) = 0 then
+                                let wireWin = connWireWindow tbl slot
+                                let rcvNxt = modU32NonNeg tbl.RcvNxt.[slot]
+                                let opts = connOptionsForData tbl slot nowMs
+                                let (serRes, cOutNext) =
+                                    TcpCodec.serializeTcpSegmentIpv4
+                                        tbl.LocalIp.[slot] tbl.RemoteIp.[slot]
+                                        tbl.LocalPort.[slot] tbl.RemotePort.[slot]
+                                        (modU32NonNeg tbl.SndNxt.[slot]) rcvNxt (TcpCodec.tcpAckFlag ())
+                                        wireWin opts (View.asReadOnly payloadScratch) 0 0 wireOut outCur
+                                match serRes with
+                                | Error e -> (Error e, cInNext, cOutNext)
+                                | Ok wLen ->
+                                    tbl.LastAckSent.[slot] <- rcvNxt
+                                    let cUpd = withStreamConn tbl slot conn.ConnGen safeClock conn.FinSent conn.FinSeq conn.FinAcked conn.SendRing conn.RecvRing conn.Cc
+                                    (Ok (cUpd, wLen, 0), cInNext, cOutNext)
+                            else
+                                (Error TcpPawsRejected, cInNext, outCur)
+                        | Error TcpOutOfWindowSeq ->
+                            // RFC 9293 section 3.10.7.4 & section 3.8.6.1 MUST-36:
+                            // Non-RST zero-window probe (at RCV.NXT when RCV.WND == 0) or old duplicate emits current-window ACK!
+                            let rcvNxt = modU32NonNeg tbl.RcvNxt.[slot]
+                            let segSeqU32 = modU32NonNeg seg.SeqNum
+                            if (seg.Flags &&& TcpCodec.tcpRstFlag ()) = 0 &&
+                               (tbl.RcvWnd.[slot] = 0 || TcpCodec.seqLt segSeqU32 rcvNxt) then
+                                let wireWin = connWireWindow tbl slot
+                                let opts = connOptionsForData tbl slot nowMs
+                                let (serRes, cOutNext) =
+                                    TcpCodec.serializeTcpSegmentIpv4
+                                        tbl.LocalIp.[slot] tbl.RemoteIp.[slot]
+                                        tbl.LocalPort.[slot] tbl.RemotePort.[slot]
+                                        (modU32NonNeg tbl.SndNxt.[slot]) rcvNxt (TcpCodec.tcpAckFlag ())
+                                        wireWin opts (View.asReadOnly payloadScratch) 0 0 wireOut outCur
+                                match serRes with
+                                | Error e -> (Error e, cInNext, cOutNext)
+                                | Ok wLen ->
+                                    tbl.LastAckSent.[slot] <- rcvNxt
+                                    let cUpd = withStreamConn tbl slot conn.ConnGen safeClock conn.FinSent conn.FinSeq conn.FinAcked conn.SendRing conn.RecvRing conn.Cc
+                                    (Ok (cUpd, wLen, 0), cInNext, cOutNext)
+                            else
+                                (Error TcpOutOfWindowSeq, cInNext, outCur)
+                        | Error e -> (Error e, cInNext, outCur)
+                        | Ok act ->
+                            match act with
+                            | TcpActReset ->
+                                let deadConn = withStreamConn tbl slot conn.ConnGen safeClock conn.FinSent conn.FinSeq conn.FinAcked conn.SendRing conn.RecvRing conn.Cc
+                                (Ok (deadConn, 0, 4), cInNext, outCur)
+                            | TcpActClosed ->
+                                let closedConn = withStreamConn tbl slot conn.ConnGen safeClock conn.FinSent conn.FinSeq true conn.SendRing conn.RecvRing (TcpRetransmit.tcpDisarmRto conn.Cc)
+                                (Ok (closedConn, 0, 4), cInNext, outCur)
+                            | TcpActChallengeAck (cSeq, cAck) ->
+                                let opts = connOptionsForData tbl slot nowMs
+                                let wireWin = connWireWindow tbl slot
+                                let emptyRo = View.asReadOnly payloadScratch
+                                let (serRes, cOutNext) =
+                                    TcpCodec.serializeTcpSegmentIpv4
+                                        tbl.LocalIp.[slot] tbl.RemoteIp.[slot]
+                                        tbl.LocalPort.[slot] tbl.RemotePort.[slot]
+                                        (modU32NonNeg cSeq) (modU32NonNeg cAck) (TcpCodec.tcpAckFlag ()) wireWin opts emptyRo 0 0 wireOut outCur
+                                match serRes with
+                                | Error e -> (Error e, cInNext, cOutNext)
+                                | Ok wLen ->
+                                    let cUpd = withStreamConn tbl slot conn.ConnGen safeClock conn.FinSent conn.FinSeq conn.FinAcked conn.SendRing conn.RecvRing conn.Cc
+                                    (Ok (cUpd, wLen, 0), cInNext, cOutNext)
+                            | _ ->
+                                // 4. Apply cumulative ACK to SendRing: clamp out our local FIN's 1 phantom seq byte
+                                //    (both on the first ACK covering FIN and on any subsequent segments carrying that same ACK!).
+                                let ackCoversFin = conn.FinSent && seg.AckNum = TcpCodec.seqAdd conn.FinSeq 1
+                                let finAckedNow = ackCoversFin && not conn.FinAcked
+                                let nextFinAcked = conn.FinAcked || finAckedNow
+                                let ringAckNum = if ackCoversFin then conn.FinSeq else seg.AckNum
+                                match TcpRetransmit.sendRingAck conn.SendRing ringAckNum with
+                                | Error e -> (Error e, cInNext, outCur)
+                                | Ok (srAcked, ackedBytes) ->
+                                    let effAcked = ackedBytes + (if finAckedNow then 1 else 0)
+                                    let (ccAct, ccAfterAck) =
+                                        TcpRetransmit.tcpOnAck
+                                            conn.Cc prevUna effHighSeq seg.AckNum effAcked
+                                            seg.PayloadLen hasSyn hasFin incomingRwnd nowMs
+                                    let peerRwnd = tbl.SndWnd.[slot]
+                                    let effInFlight =
+                                        TcpRetransmit.sendRingHighInFlight srAcked +
+                                        (if conn.FinSent && not nextFinAcked then 1 else 0)
+                                    let ccUpdated =
+                                        TcpRetransmit.tcpUpdatePeerWindow
+                                            ccAfterAck peerRwnd effInFlight
+                                            (TcpRetransmit.sendRingUnsent srAcked > 0)
+                                            nowMs
+                                    // 5. Unified single-authoritative receive sequence & once-only FIN consumption
+                                    let mutable rrNext = conn.RecvRing
+                                    let mutable recvErr = false
+                                    let mutable recvErrVal = TcpOutOfWindowSeq
+                                    let mutable needAck = false
+                                    let mutable finHandled = false
+                                    match act with
+                                    | TcpActDataReady (pSeq, pOff, pLen) ->
+                                        match TcpRetransmit.recvRingInsert rrNext pSeq wireIn pOff pLen with
+                                        | Error e ->
+                                            recvErr <- true
+                                            recvErrVal <- e
+                                        | Ok (rr1, _) ->
+                                            rrNext <- rr1
+                                            needAck <- true
+                                    | TcpActDataAndFin (pSeq, pOff, pLen, finSeq) ->
+                                        // Only record FIN if finSeq lies strictly inside original receive window [origRcvNxt, origRcvNxt + origRcvWnd)!
+                                        let rrPre =
+                                            if TcpCodec.inWindow finSeq origRcvNxt origRcvWnd then
+                                                TcpRetransmit.recvRingRecordFin rrNext finSeq
+                                            else
+                                                rrNext
+                                        match TcpRetransmit.recvRingInsert rrPre pSeq wireIn pOff pLen with
+                                        | Error e ->
+                                            recvErr <- true
+                                            recvErrVal <- e
+                                        | Ok (rr1, _) ->
+                                            rrNext <- rr1
+                                            needAck <- true
+                                    | TcpActDeferFin finSeq ->
+                                        if TcpCodec.inWindow finSeq origRcvNxt origRcvWnd then
+                                            rrNext <- TcpRetransmit.recvRingRecordFin rrNext finSeq
+                                        needAck <- true
+                                    | TcpActSendSegment _ ->
+                                        // Contiguous FIN-only segment (or TIME_WAIT FIN): tcpProcessSegment already
+                                        // called tcpApplyContiguousFin advancing Table.RcvNxt by +1; advance RecvRing atomically!
+                                        if hasFin && not rrNext.FinConsumed && TcpCodec.inWindow seg.SeqNum origRcvNxt origRcvWnd then
+                                            let rrRec = TcpRetransmit.recvRingRecordFin rrNext seg.SeqNum
+                                            let (rrCon, consumed) = TcpRetransmit.recvRingConsumeFin rrRec
+                                            rrNext <- rrCon
+                                            if consumed then finHandled <- true
+                                        needAck <- true
+                                    | _ -> ()
+                                    if recvErr then
+                                        (Error recvErrVal, cInNext, outCur)
+                                    else
+                                        // Check if contiguous reassembly just reached a deferred or payload+FIN boundary!
+                                        if not finHandled && not rrNext.FinConsumed && rrNext.HasFinSeq && rrNext.RcvNxt = rrNext.FinSeq then
+                                            let curSt = connState tbl slot
+                                            if curSt = TcpState.TcpEstablished || curSt = TcpState.TcpFinWait1 || curSt = TcpState.TcpFinWait2 then
+                                                // Sync Table.RcvNxt to FinSeq first so tcpApplyContiguousFin advances it cleanly by +1
+                                                tbl.RcvNxt.[slot] <- rrNext.RcvNxt
+                                                tbl.RcvWnd.[slot] <- TcpRetransmit.recvRingWindow rrNext
+                                                let (rrCon, consumed) = TcpRetransmit.recvRingConsumeFin rrNext
+                                                if consumed then
+                                                    rrNext <- rrCon
+                                                    match tcpApplyContiguousFin tbl slot nowMs with
+                                                    | Ok _ ->
+                                                        finHandled <- true
+                                                        needAck <- true
+                                                    | Error _ -> ()
+                                        // Single authoritative synchronization: Table.RcvNxt ALWAYS equals RecvRing.RcvNxt!
+                                        tbl.RcvNxt.[slot] <- rrNext.RcvNxt
+                                        tbl.RcvWnd.[slot] <- TcpRetransmit.recvRingWindow rrNext
+                                        // 6. Emit Fast/Partial-ACK Retransmission (bounded by HighSentCount!) OR Pure ACK
+                                        let retxCode =
+                                            match ccAct with
+                                            | TcpCcFastRetransmit _ -> 1
+                                            | TcpCcPartialAckRetransmit _ -> 2
+                                            | TcpCcNone -> 0
+                                        if retxCode <> 0 && srAcked.HighSentCount > 0 then
+                                            let effMss = connEffectiveMss tbl slot
+                                            let mssLim = if ccUpdated.Mss < effMss then ccUpdated.Mss else effMss
+                                            let retxLen = if srAcked.HighSentCount < mssLim then srAcked.HighSentCount else mssLim
+                                            match TcpRetransmit.sendRingReadSlice srAcked 0 retxLen payloadScratch 0 with
+                                            | Error e -> (Error e, cInNext, outCur)
+                                            | Ok rl ->
+                                                let wireWin = connWireWindow tbl slot
+                                                let rcvNxt = rrNext.RcvNxt
+                                                let opts = connOptionsForData tbl slot nowMs
+                                                let (serRes, cOutNext) =
+                                                    TcpCodec.serializeTcpSegmentIpv4
+                                                        tbl.LocalIp.[slot] tbl.RemoteIp.[slot]
+                                                        tbl.LocalPort.[slot] tbl.RemotePort.[slot]
+                                                        srAcked.BaseSeq rcvNxt
+                                                        (TcpCodec.tcpAckFlag () ||| TcpCodec.tcpPshFlag ())
+                                                        wireWin opts (View.asReadOnly payloadScratch) 0 rl wireOut outCur
+                                                match serRes with
+                                                | Error e -> (Error e, cInNext, cOutNext)
+                                                | Ok wLen ->
+                                                    tbl.LastAckSent.[slot] <- rcvNxt
+                                                    let nextConn = withStreamConn tbl slot conn.ConnGen safeClock conn.FinSent conn.FinSeq nextFinAcked srAcked rrNext ccUpdated
+                                                    (Ok (nextConn, wLen, retxCode), cInNext, cOutNext)
+                                        elif needAck then
+                                            let wireWin = connWireWindow tbl slot
+                                            let rcvNxt = rrNext.RcvNxt
+                                            let opts = connOptionsForData tbl slot nowMs
+                                            let (serRes, cOutNext) =
+                                                TcpCodec.serializeTcpSegmentIpv4
+                                                    tbl.LocalIp.[slot] tbl.RemoteIp.[slot]
+                                                    tbl.LocalPort.[slot] tbl.RemotePort.[slot]
+                                                    (modU32NonNeg tbl.SndNxt.[slot]) rcvNxt (TcpCodec.tcpAckFlag ())
+                                                    wireWin opts (View.asReadOnly payloadScratch) 0 0 wireOut outCur
+                                            match serRes with
+                                            | Error e -> (Error e, cInNext, cOutNext)
+                                            | Ok wLen ->
+                                                tbl.LastAckSent.[slot] <- rcvNxt
+                                                let evCode = if finHandled then 3 else 0
+                                                let nextConn = withStreamConn tbl slot conn.ConnGen safeClock conn.FinSent conn.FinSeq nextFinAcked srAcked rrNext ccUpdated
+                                                (Ok (nextConn, wLen, evCode), cInNext, cOutNext)
+                                        else
+                                            let nextConn = withStreamConn tbl slot conn.ConnGen safeClock conn.FinSent conn.FinSeq nextFinAcked srAcked rrNext ccUpdated
+                                            (Ok (nextConn, 0, 0), cInNext, outCur)
+
+    /// Steps RTO and zero-window persist timers on an integrated TcpStreamConn, emitting real
+    /// wire retransmission (strictly bounded by HighSentCount & effective MSS) or 1-byte
+    /// zero-window probe segments (updating HighSentCount/SndNxt cleanly) into `wireOut`.
+    /// Returns `(nextConn, wireOutLen, timerCode)` where timerCode: 0=none, 1=RTO retx, 2=ZWP probe.
+    let tcpStepTimer
+        (conn: TcpStreamConn)
+        (nowMs: int)
+        (payloadScratch: View<int>)
+        (wireOut: View<int>)
+        (outCur: Cursor) : Result<TcpStreamConn * int * int, TcpError> * Cursor =
+        let tbl = conn.Table
+        let slot = conn.Slot
+        if not (isStreamAlive conn) || slot >= tbl.MaxConns then
+            (Error TcpInvalidState, outCur)
+        else
+            let sr = conn.SendRing
+            let safeClock = clampSafeMs nowMs
+            let highInFlight = TcpRetransmit.sendRingHighInFlight sr
+            let effInFlight = highInFlight + (if conn.FinSent && not conn.FinAcked then 1 else 0)
+            let highSentSeq = TcpRetransmit.sendRingHighSeq sr
+            let effHighSeq =
+                if conn.FinSent && not conn.FinAcked then TcpCodec.seqAdd conn.FinSeq 1
+                else highSentSeq
+            let hasUnsent = TcpRetransmit.sendRingUnsent sr > 0
+            let (tAct, ccNext) = TcpRetransmit.tcpStepTimers conn.Cc sr.BaseSeq effHighSeq effInFlight hasUnsent nowMs
+            match tAct with
+            | TcpTimerNone ->
+                let nextConn = withStreamConn tbl slot conn.ConnGen safeClock conn.FinSent conn.FinSeq conn.FinAcked sr conn.RecvRing ccNext
+                (Ok (nextConn, 0, 0), outCur)
+            | TcpTimerRtoRetransmit _ ->
+                // Limit RTO retransmission STRICTLY to previously transmitted range (`HighSentCount`) and effective MSS!
+                let srReset = TcpRetransmit.sendRingResetSent sr
+                let effMss = connEffectiveMss tbl slot
+                let mssLim = if ccNext.Mss < effMss then ccNext.Mss else effMss
+                let retxLen = if srReset.HighSentCount < mssLim then srReset.HighSentCount else mssLim
+                if retxLen <= 0 then
+                    if conn.FinSent && not conn.FinAcked then
+                        // Retransmit unacknowledged local FIN cleanly
+                        let wireWin = connWireWindow tbl slot
+                        let rcvNxt = modU32NonNeg tbl.RcvNxt.[slot]
+                        let opts = connOptionsForData tbl slot nowMs
+                        let flags = TcpCodec.tcpFinFlag () ||| TcpCodec.tcpAckFlag ()
+                        let (serRes, cOutNext) =
+                            TcpCodec.serializeTcpSegmentIpv4
+                                tbl.LocalIp.[slot] tbl.RemoteIp.[slot]
+                                tbl.LocalPort.[slot] tbl.RemotePort.[slot]
+                                conn.FinSeq rcvNxt flags wireWin opts
+                                (View.asReadOnly payloadScratch) 0 0 wireOut outCur
+                        match serRes with
+                        | Error e -> (Error e, cOutNext)
+                        | Ok wLen ->
+                            tbl.LastAckSent.[slot] <- rcvNxt
+                            let nextConn = withStreamConn tbl slot conn.ConnGen safeClock conn.FinSent conn.FinSeq conn.FinAcked srReset conn.RecvRing ccNext
+                            (Ok (nextConn, wLen, 1), cOutNext)
+                    else
+                        let nextConn = withStreamConn tbl slot conn.ConnGen safeClock conn.FinSent conn.FinSeq conn.FinAcked srReset conn.RecvRing ccNext
+                        (Ok (nextConn, 0, 1), outCur)
+                else
+                    match TcpRetransmit.sendRingReadSlice srReset 0 retxLen payloadScratch 0 with
+                    | Error e -> (Error e, Faults.fail outCur FaultKind.FaultBoundsExceeded)
+                    | Ok rl ->
+                        let wireWin = connWireWindow tbl slot
+                        let rcvNxt = modU32NonNeg tbl.RcvNxt.[slot]
+                        let opts = connOptionsForData tbl slot nowMs
+                        // Serialize FIRST; commit SentCount ONLY after serialization succeeds!
+                        let (serRes, cOutNext) =
+                            TcpCodec.serializeTcpSegmentIpv4
+                                tbl.LocalIp.[slot] tbl.RemoteIp.[slot]
+                                tbl.LocalPort.[slot] tbl.RemotePort.[slot]
+                                srReset.BaseSeq rcvNxt
+                                (TcpCodec.tcpAckFlag () ||| TcpCodec.tcpPshFlag ())
+                                wireWin opts (View.asReadOnly payloadScratch) 0 rl wireOut outCur
+                        match serRes with
+                        | Error e -> (Error e, cOutNext)
+                        | Ok wLen ->
+                            match TcpRetransmit.sendRingAdvanceSent srReset rl with
+                            | Error e -> (Error e, cOutNext)
+                            | Ok srAdv ->
+                                tbl.LastAckSent.[slot] <- rcvNxt
+                                let nextConn = withStreamConn tbl slot conn.ConnGen safeClock conn.FinSent conn.FinSeq conn.FinAcked srAdv conn.RecvRing ccNext
+                                (Ok (nextConn, wLen, 1), cOutNext)
+            | TcpTimerZeroWindowProbe probeSeq ->
+                // Emit real 1-byte zero-window probe wire segment (RFC 9293 section 3.8.6.1)
+                // and record the probe byte in HighSentCount/SndNxt so reopening peer ACK succeeds!
+                let probeLen = if sr.Count > 0 then 1 else 0
+                match TcpRetransmit.sendRingReadSlice sr 0 probeLen payloadScratch 0 with
+                | Error e -> (Error e, Faults.fail outCur FaultKind.FaultBoundsExceeded)
+                | Ok rl ->
+                    let wireWin = connWireWindow tbl slot
+                    let rcvNxt = modU32NonNeg tbl.RcvNxt.[slot]
+                    let opts = connOptionsForData tbl slot nowMs
+                    let (serRes, cOutNext) =
+                        TcpCodec.serializeTcpSegmentIpv4
+                            tbl.LocalIp.[slot] tbl.RemoteIp.[slot]
+                            tbl.LocalPort.[slot] tbl.RemotePort.[slot]
+                            (modU32NonNeg probeSeq) rcvNxt (TcpCodec.tcpAckFlag ())
+                            wireWin opts (View.asReadOnly payloadScratch) 0 rl wireOut outCur
+                    match serRes with
+                    | Error e -> (Error e, cOutNext)
+                    | Ok wLen ->
+                        tbl.LastAckSent.[slot] <- rcvNxt
+                        let srProbed = if rl > 0 then TcpRetransmit.sendRingRecordProbeSent sr else sr
+                        if rl > 0 then
+                            tbl.SndNxt.[slot] <- TcpRetransmit.sendRingHighSeq srProbed
+                        let nextConn = withStreamConn tbl slot conn.ConnGen safeClock conn.FinSent conn.FinSeq conn.FinAcked srProbed conn.RecvRing ccNext
+                        (Ok (nextConn, wLen, 2), cOutNext)

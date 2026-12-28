@@ -1,0 +1,1413 @@
+///{ Stratum 3 (Optional Net/UnikernelIp/Tcp): Fixed-ring send buffer with independent
+     HighSentCount high-water mark (RFC 9293), out-of-order receive reassembly buffer
+     preserving already-accepted bytes and sequence-bound FIN delivery, RFC 6298 RTT/RTO
+     estimator with Karn's algorithm (section 3) and bounded safe backoff, RFC 6582 NewReno
+     congestion control (strict duplicate-ACK classification, guarded partial-ACK inflation,
+     recover eligibility), zero-window persist probing preserving active RTO, and
+     Contracts/Stream + Lifecycle/Drain integration (Fidelity.Transport #14, TR-002..TR-007,
+     TR-012, TR-013, TR-025).
+}///
+module Fidelity.Transport.Net.UnikernelIp.Tcp.TcpRetransmit
+
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Contracts.Stream
+open Fidelity.Transport.Contracts.Lifecycle
+open Fidelity.Transport.Net.UnikernelIp.Tcp.TcpCodec
+
+/// Fixed-capacity modular send ring buffer supporting zero-copy segment slicing & retransmission.
+/// HighSentCount tracks the highest sequence transmitted independently of SentCount (retx cursor)
+/// so acknowledgments can NEVER accept unsent queued bytes even after timeout resets SentCount.
+type TcpSendRing = {
+    Capacity: int
+    BaseSeq: int
+    HeadIdx: int
+    Count: int
+    SentCount: int
+    HighSentCount: int
+    EofMarked: bool
+    Buf: int array
+}
+    invariant (1024 <= Capacity && Capacity <= 262144 && 0 <= BaseSeq && BaseSeq <= 4294967295 && 0 <= HeadIdx && HeadIdx < Capacity && 0 <= Count && Count <= Capacity && 0 <= SentCount && SentCount <= HighSentCount && HighSentCount <= Count && Buf.Length >= Capacity)
+
+/// Fixed-capacity modular receive & out-of-order reassembly buffer with byte-exact presence
+/// bitmap and sequence-bound FIN tracking so EOF is never signaled before contiguous bytes arrive
+/// and bytes beyond FinSeq are never accepted.
+type TcpRecvReassembly = {
+    Capacity: int
+    RcvNxt: int
+    ReadIdx: int
+    ContigLen: int
+    HasFinSeq: bool
+    FinSeq: int
+    FinConsumed: bool
+    EofReceived: bool
+    Buf: int array
+    Present: int array
+}
+    invariant (1024 <= Capacity && Capacity <= 262144 && 0 <= RcvNxt && RcvNxt <= 4294967295 && 0 <= ReadIdx && ReadIdx < Capacity && 0 <= ContigLen && ContigLen <= Capacity && 0 <= FinSeq && FinSeq <= 4294967295 && Buf.Length >= Capacity && Present.Length >= Capacity)
+
+/// RFC 6298 RTT/RTO (with Karn's algorithm) + RFC 6582 NewReno + Zero-Window Probing + Drain state.
+type TcpCongestionState : struct = {
+    Mss: int
+    Cwnd: int
+    Ssthresh: int
+    DupAckCount: int
+    InFastRecovery: bool
+    HasRecoverSeq: bool
+    RecoverSeq: int
+    HasRttSample: bool
+    SrttMs: int
+    RttVarMs: int
+    RtoMs: int
+    MinRtoMs: int
+    MaxRtoMs: int
+    BackoffCount: int
+    RtoArmed: bool
+    RtoDeadlineMs: int
+    RttSampleValid: bool
+    RttSampleSeq: int
+    RttSampleSentAtMs: int
+    RttSampleCount: int
+    KarnSkippedCount: int
+    PeerRwnd: int
+    LastAdvertisedRwnd: int
+    PersistArmed: bool
+    PersistIntervalMs: int
+    PersistDeadlineMs: int
+    PersistProbeCount: int
+    Drain: DrainState
+}
+    invariant (68 <= Mss && Mss <= 1460 && 68 <= Cwnd && 136 <= Ssthresh && 0 <= DupAckCount && 0 <= RecoverSeq && RecoverSeq <= 4294967295 && 0 <= SrttMs && 0 <= RttVarMs && 1000 <= MinRtoMs && 60000 <= MaxRtoMs && MaxRtoMs <= 240000 && MinRtoMs <= MaxRtoMs && MinRtoMs <= RtoMs && RtoMs <= MaxRtoMs && 0 <= BackoffCount && 0 <= RtoDeadlineMs && RtoDeadlineMs <= 4611686018427 && 0 <= RttSampleSeq && RttSampleSeq <= 4294967295 && 0 <= RttSampleSentAtMs && 0 <= RttSampleCount && 0 <= KarnSkippedCount && 0 <= PeerRwnd && 0 <= LastAdvertisedRwnd && 0 <= PersistIntervalMs && PersistIntervalMs <= 240000 && 0 <= PersistDeadlineMs && PersistDeadlineMs <= 4611686018427 && 0 <= PersistProbeCount)
+
+/// Congestion control action emitted when an ACK arrives.
+type TcpCcAction =
+    | TcpCcNone
+    | TcpCcFastRetransmit of int
+    | TcpCcPartialAckRetransmit of int
+
+/// Timer action emitted by sans-IO timer step.
+type TcpTimerAction =
+    | TcpTimerNone
+    | TcpTimerRtoRetransmit of int
+    | TcpTimerZeroWindowProbe of int
+
+signature
+    val ringIndex (head: int) (offset: int) (cap: int) : int
+    val createSendRing (capacity: int) (initialSeq: int) : Result<TcpSendRing, TcpError>
+    val sendRingWritable (ring: TcpSendRing) : int
+    val sendRingUnsent (ring: TcpSendRing) : int
+    val sendRingInFlight (ring: TcpSendRing) : int
+    val sendRingHighInFlight (ring: TcpSendRing) : int
+    val sendRingHighSeq (ring: TcpSendRing) : int
+    val sendRingWrite (ring: TcpSendRing) (src: ReadOnlyView<int>) (srcOff: int) (count: int) : StreamWriteOutcome * TcpSendRing
+    val sendRingMarkEof (ring: TcpSendRing) : TcpSendRing
+    val sendRingReadSlice (ring: TcpSendRing) (relOff: int) (maxLen: int) (dst: View<int>) (dstOff: int) : Result<int, TcpError>
+    val sendRingAdvanceSent (ring: TcpSendRing) (sentBytes: int) : Result<TcpSendRing, TcpError>
+    val sendRingRecordProbeSent (ring: TcpSendRing) : TcpSendRing
+    val sendRingResetSent (ring: TcpSendRing) : TcpSendRing
+    val sendRingAck (ring: TcpSendRing) (ackNum: int) : Result<TcpSendRing * int, TcpError>
+    val createRecvReassembly (capacity: int) (initialRcvNxt: int) : Result<TcpRecvReassembly, TcpError>
+    val recvRingWindow (ring: TcpRecvReassembly) : int
+    val recvRingReadable (ring: TcpRecvReassembly) : int
+    val recvRingInsert (ring: TcpRecvReassembly) (segSeq: int) (src: ReadOnlyView<int>) (srcOff: int) (segLen: int) : Result<TcpRecvReassembly * int, TcpError>
+    val recvRingRecordFin (ring: TcpRecvReassembly) (finSeq: int) : TcpRecvReassembly
+    val recvRingConsumeFin (ring: TcpRecvReassembly) : TcpRecvReassembly * bool
+    val recvRingMarkEof (ring: TcpRecvReassembly) : TcpRecvReassembly
+    val recvRingFinReached (ring: TcpRecvReassembly) : bool
+    val recvRingRead (ring: TcpRecvReassembly) (dst: View<int>) (dstOff: int) (maxLen: int) : StreamReadOutcome * TcpRecvReassembly
+    val createCongestionState (mss: int) (initSsthresh: int) (peerRwnd: int) (minRtoMs: int) (maxRtoMs: int) : Result<TcpCongestionState, TcpError>
+    val tcpEffectiveSendWindow (cc: TcpCongestionState) (inFlight: int) : int
+    val tcpStartRttSample (cc: TcpCongestionState) (segEndSeq: int) (nowMs: int) : TcpCongestionState
+    val tcpInvalidateRttSample (cc: TcpCongestionState) : TcpCongestionState
+    val tcpRecordRttSample (cc: TcpCongestionState) (rttMs: int) : TcpCongestionState
+    val tcpTrySampleRttOnAck (cc: TcpCongestionState) (ackNum: int) (nowMs: int) : TcpCongestionState
+    val tcpArmRto (cc: TcpCongestionState) (nowMs: int) : TcpCongestionState
+    val tcpDisarmRto (cc: TcpCongestionState) : TcpCongestionState
+    val tcpUpdatePeerWindow (cc: TcpCongestionState) (newPeerRwnd: int) (inFlight: int) (hasUnsentData: bool) (nowMs: int) : TcpCongestionState
+    val tcpOnAck (cc: TcpCongestionState) (sndUna: int) (highSentSeq: int) (ackNum: int) (ackedBytes: int) (segLen: int) (hasSyn: bool) (hasFin: bool) (peerRwnd: int) (nowMs: int) : TcpCcAction * TcpCongestionState
+    val tcpStepTimers (cc: TcpCongestionState) (sndUna: int) (highSentSeq: int) (inFlight: int) (hasUnsentData: bool) (nowMs: int) : TcpTimerAction * TcpCongestionState
+    val tcpBeginDrain (cc: TcpCongestionState) (nowNs: int) (timeoutNs: int) : Result<TcpCongestionState, TransportError>
+    val tcpIsDrained (cc: TcpCongestionState) (ring: TcpSendRing) (nowNs: int) : bool
+end
+module TcpRetransmit : gradeZero =
+    let literal MIN_RING_CAP = 1024
+    let literal MAX_RING_CAP = 262144
+    let literal CLOCK_GRANULARITY_MS = 50
+    let literal INIT_RTO_MS = 1000
+    let literal RFC_MIN_RTO_MS = 1000
+    let literal RFC_MIN_MAX_RTO_MS = 60000
+    let literal MAX_RTO_BOUND_MS = 240000
+    let literal MAX_SAFE_MS = 4611686018427
+
+    let clampInt (v: int) (lo: int) (hi: int) : int =
+        require (lo <= hi)
+        ensure (fun r -> lo <= r && r <= hi)
+        if v < lo then lo
+        elif v > hi then hi
+        else v
+
+    /// Clamp BEFORE doubling so timer backoff can never overflow signed integers,
+    /// without prematurely clamping when `hi` is odd and `v = hi / 2` (2*v = hi - 1 <= hi).
+    let safeDoubleClamp (v: int) (lo: int) (hi: int) : int =
+        require (0 <= lo && lo <= hi && hi <= 240000 && v >= 0)
+        ensure (fun r -> lo <= r && r <= hi)
+        if v > hi / 2 then hi
+        else clampInt (v + v) lo hi
+
+    /// Bounded monotonic deadline addition capped at MAX_SAFE_MS (zero signed overflow).
+    let safeDeadlineAdd (nowMs: int) (deltaMs: int) : int =
+        require (0 <= deltaMs && deltaMs <= 240000)
+        ensure (fun r -> 0 <= r && r <= 4611686018427)
+        if nowMs < 0 then deltaMs
+        elif nowMs > 4611686018427 - deltaMs then 4611686018427
+        else nowMs + deltaMs
+
+    /// Exact modular ring buffer index calculation.
+    /// Since 0 <= r < cap, (r = head + offset || r = head + offset - cap) uniquely determines
+    /// r = (head + offset) % cap for all 0 <= head < cap and 0 <= offset <= cap.
+    let ringIndex (head: int) (offset: int) (cap: int) : int =
+        require (0 <= head && head < cap && 0 <= offset && offset <= cap && 1024 <= cap && cap <= 262144)
+        ensure (fun r -> 0 <= r && r < cap && (r = head + offset || r + cap = head + offset))
+        if head + offset < cap then head + offset else head + offset - cap
+
+    // =========================================================================
+    // 1. Fixed-Ring Send Buffer (with independent HighSentCount)
+    // =========================================================================
+
+    let normalizeU32 (x: int) : int =
+        ensure (fun r -> 0 <= r && r <= 4294967295)
+        if x >= 0 && x <= 4294967295 then x
+        elif x >= -4294967296 && x <= 8589934591 then TcpCodec.u32Wrap x
+        else
+            let m = x % 4294967296
+            let w = if m < 0 then m + 4294967296 else m
+            if w >= 0 && w <= 4294967295 then w else 0
+
+    let createSendRing (capacity: int) (initialSeq: int) : Result<TcpSendRing, TcpError> =
+        if capacity < MIN_RING_CAP || capacity > MAX_RING_CAP then
+            Error TcpBufferTooSmall
+        else
+            let baseSeq = normalizeU32 initialSeq
+            Ok {
+                Capacity = capacity
+                BaseSeq = baseSeq
+                HeadIdx = 0
+                Count = 0
+                SentCount = 0
+                HighSentCount = 0
+                EofMarked = false
+                Buf = Array.zeroCreate capacity
+            }
+
+    let sendRingWritable (ring: TcpSendRing) : int =
+        ensure (fun r -> r >= 0 && r <= ring.Capacity)
+        ring.Capacity - ring.Count
+
+    let sendRingUnsent (ring: TcpSendRing) : int =
+        ensure (fun r -> r >= 0 && r <= ring.Capacity)
+        ring.Count - ring.SentCount
+
+    let sendRingInFlight (ring: TcpSendRing) : int =
+        ensure (fun r -> r >= 0 && r <= ring.Capacity)
+        ring.SentCount
+
+    let sendRingHighInFlight (ring: TcpSendRing) : int =
+        ensure (fun r -> r >= 0 && r <= ring.Capacity)
+        ring.HighSentCount
+
+    let sendRingHighSeq (ring: TcpSendRing) : int =
+        TcpCodec.seqAdd ring.BaseSeq ring.HighSentCount
+
+    let sendRingWrite
+        (ring: TcpSendRing)
+        (src: ReadOnlyView<int>)
+        (srcOff: int)
+        (count: int) : StreamWriteOutcome * TcpSendRing =
+        if ring.EofMarked then
+            (WriteClosed, ring)
+        elif count < 0 || srcOff < 0 || srcOff > View.length src || count > View.length src - srcOff then
+            (WriteFault (ErrFault FaultKind.FaultBoundsExceeded), ring)
+        elif count = 0 then
+            (WroteBytes 0, ring)
+        else
+            let space = ring.Capacity - ring.Count
+            if space <= 0 then
+                (WriteWouldBlock, ring)
+            else
+                let take = if count <= space then count else space
+                if Faults.findInvalidOctetInRange src srcOff take <> -1 then
+                    (WriteFault (ErrFault FaultKind.FaultInvalidOctet), ring)
+                else
+                    let cap = ring.Capacity
+                    let mutable i = 0
+                    while i < take do
+                        let off = ring.Count + i
+                        if off >= 0 && off <= cap then
+                            let idx = ringIndex ring.HeadIdx off cap
+                            ring.Buf.[idx] <- src.[srcOff + i]
+                        i <- i + 1
+                    let nextCount = ring.Count + take
+                    if nextCount >= ring.HighSentCount && nextCount <= cap then
+                        let nr = {
+                            Capacity = cap
+                            BaseSeq = ring.BaseSeq
+                            HeadIdx = ring.HeadIdx
+                            Count = nextCount
+                            SentCount = ring.SentCount
+                            HighSentCount = ring.HighSentCount
+                            EofMarked = ring.EofMarked
+                            Buf = ring.Buf
+                        }
+                        (WroteBytes take, nr)
+                    else
+                        (WriteFault (ErrFault FaultKind.FaultBoundsExceeded), ring)
+
+    let sendRingMarkEof (ring: TcpSendRing) : TcpSendRing =
+        {
+            Capacity = ring.Capacity
+            BaseSeq = ring.BaseSeq
+            HeadIdx = ring.HeadIdx
+            Count = ring.Count
+            SentCount = ring.SentCount
+            HighSentCount = ring.HighSentCount
+            EofMarked = true
+            Buf = ring.Buf
+        }
+
+    let sendRingReadSlice
+        (ring: TcpSendRing)
+        (relOff: int)
+        (maxLen: int)
+        (dst: View<int>)
+        (dstOff: int) : Result<int, TcpError> =
+        if relOff < 0 || maxLen < 0 || dstOff < 0 || dstOff > View.length dst || maxLen > View.length dst - dstOff then
+            Error TcpBufferTooSmall
+        elif relOff >= ring.Count || maxLen = 0 then
+            Ok 0
+        else
+            let avail = ring.Count - relOff
+            let take = if maxLen <= avail then maxLen else avail
+            let cap = ring.Capacity
+            let mutable i = 0
+            while i < take do
+                let off = relOff + i
+                if off >= 0 && off <= cap then
+                    let idx = ringIndex ring.HeadIdx off cap
+                    dst.[dstOff + i] <- ring.Buf.[idx]
+                i <- i + 1
+            Ok take
+
+    let sendRingAdvanceSent (ring: TcpSendRing) (sentBytes: int) : Result<TcpSendRing, TcpError> =
+        if sentBytes < 0 || sentBytes > ring.Count - ring.SentCount then
+            Error TcpBufferTooSmall
+        else
+            let nextSent = ring.SentCount + sentBytes
+            let nextHigh = if nextSent > ring.HighSentCount then nextSent else ring.HighSentCount
+            Ok {
+                Capacity = ring.Capacity
+                BaseSeq = ring.BaseSeq
+                HeadIdx = ring.HeadIdx
+                Count = ring.Count
+                SentCount = nextSent
+                HighSentCount = nextHigh
+                EofMarked = ring.EofMarked
+                Buf = ring.Buf
+            }
+
+    /// Records transmission of a 1-byte zero-window probe by ensuring HighSentCount >= 1
+    /// (so an ACK for BaseSeq + 1 succeeds if the peer window reopened and accepted the byte)
+    /// while leaving SentCount untouched so subsequent persist probes still fire if dropped.
+    let sendRingRecordProbeSent (ring: TcpSendRing) : TcpSendRing =
+        if ring.Count >= 1 && ring.HighSentCount = 0 then
+            {
+                Capacity = ring.Capacity
+                BaseSeq = ring.BaseSeq
+                HeadIdx = ring.HeadIdx
+                Count = ring.Count
+                SentCount = ring.SentCount
+                HighSentCount = 1
+                EofMarked = ring.EofMarked
+                Buf = ring.Buf
+            }
+        else
+            ring
+
+    /// Resets retransmission cursor SentCount to 0 on RTO timeout while strictly preserving
+    /// HighSentCount so previously transmitted bytes remain eligible for ACK while unsent bytes never are.
+    let sendRingResetSent (ring: TcpSendRing) : TcpSendRing =
+        {
+            Capacity = ring.Capacity
+            BaseSeq = ring.BaseSeq
+            HeadIdx = ring.HeadIdx
+            Count = ring.Count
+            SentCount = 0
+            HighSentCount = ring.HighSentCount
+            EofMarked = ring.EofMarked
+            Buf = ring.Buf
+        }
+
+    /// Applies cumulative ACK strictly bounded by HighSentCount (NEVER acknowledges unsent queued bytes!).
+    let sendRingAck (ring: TcpSendRing) (ackNum: int) : Result<TcpSendRing * int, TcpError> =
+        let wAck = normalizeU32 ackNum
+        let diff = TcpCodec.seqDiff wAck ring.BaseSeq
+        if diff <= 0 then
+            Ok (ring, 0)
+        elif diff > ring.HighSentCount then
+            Error TcpOutOfWindowAck
+        else
+            let cap = ring.Capacity
+            let nextHead = ringIndex ring.HeadIdx diff cap
+            let nextCount = ring.Count - diff
+            let nextHigh = ring.HighSentCount - diff
+            let nextSent = if ring.SentCount > diff then ring.SentCount - diff else 0
+            let nextBase = TcpCodec.seqAdd ring.BaseSeq diff
+            if 0 <= nextBase && nextBase <= 4294967295 && 0 <= nextHead && nextHead < cap && 0 <= nextSent && nextSent <= nextHigh && nextHigh <= nextCount && nextCount <= cap then
+                let nr = {
+                    Capacity = cap
+                    BaseSeq = nextBase
+                    HeadIdx = nextHead
+                    Count = nextCount
+                    SentCount = nextSent
+                    HighSentCount = nextHigh
+                    EofMarked = ring.EofMarked
+                    Buf = ring.Buf
+                }
+                Ok (nr, diff)
+            else
+                Error TcpOutOfWindowAck
+
+    // =========================================================================
+    // 2. Fixed-Ring Receive & Out-of-Order Reassembly Buffer
+    // =========================================================================
+
+    let createRecvReassembly (capacity: int) (initialRcvNxt: int) : Result<TcpRecvReassembly, TcpError> =
+        if capacity < MIN_RING_CAP || capacity > MAX_RING_CAP then
+            Error TcpBufferTooSmall
+        else
+            let rcvNxt = normalizeU32 initialRcvNxt
+            Ok {
+                Capacity = capacity
+                RcvNxt = rcvNxt
+                ReadIdx = 0
+                ContigLen = 0
+                HasFinSeq = false
+                FinSeq = 0
+                FinConsumed = false
+                EofReceived = false
+                Buf = Array.zeroCreate capacity
+                Present = Array.zeroCreate capacity
+            }
+
+    let recvRingWindow (ring: TcpRecvReassembly) : int =
+        ensure (fun r -> 0 <= r && r <= ring.Capacity)
+        ring.Capacity - ring.ContigLen
+
+    let recvRingReadable (ring: TcpRecvReassembly) : int =
+        ensure (fun r -> 0 <= r && r <= ring.Capacity)
+        ring.ContigLen
+
+    /// Inserts an in-order or out-of-order TCP payload segment into the bounded reassembly ring:
+    /// - Preserves already-accepted bytes (`Present.[slot] == 1` is NEVER overwritten!)
+    /// - Strictly enforces FinSeq boundary: bytes at or beyond `FinSeq` are NEVER accepted and
+    ///   `RcvNxt` NEVER advances past `FinSeq` during reassembly
+    /// - Advances RcvNxt across contiguous present bytes up to `FinSeq`.
+    let recvRingInsert
+        (ring: TcpRecvReassembly)
+        (segSeq: int)
+        (src: ReadOnlyView<int>)
+        (srcOff: int)
+        (segLen: int) : Result<TcpRecvReassembly * int, TcpError> =
+        if segLen < 0 || srcOff < 0 || srcOff > View.length src || segLen > View.length src - srcOff then
+            Error TcpBufferTooSmall
+        elif ring.FinConsumed || segLen = 0 then
+            Ok (ring, 0)
+        else
+            let cap = ring.Capacity
+            let freeWin = cap - ring.ContigLen
+            let wSeq = normalizeU32 segSeq
+            let relStart = TcpCodec.seqDiff wSeq ring.RcvNxt
+            let trimLeft = if relStart < 0 then -relStart else 0
+            if trimLeft >= segLen then
+                Ok (ring, 0)
+            else
+                let startInWin = if relStart > 0 then relStart else 0
+                let finBound =
+                    if ring.HasFinSeq then
+                        let d = TcpCodec.seqDiff ring.FinSeq ring.RcvNxt
+                        if d < 0 then 0 else d
+                    else
+                        freeWin
+                let effectiveWin = if freeWin < finBound then freeWin else finBound
+                if startInWin >= freeWin then
+                    Error TcpOutOfWindowSeq
+                elif startInWin >= effectiveWin then
+                    // Segment lies at or past already-recorded peer FIN boundary: ignore cleanly
+                    Ok (ring, 0)
+                else
+                    let availSeg = segLen - trimLeft
+                    let maxFit = effectiveWin - startInWin
+                    let copyLen = if availSeg <= maxFit then availSeg else maxFit
+                    if Faults.findInvalidOctetInRange src (srcOff + trimLeft) copyLen <> -1 then
+                        Error (TcpCursorFault FaultKind.FaultInvalidOctet)
+                    else
+                        let rcvNxtSlot = ringIndex ring.ReadIdx ring.ContigLen cap
+                        let mutable i = 0
+                        while i < copyLen do
+                            let off = startInWin + i
+                            if off >= 0 && off <= cap then
+                                let slot = ringIndex rcvNxtSlot off cap
+                                // Preserve previously accepted bytes (never overwrite if already Present!)
+                                if ring.Present.[slot] = 0 then
+                                    ring.Buf.[slot] <- src.[srcOff + trimLeft + i]
+                                    ring.Present.[slot] <- 1
+                            i <- i + 1
+                        // Sweep forward from rcvNxtSlot to advance RcvNxt across contiguous present bytes,
+                        // clamped strictly so RcvNxt never passes FinSeq!
+                        let mutable unlocked = 0
+                        let mutable cont = true
+                        while cont && ring.ContigLen + unlocked < cap && unlocked < effectiveWin do
+                            let slot = ringIndex rcvNxtSlot unlocked cap
+                            if ring.Present.[slot] = 1 then
+                                ring.Present.[slot] <- 0
+                                unlocked <- unlocked + 1
+                            else
+                                cont <- false
+                        let nextContig = ring.ContigLen + unlocked
+                        if unlocked >= 0 && unlocked <= cap && nextContig >= 0 && nextContig <= cap then
+                            let nextRcvNxt = TcpCodec.seqAdd ring.RcvNxt unlocked
+                            let nr = {
+                                Capacity = cap
+                                RcvNxt = nextRcvNxt
+                                ReadIdx = ring.ReadIdx
+                                ContigLen = nextContig
+                                HasFinSeq = ring.HasFinSeq
+                                FinSeq = ring.FinSeq
+                                FinConsumed = ring.FinConsumed
+                                EofReceived = ring.EofReceived
+                                Buf = ring.Buf
+                                Present = ring.Present
+                            }
+                            Ok (nr, unlocked)
+                        else
+                            Error TcpBufferTooSmall
+
+    /// Records the sequence number of a peer FIN once. Does not overwrite an already-recorded FIN.
+    let recvRingRecordFin (ring: TcpRecvReassembly) (finSeq: int) : TcpRecvReassembly =
+        if ring.HasFinSeq then
+            ring
+        else
+            let wFin = normalizeU32 finSeq
+            {
+                Capacity = ring.Capacity
+                RcvNxt = ring.RcvNxt
+                ReadIdx = ring.ReadIdx
+                ContigLen = ring.ContigLen
+                HasFinSeq = true
+                FinSeq = wFin
+                FinConsumed = ring.FinConsumed
+                EofReceived = ring.EofReceived
+                Buf = ring.Buf
+                Present = ring.Present
+            }
+
+    /// Consumes a recorded peer FIN atomically ONCE when contiguous reassembly reaches `FinSeq`:
+    /// advances `RcvNxt` by +1 (for the FIN sequence octet), sets `FinConsumed = true` and
+    /// `EofReceived = true`, and returns `(updatedRing, true)`.
+    let recvRingConsumeFin (ring: TcpRecvReassembly) : TcpRecvReassembly * bool =
+        if not ring.FinConsumed && ring.HasFinSeq && ring.RcvNxt = ring.FinSeq then
+            let nextRcv = TcpCodec.seqAdd ring.RcvNxt 1
+            let nr = {
+                Capacity = ring.Capacity
+                RcvNxt = nextRcv
+                ReadIdx = ring.ReadIdx
+                ContigLen = ring.ContigLen
+                HasFinSeq = true
+                FinSeq = ring.FinSeq
+                FinConsumed = true
+                EofReceived = true
+                Buf = ring.Buf
+                Present = ring.Present
+            }
+            (nr, true)
+        else
+            (ring, false)
+
+    let recvRingMarkEof (ring: TcpRecvReassembly) : TcpRecvReassembly =
+        let r1 = recvRingRecordFin ring ring.RcvNxt
+        let (r2, _) = recvRingConsumeFin r1
+        r2
+
+    let recvRingFinReached (ring: TcpRecvReassembly) : bool =
+        ring.HasFinSeq && (ring.FinConsumed || ring.RcvNxt = ring.FinSeq)
+
+    let recvRingRead
+        (ring: TcpRecvReassembly)
+        (dst: View<int>)
+        (dstOff: int)
+        (maxLen: int) : StreamReadOutcome * TcpRecvReassembly =
+        if maxLen < 0 || dstOff < 0 || dstOff > View.length dst || maxLen > View.length dst - dstOff then
+            (ReadFault (ErrFault FaultKind.FaultBoundsExceeded), ring)
+        elif ring.ContigLen = 0 then
+            if ring.EofReceived then (ReadEof, ring)
+            else (ReadWouldBlock, ring)
+        elif maxLen = 0 then
+            (ReadBytes 0, ring)
+        else
+            let take = if maxLen <= ring.ContigLen then maxLen else ring.ContigLen
+            let cap = ring.Capacity
+            let mutable i = 0
+            while i < take do
+                let idx = ringIndex ring.ReadIdx i cap
+                dst.[dstOff + i] <- ring.Buf.[idx]
+                i <- i + 1
+            let nextReadIdx = ringIndex ring.ReadIdx take cap
+            let nextContig = ring.ContigLen - take
+            if 0 <= nextReadIdx && nextReadIdx < cap && 0 <= nextContig && nextContig <= cap then
+                let nr = {
+                    Capacity = cap
+                    RcvNxt = ring.RcvNxt
+                    ReadIdx = nextReadIdx
+                    ContigLen = nextContig
+                    HasFinSeq = ring.HasFinSeq
+                    FinSeq = ring.FinSeq
+                    FinConsumed = ring.FinConsumed
+                    EofReceived = ring.EofReceived
+                    Buf = ring.Buf
+                    Present = ring.Present
+                }
+                (ReadBytes take, nr)
+            else
+                (ReadFault (ErrFault FaultKind.FaultBoundsExceeded), ring)
+
+    // =========================================================================
+    // 3. RFC 6298 RTT/RTO (with Karn) + RFC 6582 NewReno + Zero-Window Probing
+    // =========================================================================
+
+    let createCongestionState
+        (mss: int)
+        (initSsthresh: int)
+        (peerRwnd: int)
+        (minRtoMs: int)
+        (maxRtoMs: int) : Result<TcpCongestionState, TcpError> =
+        if mss < 68 || mss > 1460 || peerRwnd < 0 then
+            Error TcpInvalidOption
+        elif minRtoMs < RFC_MIN_RTO_MS || maxRtoMs < RFC_MIN_MAX_RTO_MS || maxRtoMs > MAX_RTO_BOUND_MS || maxRtoMs < minRtoMs then
+            Error TcpInvalidOption
+        else
+            let minSsth = mss + mss
+            let ssth = if initSsthresh < minSsth then minSsth else initSsthresh
+            let initCwnd = mss + mss + mss + mss
+            let initRto = clampInt INIT_RTO_MS minRtoMs maxRtoMs
+            Ok {
+                Mss = mss
+                Cwnd = initCwnd
+                Ssthresh = ssth
+                DupAckCount = 0
+                InFastRecovery = false
+                HasRecoverSeq = false
+                RecoverSeq = 0
+                HasRttSample = false
+                SrttMs = 0
+                RttVarMs = 0
+                RtoMs = initRto
+                MinRtoMs = minRtoMs
+                MaxRtoMs = maxRtoMs
+                BackoffCount = 0
+                RtoArmed = false
+                RtoDeadlineMs = 0
+                RttSampleValid = false
+                RttSampleSeq = 0
+                RttSampleSentAtMs = 0
+                RttSampleCount = 0
+                KarnSkippedCount = 0
+                PeerRwnd = peerRwnd
+                LastAdvertisedRwnd = peerRwnd
+                PersistArmed = false
+                PersistIntervalMs = initRto
+                PersistDeadlineMs = 0
+                PersistProbeCount = 0
+                Drain = Lifecycle.openDrain ()
+            }
+
+    let tcpEffectiveSendWindow (cc: TcpCongestionState) (inFlight: int) : int =
+        ensure (fun r -> r >= 0)
+        let lim = if cc.Cwnd < cc.PeerRwnd then cc.Cwnd else cc.PeerRwnd
+        let safeInFlight = if inFlight < 0 then 0 else inFlight
+        if lim > safeInFlight then lim - safeInFlight else 0
+
+    /// Starts an unambiguous RTT timing measurement on a freshly transmitted (non-retransmitted)
+    /// segment if no RTT sample is currently in flight (RFC 6298 section 3 / Karn's algorithm).
+    let tcpStartRttSample (cc: TcpCongestionState) (segEndSeq: int) (nowMs: int) : TcpCongestionState =
+        if cc.RttSampleValid then
+            cc
+        else
+            let t = if nowMs < 0 then 0 else nowMs
+            {
+                Mss = cc.Mss
+                Cwnd = cc.Cwnd
+                Ssthresh = cc.Ssthresh
+                DupAckCount = cc.DupAckCount
+                InFastRecovery = cc.InFastRecovery
+                HasRecoverSeq = cc.HasRecoverSeq
+                RecoverSeq = cc.RecoverSeq
+                HasRttSample = cc.HasRttSample
+                SrttMs = cc.SrttMs
+                RttVarMs = cc.RttVarMs
+                RtoMs = cc.RtoMs
+                MinRtoMs = cc.MinRtoMs
+                MaxRtoMs = cc.MaxRtoMs
+                BackoffCount = cc.BackoffCount
+                RtoArmed = cc.RtoArmed
+                RtoDeadlineMs = cc.RtoDeadlineMs
+                RttSampleValid = true
+                RttSampleSeq = normalizeU32 segEndSeq
+                RttSampleSentAtMs = t
+                RttSampleCount = cc.RttSampleCount
+                KarnSkippedCount = cc.KarnSkippedCount
+                PeerRwnd = cc.PeerRwnd
+                LastAdvertisedRwnd = cc.LastAdvertisedRwnd
+                PersistArmed = cc.PersistArmed
+                PersistIntervalMs = cc.PersistIntervalMs
+                PersistDeadlineMs = cc.PersistDeadlineMs
+                PersistProbeCount = cc.PersistProbeCount
+                Drain = cc.Drain
+            }
+
+    /// Invalidates any in-flight RTT measurement whenever a retransmission occurs (Karn's algorithm).
+    let tcpInvalidateRttSample (cc: TcpCongestionState) : TcpCongestionState =
+        {
+            Mss = cc.Mss
+            Cwnd = cc.Cwnd
+            Ssthresh = cc.Ssthresh
+            DupAckCount = cc.DupAckCount
+            InFastRecovery = cc.InFastRecovery
+            HasRecoverSeq = cc.HasRecoverSeq
+            RecoverSeq = cc.RecoverSeq
+            HasRttSample = cc.HasRttSample
+            SrttMs = cc.SrttMs
+            RttVarMs = cc.RttVarMs
+            RtoMs = cc.RtoMs
+            MinRtoMs = cc.MinRtoMs
+            MaxRtoMs = cc.MaxRtoMs
+            BackoffCount = cc.BackoffCount
+            RtoArmed = cc.RtoArmed
+            RtoDeadlineMs = cc.RtoDeadlineMs
+            RttSampleValid = false
+            RttSampleSeq = 0
+            RttSampleSentAtMs = 0
+            RttSampleCount = cc.RttSampleCount
+            KarnSkippedCount = cc.KarnSkippedCount
+            PeerRwnd = cc.PeerRwnd
+            LastAdvertisedRwnd = cc.LastAdvertisedRwnd
+            PersistArmed = cc.PersistArmed
+            PersistIntervalMs = cc.PersistIntervalMs
+            PersistDeadlineMs = cc.PersistDeadlineMs
+            PersistProbeCount = cc.PersistProbeCount
+            Drain = cc.Drain
+        }
+
+    let tcpRecordRttSample (cc: TcpCongestionState) (rttMs: int) : TcpCongestionState =
+        let r = if rttMs < 1 then 1 else rttMs
+        let rawSrtt =
+            if not cc.HasRttSample then r
+            else (7 * cc.SrttMs + r) / 8
+        let nextSrtt = if rawSrtt < 0 then 0 else rawSrtt
+        let diff =
+            if cc.SrttMs >= r then cc.SrttMs - r
+            else r - cc.SrttMs
+        let rawRttVar =
+            if not cc.HasRttSample then r / 2
+            else (3 * cc.RttVarMs + diff) / 4
+        let nextRttVar = if rawRttVar < 0 then 0 else rawRttVar
+        let kVar = 4 * nextRttVar
+        let margin = if kVar > CLOCK_GRANULARITY_MS then kVar else CLOCK_GRANULARITY_MS
+        let nextRto = clampInt (nextSrtt + margin) cc.MinRtoMs cc.MaxRtoMs
+        {
+            Mss = cc.Mss
+            Cwnd = cc.Cwnd
+            Ssthresh = cc.Ssthresh
+            DupAckCount = cc.DupAckCount
+            InFastRecovery = cc.InFastRecovery
+            HasRecoverSeq = cc.HasRecoverSeq
+            RecoverSeq = cc.RecoverSeq
+            HasRttSample = true
+            SrttMs = nextSrtt
+            RttVarMs = nextRttVar
+            RtoMs = nextRto
+            MinRtoMs = cc.MinRtoMs
+            MaxRtoMs = cc.MaxRtoMs
+            BackoffCount = 0
+            RtoArmed = cc.RtoArmed
+            RtoDeadlineMs = cc.RtoDeadlineMs
+            RttSampleValid = false
+            RttSampleSeq = 0
+            RttSampleSentAtMs = 0
+            RttSampleCount = cc.RttSampleCount + 1
+            KarnSkippedCount = cc.KarnSkippedCount
+            PeerRwnd = cc.PeerRwnd
+            LastAdvertisedRwnd = cc.LastAdvertisedRwnd
+            PersistArmed = cc.PersistArmed
+            PersistIntervalMs = cc.PersistIntervalMs
+            PersistDeadlineMs = cc.PersistDeadlineMs
+            PersistProbeCount = cc.PersistProbeCount
+            Drain = cc.Drain
+        }
+
+    /// Karn's algorithm ACK-side gate: updates SRTT/RTTVAR ONLY when `RttSampleValid` is true
+    /// and the ACK covers `RttSampleSeq` without any intervening retransmission.
+    let tcpTrySampleRttOnAck (cc: TcpCongestionState) (ackNum: int) (nowMs: int) : TcpCongestionState =
+        let wAck = normalizeU32 ackNum
+        if cc.RttSampleValid then
+            if TcpCodec.seqGe wAck cc.RttSampleSeq then
+                let sample = if nowMs > cc.RttSampleSentAtMs then nowMs - cc.RttSampleSentAtMs else 1
+                tcpRecordRttSample cc sample
+            else
+                cc
+        else
+            {
+                Mss = cc.Mss
+                Cwnd = cc.Cwnd
+                Ssthresh = cc.Ssthresh
+                DupAckCount = cc.DupAckCount
+                InFastRecovery = cc.InFastRecovery
+                HasRecoverSeq = cc.HasRecoverSeq
+                RecoverSeq = cc.RecoverSeq
+                HasRttSample = cc.HasRttSample
+                SrttMs = cc.SrttMs
+                RttVarMs = cc.RttVarMs
+                RtoMs = cc.RtoMs
+                MinRtoMs = cc.MinRtoMs
+                MaxRtoMs = cc.MaxRtoMs
+                BackoffCount = cc.BackoffCount
+                RtoArmed = cc.RtoArmed
+                RtoDeadlineMs = cc.RtoDeadlineMs
+                RttSampleValid = false
+                RttSampleSeq = 0
+                RttSampleSentAtMs = 0
+                RttSampleCount = cc.RttSampleCount
+                KarnSkippedCount = cc.KarnSkippedCount + 1
+                PeerRwnd = cc.PeerRwnd
+                LastAdvertisedRwnd = cc.LastAdvertisedRwnd
+                PersistArmed = cc.PersistArmed
+                PersistIntervalMs = cc.PersistIntervalMs
+                PersistDeadlineMs = cc.PersistDeadlineMs
+                PersistProbeCount = cc.PersistProbeCount
+                Drain = cc.Drain
+            }
+
+    let tcpArmRto (cc: TcpCongestionState) (nowMs: int) : TcpCongestionState =
+        let deadline = safeDeadlineAdd nowMs cc.RtoMs
+        {
+            Mss = cc.Mss
+            Cwnd = cc.Cwnd
+            Ssthresh = cc.Ssthresh
+            DupAckCount = cc.DupAckCount
+            InFastRecovery = cc.InFastRecovery
+            HasRecoverSeq = cc.HasRecoverSeq
+            RecoverSeq = cc.RecoverSeq
+            HasRttSample = cc.HasRttSample
+            SrttMs = cc.SrttMs
+            RttVarMs = cc.RttVarMs
+            RtoMs = cc.RtoMs
+            MinRtoMs = cc.MinRtoMs
+            MaxRtoMs = cc.MaxRtoMs
+            BackoffCount = cc.BackoffCount
+            RtoArmed = true
+            RtoDeadlineMs = deadline
+            RttSampleValid = cc.RttSampleValid
+            RttSampleSeq = cc.RttSampleSeq
+            RttSampleSentAtMs = cc.RttSampleSentAtMs
+            RttSampleCount = cc.RttSampleCount
+            KarnSkippedCount = cc.KarnSkippedCount
+            PeerRwnd = cc.PeerRwnd
+            LastAdvertisedRwnd = cc.LastAdvertisedRwnd
+            PersistArmed = cc.PersistArmed
+            PersistIntervalMs = cc.PersistIntervalMs
+            PersistDeadlineMs = cc.PersistDeadlineMs
+            PersistProbeCount = cc.PersistProbeCount
+            Drain = cc.Drain
+        }
+
+    let tcpDisarmRto (cc: TcpCongestionState) : TcpCongestionState =
+        {
+            Mss = cc.Mss
+            Cwnd = cc.Cwnd
+            Ssthresh = cc.Ssthresh
+            DupAckCount = cc.DupAckCount
+            InFastRecovery = cc.InFastRecovery
+            HasRecoverSeq = cc.HasRecoverSeq
+            RecoverSeq = cc.RecoverSeq
+            HasRttSample = cc.HasRttSample
+            SrttMs = cc.SrttMs
+            RttVarMs = cc.RttVarMs
+            RtoMs = cc.RtoMs
+            MinRtoMs = cc.MinRtoMs
+            MaxRtoMs = cc.MaxRtoMs
+            BackoffCount = cc.BackoffCount
+            RtoArmed = false
+            RtoDeadlineMs = 0
+            RttSampleValid = cc.RttSampleValid
+            RttSampleSeq = cc.RttSampleSeq
+            RttSampleSentAtMs = cc.RttSampleSentAtMs
+            RttSampleCount = cc.RttSampleCount
+            KarnSkippedCount = cc.KarnSkippedCount
+            PeerRwnd = cc.PeerRwnd
+            LastAdvertisedRwnd = cc.LastAdvertisedRwnd
+            PersistArmed = cc.PersistArmed
+            PersistIntervalMs = cc.PersistIntervalMs
+            PersistDeadlineMs = cc.PersistDeadlineMs
+            PersistProbeCount = cc.PersistProbeCount
+            Drain = cc.Drain
+        }
+
+    /// Updates PeerRwnd and persist/RTO timer transitions per RFC 6298 & RFC 9293 section 3.8.6.1:
+    /// - NEVER disarms an active RTO while unacknowledged data (`inFlight > 0`) remains!
+    /// - Reopening a zero window disarms persist AND restores RTO if `inFlight > 0`.
+    let tcpUpdatePeerWindow
+        (cc: TcpCongestionState)
+        (newPeerRwnd: int)
+        (inFlight: int)
+        (hasUnsentData: bool)
+        (nowMs: int) : TcpCongestionState =
+        let rwnd = if newPeerRwnd < 0 then 0 else newPeerRwnd
+        if rwnd = 0 && hasUnsentData then
+            if cc.PersistArmed then
+                // Already probing a zero window: keep persist armed (even after 1-byte probe marks HighSentCount=1)
+                {
+                    Mss = cc.Mss
+                    Cwnd = cc.Cwnd
+                    Ssthresh = cc.Ssthresh
+                    DupAckCount = cc.DupAckCount
+                    InFastRecovery = cc.InFastRecovery
+                    HasRecoverSeq = cc.HasRecoverSeq
+                    RecoverSeq = cc.RecoverSeq
+                    HasRttSample = cc.HasRttSample
+                    SrttMs = cc.SrttMs
+                    RttVarMs = cc.RttVarMs
+                    RtoMs = cc.RtoMs
+                    MinRtoMs = cc.MinRtoMs
+                    MaxRtoMs = cc.MaxRtoMs
+                    BackoffCount = cc.BackoffCount
+                    RtoArmed = false
+                    RtoDeadlineMs = 0
+                    RttSampleValid = cc.RttSampleValid
+                    RttSampleSeq = cc.RttSampleSeq
+                    RttSampleSentAtMs = cc.RttSampleSentAtMs
+                    RttSampleCount = cc.RttSampleCount
+                    KarnSkippedCount = cc.KarnSkippedCount
+                    PeerRwnd = 0
+                    LastAdvertisedRwnd = 0
+                    PersistArmed = true
+                    PersistIntervalMs = cc.PersistIntervalMs
+                    PersistDeadlineMs = cc.PersistDeadlineMs
+                    PersistProbeCount = cc.PersistProbeCount
+                    Drain = cc.Drain
+                }
+            elif inFlight > 0 then
+                // Outstanding unacked data exists: keep RTO armed, do not lose recovery timer!
+                let keepRtoDeadline = if cc.RtoArmed then cc.RtoDeadlineMs else safeDeadlineAdd nowMs cc.RtoMs
+                {
+                    Mss = cc.Mss
+                    Cwnd = cc.Cwnd
+                    Ssthresh = cc.Ssthresh
+                    DupAckCount = cc.DupAckCount
+                    InFastRecovery = cc.InFastRecovery
+                    HasRecoverSeq = cc.HasRecoverSeq
+                    RecoverSeq = cc.RecoverSeq
+                    HasRttSample = cc.HasRttSample
+                    SrttMs = cc.SrttMs
+                    RttVarMs = cc.RttVarMs
+                    RtoMs = cc.RtoMs
+                    MinRtoMs = cc.MinRtoMs
+                    MaxRtoMs = cc.MaxRtoMs
+                    BackoffCount = cc.BackoffCount
+                    RtoArmed = true
+                    RtoDeadlineMs = keepRtoDeadline
+                    RttSampleValid = cc.RttSampleValid
+                    RttSampleSeq = cc.RttSampleSeq
+                    RttSampleSentAtMs = cc.RttSampleSentAtMs
+                    RttSampleCount = cc.RttSampleCount
+                    KarnSkippedCount = cc.KarnSkippedCount
+                    PeerRwnd = 0
+                    LastAdvertisedRwnd = 0
+                    PersistArmed = cc.PersistArmed
+                    PersistIntervalMs = cc.PersistIntervalMs
+                    PersistDeadlineMs = cc.PersistDeadlineMs
+                    PersistProbeCount = cc.PersistProbeCount
+                    Drain = cc.Drain
+                }
+            else
+                let interval = clampInt cc.RtoMs cc.MinRtoMs cc.MaxRtoMs
+                let pDeadline = safeDeadlineAdd nowMs interval
+                {
+                    Mss = cc.Mss
+                    Cwnd = cc.Cwnd
+                    Ssthresh = cc.Ssthresh
+                    DupAckCount = cc.DupAckCount
+                    InFastRecovery = cc.InFastRecovery
+                    HasRecoverSeq = cc.HasRecoverSeq
+                    RecoverSeq = cc.RecoverSeq
+                    HasRttSample = cc.HasRttSample
+                    SrttMs = cc.SrttMs
+                    RttVarMs = cc.RttVarMs
+                    RtoMs = cc.RtoMs
+                    MinRtoMs = cc.MinRtoMs
+                    MaxRtoMs = cc.MaxRtoMs
+                    BackoffCount = cc.BackoffCount
+                    RtoArmed = false
+                    RtoDeadlineMs = 0
+                    RttSampleValid = cc.RttSampleValid
+                    RttSampleSeq = cc.RttSampleSeq
+                    RttSampleSentAtMs = cc.RttSampleSentAtMs
+                    RttSampleCount = cc.RttSampleCount
+                    KarnSkippedCount = cc.KarnSkippedCount
+                    PeerRwnd = 0
+                    LastAdvertisedRwnd = 0
+                    PersistArmed = true
+                    PersistIntervalMs = interval
+                    PersistDeadlineMs = pDeadline
+                    PersistProbeCount = 0
+                    Drain = cc.Drain
+                }
+        else
+            let restoreRto = inFlight > 0
+            let nextRtoArmed = if restoreRto then true else cc.RtoArmed
+            let nextRtoDeadline =
+                if restoreRto && not cc.RtoArmed then safeDeadlineAdd nowMs cc.RtoMs
+                else cc.RtoDeadlineMs
+            {
+                Mss = cc.Mss
+                Cwnd = cc.Cwnd
+                Ssthresh = cc.Ssthresh
+                DupAckCount = cc.DupAckCount
+                InFastRecovery = cc.InFastRecovery
+                HasRecoverSeq = cc.HasRecoverSeq
+                RecoverSeq = cc.RecoverSeq
+                HasRttSample = cc.HasRttSample
+                SrttMs = cc.SrttMs
+                RttVarMs = cc.RttVarMs
+                RtoMs = cc.RtoMs
+                MinRtoMs = cc.MinRtoMs
+                MaxRtoMs = cc.MaxRtoMs
+                BackoffCount = cc.BackoffCount
+                RtoArmed = nextRtoArmed
+                RtoDeadlineMs = nextRtoDeadline
+                RttSampleValid = cc.RttSampleValid
+                RttSampleSeq = cc.RttSampleSeq
+                RttSampleSentAtMs = cc.RttSampleSentAtMs
+                RttSampleCount = cc.RttSampleCount
+                KarnSkippedCount = cc.KarnSkippedCount
+                PeerRwnd = rwnd
+                LastAdvertisedRwnd = rwnd
+                PersistArmed = false
+                PersistIntervalMs = cc.RtoMs
+                PersistDeadlineMs = 0
+                PersistProbeCount = 0
+                Drain = cc.Drain
+            }
+
+    /// RFC 6582 NewReno + RFC 5681 congestion control step:
+    /// - Strictly classifies genuine duplicate ACKs (`segLen == 0 && !syn && !fin && ack == sndUna && peerRwnd == LastAdvertisedRwnd && seqGt highSentSeq ack`)
+    /// - Guards 3rd-dup-ACK fast recovery entry on `not HasRecoverSeq || seqGt ack RecoverSeq`
+    /// - Partial ACK adds +1 MSS ONLY when `ackedBytes >= mss` (RFC 6582 section 3.2)
+    /// - Invalidates Karn RTT sample on fast retransmit and partial-ACK retransmit.
+    let tcpOnAck
+        (cc: TcpCongestionState)
+        (sndUna: int)
+        (highSentSeq: int)
+        (ackNum: int)
+        (ackedBytes: int)
+        (segLen: int)
+        (hasSyn: bool)
+        (hasFin: bool)
+        (peerRwnd: int)
+        (nowMs: int) : TcpCcAction * TcpCongestionState =
+        let safeRwnd = if peerRwnd < 0 then 0 else peerRwnd
+        let wAck = normalizeU32 ackNum
+        let wHigh = normalizeU32 highSentSeq
+        let wUna = normalizeU32 sndUna
+        if ackedBytes > 0 then
+            let ccRtt = tcpTrySampleRttOnAck cc wAck nowMs
+            let allAcked = wAck = wHigh
+            let nextRtoArmed = not allAcked
+            let nextRtoDeadline = if allAcked then 0 else safeDeadlineAdd nowMs ccRtt.RtoMs
+            if ccRtt.InFastRecovery then
+                if TcpCodec.seqGe wAck ccRtt.RecoverSeq then
+                    // Full ACK exits NewReno fast recovery
+                    let exitCwnd = if ccRtt.Ssthresh >= ccRtt.Mss then ccRtt.Ssthresh else ccRtt.Mss
+                    let ncc = {
+                        Mss = ccRtt.Mss
+                        Cwnd = exitCwnd
+                        Ssthresh = ccRtt.Ssthresh
+                        DupAckCount = 0
+                        InFastRecovery = false
+                        HasRecoverSeq = ccRtt.HasRecoverSeq
+                        RecoverSeq = ccRtt.RecoverSeq
+                        HasRttSample = ccRtt.HasRttSample
+                        SrttMs = ccRtt.SrttMs
+                        RttVarMs = ccRtt.RttVarMs
+                        RtoMs = ccRtt.RtoMs
+                        MinRtoMs = ccRtt.MinRtoMs
+                        MaxRtoMs = ccRtt.MaxRtoMs
+                        BackoffCount = 0
+                        RtoArmed = nextRtoArmed
+                        RtoDeadlineMs = nextRtoDeadline
+                        RttSampleValid = ccRtt.RttSampleValid
+                        RttSampleSeq = ccRtt.RttSampleSeq
+                        RttSampleSentAtMs = ccRtt.RttSampleSentAtMs
+                        RttSampleCount = ccRtt.RttSampleCount
+                        KarnSkippedCount = ccRtt.KarnSkippedCount
+                        PeerRwnd = safeRwnd
+                        LastAdvertisedRwnd = safeRwnd
+                        PersistArmed = ccRtt.PersistArmed
+                        PersistIntervalMs = ccRtt.PersistIntervalMs
+                        PersistDeadlineMs = ccRtt.PersistDeadlineMs
+                        PersistProbeCount = ccRtt.PersistProbeCount
+                        Drain = ccRtt.Drain
+                    }
+                    (TcpCcNone, ncc)
+                else
+                    // RFC 6582 section 3.2 Partial ACK: add +1 MSS ONLY if ackedBytes >= mss!
+                    let mssBonus = if ackedBytes >= ccRtt.Mss then ccRtt.Mss else 0
+                    let deflated = ccRtt.Cwnd - ackedBytes + mssBonus
+                    let nextCwnd = if deflated < ccRtt.Mss then ccRtt.Mss else deflated
+                    let ncc = {
+                        Mss = ccRtt.Mss
+                        Cwnd = nextCwnd
+                        Ssthresh = ccRtt.Ssthresh
+                        DupAckCount = 0
+                        InFastRecovery = true
+                        HasRecoverSeq = ccRtt.HasRecoverSeq
+                        RecoverSeq = ccRtt.RecoverSeq
+                        HasRttSample = ccRtt.HasRttSample
+                        SrttMs = ccRtt.SrttMs
+                        RttVarMs = ccRtt.RttVarMs
+                        RtoMs = ccRtt.RtoMs
+                        MinRtoMs = ccRtt.MinRtoMs
+                        MaxRtoMs = ccRtt.MaxRtoMs
+                        BackoffCount = 0
+                        RtoArmed = nextRtoArmed
+                        RtoDeadlineMs = nextRtoDeadline
+                        // Karn: partial ACK triggers retransmission -> invalidate RTT sample
+                        RttSampleValid = false
+                        RttSampleSeq = 0
+                        RttSampleSentAtMs = 0
+                        RttSampleCount = ccRtt.RttSampleCount
+                        KarnSkippedCount = ccRtt.KarnSkippedCount
+                        PeerRwnd = safeRwnd
+                        LastAdvertisedRwnd = safeRwnd
+                        PersistArmed = ccRtt.PersistArmed
+                        PersistIntervalMs = ccRtt.PersistIntervalMs
+                        PersistDeadlineMs = ccRtt.PersistDeadlineMs
+                        PersistProbeCount = ccRtt.PersistProbeCount
+                        Drain = ccRtt.Drain
+                    }
+                    (TcpCcPartialAckRetransmit wAck, ncc)
+            else
+                // Slow start vs Congestion Avoidance
+                let inc =
+                    if ccRtt.Cwnd < ccRtt.Ssthresh then
+                        if ackedBytes < ccRtt.Mss then ackedBytes else ccRtt.Mss
+                    else
+                        let ca = (ccRtt.Mss * ccRtt.Mss) / ccRtt.Cwnd
+                        if ca < 1 then 1 else ca
+                let nextCwnd = if inc > 0 then ccRtt.Cwnd + inc else ccRtt.Cwnd
+                let ncc = {
+                    Mss = ccRtt.Mss
+                    Cwnd = nextCwnd
+                    Ssthresh = ccRtt.Ssthresh
+                    DupAckCount = 0
+                    InFastRecovery = false
+                    HasRecoverSeq = ccRtt.HasRecoverSeq
+                    RecoverSeq = ccRtt.RecoverSeq
+                    HasRttSample = ccRtt.HasRttSample
+                    SrttMs = ccRtt.SrttMs
+                    RttVarMs = ccRtt.RttVarMs
+                    RtoMs = ccRtt.RtoMs
+                    MinRtoMs = ccRtt.MinRtoMs
+                    MaxRtoMs = ccRtt.MaxRtoMs
+                    BackoffCount = 0
+                    RtoArmed = nextRtoArmed
+                    RtoDeadlineMs = nextRtoDeadline
+                    RttSampleValid = ccRtt.RttSampleValid
+                    RttSampleSeq = ccRtt.RttSampleSeq
+                    RttSampleSentAtMs = ccRtt.RttSampleSentAtMs
+                    RttSampleCount = ccRtt.RttSampleCount
+                    KarnSkippedCount = ccRtt.KarnSkippedCount
+                    PeerRwnd = safeRwnd
+                    LastAdvertisedRwnd = safeRwnd
+                    PersistArmed = ccRtt.PersistArmed
+                    PersistIntervalMs = ccRtt.PersistIntervalMs
+                    PersistDeadlineMs = ccRtt.PersistDeadlineMs
+                    PersistProbeCount = ccRtt.PersistProbeCount
+                    Drain = ccRtt.Drain
+                }
+                (TcpCcNone, ncc)
+        elif segLen = 0 && not hasSyn && not hasFin && wAck = wUna && safeRwnd = cc.LastAdvertisedRwnd && TcpCodec.seqGt wHigh wAck then
+            // Strict RFC 5681 section 2 genuine duplicate ACK while bytes are in flight
+            let nextDupRaw = cc.DupAckCount + 1
+            let nextDup = if nextDupRaw < 0 then 0 else nextDupRaw
+            let canEnterRecovery = not cc.HasRecoverSeq || TcpCodec.seqGt wAck cc.RecoverSeq
+            if not cc.InFastRecovery && nextDup = 3 && canEnterRecovery then
+                let flight = TcpCodec.seqDiff wHigh wAck
+                let halfFlight = if flight > 0 then flight / 2 else 0
+                let minSsth = cc.Mss + cc.Mss
+                let nextSsth = if halfFlight > minSsth then halfFlight else minSsth
+                let nextCwnd = nextSsth + cc.Mss + cc.Mss + cc.Mss
+                let ncc = {
+                    Mss = cc.Mss
+                    Cwnd = nextCwnd
+                    Ssthresh = nextSsth
+                    DupAckCount = nextDup
+                    InFastRecovery = true
+                    HasRecoverSeq = true
+                    RecoverSeq = wHigh
+                    HasRttSample = cc.HasRttSample
+                    SrttMs = cc.SrttMs
+                    RttVarMs = cc.RttVarMs
+                    RtoMs = cc.RtoMs
+                    MinRtoMs = cc.MinRtoMs
+                    MaxRtoMs = cc.MaxRtoMs
+                    BackoffCount = cc.BackoffCount
+                    RtoArmed = cc.RtoArmed
+                    RtoDeadlineMs = cc.RtoDeadlineMs
+                    // Karn: fast retransmit invalidates current RTT sample
+                    RttSampleValid = false
+                    RttSampleSeq = 0
+                    RttSampleSentAtMs = 0
+                    RttSampleCount = cc.RttSampleCount
+                    KarnSkippedCount = cc.KarnSkippedCount
+                    PeerRwnd = cc.PeerRwnd
+                    LastAdvertisedRwnd = cc.LastAdvertisedRwnd
+                    PersistArmed = cc.PersistArmed
+                    PersistIntervalMs = cc.PersistIntervalMs
+                    PersistDeadlineMs = cc.PersistDeadlineMs
+                    PersistProbeCount = cc.PersistProbeCount
+                    Drain = cc.Drain
+                }
+                (TcpCcFastRetransmit wAck, ncc)
+            elif cc.InFastRecovery then
+                let grownCwnd = cc.Cwnd + cc.Mss
+                let safeCwnd = if grownCwnd < 68 then 68 else grownCwnd
+                let ncc = {
+                    Mss = cc.Mss
+                    Cwnd = safeCwnd
+                    Ssthresh = cc.Ssthresh
+                    DupAckCount = nextDup
+                    InFastRecovery = true
+                    HasRecoverSeq = cc.HasRecoverSeq
+                    RecoverSeq = cc.RecoverSeq
+                    HasRttSample = cc.HasRttSample
+                    SrttMs = cc.SrttMs
+                    RttVarMs = cc.RttVarMs
+                    RtoMs = cc.RtoMs
+                    MinRtoMs = cc.MinRtoMs
+                    MaxRtoMs = cc.MaxRtoMs
+                    BackoffCount = cc.BackoffCount
+                    RtoArmed = cc.RtoArmed
+                    RtoDeadlineMs = cc.RtoDeadlineMs
+                    RttSampleValid = cc.RttSampleValid
+                    RttSampleSeq = cc.RttSampleSeq
+                    RttSampleSentAtMs = cc.RttSampleSentAtMs
+                    RttSampleCount = cc.RttSampleCount
+                    KarnSkippedCount = cc.KarnSkippedCount
+                    PeerRwnd = cc.PeerRwnd
+                    LastAdvertisedRwnd = cc.LastAdvertisedRwnd
+                    PersistArmed = cc.PersistArmed
+                    PersistIntervalMs = cc.PersistIntervalMs
+                    PersistDeadlineMs = cc.PersistDeadlineMs
+                    PersistProbeCount = cc.PersistProbeCount
+                    Drain = cc.Drain
+                }
+                (TcpCcNone, ncc)
+            else
+                let ncc = {
+                    Mss = cc.Mss
+                    Cwnd = cc.Cwnd
+                    Ssthresh = cc.Ssthresh
+                    DupAckCount = nextDup
+                    InFastRecovery = false
+                    HasRecoverSeq = cc.HasRecoverSeq
+                    RecoverSeq = cc.RecoverSeq
+                    HasRttSample = cc.HasRttSample
+                    SrttMs = cc.SrttMs
+                    RttVarMs = cc.RttVarMs
+                    RtoMs = cc.RtoMs
+                    MinRtoMs = cc.MinRtoMs
+                    MaxRtoMs = cc.MaxRtoMs
+                    BackoffCount = cc.BackoffCount
+                    RtoArmed = cc.RtoArmed
+                    RtoDeadlineMs = cc.RtoDeadlineMs
+                    RttSampleValid = cc.RttSampleValid
+                    RttSampleSeq = cc.RttSampleSeq
+                    RttSampleSentAtMs = cc.RttSampleSentAtMs
+                    RttSampleCount = cc.RttSampleCount
+                    KarnSkippedCount = cc.KarnSkippedCount
+                    PeerRwnd = cc.PeerRwnd
+                    LastAdvertisedRwnd = cc.LastAdvertisedRwnd
+                    PersistArmed = cc.PersistArmed
+                    PersistIntervalMs = cc.PersistIntervalMs
+                    PersistDeadlineMs = cc.PersistDeadlineMs
+                    PersistProbeCount = cc.PersistProbeCount
+                    Drain = cc.Drain
+                }
+                (TcpCcNone, ncc)
+        else
+            // Not a genuine dup-ACK (e.g. window update or carries data/SYN/FIN): record latest window
+            let ncc = {
+                Mss = cc.Mss
+                Cwnd = cc.Cwnd
+                Ssthresh = cc.Ssthresh
+                DupAckCount = cc.DupAckCount
+                InFastRecovery = cc.InFastRecovery
+                HasRecoverSeq = cc.HasRecoverSeq
+                RecoverSeq = cc.RecoverSeq
+                HasRttSample = cc.HasRttSample
+                SrttMs = cc.SrttMs
+                RttVarMs = cc.RttVarMs
+                RtoMs = cc.RtoMs
+                MinRtoMs = cc.MinRtoMs
+                MaxRtoMs = cc.MaxRtoMs
+                BackoffCount = cc.BackoffCount
+                RtoArmed = cc.RtoArmed
+                RtoDeadlineMs = cc.RtoDeadlineMs
+                RttSampleValid = cc.RttSampleValid
+                RttSampleSeq = cc.RttSampleSeq
+                RttSampleSentAtMs = cc.RttSampleSentAtMs
+                RttSampleCount = cc.RttSampleCount
+                KarnSkippedCount = cc.KarnSkippedCount
+                PeerRwnd = safeRwnd
+                LastAdvertisedRwnd = safeRwnd
+                PersistArmed = cc.PersistArmed
+                PersistIntervalMs = cc.PersistIntervalMs
+                PersistDeadlineMs = cc.PersistDeadlineMs
+                PersistProbeCount = cc.PersistProbeCount
+                Drain = cc.Drain
+            }
+            (TcpCcNone, ncc)
+
+    /// Steps RTO and zero-window persist timers with overflow-safe pre-clamped backoff,
+    /// Karn RTT invalidation, and RFC 6582 `RecoverSeq = highSentSeq` update on timeout.
+    let tcpStepTimers
+        (cc: TcpCongestionState)
+        (sndUna: int)
+        (highSentSeq: int)
+        (inFlight: int)
+        (hasUnsentData: bool)
+        (nowMs: int) : TcpTimerAction * TcpCongestionState =
+        let t = if nowMs < 0 then 0 else nowMs
+        if cc.RtoArmed && inFlight > 0 && t >= cc.RtoDeadlineMs then
+            // RFC 6298 safe pre-clamped exponential backoff + RFC 6582 recover = highSentSeq + Karn invalidation
+            let nextRto = safeDoubleClamp cc.RtoMs cc.MinRtoMs cc.MaxRtoMs
+            let nextDeadline = safeDeadlineAdd t nextRto
+            let halfFlight = if inFlight > 0 then inFlight / 2 else 0
+            let minSsth = cc.Mss + cc.Mss
+            let nextSsth = if halfFlight > minSsth then halfFlight else minSsth
+            let ncc = {
+                Mss = cc.Mss
+                Cwnd = cc.Mss
+                Ssthresh = nextSsth
+                DupAckCount = 0
+                InFastRecovery = false
+                HasRecoverSeq = true
+                RecoverSeq = normalizeU32 highSentSeq
+                HasRttSample = cc.HasRttSample
+                SrttMs = cc.SrttMs
+                RttVarMs = cc.RttVarMs
+                RtoMs = nextRto
+                MinRtoMs = cc.MinRtoMs
+                MaxRtoMs = cc.MaxRtoMs
+                BackoffCount = cc.BackoffCount + 1
+                RtoArmed = true
+                RtoDeadlineMs = nextDeadline
+                RttSampleValid = false
+                RttSampleSeq = 0
+                RttSampleSentAtMs = 0
+                RttSampleCount = cc.RttSampleCount
+                KarnSkippedCount = cc.KarnSkippedCount
+                PeerRwnd = cc.PeerRwnd
+                LastAdvertisedRwnd = cc.LastAdvertisedRwnd
+                PersistArmed = cc.PersistArmed
+                PersistIntervalMs = cc.PersistIntervalMs
+                PersistDeadlineMs = cc.PersistDeadlineMs
+                PersistProbeCount = cc.PersistProbeCount
+                Drain = cc.Drain
+            }
+            (TcpTimerRtoRetransmit (normalizeU32 sndUna), ncc)
+        elif cc.PersistArmed && cc.PeerRwnd = 0 && hasUnsentData && t >= cc.PersistDeadlineMs then
+            let doubled = safeDoubleClamp cc.PersistIntervalMs cc.MinRtoMs cc.MaxRtoMs
+            let nextDeadline = safeDeadlineAdd t doubled
+            let ncc = {
+                Mss = cc.Mss
+                Cwnd = cc.Cwnd
+                Ssthresh = cc.Ssthresh
+                DupAckCount = cc.DupAckCount
+                InFastRecovery = cc.InFastRecovery
+                HasRecoverSeq = cc.HasRecoverSeq
+                RecoverSeq = cc.RecoverSeq
+                HasRttSample = cc.HasRttSample
+                SrttMs = cc.SrttMs
+                RttVarMs = cc.RttVarMs
+                RtoMs = cc.RtoMs
+                MinRtoMs = cc.MinRtoMs
+                MaxRtoMs = cc.MaxRtoMs
+                BackoffCount = cc.BackoffCount
+                RtoArmed = cc.RtoArmed
+                RtoDeadlineMs = cc.RtoDeadlineMs
+                RttSampleValid = cc.RttSampleValid
+                RttSampleSeq = cc.RttSampleSeq
+                RttSampleSentAtMs = cc.RttSampleSentAtMs
+                RttSampleCount = cc.RttSampleCount
+                KarnSkippedCount = cc.KarnSkippedCount
+                PeerRwnd = cc.PeerRwnd
+                LastAdvertisedRwnd = cc.LastAdvertisedRwnd
+                PersistArmed = true
+                PersistIntervalMs = doubled
+                PersistDeadlineMs = nextDeadline
+                PersistProbeCount = cc.PersistProbeCount + 1
+                Drain = cc.Drain
+            }
+            (TcpTimerZeroWindowProbe (normalizeU32 sndUna), ncc)
+        else
+            (TcpTimerNone, cc)
+
+    let tcpBeginDrain (cc: TcpCongestionState) (nowNs: int) (timeoutNs: int) : Result<TcpCongestionState, TransportError> =
+        match Lifecycle.deadlineAfter nowNs timeoutNs with
+        | Error e -> Error e
+        | Ok dl ->
+            match Lifecycle.beginDrain cc.Drain dl with
+            | Error e -> Error e
+            | Ok nextDrain ->
+                Ok {
+                    Mss = cc.Mss
+                    Cwnd = cc.Cwnd
+                    Ssthresh = cc.Ssthresh
+                    DupAckCount = cc.DupAckCount
+                    InFastRecovery = cc.InFastRecovery
+                    HasRecoverSeq = cc.HasRecoverSeq
+                    RecoverSeq = cc.RecoverSeq
+                    HasRttSample = cc.HasRttSample
+                    SrttMs = cc.SrttMs
+                    RttVarMs = cc.RttVarMs
+                    RtoMs = cc.RtoMs
+                    MinRtoMs = cc.MinRtoMs
+                    MaxRtoMs = cc.MaxRtoMs
+                    BackoffCount = cc.BackoffCount
+                    RtoArmed = cc.RtoArmed
+                    RtoDeadlineMs = cc.RtoDeadlineMs
+                    RttSampleValid = cc.RttSampleValid
+                    RttSampleSeq = cc.RttSampleSeq
+                    RttSampleSentAtMs = cc.RttSampleSentAtMs
+                    RttSampleCount = cc.RttSampleCount
+                    KarnSkippedCount = cc.KarnSkippedCount
+                    PeerRwnd = cc.PeerRwnd
+                    LastAdvertisedRwnd = cc.LastAdvertisedRwnd
+                    PersistArmed = cc.PersistArmed
+                    PersistIntervalMs = cc.PersistIntervalMs
+                    PersistDeadlineMs = cc.PersistDeadlineMs
+                    PersistProbeCount = cc.PersistProbeCount
+                    Drain = nextDrain
+                }
+
+    let tcpIsDrained (cc: TcpCongestionState) (ring: TcpSendRing) (nowNs: int) : bool =
+        ring.Count = 0 && Lifecycle.isDrained cc.Drain nowNs

@@ -1,0 +1,2090 @@
+///{ Stratum 3 (Net/UnikernelIp): Sans-IO RFC 2131/2132 DHCPv4 client state machine,
+     bounded RFC 1035 / RFC 2782 DNS stub resolver (A/AAAA/SRV) with expanded 255-octet wire
+     guards, zero-allocation DnsScratch, and O(1) compression-pointer loop guards, plus
+     Virtio 1.2 sections 2.7 & 5.1 virtio_net_hdr_v1 + power-of-two split virtqueue pump.
+     Note on Virtio integration: Fidelity.Platform/Protocols/Virtio currently contains design
+     READMEs only (no .fidproj library yet). VirtqSplitRing exposes the exact Virtio 1.2
+     section 2.7/5.1 guest-memory descriptor/avail/used ring ABI with explicit per-descriptor
+     ownership states, 16-bit wrapping indices, negotiated feature flags, and callback-free
+     NotifyDevice signal flag ready for direct binding when Fidelity.Platform/Protocols/Virtio
+     ships its .fidproj (Fidelity.Transport #13, TR-002..TR-007, TR-012, TR-013, TR-025).
+     Pure-NTU Zone A core: zero OS sockets, zero heap allocation on steady-state packet hot path,
+     sticky Cursor.Fault propagation, signature-sealed gradeZero.
+}///
+module Fidelity.Transport.Net.UnikernelIp.DhcpDns
+
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Net.UnikernelIp.EthArp
+open Fidelity.Transport.Net.UnikernelIp.IpUdpCodec
+
+// =========================================================================
+// 1. RFC 2131 / RFC 2132 DHCPv4 Client State Machine
+// =========================================================================
+
+type DhcpState =
+    | DhcpInit = 0
+    | DhcpSelecting = 1
+    | DhcpRequesting = 2
+    | DhcpBound = 3
+    | DhcpRenewing = 4
+    | DhcpRebinding = 5
+
+type DhcpMsgType =
+    | DhcpMsgNone = 0
+    | DhcpDiscover = 1
+    | DhcpOffer = 2
+    | DhcpRequest = 3
+    | DhcpDecline = 4
+    | DhcpAck = 5
+    | DhcpNak = 6
+    | DhcpRelease = 7
+
+type DhcpClientState : struct = {
+    State: DhcpState
+    Xid: int
+    ClientMac: MacAddr
+    OfferedIp: int
+    AssignedIp: int
+    ServerIp: int
+    SubnetMask: int
+    RouterIp: int
+    DnsServerIp: int
+    HasRequestSentAt: bool
+    RequestSentAtMs: int
+    LeaseDurationMs: int
+    LeaseStartMs: int
+    T1Ms: int
+    T2Ms: int
+    ExpiresAtMs: int
+    RetxAtMs: int
+    IsInfiniteLease: bool
+}
+    invariant (0 <= Xid && Xid <= 4294967295 && 0 <= OfferedIp && OfferedIp <= 4294967295 && 0 <= AssignedIp && AssignedIp <= 4294967295 && 0 <= ServerIp && ServerIp <= 4294967295 && 0 <= SubnetMask && SubnetMask <= 4294967295 && 0 <= RouterIp && RouterIp <= 4294967295 && 0 <= DnsServerIp && DnsServerIp <= 4294967295 && 0 <= RequestSentAtMs && 0 <= LeaseDurationMs && 0 <= LeaseStartMs && 0 <= T1Ms && 0 <= T2Ms && 0 <= ExpiresAtMs && 0 <= RetxAtMs)
+
+type DhcpMessage : struct = {
+    Op: int
+    Htype: int
+    Hlen: int
+    Xid: int
+    Yiaddr: int
+    Siaddr: int
+    ClientMac: MacAddr
+    MsgType: DhcpMsgType
+    ServerId: int
+    LeaseSec: int
+    HasT1: bool
+    T1Sec: int
+    HasT2: bool
+    T2Sec: int
+    SubnetMask: int
+    RouterIp: int
+    DnsIp: int
+    RequestedIp: int
+}
+    invariant (0 <= Op && Op <= 255 && 0 <= Htype && Htype <= 255 && 0 <= Hlen && Hlen <= 255 && 0 <= Xid && Xid <= 4294967295 && 0 <= Yiaddr && Yiaddr <= 4294967295 && 0 <= Siaddr && Siaddr <= 4294967295 && 0 <= ServerId && ServerId <= 4294967295 && 0 <= LeaseSec && LeaseSec <= 4294967295 && 0 <= T1Sec && T1Sec <= 4294967295 && 0 <= T2Sec && T2Sec <= 4294967295 && 0 <= SubnetMask && SubnetMask <= 4294967295 && 0 <= RouterIp && RouterIp <= 4294967295 && 0 <= DnsIp && DnsIp <= 4294967295 && 0 <= RequestedIp && RequestedIp <= 4294967295)
+
+// =========================================================================
+// 2. RFC 1035 / RFC 2782 Bounded DNS Stub Resolver (A / AAAA / SRV)
+// =========================================================================
+
+/// Caller-owned preallocated scratch buffers for zero-allocation DNS question/owner verification
+/// preserving exact RFC 1035 wire label boundaries (offset + length per label).
+type DnsScratch = {
+    NameBuf: int array
+    LabelOffs: int array
+    LabelLens: int array
+}
+    invariant (NameBuf.Length >= 256 && LabelOffs.Length >= 128 && LabelLens.Length >= 128)
+
+type DnsAnswer : struct = {
+    TxId: int
+    QType: int
+    Ttl: int
+    Ipv4Addr: int
+    Ipv6Addr: Ipv6Addr
+    SrvPriority: int
+    SrvWeight: int
+    SrvPort: int
+    SrvTargetLen: int
+}
+    invariant (0 <= TxId && TxId <= 65535 && (QType = 1 || QType = 28 || QType = 33) && 0 <= Ttl && Ttl <= 4294967295 && 0 <= Ipv4Addr && Ipv4Addr <= 4294967295 && 0 <= SrvPriority && SrvPriority <= 65535 && 0 <= SrvWeight && SrvWeight <= 65535 && 0 <= SrvPort && SrvPort <= 65535 && 0 <= SrvTargetLen && SrvTargetLen <= 255)
+
+// =========================================================================
+// 3. Virtio 1.2 Sections 2.7 & 5.1 virtio_net_hdr_v1 + Split Virtqueue Pump
+// =========================================================================
+
+type VirtioNetHdr : struct = {
+    Flags: int
+    GsoType: int
+    HdrLen: int
+    GsoSize: int
+    CsumStart: int
+    CsumOffset: int
+    NumBuffers: int
+}
+    invariant (0 <= Flags && Flags <= 7 && 0 <= GsoType && GsoType <= 255 && 0 <= HdrLen && HdrLen <= 65535 && 0 <= GsoSize && GsoSize <= 65535 && 0 <= CsumStart && CsumStart <= 65535 && 0 <= CsumOffset && CsumOffset <= 65535 && 0 <= NumBuffers && NumBuffers <= 65535)
+
+/// Virtio 1.2 section 2.7.5 guest-memory split-virtqueue 16-byte descriptor wire record:
+/// LE u64 addr (8B) + LE u32 len (4B) + LE u16 flags (2B) + LE u16 next (2B) = 16 bytes.
+type VirtqDescWire : struct = {
+    Addr: int
+    Len: int
+    Flags: int
+    Next: int
+}
+    invariant (0 <= Addr && 0 <= Len && Len <= 4294967295 && 0 <= Flags && Flags <= 65535 && 0 <= Next && Next <= 65535)
+
+/// Virtio 1.2 section 2.7.6 guest-memory available-ring header (LE u16 flags + LE u16 idx).
+type VirtqAvailHeaderWire : struct = {
+    Flags: int
+    Idx: int
+}
+    invariant (0 <= Flags && Flags <= 65535 && 0 <= Idx && Idx <= 65535)
+
+/// Virtio 1.2 section 2.7.8 guest-memory used-ring element (LE u32 id + LE u32 len = 8 bytes).
+type VirtqUsedElemWire : struct = {
+    Id: int
+    Len: int
+}
+    invariant (0 <= Id && Id <= 4294967295 && 0 <= Len && Len <= 4294967295)
+
+/// Pure sans-IO Virtio 1.2 section 2.7 split virtqueue with power-of-two QueueSize,
+/// 16-bit wrapping Avail/Used indices, per-descriptor ownership state (0=Free, 1=PostedDevice,
+/// 2=UsedHost, 3=InFlightDevice), Virtio 1.2 section 5.1.3 negotiated feature bitmask,
+/// callback-free NotifyDevice signal flag, and flat preallocated guest buffer slab
+/// with exact SlabBytes >= QueueSize * SlotSize relational invariant.
+type VirtqSplitRing = {
+    QueueSize: int
+    SlotSize: int
+    SlabBytes: int
+    NegotiatedFeatures: int
+    NotifyDevice: bool
+    AvailIdx: int
+    LastAvailIdx: int
+    UsedIdx: int
+    LastUsedIdx: int
+    DescAddr: int array
+    DescLen: int array
+    DescFlags: int array
+    DescNext: int array
+    DescState: int array
+    AvailRing: int array
+    UsedId: int array
+    UsedLen: int array
+    BufferSlab: int array
+}
+    invariant ((QueueSize = 2 || QueueSize = 4 || QueueSize = 8 || QueueSize = 16 || QueueSize = 32 || QueueSize = 64) && ((QueueSize = 2 && SlabBytes >= 2 * SlotSize) || (QueueSize = 4 && SlabBytes >= 4 * SlotSize) || (QueueSize = 8 && SlabBytes >= 8 * SlotSize) || (QueueSize = 16 && SlabBytes >= 16 * SlotSize) || (QueueSize = 32 && SlabBytes >= 32 * SlotSize) || (QueueSize = 64 && SlabBytes >= 64 * SlotSize)) && 64 <= SlotSize && SlotSize <= 2048 && 0 <= NegotiatedFeatures && 0 <= AvailIdx && AvailIdx <= 65535 && 0 <= LastAvailIdx && LastAvailIdx <= 65535 && 0 <= UsedIdx && UsedIdx <= 65535 && 0 <= LastUsedIdx && LastUsedIdx <= 65535 && DescAddr.Length >= QueueSize && DescLen.Length >= QueueSize && DescFlags.Length >= QueueSize && DescNext.Length >= QueueSize && DescState.Length >= QueueSize && AvailRing.Length >= QueueSize && UsedId.Length >= QueueSize && UsedLen.Length >= QueueSize && BufferSlab.Length >= SlabBytes)
+
+signature
+    val dhcpMagicCookie () : int
+    val dhcpClientPort () : int
+    val dhcpServerPort () : int
+    val dhcpInfiniteLeaseSec () : int
+    val dnsTypeA () : int
+    val dnsTypeAaaa () : int
+    val dnsTypeSrv () : int
+    val dnsClassIn () : int
+    val dnsMaxPointerHops () : int
+    val virtioNetHdrLen () : int
+    val virtioDescFWrite () : int
+    val virtioFeatCsum () : int
+    val virtioFeatGuestCsum () : int
+    val virtioFeatGuestUfo () : int
+    val virtioFeatHostUfo () : int
+    val virtioFeatHostTso4 () : int
+    val virtioFeatHostTso6 () : int
+    val virtioFeatMrgRxbuf () : int
+    val createDhcpClient (xid: int) (mac: MacAddr) : Result<DhcpClientState, IpStackError>
+    val buildDhcpDiscover (st: DhcpClientState) (dst: View<int>) (cur: Cursor) : Result<DhcpClientState * int, IpStackError> * Cursor
+    val buildDhcpServerReplyWithTimers (msgType: DhcpMsgType) (xid: int) (clientMac: MacAddr) (yiaddr: int) (serverId: int) (leaseSec: int) (t1Sec: int) (t2Sec: int) (subnetMask: int) (routerIp: int) (dnsIp: int) (dst: View<int>) (cur: Cursor) : Result<int, IpStackError> * Cursor
+    val buildDhcpServerReply (msgType: DhcpMsgType) (xid: int) (clientMac: MacAddr) (yiaddr: int) (serverId: int) (leaseSec: int) (subnetMask: int) (routerIp: int) (dnsIp: int) (dst: View<int>) (cur: Cursor) : Result<int, IpStackError> * Cursor
+    val parseDhcpMessage (src: ReadOnlyView<int>) (cur: Cursor) : Result<DhcpMessage, IpStackError> * Cursor
+    val handleDhcpOffer (st: DhcpClientState) (msg: DhcpMessage) (nowMs: int) (dst: View<int>) (cur: Cursor) : Result<DhcpClientState * int, IpStackError> * Cursor
+    val handleDhcpAckOrNak (st: DhcpClientState) (msg: DhcpMessage) (nowMs: int) : Result<DhcpClientState, IpStackError>
+    val stepDhcpTimer (st: DhcpClientState) (nowMs: int) (dst: View<int>) (cur: Cursor) : Result<DhcpClientState * int, IpStackError> * Cursor
+    val createDnsScratch () : DnsScratch
+    val encodeDnsQuery (txId: int) (qname: ReadOnlyView<int>) (qnameOff: int) (qnameLen: int) (qtype: int) (dst: View<int>) (cur: Cursor) : Result<int, IpStackError> * Cursor
+    val decodeDnsName (msg: ReadOnlyView<int>) (msgStart: int) (msgLimit: int) (startOff: int) (outName: View<int>) (outOff: int) : Result<int * int, IpStackError>
+    val decodeDnsResponse (expectedTxId: int) (expectedQName: ReadOnlyView<int>) (expectedQNameOff: int) (expectedQNameLen: int) (expectedQType: int) (expectedQClass: int) (scratch: DnsScratch) (src: ReadOnlyView<int>) (cur: Cursor) (outNameBuf: View<int>) : Result<DnsAnswer, IpStackError> * Cursor
+    val defaultVirtioTxHdr () : VirtioNetHdr
+    val defaultVirtioRxHdr () : VirtioNetHdr
+    val parseVirtioNetHdr (src: ReadOnlyView<int>) (cur: Cursor) : Result<VirtioNetHdr, IpStackError> * Cursor
+    val serializeVirtioNetHdr (hdr: VirtioNetHdr) (dst: View<int>) (cur: Cursor) : Result<int, IpStackError> * Cursor
+    val createVirtqRing (queueSize: int) (slotSize: int) (negotiatedFeatures: int) : Result<VirtqSplitRing, IpStackError>
+    val writeVirtqDesc16Into (desc: VirtqDescWire) (dst: View<int>) (cur: Cursor) : Result<int, IpStackError> * Cursor
+    val readVirtqDesc16 (src: ReadOnlyView<int>) (cur: Cursor) : Result<VirtqDescWire, IpStackError> * Cursor
+    val writeVirtqAvailHeaderInto (flags: int) (idx: int) (dst: View<int>) (cur: Cursor) : Result<int, IpStackError> * Cursor
+    val readVirtqAvailHeader (src: ReadOnlyView<int>) (cur: Cursor) : Result<VirtqAvailHeaderWire, IpStackError> * Cursor
+    val writeVirtqAvailEntryInto (descId: int) (dst: View<int>) (cur: Cursor) : Result<int, IpStackError> * Cursor
+    val readVirtqAvailEntry (src: ReadOnlyView<int>) (cur: Cursor) : Result<int, IpStackError> * Cursor
+    val writeVirtqUsedElemInto (elem: VirtqUsedElemWire) (dst: View<int>) (cur: Cursor) : Result<int, IpStackError> * Cursor
+    val readVirtqUsedElem (src: ReadOnlyView<int>) (cur: Cursor) : Result<VirtqUsedElemWire, IpStackError> * Cursor
+    val exportVirtqDesc16 (ring: VirtqSplitRing) (descIdx: int) (guestBaseAddr: int) (dst: View<int>) (cur: Cursor) : Result<int, IpStackError> * Cursor
+    val virtqTxSubmitFrame (ring: VirtqSplitRing) (hdr: VirtioNetHdr) (ethFrame: ReadOnlyView<int>) (ethOff: int) (ethLen: int) : Result<VirtqSplitRing * int, IpStackError>
+    val virtqDeviceConsumeAvail (ring: VirtqSplitRing) : Result<VirtqSplitRing * int, IpStackError>
+    val virtqDeviceCompleteDesc (ring: VirtqSplitRing) (descIdx: int) (usedLen: int) : Result<VirtqSplitRing, IpStackError>
+    val virtqDeviceConsumeTx (ring: VirtqSplitRing) (outEth: View<int>) (outOff: int) : Result<VirtqSplitRing * VirtioNetHdr * int * int, IpStackError>
+    val virtqGuestReclaimTx (ring: VirtqSplitRing) : Result<VirtqSplitRing * int, IpStackError>
+    val virtqGuestPostRx (ring: VirtqSplitRing) (descIdx: int) (maxWritableLen: int) : Result<VirtqSplitRing, IpStackError>
+    val virtqDeviceDeliverRx (ring: VirtqSplitRing) (hdr: VirtioNetHdr) (ethFrame: ReadOnlyView<int>) (ethOff: int) (ethLen: int) : Result<VirtqSplitRing * int, IpStackError>
+    val virtqRxPollFrame (ring: VirtqSplitRing) (outEth: View<int>) (outOff: int) : Result<VirtqSplitRing * VirtioNetHdr * int * int, IpStackError>
+end
+module DhcpDns : gradeZero =
+    let literal DHCP_MAGIC_COOKIE = 1669485411
+    let literal DHCP_CLIENT_PORT = 68
+    let literal DHCP_SERVER_PORT = 67
+    let literal DHCP_FIXED_LEN = 236
+    let literal DHCP_INFINITE_LEASE = 4294967295
+    let literal IPV4_MAX = 4294967295
+    let literal MAX_SAFE_MS = 4611686018427
+
+    let literal DNS_HEADER_LEN = 12
+    let literal DNS_TYPE_A = 1
+    let literal DNS_TYPE_AAAA = 28
+    let literal DNS_TYPE_SRV = 33
+    let literal DNS_CLASS_IN = 1
+    let literal DNS_MAX_LABEL_LEN = 63
+    let literal DNS_MAX_NAME_LEN = 255
+    let literal DNS_MAX_POINTER_HOPS = 16
+
+    let literal VIRTIO_NET_HDR_LEN = 12
+    let literal VIRTIO_DESC_F_WRITE = 2
+    let literal VIRTIO_DESC_FREE = 0
+    let literal VIRTIO_DESC_POSTED_DEVICE = 1
+    let literal VIRTIO_DESC_USED_HOST = 2
+    let literal VIRTIO_DESC_IN_FLIGHT = 3
+    // Virtio 1.2 section 5.1.3 exact feature bit positions:
+    // bit 0=CSUM (1), bit 1=GUEST_CSUM (2), bit 10=GUEST_UFO (1024),
+    // bit 11=HOST_TSO4 (2048), bit 12=HOST_TSO6 (4096), bit 14=HOST_UFO (16384), bit 15=MRG_RXBUF (32768)
+    let literal VIRTIO_FEAT_CSUM = 1
+    let literal VIRTIO_FEAT_GUEST_CSUM = 2
+    let literal VIRTIO_FEAT_GUEST_UFO = 1024
+    let literal VIRTIO_FEAT_HOST_TSO4 = 2048
+    let literal VIRTIO_FEAT_HOST_TSO6 = 4096
+    let literal VIRTIO_FEAT_HOST_UFO = 16384
+    let literal VIRTIO_FEAT_MRG_RXBUF = 32768
+    let literal VIRTIO_GSO_NONE = 0
+    let literal VIRTIO_GSO_TCPV4 = 1
+    let literal VIRTIO_GSO_UDP = 3
+    let literal VIRTIO_GSO_TCPV6 = 4
+
+    let dhcpMagicCookie () : int = DHCP_MAGIC_COOKIE
+    let dhcpClientPort () : int = DHCP_CLIENT_PORT
+    let dhcpServerPort () : int = DHCP_SERVER_PORT
+    let dhcpInfiniteLeaseSec () : int = DHCP_INFINITE_LEASE
+    let dnsTypeA () : int = DNS_TYPE_A
+    let dnsTypeAaaa () : int = DNS_TYPE_AAAA
+    let dnsTypeSrv () : int = DNS_TYPE_SRV
+    let dnsClassIn () : int = DNS_CLASS_IN
+    let dnsMaxPointerHops () : int =
+        ensure (fun r -> r = 16)
+        DNS_MAX_POINTER_HOPS
+    let virtioNetHdrLen () : int =
+        ensure (fun r -> r = 12)
+        VIRTIO_NET_HDR_LEN
+    let virtioDescFWrite () : int = VIRTIO_DESC_F_WRITE
+    let virtioFeatCsum () : int = VIRTIO_FEAT_CSUM
+    let virtioFeatGuestCsum () : int = VIRTIO_FEAT_GUEST_CSUM
+    let virtioFeatGuestUfo () : int = VIRTIO_FEAT_GUEST_UFO
+    let virtioFeatHostUfo () : int = VIRTIO_FEAT_HOST_UFO
+    let virtioFeatHostTso4 () : int = VIRTIO_FEAT_HOST_TSO4
+    let virtioFeatHostTso6 () : int = VIRTIO_FEAT_HOST_TSO6
+    let virtioFeatMrgRxbuf () : int = VIRTIO_FEAT_MRG_RXBUF
+
+    // =========================================================================
+    // 1. DHCPv4 Client (RFC 2131 / RFC 2132)
+    // =========================================================================
+
+    let resetDhcpState (xid: int) (mac: MacAddr) : DhcpClientState =
+        require (0 <= xid && xid <= 4294967295)
+        {
+            State = DhcpState.DhcpInit
+            Xid = xid
+            ClientMac = mac
+            OfferedIp = 0
+            AssignedIp = 0
+            ServerIp = 0
+            SubnetMask = 0
+            RouterIp = 0
+            DnsServerIp = 0
+            HasRequestSentAt = false
+            RequestSentAtMs = 0
+            LeaseDurationMs = 0
+            LeaseStartMs = 0
+            T1Ms = 0
+            T2Ms = 0
+            ExpiresAtMs = 0
+            RetxAtMs = 0
+            IsInfiniteLease = false
+        }
+
+    let createDhcpClient (xid: int) (mac: MacAddr) : Result<DhcpClientState, IpStackError> =
+        if xid < 0 || xid > IPV4_MAX then
+            Error (IpCursorFault FaultKind.FaultInvalidOctet)
+        elif not (EthArp.isValidUnicastMac mac) then
+            Error IpInvalidMac
+        else
+            Ok (resetDhcpState xid mac)
+
+    let writeZeroOctets (dst: View<int>) (cur: Cursor) (count: int) : Cursor =
+        let mutable c = cur
+        let mutable i = 0
+        while i < count && Faults.isOk c do
+            c <- Faults.writeOctet dst c 0
+            i <- i + 1
+        c
+
+    let writeBootpBase
+        (op: int)
+        (xid: int)
+        (ciaddr: int)
+        (yiaddr: int)
+        (siaddr: int)
+        (mac: MacAddr)
+        (dst: View<int>)
+        (cur: Cursor) : Cursor =
+        let c1 = Faults.writeOctet dst cur op
+        let c2 = Faults.writeOctet dst c1 1
+        let c3 = Faults.writeOctet dst c2 6
+        let c4 = Faults.writeOctet dst c3 0
+        let c5 = Faults.writeU32Be dst c4 xid
+        let c6 = Faults.writeU16Be dst c5 0
+        let c7 = Faults.writeU16Be dst c6 0
+        let c8 = Faults.writeU32Be dst c7 ciaddr
+        let c9 = Faults.writeU32Be dst c8 yiaddr
+        let c10 = Faults.writeU32Be dst c9 siaddr
+        let c11 = Faults.writeU32Be dst c10 0
+        let c12 = EthArp.writeMac dst c11 mac
+        // 10 bytes chaddr padding + 64 bytes sname + 128 bytes file = 202 zero bytes
+        let c13 = writeZeroOctets dst c12 202
+        Faults.writeU32Be dst c13 DHCP_MAGIC_COOKIE
+
+    let writeDhcpRequestPacket
+        (xid: int)
+        (ciaddr: int)
+        (mac: MacAddr)
+        (includeReqIp: bool)
+        (reqIp: int)
+        (includeServerId: bool)
+        (serverId: int)
+        (dst: View<int>)
+        (cur: Cursor) : Result<int, IpStackError> * Cursor =
+        let startOff = cur.Offset
+        let c0 = writeBootpBase 1 xid ciaddr 0 0 mac dst cur
+        // Option 53: DHCP Message Type = REQUEST (3)
+        let c1 = Faults.writeOctet dst c0 53
+        let c2 = Faults.writeOctet dst c1 1
+        let c3 = Faults.writeOctet dst c2 3
+        let c4 =
+            if includeReqIp then
+                let ca = Faults.writeOctet dst c3 50
+                let cb = Faults.writeOctet dst ca 4
+                Faults.writeU32Be dst cb reqIp
+            else c3
+        let c5 =
+            if includeServerId then
+                let ca = Faults.writeOctet dst c4 54
+                let cb = Faults.writeOctet dst ca 4
+                Faults.writeU32Be dst cb serverId
+            else c4
+        // Option 255: End
+        let c6 = Faults.writeOctet dst c5 255
+        if Faults.isFaulted c6 then
+            (Error (IpCursorFault c6.Fault), c6)
+        else
+            (Ok (c6.Offset - startOff), c6)
+
+    let buildDhcpDiscover (st: DhcpClientState) (dst: View<int>) (cur: Cursor) : Result<DhcpClientState * int, IpStackError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error (IpCursorFault cur.Fault), cur)
+        elif st.State <> DhcpState.DhcpInit && st.State <> DhcpState.DhcpSelecting then
+            let fc = Faults.fail cur FaultKind.FaultProtocolViolation
+            (Error DhcpInvalidState, fc)
+        elif cur.Limit > View.length dst || Faults.remaining cur < DHCP_FIXED_LEN + 8 then
+            let fc = Faults.fail cur FaultKind.FaultBoundsExceeded
+            (Error IpBufferTooSmall, fc)
+        else
+            let startOff = cur.Offset
+            let c0 = writeBootpBase 1 st.Xid 0 0 0 st.ClientMac dst cur
+            let c1 = Faults.writeOctet dst c0 53
+            let c2 = Faults.writeOctet dst c1 1
+            let c3 = Faults.writeOctet dst c2 1
+            let c4 = Faults.writeOctet dst c3 255
+            if Faults.isFaulted c4 then
+                (Error (IpCursorFault c4.Fault), c4)
+            else
+                let baseSt = resetDhcpState st.Xid st.ClientMac
+                let nextSt = {
+                    State = DhcpState.DhcpSelecting
+                    Xid = baseSt.Xid
+                    ClientMac = baseSt.ClientMac
+                    OfferedIp = 0
+                    AssignedIp = 0
+                    ServerIp = 0
+                    SubnetMask = 0
+                    RouterIp = 0
+                    DnsServerIp = 0
+                    HasRequestSentAt = false
+                    RequestSentAtMs = 0
+                    LeaseDurationMs = 0
+                    LeaseStartMs = 0
+                    T1Ms = 0
+                    T2Ms = 0
+                    ExpiresAtMs = 0
+                    RetxAtMs = 0
+                    IsInfiniteLease = false
+                }
+                (Ok (nextSt, c4.Offset - startOff), c4)
+
+    let buildDhcpServerReplyWithTimers
+        (msgType: DhcpMsgType)
+        (xid: int)
+        (clientMac: MacAddr)
+        (yiaddr: int)
+        (serverId: int)
+        (leaseSec: int)
+        (t1Sec: int)
+        (t2Sec: int)
+        (subnetMask: int)
+        (routerIp: int)
+        (dnsIp: int)
+        (dst: View<int>)
+        (cur: Cursor) : Result<int, IpStackError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error (IpCursorFault cur.Fault), cur)
+        elif xid < 0 || xid > IPV4_MAX || yiaddr < 0 || yiaddr > IPV4_MAX || serverId < 0 || serverId > IPV4_MAX || leaseSec < 0 || leaseSec > IPV4_MAX || t1Sec < 0 || t1Sec > IPV4_MAX || t2Sec < 0 || t2Sec > IPV4_MAX || subnetMask < 0 || subnetMask > IPV4_MAX || routerIp < 0 || routerIp > IPV4_MAX || dnsIp < 0 || dnsIp > IPV4_MAX then
+            let fc = Faults.fail cur FaultKind.FaultInvalidOctet
+            (Error DhcpInvalidOption, fc)
+        elif cur.Limit > View.length dst || Faults.remaining cur < DHCP_FIXED_LEN + 56 then
+            let fc = Faults.fail cur FaultKind.FaultBoundsExceeded
+            (Error IpBufferTooSmall, fc)
+        else
+            let startOff = cur.Offset
+            let c0 = writeBootpBase 2 xid 0 yiaddr serverId clientMac dst cur
+            // Opt 53: MsgType
+            let c1 = Faults.writeOctet dst c0 53
+            let c2 = Faults.writeOctet dst c1 1
+            let c3 = Faults.writeOctet dst c2 (int msgType)
+            // Opt 54: Server ID
+            let c4 = Faults.writeOctet dst c3 54
+            let c5 = Faults.writeOctet dst c4 4
+            let c6 = Faults.writeU32Be dst c5 serverId
+            // Opt 51: Lease Time
+            let c7 = Faults.writeOctet dst c6 51
+            let c8 = Faults.writeOctet dst c7 4
+            let c9 = Faults.writeU32Be dst c8 leaseSec
+            // Opt 58: T1 Renewal Time (optional)
+            let cT1 =
+                if t1Sec > 0 then
+                    let ca = Faults.writeOctet dst c9 58
+                    let cb = Faults.writeOctet dst ca 4
+                    Faults.writeU32Be dst cb t1Sec
+                else c9
+            // Opt 59: T2 Rebinding Time (optional)
+            let cT2 =
+                if t2Sec > 0 then
+                    let ca = Faults.writeOctet dst cT1 59
+                    let cb = Faults.writeOctet dst ca 4
+                    Faults.writeU32Be dst cb t2Sec
+                else cT1
+            // Opt 1: Subnet Mask
+            let c10 = Faults.writeOctet dst cT2 1
+            let c11 = Faults.writeOctet dst c10 4
+            let c12 = Faults.writeU32Be dst c11 subnetMask
+            // Opt 3: Router
+            let c13 = Faults.writeOctet dst c12 3
+            let c14 = Faults.writeOctet dst c13 4
+            let c15 = Faults.writeU32Be dst c14 routerIp
+            // Opt 6: DNS
+            let c16 = Faults.writeOctet dst c15 6
+            let c17 = Faults.writeOctet dst c16 4
+            let c18 = Faults.writeU32Be dst c17 dnsIp
+            // Opt 255: End
+            let c19 = Faults.writeOctet dst c18 255
+            if Faults.isFaulted c19 then
+                (Error (IpCursorFault c19.Fault), c19)
+            else
+                (Ok (c19.Offset - startOff), c19)
+
+    let buildDhcpServerReply
+        (msgType: DhcpMsgType)
+        (xid: int)
+        (clientMac: MacAddr)
+        (yiaddr: int)
+        (serverId: int)
+        (leaseSec: int)
+        (subnetMask: int)
+        (routerIp: int)
+        (dnsIp: int)
+        (dst: View<int>)
+        (cur: Cursor) : Result<int, IpStackError> * Cursor =
+        buildDhcpServerReplyWithTimers msgType xid clientMac yiaddr serverId leaseSec 0 0 subnetMask routerIp dnsIp dst cur
+
+    let decodeDhcpMsgType (raw: int) : DhcpMsgType =
+        if raw = 1 then DhcpMsgType.DhcpDiscover
+        elif raw = 2 then DhcpMsgType.DhcpOffer
+        elif raw = 3 then DhcpMsgType.DhcpRequest
+        elif raw = 4 then DhcpMsgType.DhcpDecline
+        elif raw = 5 then DhcpMsgType.DhcpAck
+        elif raw = 6 then DhcpMsgType.DhcpNak
+        elif raw = 7 then DhcpMsgType.DhcpRelease
+        else DhcpMsgType.DhcpMsgNone
+
+    /// Parses RFC 2131/2132 DHCPv4 message:
+    /// - Extracts op, htype, hlen, xid, yiaddr, siaddr, and chaddr (6-octet ClientMac)
+    /// - Validates DHCP magic cookie
+    /// - Strictly requires explicit END option (255); rejects exhausted buffers or iteration cap
+    /// - Enforces exact RFC 2132 lengths on every recognized option (53=1; 51,54,58,59,1,50=4; 3,6=4*k>=4)
+    let parseDhcpMessage (src: ReadOnlyView<int>) (cur: Cursor) : Result<DhcpMessage, IpStackError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error (IpCursorFault cur.Fault), cur)
+        elif cur.Limit > View.length src || Faults.remaining cur < DHCP_FIXED_LEN + 4 then
+            let fc = Faults.fail cur FaultKind.FaultTruncated
+            (Error IpTruncatedPacket, fc)
+        else
+            let (op, c1) = Faults.tryReadOctet src cur
+            let (htype, c1b) = Faults.tryReadOctet src c1
+            let (hlen, c1c) = Faults.tryReadOctet src c1b
+            let c2 = Faults.advance c1c 1 // hops
+            let (xid, c3) = Faults.tryReadU32Be src c2
+            let c4 = Faults.advance c3 8 // secs(2) + flags(2) + ciaddr(4)
+            let (yiaddr, c5) = Faults.tryReadU32Be src c4
+            let (siaddr, c6) = Faults.tryReadU32Be src c5
+            let c6b = Faults.advance c6 4 // giaddr(4)
+            let (chMacRes, c6c) = EthArp.readMac src c6b
+            match chMacRes with
+            | Error e -> (Error e, c6c)
+            | Ok chMac ->
+                // Remaining chaddr(10) + sname(64) + file(128) = 202 bytes
+                let c7 = Faults.advance c6c 202
+                let (cookie, c8) = Faults.tryReadU32Be src c7
+                if Faults.isFaulted c8 then
+                    (Error (IpCursorFault c8.Fault), c8)
+                elif cookie <> DHCP_MAGIC_COOKIE then
+                    let fc = Faults.fail c8 FaultKind.FaultInvalidSyntax
+                    (Error DhcpInvalidMagic, fc)
+                else
+                    let mutable cOpt = c8
+                    let mutable doneOpts = false
+                    let mutable optErr = false
+                    let mutable seenMsgType = false
+                    let mutable seenServerId = false
+                    let mutable seenLease = false
+                    let mutable seenSubnetMask = false
+                    let mutable seenReqIp = false
+                    let mutable msgType = DhcpMsgType.DhcpMsgNone
+                    let mutable serverId = 0
+                    let mutable leaseSec = 0
+                    let mutable hasT1 = false
+                    let mutable t1Sec = 0
+                    let mutable hasT2 = false
+                    let mutable t2Sec = 0
+                    let mutable subnetMask = 0
+                    let mutable routerIp = 0
+                    let mutable dnsIp = 0
+                    let mutable reqIp = 0
+                    let mutable iterGuard = 0
+                    while not doneOpts && not optErr && Faults.remaining cOpt > 0 && iterGuard < 128 do
+                        iterGuard <- iterGuard + 1
+                        let (code, co1) = Faults.tryReadOctet src cOpt
+                        if Faults.isFaulted co1 then
+                            optErr <- true
+                            cOpt <- co1
+                        elif code = 0 then
+                            cOpt <- co1
+                        elif code = 255 then
+                            doneOpts <- true
+                            cOpt <- co1
+                        else
+                            let (optLen, co2) = Faults.tryReadOctet src co1
+                            if Faults.isFaulted co2 || optLen > Faults.remaining co2 then
+                                optErr <- true
+                                cOpt <- Faults.fail co2 FaultKind.FaultTruncated
+                            elif code = 53 then
+                                if optLen <> 1 || seenMsgType then
+                                    optErr <- true
+                                    cOpt <- Faults.fail co2 FaultKind.FaultInvalidSyntax
+                                else
+                                    let (v, co3) = Faults.tryReadOctet src co2
+                                    let decoded = decodeDhcpMsgType v
+                                    if Faults.isFaulted co3 || decoded = DhcpMsgType.DhcpMsgNone then
+                                        optErr <- true
+                                        cOpt <- Faults.fail co3 FaultKind.FaultInvalidSyntax
+                                    else
+                                        seenMsgType <- true
+                                        msgType <- decoded
+                                        cOpt <- co3
+                            elif code = 54 || code = 51 || code = 58 || code = 59 || code = 1 || code = 50 then
+                                // Strictly single-occurrence 4-byte RFC 2132 / RFC 3396 fixed-width options
+                                let alreadySeen =
+                                    (code = 54 && seenServerId) ||
+                                    (code = 51 && seenLease) ||
+                                    (code = 58 && hasT1) ||
+                                    (code = 59 && hasT2) ||
+                                    (code = 1 && seenSubnetMask) ||
+                                    (code = 50 && seenReqIp)
+                                if optLen <> 4 || alreadySeen then
+                                    optErr <- true
+                                    cOpt <- Faults.fail co2 FaultKind.FaultInvalidSyntax
+                                else
+                                    let (v, co3) = Faults.tryReadU32Be src co2
+                                    if Faults.isFaulted co3 then
+                                        optErr <- true
+                                        cOpt <- co3
+                                    else
+                                        if code = 54 then
+                                            seenServerId <- true
+                                            serverId <- v
+                                        elif code = 51 then
+                                            seenLease <- true
+                                            leaseSec <- v
+                                        elif code = 58 then
+                                            hasT1 <- true
+                                            t1Sec <- v
+                                        elif code = 59 then
+                                            hasT2 <- true
+                                            t2Sec <- v
+                                        elif code = 1 then
+                                            seenSubnetMask <- true
+                                            subnetMask <- v
+                                        else
+                                            seenReqIp <- true
+                                            reqIp <- v
+                                        cOpt <- co3
+                            elif code = 3 || code = 6 then
+                                // RFC 2132 Router / DNS Server options: length MUST be multiple of 4 and >= 4
+                                if optLen < 4 || (optLen % 4) <> 0 then
+                                    optErr <- true
+                                    cOpt <- Faults.fail co2 FaultKind.FaultInvalidSyntax
+                                else
+                                    let (v, co3) = Faults.tryReadU32Be src co2
+                                    let co4 = Faults.advance co3 (optLen - 4)
+                                    if Faults.isFaulted co4 then
+                                        optErr <- true
+                                        cOpt <- co4
+                                    else
+                                        if code = 3 then routerIp <- v
+                                        else dnsIp <- v
+                                        cOpt <- co4
+                            else
+                                let co3 = Faults.advance co2 optLen
+                                if Faults.isFaulted co3 then
+                                    optErr <- true
+                                cOpt <- co3
+                    // Require explicit END (255) marker; reject exhaustion or guard-cap exit
+                    if optErr || not doneOpts then
+                        (Error DhcpInvalidOption, Faults.fail cOpt FaultKind.FaultInvalidSyntax)
+                    elif op >= 0 && op <= 255 && htype >= 0 && htype <= 255 && hlen >= 0 && hlen <= 255 && xid >= 0 && xid <= IPV4_MAX && yiaddr >= 0 && yiaddr <= IPV4_MAX && siaddr >= 0 && siaddr <= IPV4_MAX && serverId >= 0 && serverId <= IPV4_MAX && leaseSec >= 0 && leaseSec <= IPV4_MAX && t1Sec >= 0 && t1Sec <= IPV4_MAX && t2Sec >= 0 && t2Sec <= IPV4_MAX && subnetMask >= 0 && subnetMask <= IPV4_MAX && routerIp >= 0 && routerIp <= IPV4_MAX && dnsIp >= 0 && dnsIp <= IPV4_MAX && reqIp >= 0 && reqIp <= IPV4_MAX then
+                        let msg = {
+                            Op = op
+                            Htype = htype
+                            Hlen = hlen
+                            Xid = xid
+                            Yiaddr = yiaddr
+                            Siaddr = siaddr
+                            ClientMac = chMac
+                            MsgType = msgType
+                            ServerId = serverId
+                            LeaseSec = leaseSec
+                            HasT1 = hasT1
+                            T1Sec = t1Sec
+                            HasT2 = hasT2
+                            T2Sec = t2Sec
+                            SubnetMask = subnetMask
+                            RouterIp = routerIp
+                            DnsIp = dnsIp
+                            RequestedIp = reqIp
+                        }
+                        (Ok msg, cOpt)
+                    else
+                        (Error DhcpInvalidOption, Faults.fail cOpt FaultKind.FaultBoundsExceeded)
+
+    let validateBootReplyForClient (st: DhcpClientState) (msg: DhcpMessage) : Result<unit, IpStackError> =
+        if msg.Op <> 2 || msg.Htype <> 1 || msg.Hlen <> 6 then
+            Error DhcpInvalidOption
+        elif not (EthArp.macEqual msg.ClientMac st.ClientMac) then
+            Error DhcpInvalidOption
+        elif msg.Xid <> st.Xid then
+            Error DhcpXidMismatch
+        else
+            Ok ()
+
+    let handleDhcpOffer
+        (st: DhcpClientState)
+        (msg: DhcpMessage)
+        (nowMs: int)
+        (dst: View<int>)
+        (cur: Cursor) : Result<DhcpClientState * int, IpStackError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error (IpCursorFault cur.Fault), cur)
+        elif nowMs < 0 || nowMs > MAX_SAFE_MS - 60000 then
+            (Error (IpCursorFault FaultKind.FaultLengthOverflow), Faults.fail cur FaultKind.FaultLengthOverflow)
+        elif st.State <> DhcpState.DhcpSelecting || msg.MsgType <> DhcpMsgType.DhcpOffer then
+            (Error DhcpInvalidState, Faults.fail cur FaultKind.FaultProtocolViolation)
+        else
+            match validateBootReplyForClient st msg with
+            | Error e -> (Error e, Faults.fail cur FaultKind.FaultProtocolViolation)
+            | Ok () ->
+                if msg.Yiaddr = 0 || msg.ServerId = 0 then
+                    (Error DhcpInvalidOption, Faults.fail cur FaultKind.FaultInvalidSyntax)
+                elif cur.Limit > View.length dst || Faults.remaining cur < DHCP_FIXED_LEN + 20 then
+                    (Error IpBufferTooSmall, Faults.fail cur FaultKind.FaultBoundsExceeded)
+                else
+                    let (pktRes, cNext) = writeDhcpRequestPacket st.Xid 0 st.ClientMac true msg.Yiaddr true msg.ServerId dst cur
+                    match pktRes with
+                    | Error e -> (Error e, cNext)
+                    | Ok written ->
+                        let nextSt = {
+                            State = DhcpState.DhcpRequesting
+                            Xid = st.Xid
+                            ClientMac = st.ClientMac
+                            OfferedIp = msg.Yiaddr
+                            AssignedIp = 0
+                            ServerIp = msg.ServerId
+                            SubnetMask = msg.SubnetMask
+                            RouterIp = msg.RouterIp
+                            DnsServerIp = msg.DnsIp
+                            HasRequestSentAt = true
+                            RequestSentAtMs = nowMs
+                            LeaseDurationMs = 0
+                            LeaseStartMs = 0
+                            T1Ms = 0
+                            T2Ms = 0
+                            ExpiresAtMs = 0
+                            RetxAtMs = nowMs + 4000
+                            IsInfiniteLease = false
+                        }
+                        (Ok (nextSt, written), cNext)
+
+    let handleDhcpAckOrNak (st: DhcpClientState) (msg: DhcpMessage) (nowMs: int) : Result<DhcpClientState, IpStackError> =
+        if nowMs < 0 || nowMs > MAX_SAFE_MS then
+            Error (IpCursorFault FaultKind.FaultLengthOverflow)
+        elif st.State <> DhcpState.DhcpRequesting && st.State <> DhcpState.DhcpRenewing && st.State <> DhcpState.DhcpRebinding then
+            Error DhcpInvalidState
+        else
+            match validateBootReplyForClient st msg with
+            | Error e -> Error e
+            | Ok () ->
+                if msg.MsgType = DhcpMsgType.DhcpNak then
+                    // RFC 2131 section 4.3.1 Table 3: Option 54 Server Identifier is mandatory (non-zero) in DHCPNAK.
+                    // Whenever a selected/bound ServerIp is present (non-zero), ServerId MUST match it uniformly.
+                    if msg.ServerId = 0 then
+                        Error DhcpInvalidOption
+                    elif st.ServerIp <> 0 && msg.ServerId <> st.ServerIp then
+                        Error DhcpInvalidOption
+                    else
+                        Ok (resetDhcpState st.Xid st.ClientMac)
+                elif msg.MsgType <> DhcpMsgType.DhcpAck || msg.Yiaddr = 0 || msg.LeaseSec <= 0 || msg.ServerId = 0 then
+                    // RFC 2131 section 4.3.1: mandatory Option 54 Server Identifier MUST be present and non-zero
+                    Error DhcpInvalidOption
+                elif st.State = DhcpState.DhcpRequesting && (msg.Yiaddr <> st.OfferedIp || msg.ServerId <> st.ServerIp) then
+                    // RFC 2131 section 4.4.1: ACK during Requesting MUST match offered IP & selected server
+                    Error DhcpInvalidOption
+                elif st.State = DhcpState.DhcpRenewing && (msg.Yiaddr <> st.AssignedIp || msg.ServerId <> st.ServerIp) then
+                    // RFC 2131 section 4.4.5: ACK during Renewing MUST match bound IP & selected server
+                    Error DhcpInvalidOption
+                elif st.State = DhcpState.DhcpRebinding && msg.Yiaddr <> st.AssignedIp then
+                    // RFC 2131 section 4.4.5: ACK during Rebinding MUST match bound IP
+                    Error DhcpInvalidOption
+                elif msg.LeaseSec = DHCP_INFINITE_LEASE then
+                    // RFC 2131 section 3.3: 0xFFFFFFFF denotes an infinite lease
+                    let leaseOrigin = if st.HasRequestSentAt then st.RequestSentAtMs else nowMs
+                    Ok {
+                        State = DhcpState.DhcpBound
+                        Xid = st.Xid
+                        ClientMac = st.ClientMac
+                        OfferedIp = msg.Yiaddr
+                        AssignedIp = msg.Yiaddr
+                        ServerIp = msg.ServerId
+                        SubnetMask = msg.SubnetMask
+                        RouterIp = msg.RouterIp
+                        DnsServerIp = msg.DnsIp
+                        HasRequestSentAt = true
+                        RequestSentAtMs = leaseOrigin
+                        LeaseDurationMs = 0
+                        LeaseStartMs = leaseOrigin
+                        T1Ms = 0
+                        T2Ms = 0
+                        ExpiresAtMs = 0
+                        RetxAtMs = 0
+                        IsInfiniteLease = true
+                    }
+                elif msg.LeaseSec > 31536000 then
+                    Error DhcpInvalidOption
+                else
+                    // RFC 2131 section 4.4.1: lease timers are anchored to REQUEST transmission time (including nowMs = 0!)
+                    let leaseOrigin = if st.HasRequestSentAt then st.RequestSentAtMs else nowMs
+                    let leaseMs = msg.LeaseSec * 1000
+                    let t1Valid = not msg.HasT1 || (msg.T1Sec > 0 && msg.T1Sec < msg.LeaseSec)
+                    let t2Valid = not msg.HasT2 || (msg.T2Sec > 0 && msg.T2Sec < msg.LeaseSec)
+                    if not t1Valid || not t2Valid then
+                        Error DhcpInvalidOption
+                    else
+                        let t1Delta = if msg.HasT1 then msg.T1Sec * 1000 else leaseMs / 2
+                        let t2Delta = if msg.HasT2 then msg.T2Sec * 1000 else (leaseMs * 7) / 8
+                        if t1Delta >= t2Delta || t2Delta >= leaseMs then
+                            Error DhcpInvalidOption
+                        elif leaseMs < 0 || t1Delta < 0 || t2Delta < 0 || leaseMs > MAX_SAFE_MS - leaseOrigin then
+                            Error (IpCursorFault FaultKind.FaultLengthOverflow)
+                        else
+                            Ok {
+                                State = DhcpState.DhcpBound
+                                Xid = st.Xid
+                                ClientMac = st.ClientMac
+                                OfferedIp = msg.Yiaddr
+                                AssignedIp = msg.Yiaddr
+                                ServerIp = msg.ServerId
+                                SubnetMask = msg.SubnetMask
+                                RouterIp = msg.RouterIp
+                                DnsServerIp = msg.DnsIp
+                                HasRequestSentAt = true
+                                RequestSentAtMs = leaseOrigin
+                                LeaseDurationMs = leaseMs
+                                LeaseStartMs = leaseOrigin
+                                T1Ms = leaseOrigin + t1Delta
+                                T2Ms = leaseOrigin + t2Delta
+                                ExpiresAtMs = leaseOrigin + leaseMs
+                                RetxAtMs = 0
+                                IsInfiniteLease = false
+                            }
+
+    let computeDhcpRetxDeadline (nowMs: int) (targetMs: int) : int =
+        ensure (fun r -> r >= 0)
+        if nowMs < 0 then
+            0
+        elif targetMs <= nowMs then
+            nowMs
+        else
+            let rem = targetMs - nowMs
+            let halfRem = rem / 2
+            let rawStep = if halfRem < 60000 then 60000 else halfRem
+            let step = if rawStep > rem then rem else rawStep
+            let candidate =
+                if step < 0 then nowMs
+                elif step > MAX_SAFE_MS - nowMs then MAX_SAFE_MS
+                else nowMs + step
+            if candidate < 0 then 0 else candidate
+
+    /// RFC 2131 sections 4.4.5 lease & retransmission timer step:
+    /// - Infinite lease never expires
+    /// - Delayed timer invocation directly evaluates Expires -> Init, T2 -> Rebinding, T1 -> Renewing
+    /// - Schedules and emits retransmitted REQUESTs while Renewing or Rebinding.
+    let stepDhcpTimer
+        (st: DhcpClientState)
+        (nowMs: int)
+        (dst: View<int>)
+        (cur: Cursor) : Result<DhcpClientState * int, IpStackError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error (IpCursorFault cur.Fault), cur)
+        elif nowMs < 0 then
+            (Error (IpCursorFault FaultKind.FaultBoundsExceeded), Faults.fail cur FaultKind.FaultBoundsExceeded)
+        elif st.State = DhcpState.DhcpBound && st.IsInfiniteLease then
+            (Ok (st, 0), cur)
+        elif st.State = DhcpState.DhcpBound || st.State = DhcpState.DhcpRenewing || st.State = DhcpState.DhcpRebinding then
+            if nowMs >= st.ExpiresAtMs then
+                (Ok (resetDhcpState st.Xid st.ClientMac, 0), cur)
+            elif nowMs >= st.T2Ms then
+                let needSend = st.State <> DhcpState.DhcpRebinding || nowMs >= st.RetxAtMs
+                if not needSend then
+                    (Ok (st, 0), cur)
+                elif cur.Limit > View.length dst || Faults.remaining cur < DHCP_FIXED_LEN + 12 then
+                    (Error IpBufferTooSmall, Faults.fail cur FaultKind.FaultBoundsExceeded)
+                else
+                    let (pktRes, cNext) = writeDhcpRequestPacket st.Xid st.AssignedIp st.ClientMac false 0 false 0 dst cur
+                    match pktRes with
+                    | Error e -> (Error e, cNext)
+                    | Ok written ->
+                        let nextRetx = computeDhcpRetxDeadline nowMs st.ExpiresAtMs
+                        let nextSt = {
+                            State = DhcpState.DhcpRebinding
+                            Xid = st.Xid
+                            ClientMac = st.ClientMac
+                            OfferedIp = st.OfferedIp
+                            AssignedIp = st.AssignedIp
+                            // RFC 2131 section 4.4.5: Rebinding broadcasts to any server, clearing prior bound ServerIp.
+                            ServerIp = 0
+                            SubnetMask = st.SubnetMask
+                            RouterIp = st.RouterIp
+                            DnsServerIp = st.DnsServerIp
+                            HasRequestSentAt = true
+                            RequestSentAtMs = nowMs
+                            LeaseDurationMs = st.LeaseDurationMs
+                            LeaseStartMs = st.LeaseStartMs
+                            T1Ms = st.T1Ms
+                            T2Ms = st.T2Ms
+                            ExpiresAtMs = st.ExpiresAtMs
+                            RetxAtMs = nextRetx
+                            IsInfiniteLease = false
+                        }
+                        (Ok (nextSt, written), cNext)
+            elif nowMs >= st.T1Ms then
+                let needSend = st.State <> DhcpState.DhcpRenewing || nowMs >= st.RetxAtMs
+                if not needSend then
+                    (Ok (st, 0), cur)
+                elif cur.Limit > View.length dst || Faults.remaining cur < DHCP_FIXED_LEN + 12 then
+                    (Error IpBufferTooSmall, Faults.fail cur FaultKind.FaultBoundsExceeded)
+                else
+                    let (pktRes, cNext) = writeDhcpRequestPacket st.Xid st.AssignedIp st.ClientMac false 0 false 0 dst cur
+                    match pktRes with
+                    | Error e -> (Error e, cNext)
+                    | Ok written ->
+                        let nextRetx = computeDhcpRetxDeadline nowMs st.T2Ms
+                        let nextSt = {
+                            State = DhcpState.DhcpRenewing
+                            Xid = st.Xid
+                            ClientMac = st.ClientMac
+                            OfferedIp = st.OfferedIp
+                            AssignedIp = st.AssignedIp
+                            ServerIp = st.ServerIp
+                            SubnetMask = st.SubnetMask
+                            RouterIp = st.RouterIp
+                            DnsServerIp = st.DnsServerIp
+                            HasRequestSentAt = true
+                            RequestSentAtMs = nowMs
+                            LeaseDurationMs = st.LeaseDurationMs
+                            LeaseStartMs = st.LeaseStartMs
+                            T1Ms = st.T1Ms
+                            T2Ms = st.T2Ms
+                            ExpiresAtMs = st.ExpiresAtMs
+                            RetxAtMs = nextRetx
+                            IsInfiniteLease = false
+                        }
+                        (Ok (nextSt, written), cNext)
+            else
+                (Ok (st, 0), cur)
+        else
+            (Ok (st, 0), cur)
+
+    // =========================================================================
+    // 2. Bounded RFC 1035 / RFC 2782 DNS Stub Resolver (A / AAAA / SRV)
+    // =========================================================================
+
+    let createDnsScratch () : DnsScratch =
+        {
+            NameBuf = Array.zeroCreate 256
+            LabelOffs = Array.zeroCreate 128
+            LabelLens = Array.zeroCreate 128
+        }
+
+    let toLowerAscii (ch: int) : int =
+        if ch >= 65 && ch <= 90 then ch + 32 else ch
+
+    /// Compares decoded wire labels (preserving exact label count & per-label byte spans)
+    /// against an expected dot-separated presentation name (optional single trailing root dot).
+    /// Prevents label-boundary spoofing: wire `08 a p i . c l e f 02 i o 00` (2 labels) NEVER
+    /// equals expected `api.clef.io` (3 labels `03 a p i 04 c l e f 02 i o 00`).
+    let dnsLabelsEqualExpected
+        (decoded: ReadOnlyView<int>)
+        (labelOffs: ReadOnlyView<int>)
+        (labelLens: ReadOnlyView<int>)
+        (labelCount: int)
+        (expected: ReadOnlyView<int>)
+        (expOff: int)
+        (expLen: int) : bool =
+        if labelCount < 0 || labelCount > 128 || View.length labelOffs < 128 || View.length labelLens < 128 then false
+        elif expOff < 0 || expLen < 0 || expOff > View.length expected || expLen > View.length expected - expOff then false
+        else
+            let effExpLen = if expLen > 0 && expected.[expOff + expLen - 1] = 46 then expLen - 1 else expLen
+            if effExpLen = 0 then
+                labelCount = 0
+            else
+                let mutable idx = 0
+                let mutable pos = 0
+                let mutable lblStart = 0
+                let mutable same = true
+                while pos <= effExpLen && same do
+                    let atEnd = pos = effExpLen
+                    let isDot = if atEnd then true else expected.[expOff + pos] = 46
+                    if isDot then
+                        let expLblLen = pos - lblStart
+                        if expLblLen <= 0 || idx >= labelCount then
+                            same <- false
+                        else
+                            let wOff = labelOffs.[idx]
+                            let wLen = labelLens.[idx]
+                            if wLen <> expLblLen || wOff < 0 || wOff > View.length decoded || wLen > View.length decoded - wOff then
+                                same <- false
+                            else
+                                let mutable k = 0
+                                while k < wLen && same do
+                                    if toLowerAscii decoded.[wOff + k] <> toLowerAscii expected.[expOff + lblStart + k] then
+                                        same <- false
+                                    k <- k + 1
+                            idx <- idx + 1
+                            lblStart <- pos + 1
+                    pos <- pos + 1
+                same && idx = labelCount
+
+    let encodeDnsQuery
+        (txId: int)
+        (qname: ReadOnlyView<int>)
+        (qnameOff: int)
+        (qnameLen: int)
+        (qtype: int)
+        (dst: View<int>)
+        (cur: Cursor) : Result<int, IpStackError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error (IpCursorFault cur.Fault), cur)
+        elif txId < 0 || txId > 65535 then
+            (Error DnsInvalidFormat, Faults.fail cur FaultKind.FaultInvalidOctet)
+        elif qtype <> DNS_TYPE_A && qtype <> DNS_TYPE_AAAA && qtype <> DNS_TYPE_SRV then
+            (Error DnsInvalidFormat, Faults.fail cur FaultKind.FaultProtocolViolation)
+        elif qnameOff < 0 || qnameLen < 1 || qnameOff > View.length qname || qnameLen > View.length qname - qnameOff then
+            (Error DnsInvalidFormat, Faults.fail cur FaultKind.FaultBoundsExceeded)
+        elif qnameLen > DNS_MAX_NAME_LEN then
+            (Error DnsNameTooLong, Faults.fail cur FaultKind.FaultLengthOverflow)
+        else
+            // Allow single legal trailing '.' on maximum-length 253-char FQDN (254 chars -> 255 wire octets)
+            let effLen = if qnameLen > 1 && qname.[qnameOff + qnameLen - 1] = 46 then qnameLen - 1 else qnameLen
+            if cur.Limit > View.length dst || Faults.remaining cur < DNS_HEADER_LEN + effLen + 6 then
+                (Error IpBufferTooSmall, Faults.fail cur FaultKind.FaultBoundsExceeded)
+            else
+                let startOff = cur.Offset
+                // 12-byte DNS header: ID, Flags = 0x0100 (RD=1), QDCOUNT=1, AN=0, NS=0, AR=0
+                let c1 = Faults.writeU16Be dst cur txId
+                let c2 = Faults.writeU16Be dst c1 256
+                let c3 = Faults.writeU16Be dst c2 1
+                let c4 = Faults.writeU16Be dst c3 0
+                let c5 = Faults.writeU16Be dst c4 0
+                let c6 = Faults.writeU16Be dst c5 0
+                let mutable c = c6
+                let mutable i = 0
+                let mutable labelStart = 0
+                let mutable errOpt = 0
+                let mutable wireNameLen = 0
+                while i <= effLen && errOpt = 0 && Faults.isOk c do
+                    let atEnd = i = effLen
+                    let isDot = if atEnd then true else qname.[qnameOff + i] = 46
+                    if isDot then
+                        let lblLen = i - labelStart
+                        if lblLen = 0 then
+                            errOpt <- 2
+                        elif lblLen > DNS_MAX_LABEL_LEN then
+                            errOpt <- 1
+                        elif wireNameLen + 1 + lblLen + 1 > DNS_MAX_NAME_LEN then
+                            errOpt <- 3
+                        else
+                            c <- Faults.writeOctet dst c lblLen
+                            let mutable k = 0
+                            while k < lblLen && Faults.isOk c do
+                                let ch = qname.[qnameOff + labelStart + k]
+                                c <- Faults.writeOctet dst c ch
+                                k <- k + 1
+                            wireNameLen <- wireNameLen + 1 + lblLen
+                            labelStart <- i + 1
+                    i <- i + 1
+                if errOpt = 1 then
+                    (Error DnsLabelTooLong, Faults.fail c FaultKind.FaultLengthOverflow)
+                elif errOpt = 3 then
+                    (Error DnsNameTooLong, Faults.fail c FaultKind.FaultLengthOverflow)
+                elif errOpt = 2 then
+                    (Error DnsInvalidFormat, Faults.fail c FaultKind.FaultInvalidSyntax)
+                else
+                    let c7 = Faults.writeOctet dst c 0
+                    let c8 = Faults.writeU16Be dst c7 qtype
+                    let c9 = Faults.writeU16Be dst c8 DNS_CLASS_IN
+                    if Faults.isFaulted c9 then
+                        (Error (IpCursorFault c9.Fault), c9)
+                    else
+                        (Ok (c9.Offset - startOff), c9)
+
+    /// Bounded RFC 1035 domain-name decoder with:
+    /// - Independent expanded wire-length tracking (sum of (1 + labelLen) + root 1 <= 255 octets!)
+    /// - Strict O(1) compression-pointer loop guards (max 16 hops, strictly backward decreasing target)
+    /// - Optional `allowCompression = false` mode for RFC 2782 SRV targets
+    /// - Optional wire label boundary recording (`recordLabels`) into scratch arrays.
+    let decodeDnsNameWithLabels
+        (msg: ReadOnlyView<int>)
+        (msgStart: int)
+        (msgLimit: int)
+        (startOff: int)
+        (outName: View<int>)
+        (outOff: int)
+        (allowCompression: bool)
+        (recordLabels: bool)
+        (labelOffs: View<int>)
+        (labelLens: View<int>) : Result<int * int * int, IpStackError> =
+        if msgStart < 0 || msgLimit < msgStart || msgLimit > View.length msg || startOff < msgStart || startOff >= msgLimit then
+            Error IpTruncatedPacket
+        elif outOff < 0 || outOff > View.length outName then
+            Error IpBufferTooSmall
+        elif recordLabels && (View.length labelOffs < 128 || View.length labelLens < 128) then
+            Error IpBufferTooSmall
+        else
+            let mutable pos = startOff
+            let mutable nextWireOff = startOff
+            let mutable jumped = false
+            let mutable hops = 0
+            let mutable minTarget = msgLimit
+            let mutable outLen = 0
+            let mutable wireLen = 0
+            let mutable labelCount = 0
+            let mutable finished = false
+            let mutable failed = false
+            let mutable failErr = DnsInvalidFormat
+            let mutable steps = 0
+            while not finished && not failed && steps < 256 do
+                steps <- steps + 1
+                if pos < msgStart || pos >= msgLimit then
+                    failed <- true
+                    failErr <- IpTruncatedPacket
+                else
+                    let b0 = msg.[pos]
+                    if b0 < 0 || b0 > 255 then
+                        failed <- true
+                        failErr <- IpCursorFault FaultKind.FaultInvalidOctet
+                    else
+                        let tag = b0 &&& 192
+                        if tag = 192 then
+                            if not allowCompression then
+                                failed <- true
+                                failErr <- DnsInvalidCompression
+                            elif pos + 1 >= msgLimit then
+                                failed <- true
+                                failErr <- IpTruncatedPacket
+                            else
+                                let b1 = msg.[pos + 1]
+                                if b1 < 0 || b1 > 255 then
+                                    failed <- true
+                                    failErr <- IpCursorFault FaultKind.FaultInvalidOctet
+                                else
+                                    let relPtr = ((b0 &&& 63) <<< 8) ||| b1
+                                    let target = msgStart + relPtr
+                                    if hops >= DNS_MAX_POINTER_HOPS then
+                                        failed <- true
+                                        failErr <- DnsPointerLoop
+                                    elif target < msgStart || target >= msgLimit then
+                                        failed <- true
+                                        failErr <- DnsPointerLoop
+                                    elif target >= pos || target >= minTarget then
+                                        failed <- true
+                                        failErr <- DnsPointerLoop
+                                    else
+                                        if not jumped then
+                                            nextWireOff <- pos + 2
+                                            jumped <- true
+                                        hops <- hops + 1
+                                        minTarget <- target
+                                        pos <- target
+                        elif tag <> 0 then
+                            failed <- true
+                            failErr <- DnsInvalidFormat
+                        elif b0 = 0 then
+                            if wireLen + 1 > DNS_MAX_NAME_LEN then
+                                failed <- true
+                                failErr <- DnsNameTooLong
+                            else
+                                wireLen <- wireLen + 1
+                                if not jumped then
+                                    nextWireOff <- pos + 1
+                                finished <- true
+                        else
+                            let lblLen = b0
+                            if lblLen > DNS_MAX_LABEL_LEN then
+                                failed <- true
+                                failErr <- DnsLabelTooLong
+                            elif pos + 1 + lblLen > msgLimit then
+                                failed <- true
+                                failErr <- IpTruncatedPacket
+                            elif wireLen + 1 + lblLen + 1 > DNS_MAX_NAME_LEN then
+                                // Expanded wire name including length prefix + label + terminating root MUST be <= 255
+                                failed <- true
+                                failErr <- DnsNameTooLong
+                            elif recordLabels && labelCount >= 128 then
+                                failed <- true
+                                failErr <- DnsNameTooLong
+                            else
+                                let needDot = if outLen > 0 then 1 else 0
+                                if outOff + outLen + needDot + lblLen > View.length outName then
+                                    failed <- true
+                                    failErr <- IpBufferTooSmall
+                                else
+                                    if needDot = 1 then
+                                        outName.[outOff + outLen] <- 46
+                                        outLen <- outLen + 1
+                                    let thisLabelOff = outOff + outLen
+                                    let mutable k = 0
+                                    while k < lblLen && not failed do
+                                        let ch = msg.[pos + 1 + k]
+                                        if ch < 0 || ch > 255 then
+                                            failed <- true
+                                            failErr <- IpCursorFault FaultKind.FaultInvalidOctet
+                                        else
+                                            outName.[outOff + outLen] <- ch
+                                            outLen <- outLen + 1
+                                        k <- k + 1
+                                    if not failed && recordLabels && labelCount < 128 then
+                                        labelOffs.[labelCount] <- thisLabelOff
+                                        labelLens.[labelCount] <- lblLen
+                                        labelCount <- labelCount + 1
+                                    wireLen <- wireLen + 1 + lblLen
+                                    pos <- pos + 1 + lblLen
+            if failed then
+                Error failErr
+            elif not finished then
+                Error DnsPointerLoop
+            else
+                Ok (outLen, nextWireOff, labelCount)
+
+    let decodeDnsNameEx
+        (msg: ReadOnlyView<int>)
+        (msgStart: int)
+        (msgLimit: int)
+        (startOff: int)
+        (outName: View<int>)
+        (outOff: int)
+        (allowCompression: bool) : Result<int * int, IpStackError> =
+        match decodeDnsNameWithLabels msg msgStart msgLimit startOff outName outOff allowCompression false outName outName with
+        | Error e -> Error e
+        | Ok (outLen, nextWireOff, _) -> Ok (outLen, nextWireOff)
+
+    let decodeDnsName
+        (msg: ReadOnlyView<int>)
+        (msgStart: int)
+        (msgLimit: int)
+        (startOff: int)
+        (outName: View<int>)
+        (outOff: int) : Result<int * int, IpStackError> =
+        decodeDnsNameEx msg msgStart msgLimit startOff outName outOff true
+
+    let dnsErrToFault (e: IpStackError) : FaultKind =
+        match e with
+        | DnsPointerLoop -> FaultKind.FaultProtocolViolation
+        | DnsInvalidCompression -> FaultKind.FaultProtocolViolation
+        | DnsTruncated -> FaultKind.FaultTruncated
+        | DnsResponseMismatch -> FaultKind.FaultProtocolViolation
+        | DnsLabelTooLong -> FaultKind.FaultLengthOverflow
+        | DnsNameTooLong -> FaultKind.FaultLengthOverflow
+        | IpTruncatedPacket -> FaultKind.FaultTruncated
+        | IpBufferTooSmall -> FaultKind.FaultBoundsExceeded
+        | IpCursorFault fk -> if fk = FaultKind.FaultNone then FaultKind.FaultProtocolViolation else fk
+        | _ -> FaultKind.FaultInvalidSyntax
+
+    /// Zero-allocation RFC 1035 / RFC 5452 / RFC 2782 DNS response verifier & decoder:
+    /// - Uses caller-owned DnsScratch (zero heap allocation per packet)
+    /// - Rejects QR=0, TC=1 (DnsTruncated), RCODE!=0, TXID mismatch, Question mismatch
+    /// - Verifies Answer owner name (case-insensitive), class, and type match the query
+    /// - For SRV (RFC 2782): decodes strictly uncompressed target within [rdataStart, rdataEnd)
+    ///   requiring exact RDATA consumption (tNext == rdataEnd).
+    let decodeDnsResponse
+        (expectedTxId: int)
+        (expectedQName: ReadOnlyView<int>)
+        (expectedQNameOff: int)
+        (expectedQNameLen: int)
+        (expectedQType: int)
+        (expectedQClass: int)
+        (scratch: DnsScratch)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor)
+        (outNameBuf: View<int>) : Result<DnsAnswer, IpStackError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error (IpCursorFault cur.Fault), cur)
+        elif cur.Limit > View.length src || Faults.remaining cur < DNS_HEADER_LEN then
+            let fc = Faults.fail cur FaultKind.FaultTruncated
+            (Error IpTruncatedPacket, fc)
+        else
+            let msgStart = cur.Offset
+            let msgLimit = cur.Limit
+            let (txId, c1) = Faults.tryReadU16Be src cur
+            let (flags, c2) = Faults.tryReadU16Be src c1
+            let (qdCount, c3) = Faults.tryReadU16Be src c2
+            let (anCount, c4) = Faults.tryReadU16Be src c3
+            let (_, c5) = Faults.tryReadU16Be src c4
+            let (_, c6) = Faults.tryReadU16Be src c5
+            if Faults.isFaulted c6 then
+                (Error (IpCursorFault c6.Fault), c6)
+            elif txId <> expectedTxId then
+                let fc = Faults.fail c6 FaultKind.FaultProtocolViolation
+                (Error DnsResponseMismatch, fc)
+            elif (flags &&& 32768) = 0 then
+                // QR bit must be 1 (response)
+                let fc = Faults.fail c6 FaultKind.FaultProtocolViolation
+                (Error DnsInvalidFormat, fc)
+            elif (flags &&& 512) <> 0 then
+                // TC bit = 1 (truncated response) rejected cleanly
+                let fc = Faults.fail c6 FaultKind.FaultTruncated
+                (Error DnsTruncated, fc)
+            elif (flags &&& 15) <> 0 || qdCount <> 1 || anCount < 1 || anCount > 32 then
+                let fc = Faults.fail c6 FaultKind.FaultProtocolViolation
+                (Error DnsInvalidFormat, fc)
+            else
+                let tmpNameV = View.ofArray scratch.NameBuf
+                let tmpNameRo = View.asReadOnly tmpNameV
+                let lblOffsV = View.ofArray scratch.LabelOffs
+                let lblLensV = View.ofArray scratch.LabelLens
+                let lblOffsRo = View.asReadOnly lblOffsV
+                let lblLensRo = View.asReadOnly lblLensV
+                // Decode and verify the single Question section preserving exact wire label boundaries
+                match decodeDnsNameWithLabels src msgStart msgLimit c6.Offset tmpNameV 0 true true lblOffsV lblLensV with
+                | Error e ->
+                    (Error e, Faults.fail c6 (dnsErrToFault e))
+                | Ok (_, qNextOff, qLblCount) ->
+                    let cQFields = Faults.advance c6 (qNextOff - c6.Offset)
+                    let (qTypeWire, cq1) = Faults.tryReadU16Be src cQFields
+                    let (qClassWire, cq2) = Faults.tryReadU16Be src cq1
+                    if Faults.isFaulted cq2 then
+                        (Error IpTruncatedPacket, cq2)
+                    elif qTypeWire <> expectedQType || qClassWire <> expectedQClass || not (dnsLabelsEqualExpected tmpNameRo lblOffsRo lblLensRo qLblCount expectedQName expectedQNameOff expectedQNameLen) then
+                        (Error DnsResponseMismatch, Faults.fail cq2 FaultKind.FaultProtocolViolation)
+                    else
+                        let mutable cWalk = cq2
+                        let mutable a = 0
+                        let mutable foundAns = false
+                        let mutable ansErr = DnsResponseMismatch
+                        let mutable aFailed = false
+                        let mutable resQtype = DNS_TYPE_A
+                        let mutable resTtl = 0
+                        let mutable resV4 = 0
+                        let mutable resV6 = IpUdpCodec.ipv6Zero ()
+                        let mutable resPrio = 0
+                        let mutable resWeight = 0
+                        let mutable resPort = 0
+                        let mutable resTargetLen = 0
+                        while a < anCount && not foundAns && not aFailed do
+                            match decodeDnsNameWithLabels src msgStart msgLimit cWalk.Offset tmpNameV 0 true true lblOffsV lblLensV with
+                            | Error e ->
+                                aFailed <- true
+                                ansErr <- e
+                                cWalk <- Faults.fail cWalk (dnsErrToFault e)
+                            | Ok (_, nextOff, ownerLblCount) ->
+                                let cRr = Faults.advance cWalk (nextOff - cWalk.Offset)
+                                let (rrType, cr1) = Faults.tryReadU16Be src cRr
+                                let (rrClass, cr2) = Faults.tryReadU16Be src cr1
+                                let (rrTtl, cr3) = Faults.tryReadU32Be src cr2
+                                let (rdLen, cr4) = Faults.tryReadU16Be src cr3
+                                if Faults.isFaulted cr4 || rdLen > Faults.remaining cr4 then
+                                    aFailed <- true
+                                    ansErr <- IpTruncatedPacket
+                                    cWalk <- Faults.fail cr4 FaultKind.FaultTruncated
+                                else
+                                    let ownerMatches =
+                                        rrClass = expectedQClass &&
+                                        rrType = expectedQType &&
+                                        dnsLabelsEqualExpected tmpNameRo lblOffsRo lblLensRo ownerLblCount expectedQName expectedQNameOff expectedQNameLen
+                                    if ownerMatches && rrType = DNS_TYPE_A then
+                                        if rdLen <> 4 then
+                                            aFailed <- true
+                                            ansErr <- DnsInvalidFormat
+                                            cWalk <- Faults.fail cr4 FaultKind.FaultInvalidSyntax
+                                        else
+                                            let (v4, cr5) = Faults.tryReadU32Be src cr4
+                                            if Faults.isFaulted cr5 then
+                                                aFailed <- true
+                                                ansErr <- IpTruncatedPacket
+                                                cWalk <- cr5
+                                            else
+                                                foundAns <- true
+                                                resQtype <- DNS_TYPE_A
+                                                resTtl <- rrTtl
+                                                resV4 <- v4
+                                                cWalk <- cr5
+                                    elif ownerMatches && rrType = DNS_TYPE_AAAA then
+                                        if rdLen <> 16 then
+                                            aFailed <- true
+                                            ansErr <- DnsInvalidFormat
+                                            cWalk <- Faults.fail cr4 FaultKind.FaultInvalidSyntax
+                                        else
+                                            let (v6Res, cr5) = IpUdpCodec.readIpv6Addr src cr4
+                                            match v6Res with
+                                            | Error e ->
+                                                aFailed <- true
+                                                ansErr <- e
+                                                cWalk <- cr5
+                                            | Ok v6 ->
+                                                foundAns <- true
+                                                resQtype <- DNS_TYPE_AAAA
+                                                resTtl <- rrTtl
+                                                resV6 <- v6
+                                                cWalk <- cr5
+                                    elif ownerMatches && rrType = DNS_TYPE_SRV then
+                                        if rdLen < 7 then
+                                            aFailed <- true
+                                            ansErr <- DnsInvalidFormat
+                                            cWalk <- Faults.fail cr4 FaultKind.FaultInvalidSyntax
+                                        else
+                                            let rdataEnd = cr4.Offset + rdLen
+                                            let (prio, cs1) = Faults.tryReadU16Be src cr4
+                                            let (weight, cs2) = Faults.tryReadU16Be src cs1
+                                            let (port, cs3) = Faults.tryReadU16Be src cs2
+                                            if Faults.isFaulted cs3 then
+                                                aFailed <- true
+                                                ansErr <- IpTruncatedPacket
+                                                cWalk <- cs3
+                                            else
+                                                // RFC 2782: SRV Target MUST NOT be compressed and MUST consume exact RDATA!
+                                                match decodeDnsNameWithLabels src cs3.Offset rdataEnd cs3.Offset outNameBuf 0 false false lblOffsV lblLensV with
+                                                | Error e ->
+                                                    aFailed <- true
+                                                    ansErr <- e
+                                                    cWalk <- Faults.fail cs3 (dnsErrToFault e)
+                                                | Ok (tLen, tNext, _) ->
+                                                    if tNext <> rdataEnd then
+                                                        aFailed <- true
+                                                        ansErr <- DnsInvalidFormat
+                                                        cWalk <- Faults.fail cs3 FaultKind.FaultInvalidSyntax
+                                                    else
+                                                        foundAns <- true
+                                                        resQtype <- DNS_TYPE_SRV
+                                                        resTtl <- rrTtl
+                                                        resPrio <- prio
+                                                        resWeight <- weight
+                                                        resPort <- port
+                                                        resTargetLen <- tLen
+                                                        cWalk <- Faults.advance cr4 rdLen
+                                    else
+                                        cWalk <- Faults.advance cr4 rdLen
+                            a <- a + 1
+                        if aFailed then
+                            (Error ansErr, cWalk)
+                        elif not foundAns then
+                            (Error DnsResponseMismatch, Faults.fail cWalk FaultKind.FaultProtocolViolation)
+                        elif txId >= 0 && txId <= 65535 && (resQtype = 1 || resQtype = 28 || resQtype = 33) && resTtl >= 0 && resTtl <= 4294967295 && resV4 >= 0 && resV4 <= 4294967295 && resPrio >= 0 && resPrio <= 65535 && resWeight >= 0 && resWeight <= 65535 && resPort >= 0 && resPort <= 65535 && resTargetLen >= 0 && resTargetLen <= 255 then
+                            let ans = {
+                                TxId = txId
+                                QType = resQtype
+                                Ttl = resTtl
+                                Ipv4Addr = resV4
+                                Ipv6Addr = resV6
+                                SrvPriority = resPrio
+                                SrvWeight = resWeight
+                                SrvPort = resPort
+                                SrvTargetLen = resTargetLen
+                            }
+                            (Ok ans, cWalk)
+                        else
+                            (Error DnsInvalidFormat, Faults.fail cWalk FaultKind.FaultBoundsExceeded)
+
+    // =========================================================================
+    // 3. Virtio 1.2 Sections 2.7 & 5.1 virtio_net_hdr_v1 + Split Virtqueue Pump
+    // =========================================================================
+
+    let u16Inc (x: int) : int =
+        require (0 <= x && x <= 65535)
+        ensure (fun r -> 0 <= r && r <= 65535 && r = (x + 1) % 65536)
+        (x + 1) % 65536
+
+    let u16Diff (a: int) (b: int) : int =
+        require (0 <= a && a <= 65535 && 0 <= b && b <= 65535)
+        ensure (fun r -> 0 <= r && r <= 65535 && ((a >= b && r = a - b) || (a < b && r = a + 65536 - b)))
+        if a >= b then a - b else a + 65536 - b
+
+    let virtqSlotIdx (idx: int) (qSize: int) : int =
+        require ((qSize = 2 || qSize = 4 || qSize = 8 || qSize = 16 || qSize = 32 || qSize = 64) && 0 <= idx && idx <= 65535)
+        ensure (fun r -> 0 <= r && r < qSize && r = idx % qSize)
+        idx % qSize
+
+    let tryReadU16Le (src: ReadOnlyView<int>) (c: Cursor) : int * Cursor =
+        let (b0, c1) = Faults.tryReadOctet src c
+        let (b1, c2) = Faults.tryReadOctet src c1
+        if Faults.isFaulted c2 then (-1, c2)
+        else ((b0 ||| (b1 <<< 8)), c2)
+
+    let writeU16Le (dst: View<int>) (c: Cursor) (v: int) : Cursor =
+        if v < 0 || v > 65535 then
+            Faults.fail c FaultKind.FaultLengthOverflow
+        else
+            let c1 = Faults.writeOctet dst c (v &&& 255)
+            Faults.writeOctet dst c1 ((v >>> 8) &&& 255)
+
+    let tryReadU32Le (src: ReadOnlyView<int>) (c: Cursor) : int * Cursor =
+        let (b0, c1) = Faults.tryReadOctet src c
+        let (b1, c2) = Faults.tryReadOctet src c1
+        let (b2, c3) = Faults.tryReadOctet src c2
+        let (b3, c4) = Faults.tryReadOctet src c3
+        if Faults.isFaulted c4 then (-1, c4)
+        else ((b0 ||| (b1 <<< 8) ||| (b2 <<< 16) ||| (b3 <<< 24)), c4)
+
+    let writeU32Le (dst: View<int>) (c: Cursor) (v: int) : Cursor =
+        if v < 0 || v > 4294967295 then
+            Faults.fail c FaultKind.FaultLengthOverflow
+        else
+            let c1 = Faults.writeOctet dst c (v &&& 255)
+            let c2 = Faults.writeOctet dst c1 ((v >>> 8) &&& 255)
+            let c3 = Faults.writeOctet dst c2 ((v >>> 16) &&& 255)
+            Faults.writeOctet dst c3 ((v >>> 24) &&& 255)
+
+    let tryReadU64Le (src: ReadOnlyView<int>) (c: Cursor) : int * Cursor =
+        let (lo, c1) = tryReadU32Le src c
+        let (hi, c2) = tryReadU32Le src c1
+        if Faults.isFaulted c2 then (-1, c2)
+        elif hi > 2147483647 then (-1, Faults.fail c2 FaultKind.FaultLengthOverflow)
+        else ((lo ||| (hi <<< 32)), c2)
+
+    let writeU64Le (dst: View<int>) (c: Cursor) (v: int) : Cursor =
+        if v < 0 then
+            Faults.fail c FaultKind.FaultLengthOverflow
+        else
+            let lo = v &&& 4294967295
+            let hi = (v >>> 32) &&& 2147483647
+            let c1 = writeU32Le dst c lo
+            writeU32Le dst c1 hi
+
+    // Virtio 1.2 sections 2.7.5 / 2.7.6 / 2.7.8 guest-memory wire layout codecs
+
+    let writeVirtqDesc16Into (desc: VirtqDescWire) (dst: View<int>) (cur: Cursor) : Result<int, IpStackError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error (IpCursorFault cur.Fault), cur)
+        elif cur.Limit > View.length dst || Faults.remaining cur < 16 then
+            (Error IpBufferTooSmall, Faults.fail cur FaultKind.FaultBoundsExceeded)
+        else
+            let c1 = writeU64Le dst cur desc.Addr
+            let c2 = writeU32Le dst c1 desc.Len
+            let c3 = writeU16Le dst c2 desc.Flags
+            let c4 = writeU16Le dst c3 desc.Next
+            if Faults.isFaulted c4 then (Error (IpCursorFault c4.Fault), c4)
+            else (Ok 16, c4)
+
+    let readVirtqDesc16 (src: ReadOnlyView<int>) (cur: Cursor) : Result<VirtqDescWire, IpStackError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error (IpCursorFault cur.Fault), cur)
+        elif cur.Limit > View.length src || Faults.remaining cur < 16 then
+            (Error IpTruncatedPacket, Faults.fail cur FaultKind.FaultTruncated)
+        else
+            let (addr, c1) = tryReadU64Le src cur
+            let (len, c2) = tryReadU32Le src c1
+            let (flags, c3) = tryReadU16Le src c2
+            let (next, c4) = tryReadU16Le src c3
+            if Faults.isFaulted c4 then
+                (Error (IpCursorFault c4.Fault), c4)
+            elif addr >= 0 && len >= 0 && len <= 4294967295 && flags >= 0 && flags <= 65535 && next >= 0 && next <= 65535 then
+                (Ok { Addr = addr; Len = len; Flags = flags; Next = next }, c4)
+            else
+                (Error VirtioInvalidDesc, Faults.fail c4 FaultKind.FaultInvalidSyntax)
+
+    let writeVirtqAvailHeaderInto (flags: int) (idx: int) (dst: View<int>) (cur: Cursor) : Result<int, IpStackError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error (IpCursorFault cur.Fault), cur)
+        elif flags < 0 || flags > 65535 || idx < 0 || idx > 65535 then
+            (Error VirtioInvalidDesc, Faults.fail cur FaultKind.FaultInvalidOctet)
+        elif cur.Limit > View.length dst || Faults.remaining cur < 4 then
+            (Error IpBufferTooSmall, Faults.fail cur FaultKind.FaultBoundsExceeded)
+        else
+            let c1 = writeU16Le dst cur flags
+            let c2 = writeU16Le dst c1 idx
+            if Faults.isFaulted c2 then (Error (IpCursorFault c2.Fault), c2)
+            else (Ok 4, c2)
+
+    let readVirtqAvailHeader (src: ReadOnlyView<int>) (cur: Cursor) : Result<VirtqAvailHeaderWire, IpStackError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error (IpCursorFault cur.Fault), cur)
+        elif cur.Limit > View.length src || Faults.remaining cur < 4 then
+            (Error IpTruncatedPacket, Faults.fail cur FaultKind.FaultTruncated)
+        else
+            let (flags, c1) = tryReadU16Le src cur
+            let (idx, c2) = tryReadU16Le src c1
+            if Faults.isFaulted c2 then (Error (IpCursorFault c2.Fault), c2)
+            elif flags >= 0 && flags <= 65535 && idx >= 0 && idx <= 65535 then
+                (Ok { Flags = flags; Idx = idx }, c2)
+            else
+                (Error VirtioInvalidDesc, Faults.fail c2 FaultKind.FaultInvalidSyntax)
+
+    let writeVirtqAvailEntryInto (descId: int) (dst: View<int>) (cur: Cursor) : Result<int, IpStackError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error (IpCursorFault cur.Fault), cur)
+        elif descId < 0 || descId > 65535 then
+            (Error VirtioInvalidDesc, Faults.fail cur FaultKind.FaultInvalidOctet)
+        elif cur.Limit > View.length dst || Faults.remaining cur < 2 then
+            (Error IpBufferTooSmall, Faults.fail cur FaultKind.FaultBoundsExceeded)
+        else
+            let c1 = writeU16Le dst cur descId
+            if Faults.isFaulted c1 then (Error (IpCursorFault c1.Fault), c1)
+            else (Ok 2, c1)
+
+    let readVirtqAvailEntry (src: ReadOnlyView<int>) (cur: Cursor) : Result<int, IpStackError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error (IpCursorFault cur.Fault), cur)
+        elif cur.Limit > View.length src || Faults.remaining cur < 2 then
+            (Error IpTruncatedPacket, Faults.fail cur FaultKind.FaultTruncated)
+        else
+            let (descId, c1) = tryReadU16Le src cur
+            if Faults.isFaulted c1 then (Error (IpCursorFault c1.Fault), c1)
+            else (Ok descId, c1)
+
+    let writeVirtqUsedElemInto (elem: VirtqUsedElemWire) (dst: View<int>) (cur: Cursor) : Result<int, IpStackError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error (IpCursorFault cur.Fault), cur)
+        elif cur.Limit > View.length dst || Faults.remaining cur < 8 then
+            (Error IpBufferTooSmall, Faults.fail cur FaultKind.FaultBoundsExceeded)
+        else
+            let c1 = writeU32Le dst cur elem.Id
+            let c2 = writeU32Le dst c1 elem.Len
+            if Faults.isFaulted c2 then (Error (IpCursorFault c2.Fault), c2)
+            else (Ok 8, c2)
+
+    let readVirtqUsedElem (src: ReadOnlyView<int>) (cur: Cursor) : Result<VirtqUsedElemWire, IpStackError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error (IpCursorFault cur.Fault), cur)
+        elif cur.Limit > View.length src || Faults.remaining cur < 8 then
+            (Error IpTruncatedPacket, Faults.fail cur FaultKind.FaultTruncated)
+        else
+            let (id, c1) = tryReadU32Le src cur
+            let (len, c2) = tryReadU32Le src c1
+            if Faults.isFaulted c2 then (Error (IpCursorFault c2.Fault), c2)
+            elif id >= 0 && id <= 4294967295 && len >= 0 && len <= 4294967295 then
+                (Ok { Id = id; Len = len }, c2)
+            else
+                (Error VirtioInvalidDesc, Faults.fail c2 FaultKind.FaultInvalidSyntax)
+
+    let exportVirtqDesc16
+        (ring: VirtqSplitRing)
+        (descIdx: int)
+        (guestBaseAddr: int)
+        (dst: View<int>)
+        (cur: Cursor) : Result<int, IpStackError> * Cursor =
+        if descIdx < 0 || descIdx >= ring.QueueSize || guestBaseAddr < 0 then
+            (Error VirtioInvalidDesc, Faults.fail cur FaultKind.FaultBoundsExceeded)
+        else
+            let off = ring.DescAddr.[descIdx]
+            let dLen = ring.DescLen.[descIdx]
+            let dFlags = ring.DescFlags.[descIdx]
+            let dNext = ring.DescNext.[descIdx]
+            if off < 0 || guestBaseAddr > 4611686018427387903 - off || dLen < 0 || dLen > 4294967295 || dFlags < 0 || dFlags > 65535 || dNext < 0 || dNext > 65535 then
+                (Error VirtioInvalidDesc, Faults.fail cur FaultKind.FaultBoundsExceeded)
+            else
+                let wire = {
+                    Addr = guestBaseAddr + off
+                    Len = dLen
+                    Flags = dFlags
+                    Next = dNext
+                }
+                writeVirtqDesc16Into wire dst cur
+
+    /// Virtio 1.2 section 5.1.6.2.1: TX virtio_net_hdr_v1 MUST set num_buffers = 0.
+    let defaultVirtioTxHdr () : VirtioNetHdr =
+        {
+            Flags = 0
+            GsoType = 0
+            HdrLen = 0
+            GsoSize = 0
+            CsumStart = 0
+            CsumOffset = 0
+            NumBuffers = 0
+        }
+
+    /// Virtio 1.2 section 5.1.6.3: RX virtio_net_hdr_v1 with VIRTIO_NET_F_MRG_RXBUF sets num_buffers = 1.
+    let defaultVirtioRxHdr () : VirtioNetHdr =
+        {
+            Flags = 0
+            GsoType = 0
+            HdrLen = 0
+            GsoSize = 0
+            CsumStart = 0
+            CsumOffset = 0
+            NumBuffers = 1
+        }
+
+    let parseVirtioNetHdr (src: ReadOnlyView<int>) (cur: Cursor) : Result<VirtioNetHdr, IpStackError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error (IpCursorFault cur.Fault), cur)
+        elif cur.Limit > View.length src || Faults.remaining cur < VIRTIO_NET_HDR_LEN then
+            let fc = Faults.fail cur FaultKind.FaultTruncated
+            (Error IpTruncatedPacket, fc)
+        else
+            let (flags, c1) = Faults.tryReadOctet src cur
+            let (gsoType, c2) = Faults.tryReadOctet src c1
+            let (hdrLen, c3) = tryReadU16Le src c2
+            let (gsoSize, c4) = tryReadU16Le src c3
+            let (csumStart, c5) = tryReadU16Le src c4
+            let (csumOffset, c6) = tryReadU16Le src c5
+            let (numBufs, c7) = tryReadU16Le src c6
+            if Faults.isFaulted c7 then
+                (Error (IpCursorFault c7.Fault), c7)
+            elif flags < 0 || flags > 7 then
+                let fc = Faults.fail c7 FaultKind.FaultInvalidSyntax
+                (Error VirtioInvalidHeader, fc)
+            elif gsoType < 0 || gsoType > 255 || hdrLen < 0 || hdrLen > 65535 || gsoSize < 0 || gsoSize > 65535 || csumStart < 0 || csumStart > 65535 || csumOffset < 0 || csumOffset > 65535 || numBufs < 0 || numBufs > 65535 then
+                let fc = Faults.fail c7 FaultKind.FaultInvalidSyntax
+                (Error VirtioInvalidHeader, fc)
+            else
+                let hdr = {
+                    Flags = flags
+                    GsoType = gsoType
+                    HdrLen = hdrLen
+                    GsoSize = gsoSize
+                    CsumStart = csumStart
+                    CsumOffset = csumOffset
+                    NumBuffers = numBufs
+                }
+                (Ok hdr, c7)
+
+    let serializeVirtioNetHdr (hdr: VirtioNetHdr) (dst: View<int>) (cur: Cursor) : Result<int, IpStackError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error (IpCursorFault cur.Fault), cur)
+        elif cur.Limit > View.length dst || Faults.remaining cur < VIRTIO_NET_HDR_LEN then
+            let fc = Faults.fail cur FaultKind.FaultBoundsExceeded
+            (Error IpBufferTooSmall, fc)
+        else
+            let c1 = Faults.writeOctet dst cur hdr.Flags
+            let c2 = Faults.writeOctet dst c1 hdr.GsoType
+            let c3 = writeU16Le dst c2 hdr.HdrLen
+            let c4 = writeU16Le dst c3 hdr.GsoSize
+            let c5 = writeU16Le dst c4 hdr.CsumStart
+            let c6 = writeU16Le dst c5 hdr.CsumOffset
+            let c7 = writeU16Le dst c6 hdr.NumBuffers
+            if Faults.isFaulted c7 then
+                (Error (IpCursorFault c7.Fault), c7)
+            else
+                (Ok VIRTIO_NET_HDR_LEN, c7)
+
+    let validateTxHeader (features: int) (hdr: VirtioNetHdr) (ethLen: int) : Result<unit, IpStackError> =
+        // Virtio 1.2 section 5.1.6.2.1: driver MUST set num_buffers to 0 on TX
+        if hdr.NumBuffers <> 0 then
+            Error VirtioInvalidHeader
+        elif (hdr.Flags &&& 1) <> 0 && (features &&& VIRTIO_FEAT_CSUM) = 0 then
+            Error VirtioUnsupportedFeature
+        elif (hdr.Flags &&& 1) <> 0 && (hdr.CsumStart > ethLen || hdr.CsumOffset + 2 > ethLen - hdr.CsumStart) then
+            Error VirtioInvalidHeader
+        elif hdr.GsoType <> VIRTIO_GSO_NONE then
+            // Virtio 1.2 section 5.1.6.2: GSO requires NEEDS_CSUM, positive GsoSize, valid HdrLen,
+            // and the exact negotiated host GSO feature bit for the requested GsoType!
+            if (hdr.Flags &&& 1) = 0 || hdr.GsoSize <= 0 || hdr.HdrLen <= 0 || hdr.HdrLen > ethLen then
+                Error VirtioInvalidHeader
+            elif hdr.GsoType = VIRTIO_GSO_TCPV4 then
+                if (features &&& VIRTIO_FEAT_HOST_TSO4) = 0 then Error VirtioUnsupportedFeature else Ok ()
+            elif hdr.GsoType = VIRTIO_GSO_TCPV6 then
+                if (features &&& VIRTIO_FEAT_HOST_TSO6) = 0 then Error VirtioUnsupportedFeature else Ok ()
+            elif hdr.GsoType = VIRTIO_GSO_UDP then
+                if (features &&& VIRTIO_FEAT_HOST_UFO) = 0 then Error VirtioUnsupportedFeature else Ok ()
+            else
+                Error VirtioUnsupportedFeature
+        else
+            Ok ()
+
+    let withRingIndices
+        (ring: VirtqSplitRing)
+        (notify: bool)
+        (availIdx: int)
+        (lastAvailIdx: int)
+        (usedIdx: int)
+        (lastUsedIdx: int) : VirtqSplitRing =
+        require (0 <= availIdx && availIdx <= 65535 && 0 <= lastAvailIdx && lastAvailIdx <= 65535 && 0 <= usedIdx && usedIdx <= 65535 && 0 <= lastUsedIdx && lastUsedIdx <= 65535)
+        {
+            QueueSize = ring.QueueSize
+            SlotSize = ring.SlotSize
+            SlabBytes = ring.SlabBytes
+            NegotiatedFeatures = ring.NegotiatedFeatures
+            NotifyDevice = notify
+            AvailIdx = availIdx
+            LastAvailIdx = lastAvailIdx
+            UsedIdx = usedIdx
+            LastUsedIdx = lastUsedIdx
+            DescAddr = ring.DescAddr
+            DescLen = ring.DescLen
+            DescFlags = ring.DescFlags
+            DescNext = ring.DescNext
+            DescState = ring.DescState
+            AvailRing = ring.AvailRing
+            UsedId = ring.UsedId
+            UsedLen = ring.UsedLen
+            BufferSlab = ring.BufferSlab
+        }
+
+    let createVirtqRing (queueSize: int) (slotSize: int) (negotiatedFeatures: int) : Result<VirtqSplitRing, IpStackError> =
+        if not (queueSize = 2 || queueSize = 4 || queueSize = 8 || queueSize = 16 || queueSize = 32 || queueSize = 64) then
+            Error VirtioInvalidDesc
+        elif slotSize < 64 || slotSize > 2048 || negotiatedFeatures < 0 then
+            Error VirtioInvalidDesc
+        else
+            let totalSlab =
+                if queueSize = 2 then 2 * slotSize
+                elif queueSize = 4 then 4 * slotSize
+                elif queueSize = 8 then 8 * slotSize
+                elif queueSize = 16 then 16 * slotSize
+                elif queueSize = 32 then 32 * slotSize
+                else 64 * slotSize
+            if (queueSize = 2 && totalSlab >= 2 * slotSize) ||
+               (queueSize = 4 && totalSlab >= 4 * slotSize) ||
+               (queueSize = 8 && totalSlab >= 8 * slotSize) ||
+               (queueSize = 16 && totalSlab >= 16 * slotSize) ||
+               (queueSize = 32 && totalSlab >= 32 * slotSize) ||
+               (queueSize = 64 && totalSlab >= 64 * slotSize) then
+                let ring = {
+                    QueueSize = queueSize
+                    SlotSize = slotSize
+                    SlabBytes = totalSlab
+                    NegotiatedFeatures = negotiatedFeatures
+                    NotifyDevice = false
+                    AvailIdx = 0
+                    LastAvailIdx = 0
+                    UsedIdx = 0
+                    LastUsedIdx = 0
+                    DescAddr = Array.zeroCreate queueSize
+                    DescLen = Array.zeroCreate queueSize
+                    DescFlags = Array.zeroCreate queueSize
+                    DescNext = Array.zeroCreate queueSize
+                    DescState = Array.zeroCreate queueSize
+                    AvailRing = Array.zeroCreate queueSize
+                    UsedId = Array.zeroCreate queueSize
+                    UsedLen = Array.zeroCreate queueSize
+                    BufferSlab = Array.zeroCreate totalSlab
+                }
+                let mutable i = 0
+                while i < queueSize do
+                    ring.DescAddr.[i] <- i * slotSize
+                    i <- i + 1
+                Ok ring
+            else
+                Error VirtioInvalidDesc
+
+    let findFreeDesc (ring: VirtqSplitRing) (startIdx: int) : int =
+        ensure (fun r -> r >= -1 && r < ring.QueueSize)
+        let q = ring.QueueSize
+        let mutable i = 0
+        let mutable found = -1
+        while i < q && found = -1 do
+            let cand = (startIdx + i) &&& (q - 1)
+            if ring.DescState.[cand] = VIRTIO_DESC_FREE then
+                found <- cand
+            i <- i + 1
+        if found >= 0 && found < q then found else -1
+
+    let virtqTxSubmitFrame
+        (ring: VirtqSplitRing)
+        (hdr: VirtioNetHdr)
+        (ethFrame: ReadOnlyView<int>)
+        (ethOff: int)
+        (ethLen: int) : Result<VirtqSplitRing * int, IpStackError> =
+        let inFlight = u16Diff ring.AvailIdx ring.LastUsedIdx
+        if inFlight >= ring.QueueSize then
+            Error VirtioRingFull
+        elif ethOff < 0 || ethLen < 0 || ethOff > View.length ethFrame || ethLen > View.length ethFrame - ethOff then
+            Error (IpCursorFault FaultKind.FaultBoundsExceeded)
+        elif VIRTIO_NET_HDR_LEN + ethLen > ring.SlotSize then
+            Error (IpPayloadTooLarge ethLen)
+        else
+            match validateTxHeader ring.NegotiatedFeatures hdr ethLen with
+            | Error e -> Error e
+            | Ok () ->
+                let startSlot = virtqSlotIdx ring.AvailIdx ring.QueueSize
+                let descIdx = findFreeDesc ring startSlot
+                if descIdx < 0 then
+                    Error VirtioRingFull
+                else
+                    let baseOff = descIdx * ring.SlotSize
+                    let slabV = View.ofArray ring.BufferSlab
+                    let c0 = Faults.createAt baseOff (baseOff + ring.SlotSize)
+                    let (hRes, c1) = serializeVirtioNetHdr hdr slabV c0
+                    match hRes with
+                    | Error e -> Error e
+                    | Ok _ ->
+                        let c2 = Faults.writeFrom slabV c1 ethFrame ethOff ethLen
+                        if Faults.isFaulted c2 then
+                            Error (IpCursorFault c2.Fault)
+                        else
+                            let totalLen = VIRTIO_NET_HDR_LEN + ethLen
+                            ring.DescAddr.[descIdx] <- baseOff
+                            ring.DescLen.[descIdx] <- totalLen
+                            ring.DescFlags.[descIdx] <- 0
+                            ring.DescState.[descIdx] <- VIRTIO_DESC_POSTED_DEVICE
+                            ring.AvailRing.[startSlot] <- descIdx
+                            let nextRing = withRingIndices ring true (u16Inc ring.AvailIdx) ring.LastAvailIdx ring.UsedIdx ring.LastUsedIdx
+                            Ok (nextRing, descIdx)
+
+    /// Device-side Avail ring consumption: pops the next posted descriptor from `AvailRing[LastAvailIdx]`
+    /// into `DescInFlight` and advances `LastAvailIdx` cleanly, decoupled from completion order!
+    let virtqDeviceConsumeAvail (ring: VirtqSplitRing) : Result<VirtqSplitRing * int, IpStackError> =
+        if ring.LastAvailIdx = ring.AvailIdx then
+            Error VirtioRingEmpty
+        else
+            let qSize = ring.QueueSize
+            let availSlot = virtqSlotIdx ring.LastAvailIdx qSize
+            let descIdx = ring.AvailRing.[availSlot]
+            if descIdx < 0 || descIdx >= qSize || ring.DescState.[descIdx] <> VIRTIO_DESC_POSTED_DEVICE then
+                Error VirtioInvalidDesc
+            else
+                ring.DescState.[descIdx] <- VIRTIO_DESC_IN_FLIGHT
+                let nextRing = withRingIndices ring false ring.AvailIdx (u16Inc ring.LastAvailIdx) ring.UsedIdx ring.LastUsedIdx
+                Ok (nextRing, descIdx)
+
+    /// Device-side arbitrary-order completion: marks ANY `DescInFlight` descriptor completed into the
+    /// Used ring WITHOUT touching `LastAvailIdx`! Enforces UsedLen = 0 on read-only TX descriptors
+    /// and 0 <= UsedLen <= DescLen on device-writable RX descriptors per Virtio 1.2 section 2.7.8.
+    let virtqDeviceCompleteDesc (ring: VirtqSplitRing) (descIdx: int) (usedLen: int) : Result<VirtqSplitRing, IpStackError> =
+        if descIdx < 0 || descIdx >= ring.QueueSize then
+            Error VirtioInvalidDesc
+        elif ring.DescState.[descIdx] <> VIRTIO_DESC_IN_FLIGHT then
+            Error VirtioInvalidDesc
+        elif u16Diff ring.UsedIdx ring.LastUsedIdx >= ring.QueueSize then
+            Error VirtioRingFull
+        else
+            let isWrite = (ring.DescFlags.[descIdx] &&& VIRTIO_DESC_F_WRITE) <> 0
+            if not isWrite && usedLen <> 0 then
+                Error VirtioInvalidDesc
+            elif isWrite && (usedLen < 0 || usedLen > ring.DescLen.[descIdx]) then
+                Error VirtioInvalidDesc
+            else
+                let usedSlot = virtqSlotIdx ring.UsedIdx ring.QueueSize
+                ring.UsedId.[usedSlot] <- descIdx
+                ring.UsedLen.[usedSlot] <- usedLen
+                ring.DescState.[descIdx] <- VIRTIO_DESC_USED_HOST
+                Ok (withRingIndices ring false ring.AvailIdx ring.LastAvailIdx (u16Inc ring.UsedIdx) ring.LastUsedIdx)
+
+    /// Device-side TX consumption: pops next descriptor from Avail ring, verifies ownership & read-only
+    /// direction, copies Ethernet frame, and posts Used entry with UsedLen = 0 per Virtio 1.2 section 2.7.8.
+    let virtqDeviceConsumeTx
+        (ring: VirtqSplitRing)
+        (outEth: View<int>)
+        (outOff: int) : Result<VirtqSplitRing * VirtioNetHdr * int * int, IpStackError> =
+        if ring.LastAvailIdx = ring.AvailIdx then
+            Error VirtioRingEmpty
+        elif outOff < 0 || outOff > View.length outEth then
+            Error IpBufferTooSmall
+        else
+            let qSize = ring.QueueSize
+            let availSlot = virtqSlotIdx ring.LastAvailIdx qSize
+            let usedSlot = virtqSlotIdx ring.UsedIdx qSize
+            let descIdx = ring.AvailRing.[availSlot]
+            if descIdx < 0 || descIdx >= qSize || ring.DescState.[descIdx] <> VIRTIO_DESC_POSTED_DEVICE || (ring.DescFlags.[descIdx] &&& VIRTIO_DESC_F_WRITE) <> 0 then
+                Error VirtioInvalidDesc
+            else
+                let baseOff = ring.DescAddr.[descIdx]
+                let totalLen = ring.DescLen.[descIdx]
+                if totalLen < VIRTIO_NET_HDR_LEN || totalLen > ring.SlotSize || baseOff < 0 || baseOff + totalLen > ring.BufferSlab.Length then
+                    Error VirtioInvalidDesc
+                else
+                    let slabRo = View.asReadOnly (View.ofArray ring.BufferSlab)
+                    let c0 = Faults.createAt baseOff (baseOff + totalLen)
+                    let (hdrRes, c1) = parseVirtioNetHdr slabRo c0
+                    match hdrRes with
+                    | Error e -> Error e
+                    | Ok hdr ->
+                        let ethLen = totalLen - VIRTIO_NET_HDR_LEN
+                        if ethLen > View.length outEth - outOff then
+                            Error IpBufferTooSmall
+                        else
+                            let c2 = Faults.copyOut slabRo c1 ethLen outEth outOff
+                            if Faults.isFaulted c2 then
+                                Error (IpCursorFault c2.Fault)
+                            else
+                                ring.UsedId.[usedSlot] <- descIdx
+                                // Virtio 1.2 section 2.7.8: device writes 0 bytes to read-only TX buffers
+                                ring.UsedLen.[usedSlot] <- 0
+                                ring.DescState.[descIdx] <- VIRTIO_DESC_USED_HOST
+                                let nextRing = withRingIndices ring false ring.AvailIdx (u16Inc ring.LastAvailIdx) (u16Inc ring.UsedIdx) ring.LastUsedIdx
+                                Ok (nextRing, hdr, ethLen, descIdx)
+
+    /// Reclaims the exact completed TX descriptor ID from the Used ring (supports out-of-order completion).
+    /// Verifies read-only TX direction (`(DescFlags &&& WRITE) == 0`) so RX completions can NEVER be reclaimed as TX!
+    let virtqGuestReclaimTx (ring: VirtqSplitRing) : Result<VirtqSplitRing * int, IpStackError> =
+        if ring.LastUsedIdx = ring.UsedIdx then
+            Error VirtioRingEmpty
+        else
+            let usedSlot = virtqSlotIdx ring.LastUsedIdx ring.QueueSize
+            let descIdx = ring.UsedId.[usedSlot]
+            if descIdx < 0 || descIdx >= ring.QueueSize || ring.DescState.[descIdx] <> VIRTIO_DESC_USED_HOST || (ring.DescFlags.[descIdx] &&& VIRTIO_DESC_F_WRITE) <> 0 then
+                Error VirtioInvalidDesc
+            else
+                ring.DescState.[descIdx] <- VIRTIO_DESC_FREE
+                let nextRing = withRingIndices ring ring.NotifyDevice ring.AvailIdx ring.LastAvailIdx ring.UsedIdx (u16Inc ring.LastUsedIdx)
+                Ok (nextRing, descIdx)
+
+    /// Posts an RX descriptor owned by the guest (`DescFree`) to the Avail ring with explicit
+    /// per-descriptor writable capacity `maxWritableLen <= SlotSize`. Rejects duplicate posting
+    /// of any active descriptor with `VirtioDescInUse`.
+    let virtqGuestPostRx (ring: VirtqSplitRing) (descIdx: int) (maxWritableLen: int) : Result<VirtqSplitRing, IpStackError> =
+        let pending = u16Diff ring.AvailIdx ring.LastUsedIdx
+        if pending >= ring.QueueSize then
+            Error VirtioRingFull
+        elif descIdx < 0 || descIdx >= ring.QueueSize || maxWritableLen < VIRTIO_NET_HDR_LEN || maxWritableLen > ring.SlotSize then
+            Error VirtioInvalidDesc
+        elif ring.DescState.[descIdx] <> VIRTIO_DESC_FREE then
+            Error VirtioDescInUse
+        else
+            let baseOff = descIdx * ring.SlotSize
+            ring.DescAddr.[descIdx] <- baseOff
+            ring.DescLen.[descIdx] <- maxWritableLen
+            ring.DescFlags.[descIdx] <- VIRTIO_DESC_F_WRITE
+            ring.DescState.[descIdx] <- VIRTIO_DESC_POSTED_DEVICE
+            let availSlot = virtqSlotIdx ring.AvailIdx ring.QueueSize
+            ring.AvailRing.[availSlot] <- descIdx
+            Ok (withRingIndices ring true (u16Inc ring.AvailIdx) ring.LastAvailIdx ring.UsedIdx ring.LastUsedIdx)
+
+    /// Device-side RX delivery enforcing the descriptor's declared writable length `DescLen.[descIdx]`.
+    let virtqDeviceDeliverRx
+        (ring: VirtqSplitRing)
+        (hdr: VirtioNetHdr)
+        (ethFrame: ReadOnlyView<int>)
+        (ethOff: int)
+        (ethLen: int) : Result<VirtqSplitRing * int, IpStackError> =
+        if ring.LastAvailIdx = ring.AvailIdx then
+            Error VirtioRingEmpty
+        elif ethOff < 0 || ethLen < 0 || ethOff > View.length ethFrame || ethLen > View.length ethFrame - ethOff then
+            Error (IpCursorFault FaultKind.FaultBoundsExceeded)
+        else
+            let qSize = ring.QueueSize
+            let availSlot = virtqSlotIdx ring.LastAvailIdx qSize
+            let usedSlot = virtqSlotIdx ring.UsedIdx qSize
+            let descIdx = ring.AvailRing.[availSlot]
+            if descIdx < 0 || descIdx >= qSize || ring.DescState.[descIdx] <> VIRTIO_DESC_POSTED_DEVICE || (ring.DescFlags.[descIdx] &&& VIRTIO_DESC_F_WRITE) = 0 then
+                Error VirtioInvalidDesc
+            else
+                let declLen = ring.DescLen.[descIdx]
+                let totalLen = VIRTIO_NET_HDR_LEN + ethLen
+                if declLen > ring.SlotSize || totalLen > declLen then
+                    Error (IpPayloadTooLarge ethLen)
+                else
+                    let baseOff = ring.DescAddr.[descIdx]
+                    if baseOff < 0 || baseOff + declLen > ring.BufferSlab.Length then
+                        Error VirtioInvalidDesc
+                    else
+                        let slabV = View.ofArray ring.BufferSlab
+                        let c0 = Faults.createAt baseOff (baseOff + declLen)
+                        let (hRes, c1) = serializeVirtioNetHdr hdr slabV c0
+                        match hRes with
+                        | Error e -> Error e
+                        | Ok _ ->
+                            let c2 = Faults.writeFrom slabV c1 ethFrame ethOff ethLen
+                            if Faults.isFaulted c2 then
+                                Error (IpCursorFault c2.Fault)
+                            else
+                                ring.UsedId.[usedSlot] <- descIdx
+                                ring.UsedLen.[usedSlot] <- totalLen
+                                ring.DescState.[descIdx] <- VIRTIO_DESC_USED_HOST
+                                let nextRing = withRingIndices ring false ring.AvailIdx (u16Inc ring.LastAvailIdx) (u16Inc ring.UsedIdx) ring.LastUsedIdx
+                                Ok (nextRing, descIdx)
+
+    /// Guest-side RX poll enforcing device-writable RX direction, single-buffer boundary
+    /// (`NumBuffers <= 1`, and `NumBuffers == 1` when `MRG_RXBUF` negotiated), per-descriptor bounds
+    /// (`totalLen <= DescLen.[descIdx]`), and reclaiming the exact completed descriptor back to `DescFree`.
+    let virtqRxPollFrame
+        (ring: VirtqSplitRing)
+        (outEth: View<int>)
+        (outOff: int) : Result<VirtqSplitRing * VirtioNetHdr * int * int, IpStackError> =
+        if ring.LastUsedIdx = ring.UsedIdx then
+            Error VirtioRingEmpty
+        elif outOff < 0 || outOff > View.length outEth then
+            Error IpBufferTooSmall
+        else
+            let usedSlot = virtqSlotIdx ring.LastUsedIdx ring.QueueSize
+            let descIdx = ring.UsedId.[usedSlot]
+            let totalLen = ring.UsedLen.[usedSlot]
+            if descIdx < 0 || descIdx >= ring.QueueSize || ring.DescState.[descIdx] <> VIRTIO_DESC_USED_HOST || (ring.DescFlags.[descIdx] &&& VIRTIO_DESC_F_WRITE) = 0 then
+                Error VirtioInvalidDesc
+            else
+                let declLen = ring.DescLen.[descIdx]
+                let baseOff = ring.DescAddr.[descIdx]
+                if totalLen < VIRTIO_NET_HDR_LEN || totalLen > declLen || totalLen > ring.SlotSize || baseOff < 0 || baseOff + totalLen > ring.BufferSlab.Length then
+                    Error VirtioInvalidDesc
+                else
+                    let slabRo = View.asReadOnly (View.ofArray ring.BufferSlab)
+                    let c0 = Faults.createAt baseOff (baseOff + totalLen)
+                    let (hdrRes, c1) = parseVirtioNetHdr slabRo c0
+                    match hdrRes with
+                    | Error e -> Error e
+                    | Ok hdr ->
+                        // Reject unsupported multi-buffer RX chains (`NumBuffers > 1`), or `NumBuffers != 1` when MRG_RXBUF negotiated
+                        let mrgNeg = (ring.NegotiatedFeatures &&& VIRTIO_FEAT_MRG_RXBUF) <> 0
+                        if hdr.NumBuffers > 1 || (mrgNeg && hdr.NumBuffers <> 1) then
+                            Error VirtioInvalidHeader
+                        else
+                            let ethLen = totalLen - VIRTIO_NET_HDR_LEN
+                            if ethLen > View.length outEth - outOff then
+                                Error IpBufferTooSmall
+                            else
+                                let c2 = Faults.copyOut slabRo c1 ethLen outEth outOff
+                                if Faults.isFaulted c2 then
+                                    Error (IpCursorFault c2.Fault)
+                                else
+                                    ring.DescState.[descIdx] <- VIRTIO_DESC_FREE
+                                    let nextRing = withRingIndices ring ring.NotifyDevice ring.AvailIdx ring.LastAvailIdx ring.UsedIdx (u16Inc ring.LastUsedIdx)
+                                    Ok (nextRing, hdr, ethLen, descIdx)
