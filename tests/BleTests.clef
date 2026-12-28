@@ -1,0 +1,1623 @@
+///{ Executable Pure-NTU test suite for Stratum 2B Link/Radio/Ble (Fidelity.Transport #43).
+     Covers positive, exact-reason negative, and fault-injection controls across all three layers:
+       - Layer 1 (BleHciPolicy): direction-aware HCI ACL PB flags, LE-only HCI opcode/event
+         allowlists (rejecting BR/EDR including Read_Encryption_Key_Size 0x1408), two-sided LE SMP
+         negotiation with CT2 allowed and LinkKey bit forbidden, LE Encryption_Change_V2 (0x59)
+         and Encryption_Change v1 (0x08), KNOB 7-byte attack with credential revocation, and
+         re-pairing credential revocation.
+       - Layer 2 (BleL2capEatt): ECFC ConnReq/ConnRsp (full accept, partial refusal, complete
+         refusal), duplicate CID rejection, zero-credit indication no-op, credit overflow
+         disconnection, multi-channel reconfigure MPS decrease refusal, MPS 64 fitting 64-byte SDU
+         in 1 K-frame, stateful TX SDU overrun & atomic preflight, ordinary LE ATT MTU 23 vs EATT
+         MTU 64, EATT ExchangeMtu refusal, 512-byte ATT cap, and >= 2-tuple Multi-Notify rule.
+       - Layer 3 (BleGapGattPq): valid Core 6.0 ADV_EXT_IND + AUX_ADV_IND + AUX_CHAIN_IND layouts,
+         255-byte ceiling, AuxPtr/SyncInfo/ACAD/zero-padding/invalid-octet guards, GATT 0x2803
+         characteristic declarations, cross-client & cross-characteristic CCCD isolation,
+         mandatory EATT encryption, ExchangeMtu server-Rx + bearer update, long-read truncation,
+         faulted-response write atomicity, indication-confirmation interlock, ML-KEM-768 session
+         establishment, ML-DSA-65 + FN-DSA-512 overlays, peer-key mismatch, session-epoch replay,
+         trailing envelope bytes, and distinct capacity/framing/auth/replay errors.
+}///
+module Fidelity.Transport.BleTests
+
+open BAREWire.Framing
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Framing.BareEnvelopeFramer
+open Fidelity.Transport.Link.Radio.Ble.BleHciPolicy
+open Fidelity.Transport.Link.Radio.Ble.BleL2capEatt
+open Fidelity.Transport.Link.Radio.Ble.BleGapGattPq
+open Fidelity.Cryptography.Kem.Contracts
+open Fidelity.Cryptography.Kem.MlKem
+open Fidelity.Cryptography.Random.Drbg
+open Fidelity.Cryptography.Signature.VerifyContracts
+open Fidelity.Cryptography.Signature.MlDsa
+open Fidelity.Cryptography.Signature.FnDsaFixedPoint
+
+let slicesEqual (a: ReadOnlyView<int>) (aOff: int) (b: ReadOnlyView<int>) (bOff: int) (len: int) : bool =
+    if len < 0 || aOff < 0 || bOff < 0 || aOff + len > View.length a || bOff + len > View.length b then
+        false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while i < len && ok do
+            if a.[aOff + i] <> b.[bOff + i] then
+                ok <- false
+            i <- i + 1
+        ok
+
+let hexNibbleValue (b: int) : int =
+    if b >= 48 && b <= 57 then b - 48
+    elif b >= 97 && b <= 102 then b - 87
+    elif b >= 65 && b <= 70 then b - 55
+    else 0
+
+let decodeSignedByteHex512 (hex: string) : int array =
+    let bs = String.toBytes hex
+    let out : int array = Array.zeroCreate 512
+    let mutable i = 0
+    while i < 512 && i * 2 + 1 < bs.Length do
+        let hi = hexNibbleValue bs.[i * 2]
+        let lo = hexNibbleValue bs.[i * 2 + 1]
+        out.[i] <- ((hi <<< 4) ||| lo) - 128
+        i <- i + 1
+    out
+
+let establishScEncryptedLink (handle: int) : Result<BleLinkSecurityState, BleError> =
+    match BleHciPolicy.createLinkSecurity handle with
+    | Error e -> Error e
+    | Ok st0 ->
+        let authReq =
+            BleHciPolicy.smpAuthBondingBit ()
+            ||| BleHciPolicy.smpAuthMitmBit ()
+            ||| BleHciPolicy.smpAuthScBit ()
+            ||| BleHciPolicy.smpAuthCt2Bit ()
+        let keyDist = BleHciPolicy.smpKeyDistEncKeyBit () ||| BleHciPolicy.smpKeyDistIdKeyBit ()
+        let (r1, _) = BleHciPolicy.beginSmpPairingRequest st0 authReq 16 keyDist keyDist false
+        match r1 with
+        | Error e -> Error e
+        | Ok st1 ->
+            let (r2, _) = BleHciPolicy.applySmpPairingResponse st1 authReq 16 keyDist keyDist false
+            match r2 with
+            | Error e -> Error e
+            | Ok st2 ->
+                let (r3, _) = BleHciPolicy.completeSmpPairing st2 true true
+                match r3 with
+                | Error e -> Error e
+                | Ok st3 ->
+                    let (r4, _, _) = BleHciPolicy.applyEncryptionChange st3 1 16 false (Faults.create 16)
+                    r4
+
+// =========================================================================
+// 1. Layer 1: HCI Framing & Link Security / PHY Policy Tests
+// =========================================================================
+
+let testHciFramingAndSecurityPositive () : int =
+    let mutable fails = 0
+    let wire : int array = Array.zeroCreate 256
+    let wireV = View.ofArray wire
+    let pay = String.toBytes "ble60-acl-payload"
+    let payRo = View.asReadOnly (View.ofArray pay)
+    let payLen = pay.Length
+
+    // 1. Direction-aware HCI ACL round-trips: H->C (PB=0, PB=1) and C->H (PB=2, PB=1)
+    if payLen < 0 || payLen > 65535 then
+        fails <- fails + 1
+    else
+        let h2cHdr = { Handle = 64; PbFlag = 0; DataLen = payLen }
+        let (encH2c, cEnc1) = BleHciPolicy.encodeHciAclInto HciDirection.HciHostToController h2cHdr payRo 0 wireV (Faults.create 256)
+        match encH2c with
+        | Ok n ->
+            if n <> 5 + payLen || Faults.isFaulted cEnc1 || wire.[0] <> 2 then fails <- fails + 1
+            let wireRo = View.asReadOnly wireV
+            let (decH2c, cDec1) = BleHciPolicy.decodeHciAcl HciDirection.HciHostToController wireRo (Faults.create n)
+            match decH2c with
+            | Ok (h, payOff) ->
+                if Faults.isFaulted cDec1 || h.Handle <> 64 || h.PbFlag <> 0 || h.DataLen <> payLen then fails <- fails + 1
+                if not (slicesEqual wireRo payOff payRo 0 payLen) then fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+
+        let c2hHdr = { Handle = 64; PbFlag = 2; DataLen = payLen }
+        let (encC2h, cEnc2) = BleHciPolicy.encodeHciAclInto HciDirection.HciControllerToHost c2hHdr payRo 0 wireV (Faults.create 256)
+        match encC2h with
+        | Ok n ->
+            if n <> 5 + payLen || Faults.isFaulted cEnc2 then fails <- fails + 1
+            let wireRo = View.asReadOnly wireV
+            let (decC2h, cDec2) = BleHciPolicy.decodeHciAcl HciDirection.HciControllerToHost wireRo (Faults.create n)
+            match decC2h with
+            | Ok (h, _) ->
+                if Faults.isFaulted cDec2 || h.PbFlag <> 2 then fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+
+        let contHdr = { Handle = 64; PbFlag = 1; DataLen = payLen }
+        let (encCont, _) = BleHciPolicy.encodeHciAclInto HciDirection.HciHostToController contHdr payRo 0 wireV (Faults.create 256)
+        match encCont with
+        | Ok n ->
+            let (decCont, cDec3) = BleHciPolicy.decodeHciAcl HciDirection.HciControllerToHost (View.asReadOnly wireV) (Faults.create n)
+            match decCont with
+            | Ok (h, _) -> if Faults.isFaulted cDec3 || h.PbFlag <> 1 then fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+
+    // 2. LE-only HCI Command round-trip (LE_Set_PHY 0x2032 = 8242, Core 6.0 0x209C = 8348, 0x209D = 8349)
+    if not (BleHciPolicy.isAllowedLeHciOpcode 8348) || not (BleHciPolicy.isAllowedLeHciOpcode 8349) then
+        fails <- fails + 1
+    let cmdParams : int array = [ 64; 0; 0; 2; 2; 0; 0 ]
+    let cmdRo = View.asReadOnly (View.ofArray cmdParams)
+    let (encCmd, cCmdEnc) = BleHciPolicy.encodeHciCommandInto { Opcode = 8242; ParamLen = 7 } cmdRo 0 wireV (Faults.create 256)
+    match encCmd with
+    | Ok n ->
+        if n <> 11 || Faults.isFaulted cCmdEnc || wire.[0] <> 1 then fails <- fails + 1
+        let (decCmd, cCmdDec) = BleHciPolicy.decodeHciCommand (View.asReadOnly wireV) (Faults.create n)
+        match decCmd with
+        | Ok (h, pOff) ->
+            if Faults.isFaulted cCmdDec || h.Opcode <> 8242 || h.ParamLen <> 7 then fails <- fails + 1
+            if not (slicesEqual (View.asReadOnly wireV) pOff cmdRo 0 7) then fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    // 3. True two-sided LE SMP (with CT2 h7 allowed!) + LE Encryption_Change_V2 (0x59) + Encryption_Change v1 (0x08)
+    match BleHciPolicy.createLinkSecurity 64 with
+    | Error _ -> fails <- fails + 1
+    | Ok st0 ->
+        if BleHciPolicy.isSecureConnectionReady st0 then fails <- fails + 1
+        match BleHciPolicy.negotiatePhy st0 2 3 with
+        | Error _ -> fails <- fails + 1
+        | Ok stPhy ->
+            if stPhy.TxPhy <> BlePhy.PhyLe2M || stPhy.RxPhy <> BlePhy.PhyLeCoded then fails <- fails + 1
+            // CT2 (0x20) is permitted in modern BLE 5.2+ LE SC; LinkKey (0x08) is NOT set in key distributions.
+            let authReqCt2 =
+                BleHciPolicy.smpAuthBondingBit ()
+                ||| BleHciPolicy.smpAuthMitmBit ()
+                ||| BleHciPolicy.smpAuthScBit ()
+                ||| BleHciPolicy.smpAuthCt2Bit ()
+            let leKeyDist = BleHciPolicy.smpKeyDistEncKeyBit () ||| BleHciPolicy.smpKeyDistIdKeyBit ()
+            let (rReq, _) = BleHciPolicy.beginSmpPairingRequest stPhy authReqCt2 16 leKeyDist leKeyDist false
+            match rReq with
+            | Error _ -> fails <- fails + 1
+            | Ok stReq ->
+                // Step 1 alone must NOT establish SC or MITM!
+                if stReq.SecurityLevel <> 1 || BleHciPolicy.isSecureConnectionsEstablished stReq || BleHciPolicy.isMitmProtected stReq || BleHciPolicy.isLinkEncrypted stReq then
+                    fails <- fails + 1
+                let (rRsp, _) = BleHciPolicy.applySmpPairingResponse stReq authReqCt2 16 leKeyDist leKeyDist false
+                match rRsp with
+                | Error _ -> fails <- fails + 1
+                | Ok stRsp ->
+                    // Step 2 alone must NOT establish SC or MITM before pairing completion!
+                    if stRsp.SecurityLevel <> 2 || BleHciPolicy.isSecureConnectionsEstablished stRsp || BleHciPolicy.isMitmProtected stRsp then
+                        fails <- fails + 1
+                    let (rDone, _) = BleHciPolicy.completeSmpPairing stRsp true true
+                    match rDone with
+                    | Error _ -> fails <- fails + 1
+                    | Ok stSc ->
+                        if stSc.SecurityLevel <> 3 || not (BleHciPolicy.isSecureConnectionsEstablished stSc) || not (BleHciPolicy.isMitmProtected stSc) || BleHciPolicy.isLinkEncrypted stSc then
+                            fails <- fails + 1
+                        // Apply real wire LE Encryption_Change_V2 (Event 0x59 = 89): [Status=0, Handle=64 LE, EncEnabled=1, KeySize=0 (ignored for LE per Core 6.0 section 7.7.8)]
+                        let v2Params : int array = [ 0; 64; 0; 1; 0 ]
+                        let v2Ro = View.asReadOnly (View.ofArray v2Params)
+                        let (encEvt, cEvtEnc) = BleHciPolicy.encodeHciEventInto { EventCode = 89; ParamLen = 5 } v2Ro 0 wireV (Faults.create 256)
+                        match encEvt with
+                        | Ok n ->
+                            if Faults.isFaulted cEvtEnc || n <> 8 then fails <- fails + 1
+                            let (encRes, _, cSec) = BleHciPolicy.applyHciEncryptionChangeV2Event stSc (View.asReadOnly wireV) (Faults.create n)
+                            match encRes with
+                            | Ok stEnc ->
+                                if Faults.isFaulted cSec || not (BleHciPolicy.isSecureConnectionReady stEnc) || stEnc.EncryptionKeyBytes <> 16 || stEnc.SecurityLevel <> 4 then
+                                    fails <- fails + 1
+                            | Error _ -> fails <- fails + 1
+                        | Error _ -> fails <- fails + 1
+
+                        // Also verify Encryption_Change_V2 ignores arbitrary non-16 wire KeySize (e.g. 7) on LE once SMP negotiated 16 octets
+                        let v2IgnoredKeyParams : int array = [ 0; 64; 0; 1; 7 ]
+                        let (encEvt2, _) = BleHciPolicy.encodeHciEventInto { EventCode = 89; ParamLen = 5 } (View.asReadOnly (View.ofArray v2IgnoredKeyParams)) 0 wireV (Faults.create 256)
+                        match encEvt2 with
+                        | Ok n2 ->
+                            let (encRes2, _, cSec2) = BleHciPolicy.applyHciEncryptionChangeV2Event stSc (View.asReadOnly wireV) (Faults.create n2)
+                            match encRes2 with
+                            | Ok stEnc2 ->
+                                if Faults.isFaulted cSec2 || not (BleHciPolicy.isSecureConnectionReady stEnc2) || stEnc2.EncryptionKeyBytes <> 16 then
+                                    fails <- fails + 1
+                            | Error _ -> fails <- fails + 1
+                        | Error _ -> fails <- fails + 1
+
+                        // Also test LE Encryption_Change v1 (Event 0x08 = 8) paired with negotiated SMP MaxEncKeySize=16
+                        let v1Params : int array = [ 0; 64; 0; 1 ]
+                        let v1Ro = View.asReadOnly (View.ofArray v1Params)
+                        let (encV1, _) = BleHciPolicy.encodeHciEventInto { EventCode = 8; ParamLen = 4 } v1Ro 0 wireV (Faults.create 256)
+                        match encV1 with
+                        | Ok n1 ->
+                            let (rV1, _, cV1) = BleHciPolicy.applyHciEncryptionChangeV1Event stSc (View.asReadOnly wireV) (Faults.create n1)
+                            match rV1 with
+                            | Ok stEnc1 ->
+                                if Faults.isFaulted cV1 || not (BleHciPolicy.isSecureConnectionReady stEnc1) then fails <- fails + 1
+                            | Error _ -> fails <- fails + 1
+                        | Error _ -> fails <- fails + 1
+    fails
+
+let testHciAndSecurityNegativesAndKnob () : int =
+    let mutable fails = 0
+    let wire : int array = Array.zeroCreate 64
+    let wireV = View.ofArray wire
+    let dummy : int array = [ 1; 2; 3; 4; 5; 6; 7 ]
+    let dummyRo = View.asReadOnly (View.ofArray dummy)
+
+    // 1. Legacy SCO packet (0x03) -> BleErrBrEdrForbidden + sticky Cursor.Fault
+    let scoWire : int array = [ 3; 64; 0; 2; 0; 1; 2 ]
+    let (rSco, cSco) = BleHciPolicy.decodeHciAcl HciDirection.HciControllerToHost (View.asReadOnly (View.ofArray scoWire)) (Faults.create 7)
+    match rSco with
+    | Error BleErrBrEdrForbidden ->
+        if cSco.Fault <> FaultKind.FaultProtocolViolation then fails <- fails + 1
+    | _ -> fails <- fails + 1
+
+    // 2. HCI ACL broadcast flag BC = 1 -> BleErrBrEdrForbidden
+    let bcWire : int array = [ 2; 64; 64; 1; 0; 99 ]
+    let (rBc, cBc) = BleHciPolicy.decodeHciAcl HciDirection.HciHostToController (View.asReadOnly (View.ofArray bcWire)) (Faults.create 6)
+    match rBc with
+    | Error BleErrBrEdrForbidden ->
+        if cBc.Fault <> FaultKind.FaultProtocolViolation then fails <- fails + 1
+    | _ -> fails <- fails + 1
+
+    // 3. Wrong-direction ACL PB flags rejected!
+    let (rBadH2c, cBadH2c) = BleHciPolicy.encodeHciAclInto HciDirection.HciHostToController { Handle = 64; PbFlag = 2; DataLen = 2 } dummyRo 0 wireV (Faults.create 64)
+    match rBadH2c with
+    | Error BleErrInvalidHciHeader ->
+        if cBadH2c.Fault <> FaultKind.FaultProtocolViolation then fails <- fails + 1
+    | _ -> fails <- fails + 1
+
+    let (rBadC2h, cBadC2h) = BleHciPolicy.encodeHciAclInto HciDirection.HciControllerToHost { Handle = 64; PbFlag = 0; DataLen = 2 } dummyRo 0 wireV (Faults.create 64)
+    match rBadC2h with
+    | Error BleErrInvalidHciHeader ->
+        if cBadC2h.Fault <> FaultKind.FaultProtocolViolation then fails <- fails + 1
+    | _ -> fails <- fails + 1
+
+    // 4. BR/EDR-only and unassigned HCI commands & events rejected with BleErrBrEdrForbidden:
+    //    - Read_Encryption_Key_Size (0x1408 = 5128) command AND Command Complete event (0x0E)
+    //    - BR/EDR Inquiry (0x0401 = 1025) command
+    //    - Unassigned LE OCF 0x2004 (8196)
+    //    - BR/EDR Link Key Request event (0x17 = 23)
+    if BleHciPolicy.isAllowedLeHciOpcode 8196 then fails <- fails + 1
+    let (rUnassigned, _) = BleHciPolicy.encodeHciCommandInto { Opcode = 8196; ParamLen = 0 } dummyRo 0 wireV (Faults.create 64)
+    match rUnassigned with
+    | Error BleErrBrEdrForbidden -> ()
+    | _ -> fails <- fails + 1
+
+    let (rBrCmd1, _) = BleHciPolicy.encodeHciCommandInto { Opcode = 5128; ParamLen = 2 } dummyRo 0 wireV (Faults.create 64)
+    match rBrCmd1 with
+    | Error BleErrBrEdrForbidden -> ()
+    | _ -> fails <- fails + 1
+
+    let (rBrCmd2, _) = BleHciPolicy.encodeHciCommandInto { Opcode = 1025; ParamLen = 5 } dummyRo 0 wireV (Faults.create 64)
+    match rBrCmd2 with
+    | Error BleErrBrEdrForbidden -> ()
+    | _ -> fails <- fails + 1
+
+    let brCmdCompleteWire : int array = [ 4; 14; 7; 1; 8; 20; 0; 64; 0; 16 ]
+    let (rBrCc, cBrCc) = BleHciPolicy.decodeHciEvent (View.asReadOnly (View.ofArray brCmdCompleteWire)) (Faults.create 10)
+    match rBrCc with
+    | Error BleErrBrEdrForbidden ->
+        if cBrCc.Fault <> FaultKind.FaultProtocolViolation then fails <- fails + 1
+    | _ -> fails <- fails + 1
+
+    let brEvtWire : int array = [ 4; 23; 6; 1; 2; 3; 4; 5; 6 ]
+    let (rBrEvt, _) = BleHciPolicy.decodeHciEvent (View.asReadOnly (View.ofArray brEvtWire)) (Faults.create 9)
+    match rBrEvt with
+    | Error BleErrBrEdrForbidden -> ()
+    | _ -> fails <- fails + 1
+
+    match BleHciPolicy.createLinkSecurity 64 with
+    | Error _ -> fails <- fails + 1
+    | Ok st0 ->
+        let scAuth = BleHciPolicy.smpAuthScBit () ||| BleHciPolicy.smpAuthMitmBit ()
+        let leDist = BleHciPolicy.smpKeyDistEncKeyBit ()
+        let linkKeyDist = leDist ||| BleHciPolicy.smpKeyDistLinkKeyBit ()
+
+        // 5. Unsupported PHY -> BleErrUnsupportedPhy
+        match BleHciPolicy.negotiatePhy st0 9 2 with
+        | Error (BleErrUnsupportedPhy 9) -> ()
+        | _ -> fails <- fails + 1
+
+        // 6. Legacy pairing (SC = 0) -> BleErrLegacyPairingForbidden
+        let (rLeg, _) = BleHciPolicy.beginSmpPairingRequest st0 (BleHciPolicy.smpAuthBondingBit () ||| BleHciPolicy.smpAuthMitmBit ()) 16 leDist leDist false
+        match rLeg with
+        | Error BleErrLegacyPairingForbidden -> ()
+        | _ -> fails <- fails + 1
+
+        // 7. Actual cross-transport LinkKey bit (0x08) in Initiator OR Responder KeyDist -> BleErrBrEdrForbidden!
+        let (rLk1, _) = BleHciPolicy.beginSmpPairingRequest st0 scAuth 16 linkKeyDist leDist false
+        match rLk1 with
+        | Error BleErrBrEdrForbidden -> ()
+        | _ -> fails <- fails + 1
+
+        let (rLk2, _) = BleHciPolicy.beginSmpPairingRequest st0 scAuth 16 leDist linkKeyDist false
+        match rLk2 with
+        | Error BleErrBrEdrForbidden -> ()
+        | _ -> fails <- fails + 1
+
+        // 8. Weak key size (< 16 octets) -> BleErrWeakKeySize 12
+        let (rWk, _) = BleHciPolicy.beginSmpPairingRequest st0 scAuth 12 leDist leDist false
+        match rWk with
+        | Error (BleErrWeakKeySize 12) -> ()
+        | _ -> fails <- fails + 1
+
+        // 9. Encryption change before two-sided SC completion -> BleErrLegacyPairingForbidden + revoked state
+        let (rReq1, _) = BleHciPolicy.beginSmpPairingRequest st0 scAuth 16 leDist leDist false
+        match rReq1 with
+        | Error _ -> fails <- fails + 1
+        | Ok st1 ->
+            let (rEarly, revEarly, cEarly) = BleHciPolicy.applyEncryptionChange st1 1 16 false (Faults.create 16)
+            match rEarly with
+            | Error BleErrLegacyPairingForbidden ->
+                if cEarly.Fault <> FaultKind.FaultProtocolViolation || BleHciPolicy.isLinkEncrypted revEarly || revEarly.SecurityLevel <> 0 then
+                    fails <- fails + 1
+            | _ -> fails <- fails + 1
+
+        // 10. Fault-injection: KNOB 7-byte attack rejected at SMP Pairing Request/Response (and direct applyEncryptionChange)
+        //     with credential revocation, plus Encryption_Change_V2 failing closed when SMP has NOT negotiated 16 octets!
+        match establishScEncryptedLink 64 with
+        | Error _ -> fails <- fails + 1
+        | Ok stEnc ->
+            if not (BleHciPolicy.isSecureConnectionReady stEnc) then fails <- fails + 1
+
+            // 10a. KNOB 7-byte attack during SMP Pairing Request on already-encrypted link revokes all credentials!
+            let (rKnobReq, revKnobReq) = BleHciPolicy.beginSmpPairingRequest stEnc scAuth 7 leDist leDist false
+            match rKnobReq with
+            | Error (BleErrWeakKeySize 7) ->
+                if BleHciPolicy.isLinkEncrypted revKnobReq || BleHciPolicy.isSecureConnectionsEstablished revKnobReq || BleHciPolicy.isMitmProtected revKnobReq || revKnobReq.EncryptionKeyBytes <> 0 || revKnobReq.SecurityLevel <> 0 then
+                    fails <- fails + 1
+            | _ -> fails <- fails + 1
+
+            // 10b. KNOB 7-byte attack during peer SMP Pairing Response revokes active pairing state!
+            let (rReqOk, _) = BleHciPolicy.beginSmpPairingRequest stEnc scAuth 16 leDist leDist false
+            match rReqOk with
+            | Ok stWaitRsp ->
+                let (rKnobRsp, revKnobRsp) = BleHciPolicy.applySmpPairingResponse stWaitRsp scAuth 7 leDist leDist false
+                match rKnobRsp with
+                | Error (BleErrWeakKeySize 7) ->
+                    if BleHciPolicy.isLinkEncrypted revKnobRsp || revKnobRsp.NegotiatedMaxKeySize <> 0 || revKnobRsp.SecurityLevel <> 0 then
+                        fails <- fails + 1
+                | _ -> fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+
+            // 10c. Encryption_Change_V2 on an un-paired link (SMP did not negotiate 16 octets) fails closed + revokes!
+            let v2NoSmpParams : int array = [ 0; 64; 0; 1; 16 ]
+            let (encV2NoSmp, _) = BleHciPolicy.encodeHciEventInto { EventCode = 89; ParamLen = 5 } (View.asReadOnly (View.ofArray v2NoSmpParams)) 0 wireV (Faults.create 64)
+            match encV2NoSmp with
+            | Ok n ->
+                let (rNoSmp, revNoSmp, cNoSmp) = BleHciPolicy.applyHciEncryptionChangeV2Event st0 (View.asReadOnly wireV) (Faults.create n)
+                match rNoSmp with
+                | Error BleErrLegacyPairingForbidden ->
+                    if cNoSmp.Fault <> FaultKind.FaultProtocolViolation || BleHciPolicy.isLinkEncrypted revNoSmp || revNoSmp.SecurityLevel <> 0 then
+                        fails <- fails + 1
+                | _ -> fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+
+            // 10d. Direct weak key size (7 octets) on applyEncryptionChange revokes credentials + sticky FaultProtocolViolation!
+            let (rKnob, revKnob, cKnob) = BleHciPolicy.applyEncryptionChange stEnc 1 7 false (Faults.create 16)
+            match rKnob with
+            | Error (BleErrWeakKeySize 7) ->
+                if cKnob.Fault <> FaultKind.FaultProtocolViolation then fails <- fails + 1
+                if BleHciPolicy.isLinkEncrypted revKnob || BleHciPolicy.isSecureConnectionsEstablished revKnob || BleHciPolicy.isMitmProtected revKnob || revKnob.EncryptionKeyBytes <> 0 || revKnob.SecurityLevel <> 0 then
+                    fails <- fails + 1
+                // Sticky check: reusing faulted cursor preserves FaultProtocolViolation
+                let (_, _, cSticky) = BleHciPolicy.applyEncryptionChange stEnc 1 16 false cKnob
+                if cSticky.Fault <> FaultKind.FaultProtocolViolation then fails <- fails + 1
+            | _ -> fails <- fails + 1
+
+            // 11. Re-pairing credential revocation: starting re-pairing on encrypted link immediately clears credentials!
+            let (rRepair, stRepair) = BleHciPolicy.beginSmpPairingRequest stEnc scAuth 16 leDist leDist false
+            match rRepair with
+            | Ok stR ->
+                if BleHciPolicy.isLinkEncrypted stR || BleHciPolicy.isSecureConnectionsEstablished stR || BleHciPolicy.isMitmProtected stR || stR.EncryptionKeyBytes <> 0 || stR.SecurityLevel <> 1 then
+                    fails <- fails + 1
+                if BleHciPolicy.isLinkEncrypted stRepair then fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+
+            // Failed re-pairing attempt also returns fully revoked SecurityLevel = 0 state!
+            let (rBadRepair, revBadRepair) = BleHciPolicy.beginSmpPairingRequest stEnc (BleHciPolicy.smpAuthBondingBit ()) 16 leDist leDist false
+            match rBadRepair with
+            | Error BleErrLegacyPairingForbidden ->
+                if BleHciPolicy.isLinkEncrypted revBadRepair || BleHciPolicy.isSecureConnectionsEstablished revBadRepair || revBadRepair.SecurityLevel <> 0 || revBadRepair.EncryptionKeyBytes <> 0 then
+                    fails <- fails + 1
+            | _ -> fails <- fails + 1
+    fails
+
+// =========================================================================
+// 2. Layer 2: L2CAP ECFC Signaling, Credit Accounting, Reassembly & ATT/EATT
+// =========================================================================
+
+let testL2capEcfcAndEattPositive () : int =
+    let mutable fails = 0
+    let wire : int array = Array.zeroCreate 1024
+    let wireV = View.ofArray wire
+    let wireRo = View.asReadOnly wireV
+
+    // 1. ECFC Connection Request (3 unique CIDs) round-trip
+    let connReq = {
+        Identifier = 7; Spsm = 39; Mtu = 512; Mps = 64; InitialCredits = 8
+        CidCount = 3; Cid0 = 64; Cid1 = 65; Cid2 = 66; Cid3 = 0; Cid4 = 0
+    }
+    let (eReq, cReq) = BleL2capEatt.encodeEcfcConnReqInto connReq wireV (Faults.create 1024)
+    match eReq with
+    | Ok n ->
+        let (dReq, cDec) = BleL2capEatt.decodeL2capSignaling wireRo (Faults.create n)
+        match dReq with
+        | Ok (SigEcfcConnReq r) ->
+            if Faults.isFaulted cReq || Faults.isFaulted cDec || r.Identifier <> 7 || r.Spsm <> 39 || r.Mtu <> 512 || r.Mps <> 64 || r.InitialCredits <> 8 || r.CidCount <> 3 || r.Cid0 <> 64 || r.Cid1 <> 65 || r.Cid2 <> 66 then
+                fails <- fails + 1
+        | _ -> fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    // 2. ECFC Connection Response: partial refusals (Core 6.0 Table 4.17 codes 0x04, 0x09, 0x0A) and complete refusal!
+    let rspPartial4 = {
+        Identifier = 7; Mtu = 512; Mps = 64; InitialCredits = 4; ResultCode = 4
+        CidCount = 3; Cid0 = 70; Cid1 = 0; Cid2 = 72; Cid3 = 0; Cid4 = 0
+    }
+    let (ePart4, _) = BleL2capEatt.encodeEcfcConnRspInto rspPartial4 wireV (Faults.create 1024)
+    match ePart4 with
+    | Ok n ->
+        let (dPart, cDec) = BleL2capEatt.decodeL2capSignaling wireRo (Faults.create n)
+        match dPart with
+        | Ok (SigEcfcConnRsp r) ->
+            if Faults.isFaulted cDec || r.ResultCode <> 4 || r.Cid0 <> 70 || r.Cid1 <> 0 || r.Cid2 <> 72 then
+                fails <- fails + 1
+        | _ -> fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    let rspPartial9 = {
+        Identifier = 8; Mtu = 512; Mps = 64; InitialCredits = 4; ResultCode = 9
+        CidCount = 2; Cid0 = 70; Cid1 = 0; Cid2 = 0; Cid3 = 0; Cid4 = 0
+    }
+    let (ePart9, _) = BleL2capEatt.encodeEcfcConnRspInto rspPartial9 wireV (Faults.create 1024)
+    match ePart9 with
+    | Ok n ->
+        let (dPart, cDec) = BleL2capEatt.decodeL2capSignaling wireRo (Faults.create n)
+        match dPart with
+        | Ok (SigEcfcConnRsp r) ->
+            if Faults.isFaulted cDec || r.ResultCode <> 9 || r.Cid0 <> 70 || r.Cid1 <> 0 then
+                fails <- fails + 1
+        | _ -> fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    let rspPartial10 = {
+        Identifier = 9; Mtu = 512; Mps = 64; InitialCredits = 4; ResultCode = 10
+        CidCount = 2; Cid0 = 70; Cid1 = 0; Cid2 = 0; Cid3 = 0; Cid4 = 0
+    }
+    let (ePart10, _) = BleL2capEatt.encodeEcfcConnRspInto rspPartial10 wireV (Faults.create 1024)
+    match ePart10 with
+    | Ok n ->
+        let (dPart, cDec) = BleL2capEatt.decodeL2capSignaling wireRo (Faults.create n)
+        match dPart with
+        | Ok (SigEcfcConnRsp r) ->
+            if Faults.isFaulted cDec || r.ResultCode <> 10 || r.Cid0 <> 70 || r.Cid1 <> 0 then
+                fails <- fails + 1
+        | _ -> fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    let rspCompleteRefuse = {
+        Identifier = 8; Mtu = 0; Mps = 0; InitialCredits = 0; ResultCode = 2
+        CidCount = 2; Cid0 = 0; Cid1 = 0; Cid2 = 0; Cid3 = 0; Cid4 = 0
+    }
+    let (eRef, _) = BleL2capEatt.encodeEcfcConnRspInto rspCompleteRefuse wireV (Faults.create 1024)
+    match eRef with
+    | Ok n ->
+        let (dRef, cDec) = BleL2capEatt.decodeL2capSignaling wireRo (Faults.create n)
+        match dRef with
+        | Ok (SigEcfcConnRsp r) ->
+            if Faults.isFaulted cDec || r.ResultCode <> 2 || r.Cid0 <> 0 || r.Cid1 <> 0 then
+                fails <- fails + 1
+        | _ -> fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    // 3. Positive non-zero Flow_Control_Credit_Ind (0x16) round-trip + inbound zero-credit wire decode no-op!
+    let posInd = { Identifier = 10; Cid = 64; Credits = 4 }
+    let (ePosInd, _) = BleL2capEatt.encodeEcfcCreditIndInto posInd wireV (Faults.create 1024)
+    match ePosInd with
+    | Ok n ->
+        let (dPosInd, cDec) = BleL2capEatt.decodeL2capSignaling wireRo (Faults.create n)
+        match dPosInd with
+        | Ok (SigEcfcCreditInd ind) ->
+            if Faults.isFaulted cDec || ind.Cid <> 64 || ind.Credits <> 4 then fails <- fails + 1
+        | _ -> fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    let inboundZeroIndWire : int array = [ 8; 0; 5; 0; 22; 11; 4; 0; 64; 0; 0; 0 ]
+    let (dZeroInd, cZeroDec) = BleL2capEatt.decodeL2capSignaling (View.asReadOnly (View.ofArray inboundZeroIndWire)) (Faults.create 12)
+    match dZeroInd with
+    | Ok (SigEcfcCreditInd ind) ->
+        if Faults.isFaulted cZeroDec || ind.Credits <> 0 then fails <- fails + 1
+    | _ -> fails <- fails + 1
+
+    // 4. Core 6.0 L2CAP §3.4 exact MPS semantics: at MPS = 64, a 64-byte SDU fits in 1 K-frame!
+    if BleL2capEatt.requiredKFrames 64 64 <> 1 then fails <- fails + 1
+    if BleL2capEatt.requiredKFrames 0 64 <> 1 then fails <- fails + 1
+    if BleL2capEatt.requiredKFrames 65 64 <> 2 then fails <- fails + 1
+    if BleL2capEatt.requiredKFrames 200 64 <> 4 then fails <- fails + 1
+
+    match BleL2capEatt.createEcfcChannel 64 65 128 512 64 512 64 8 8,
+          BleL2capEatt.createEcfcChannel 65 64 128 512 64 512 64 8 8 with
+    | Ok txCh0, Ok rxCh0 ->
+        // Zero-credit add is clean no-op
+        let (rNoop, chNoop) = BleL2capEatt.addTxCredits txCh0 0
+        match rNoop with
+        | Ok c -> if c.TxCredits <> 8 || BleL2capEatt.isChannelDisconnected chNoop then fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+
+        // 64-byte SDU at MPS 64 -> 1 K-frame (wire length = 4 + 2 + 64 = 70 bytes), 1 credit consumed!
+        let sdu64 : int array = Array.zeroCreate 64
+        let mutable i = 0
+        while i < 64 do
+            sdu64.[i] <- (i * 7 + 3) &&& 255
+            i <- i + 1
+        let sdu64Ro = View.asReadOnly (View.ofArray sdu64)
+        let (e64, c64) = BleL2capEatt.encodeEcfcSduInto txCh0 sdu64Ro 0 64 wireV (Faults.create 1024)
+        match e64 with
+        | Ok (txAfter64, fc64) ->
+            if Faults.isFaulted c64 || fc64 <> 1 || c64.Offset <> 70 || txAfter64.TxCredits <> 7 then
+                fails <- fails + 1
+            let rxBuf : int array = Array.zeroCreate 512
+            let rxBufV = View.ofArray rxBuf
+            let (o64, rxAfter64, cRx64) = BleL2capEatt.receiveEcfcKFrame rxCh0 wireRo (Faults.create c64.Offset) rxBufV
+            match o64 with
+            | EcfcSduComplete 64 ->
+                if Faults.isFaulted cRx64 || rxAfter64.LocalCredits <> 7 then fails <- fails + 1
+                if not (slicesEqual (View.asReadOnly rxBufV) 0 sdu64Ro 0 64) then fails <- fails + 1
+            | _ -> fails <- fails + 1
+
+            // Multi-K-frame SDU (200 bytes at MPS 64 -> 4 K-frames: 64+64+64+8)
+            let sdu200 : int array = Array.zeroCreate 200
+            let mutable j = 0
+            while j < 200 do
+                sdu200.[j] <- (j * 13 + 5) &&& 255
+                j <- j + 1
+            let sdu200Ro = View.asReadOnly (View.ofArray sdu200)
+            let (e200, c200) = BleL2capEatt.encodeEcfcSduInto txAfter64 sdu200Ro 0 200 wireV (Faults.create 1024)
+            match e200 with
+            | Ok (txAfter200, fc200) ->
+                if Faults.isFaulted c200 || fc200 <> 4 || txAfter200.TxCredits <> 3 then fails <- fails + 1
+                let mutable rxCh = rxAfter64
+                let mutable cur = Faults.create c200.Offset
+                let mutable assembled = -1
+                let mutable steps = 0
+                while cur.Offset < cur.Limit && assembled = -1 && steps < 10 do
+                    let (outc, rxNext, cNext) = BleL2capEatt.receiveEcfcKFrame rxCh wireRo cur rxBufV
+                    rxCh <- rxNext
+                    cur <- cNext
+                    steps <- steps + 1
+                    match outc with
+                    | EcfcNeedMore _ -> ()
+                    | EcfcSduComplete n -> assembled <- n
+                    | EcfcRxError _ -> fails <- fails + 1
+                if assembled <> 200 || steps <> 4 || rxCh.LocalCredits <> 3 || Faults.isFaulted cur then fails <- fails + 1
+                if not (slicesEqual (View.asReadOnly rxBufV) 0 sdu200Ro 0 200) then fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+
+            // Single-channel reconfigure allows increasing MTU and decreasing MPS (128 -> 64)
+            match BleL2capEatt.applyEcfcReconfigure txAfter64 1 1024 128 with
+            | Ok chUp ->
+                match BleL2capEatt.applyEcfcReconfigure chUp 1 1024 64 with
+                | Ok chDown1 ->
+                    if chDown1.PeerMps <> 64 || chDown1.PeerMtu <> 1024 then fails <- fails + 1
+                | Error _ -> fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+    | _ -> fails <- fails + 1
+
+    // 5. Ordinary LE ATT default MTU 23 + ExchangeMtuReq + ErrorRsp(handle=0) positive controls
+    match BleL2capEatt.createEattConfig 23 false with
+    | Error _ -> fails <- fails + 1
+    | Ok att23 ->
+        let mtuReq = { Opcode = AttOpcode.AttExchangeMtuReq; Handle = 0; ReqOpcodeOrMtu = 247; ErrorCode = 0; ValueOff = 0; ValueLen = 0 }
+        let emptyRo = View.asReadOnly (View.ofArray [ 0 ])
+        let (eMtu, cMtu) = BleL2capEatt.encodeAttPduInto att23 mtuReq emptyRo wireV (Faults.create 256)
+        match eMtu with
+        | Ok 3 ->
+            let (dMtu, cDec) = BleL2capEatt.decodeAttPdu att23 wireRo (Faults.create 3)
+            match dMtu with
+            | Ok dp ->
+                if Faults.isFaulted cMtu || Faults.isFaulted cDec || dp.Opcode <> AttOpcode.AttExchangeMtuReq || dp.ReqOpcodeOrMtu <> 247 then
+                    fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        let errPdu = { Opcode = AttOpcode.AttErrorRsp; Handle = 0; ReqOpcodeOrMtu = 10; ErrorCode = 1; ValueOff = 0; ValueLen = 0 }
+        let (eErr, _) = BleL2capEatt.encodeAttPduInto att23 errPdu emptyRo wireV (Faults.create 256)
+        match eErr with
+        | Ok 5 ->
+            let (dErr, cDecE) = BleL2capEatt.decodeAttPdu att23 wireRo (Faults.create 5)
+            match dErr with
+            | Ok dp -> if Faults.isFaulted cDecE || dp.Handle <> 0 || dp.ErrorCode <> 1 then fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+    // 6. EATT Multiple Handle Value Notification (2 tuples) round-trip
+    match BleL2capEatt.createEattConfig 247 true with
+    | Error _ -> fails <- fails + 1
+    | Ok cfg ->
+        let tuplesBuf : int array = Array.zeroCreate 128
+        let tuplesV = View.ofArray tuplesBuf
+        let v1 = String.toBytes "temp=22C"
+        let v2 = String.toBytes "rh=45%"
+        let (t1, ct1) = BleL2capEatt.encodeMultiNtfEntryInto 16 (View.asReadOnly (View.ofArray v1)) 0 v1.Length tuplesV (Faults.create 128)
+        let (t2, ct2) = BleL2capEatt.encodeMultiNtfEntryInto 20 (View.asReadOnly (View.ofArray v2)) 0 v2.Length tuplesV ct1
+        match t1, t2 with
+        | Ok _, Ok _ ->
+            let tupleLen = ct2.Offset
+            if tupleLen < 0 then fails <- fails + 1
+            else
+                let pdu = { Opcode = AttOpcode.AttMultipleHandleValueNtf; Handle = 0; ReqOpcodeOrMtu = 0; ErrorCode = 0; ValueOff = 0; ValueLen = tupleLen }
+                let (eAtt, cAtt) = BleL2capEatt.encodeAttPduInto cfg pdu (View.asReadOnly tuplesV) wireV (Faults.create 1024)
+                match eAtt with
+                | Ok n ->
+                    let (dAtt, cDec) = BleL2capEatt.decodeAttPdu cfg wireRo (Faults.create n)
+                    match dAtt with
+                    | Ok dp ->
+                        if Faults.isFaulted cAtt || Faults.isFaulted cDec || dp.Opcode <> AttOpcode.AttMultipleHandleValueNtf || dp.ValueLen <> tupleLen then
+                            fails <- fails + 1
+                    | Error _ -> fails <- fails + 1
+                | Error _ -> fails <- fails + 1
+        | _ -> fails <- fails + 1
+    fails
+
+let testL2capAndAttNegativesAndCorruption () : int =
+    let mutable fails = 0
+    let wire : int array = Array.zeroCreate 600
+    let wireV = View.ofArray wire
+    let sduBuf : int array = Array.zeroCreate 256
+    let sduV = View.ofArray sduBuf
+
+    // 1. Invalid CID (63), invalid MPS (65534 > 65533), invalid SPSM (0 and 256)
+    match BleL2capEatt.createEcfcChannel 63 64 128 256 64 256 64 4 4 with
+    | Error (BleErrInvalidL2capCid 63) -> ()
+    | _ -> fails <- fails + 1
+
+    match BleL2capEatt.createEcfcChannel 64 65 128 256 65534 256 64 4 4 with
+    | Error BleErrInvalidL2capParams -> ()
+    | _ -> fails <- fails + 1
+
+    match BleL2capEatt.createEcfcChannel 64 65 0 256 64 256 64 4 4 with
+    | Error BleErrInvalidL2capParams -> ()
+    | _ -> fails <- fails + 1
+
+    match BleL2capEatt.createEcfcChannel 64 65 256 256 64 256 64 4 4 with
+    | Error BleErrInvalidL2capParams -> ()
+    | _ -> fails <- fails + 1
+
+    // 2. Duplicate CID rejection -> BleErrDuplicateCid 64
+    let dupReq = {
+        Identifier = 3; Spsm = 39; Mtu = 512; Mps = 64; InitialCredits = 4
+        CidCount = 3; Cid0 = 64; Cid1 = 65; Cid2 = 64; Cid3 = 0; Cid4 = 0
+    }
+    let (eDup, _) = BleL2capEatt.encodeEcfcConnReqInto dupReq wireV (Faults.create 256)
+    match eDup with
+    | Error (BleErrDuplicateCid 64) -> ()
+    | _ -> fails <- fails + 1
+
+    // 3. InitialCredits = 0 on wire ECFC ConnReq -> rejected; wrong partial-refusal code (11) -> rejected;
+    //    transmitting credits = 0 in encodeEcfcCreditIndInto -> rejected!
+    let zeroCredConnReq : int array = [ 14; 0; 5; 0; 23; 1; 10; 0; 39; 0; 64; 0; 64; 0; 0; 0; 64; 0 ]
+    let (dZeroCred, _) = BleL2capEatt.decodeL2capSignaling (View.asReadOnly (View.ofArray zeroCredConnReq)) (Faults.create 18)
+    match dZeroCred with
+    | Error BleErrInvalidL2capParams -> ()
+    | _ -> fails <- fails + 1
+
+    let badPartialRsp = {
+        Identifier = 5; Mtu = 512; Mps = 64; InitialCredits = 4; ResultCode = 11
+        CidCount = 2; Cid0 = 70; Cid1 = 0; Cid2 = 0; Cid3 = 0; Cid4 = 0
+    }
+    let (eBadPart, _) = BleL2capEatt.encodeEcfcConnRspInto badPartialRsp wireV (Faults.create 256)
+    match eBadPart with
+    | Error BleErrInvalidL2capParams -> ()
+    | _ -> fails <- fails + 1
+
+    let zeroTxInd = { Identifier = 10; Cid = 64; Credits = 0 }
+    let (eZeroTx, cZeroTx) = BleL2capEatt.encodeEcfcCreditIndInto zeroTxInd wireV (Faults.create 256)
+    match eZeroTx with
+    | Error BleErrInvalidL2capParams ->
+        if cZeroTx.Fault <> FaultKind.FaultInvalidSyntax then fails <- fails + 1
+    | _ -> fails <- fails + 1
+
+    match BleL2capEatt.createEcfcChannel 64 65 128 128 64 128 128 65530 65530 with
+    | Error _ -> fails <- fails + 1
+    | Ok ch ->
+        // 4. Credit overflow (> 65535) on BOTH TX and Local credits -> BleErrCreditOverflow + channel Disconnected!
+        let (rOvTx, discTx) = BleL2capEatt.addTxCredits ch 10
+        match rOvTx with
+        | Error (BleErrCreditOverflow 65540) ->
+            if not (BleL2capEatt.isChannelDisconnected discTx) || discTx.Fault <> FaultKind.FaultLengthOverflow then
+                fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        let (rOvLoc, discLoc) = BleL2capEatt.addLocalCredits ch 10
+        match rOvLoc with
+        | Error (BleErrCreditOverflow 65540) ->
+            if not (BleL2capEatt.isChannelDisconnected discLoc) then fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        // 5. Multi-channel Reconfigure MPS decrease (channelCount = 2, 128 -> 64) -> BleErrInvalidL2capParams!
+        match BleL2capEatt.applyEcfcReconfigure ch 2 128 64 with
+        | Error BleErrInvalidL2capParams -> ()
+        | _ -> fails <- fails + 1
+
+        // 6. Oversized K-frame (> PeerMps = 128? Let's test on PeerMps = 64 -> fragLen 65 -> BleErrMpsExceeded 65)
+        match BleL2capEatt.createEcfcChannel 64 65 128 128 64 128 64 4 4 with
+        | Error _ -> fails <- fails + 1
+        | Ok ch64 ->
+            let big : int array = Array.zeroCreate 150
+            let bigRo = View.asReadOnly (View.ofArray big)
+            let (rMps, cMps) = BleL2capEatt.encodeEcfcKFrameInto ch64 (BleL2capEatt.createEcfcTxState ()) 80 bigRo 0 65 wireV (Faults.create 256)
+            match rMps with
+            | Error (BleErrMpsExceeded 65) ->
+                if cMps.Fault <> FaultKind.FaultLengthOverflow then fails <- fails + 1
+            | _ -> fails <- fails + 1
+
+            // Stateful TX SDU overrun: send 60 of 80 bytes, then try to send 30 (> 20 remaining) -> BleErrSduTooLarge!
+            let (rTx1, cTx1) = BleL2capEatt.encodeEcfcKFrameInto ch64 (BleL2capEatt.createEcfcTxState ()) 80 bigRo 0 60 wireV (Faults.create 256)
+            match rTx1 with
+            | Ok (chTx1, txSt1) ->
+                let (rTxOver, cTxOver) = BleL2capEatt.encodeEcfcKFrameInto chTx1 txSt1 80 bigRo 60 30 wireV cTx1
+                match rTxOver with
+                | Error (BleErrSduTooLarge 90) ->
+                    if cTxOver.Fault <> FaultKind.FaultLengthOverflow then fails <- fails + 1
+                | _ -> fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+
+            // 7. Atomic preflight on encodeEcfcSduInto: destination too small for 100-byte SDU (needs 2*4+2+100 = 110 bytes)
+            //    Must fail BEFORE writing any partial first frame (wire.[0] sentinel untouched, cursor offset = 0)!
+            wire.[0] <- 0xAA
+            let (rAtom, cAtom) = BleL2capEatt.encodeEcfcSduInto ch64 bigRo 0 100 wireV (Faults.create 80)
+            match rAtom with
+            | Error BleErrBufferTooSmall ->
+                if cAtom.Offset <> 0 || cAtom.Fault <> FaultKind.FaultBoundsExceeded || wire.[0] <> 0xAA then
+                    fails <- fails + 1
+            | _ -> fails <- fails + 1
+
+    // 8. TX with 0 credits and RX with 0 LocalCredits -> BleErrNoCredits (+ channel disconnected on RX);
+    //    RX MPS/MTU/SDU overruns -> exact error + channel disconnected per Core 6.0 L2CAP §§3.4.3 and 10.2!
+    match BleL2capEatt.createEcfcChannel 64 65 128 128 64 128 64 0 0 with
+    | Error _ -> fails <- fails + 1
+    | Ok chZero ->
+        let small : int array = [ 1; 2; 3; 4 ]
+        let (rNoTx, _) = BleL2capEatt.encodeEcfcSduInto chZero (View.asReadOnly (View.ofArray small)) 0 4 wireV (Faults.create 256)
+        match rNoTx with
+        | Error BleErrNoCredits -> ()
+        | _ -> fails <- fails + 1
+
+        let rxFrame : int array = [ 6; 0; 64; 0; 4; 0; 1; 2; 3; 4 ]
+        let (oNoRx, chDiscNoCred, cNoRx) = BleL2capEatt.receiveEcfcKFrame chZero (View.asReadOnly (View.ofArray rxFrame)) (Faults.create 10) sduV
+        match oNoRx with
+        | EcfcRxError BleErrNoCredits ->
+            if not (BleL2capEatt.isChannelDisconnected chDiscNoCred) || cNoRx.Fault <> FaultKind.FaultProtocolViolation then
+                fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+    match BleL2capEatt.createEcfcChannel 64 65 128 128 64 128 64 4 4 with
+    | Error _ -> fails <- fails + 1
+    | Ok chRx ->
+        // First K-frame MPS overrun: chunkLen = 65 > LocalMps = 64 -> BleErrMpsExceeded + channel disconnected!
+        let mpsOver : int array = Array.zeroCreate 71
+        mpsOver.[0] <- 67; mpsOver.[1] <- 0; mpsOver.[2] <- 64; mpsOver.[3] <- 0; mpsOver.[4] <- 65; mpsOver.[5] <- 0
+        let (oMpsRx, chDiscMps, cMpsRx) = BleL2capEatt.receiveEcfcKFrame chRx (View.asReadOnly (View.ofArray mpsOver)) (Faults.create 71) sduV
+        match oMpsRx with
+        | EcfcRxError (BleErrMpsExceeded 65) ->
+            if not (BleL2capEatt.isChannelDisconnected chDiscMps) || cMpsRx.Fault <> FaultKind.FaultLengthOverflow then
+                fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        // First K-frame MTU overrun: SduLen = 200 > LocalMtu = 128 -> BleErrSduTooLarge + channel disconnected!
+        let mtuOver : int array = [ 6; 0; 64; 0; 200; 0; 1; 2; 3; 4 ]
+        let (oMtuRx, chDiscMtu, cMtuRx) = BleL2capEatt.receiveEcfcKFrame chRx (View.asReadOnly (View.ofArray mtuOver)) (Faults.create 10) sduV
+        match oMtuRx with
+        | EcfcRxError (BleErrSduTooLarge 200) ->
+            if not (BleL2capEatt.isChannelDisconnected chDiscMtu) || cMtuRx.Fault <> FaultKind.FaultLengthOverflow then
+                fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        // First K-frame declares SduLen=10 with 6 bytes (4 remaining); 2nd K-frame sends 5 bytes -> overrun + disconnected!
+        let f1 : int array = [ 8; 0; 64; 0; 10; 0; 1; 2; 3; 4; 5; 6 ]
+        let (o1, chMid, c1) = BleL2capEatt.receiveEcfcKFrame chRx (View.asReadOnly (View.ofArray f1)) (Faults.create 12) sduV
+        match o1 with
+        | EcfcNeedMore 4 ->
+            let f2 : int array = [ 5; 0; 64; 0; 7; 8; 9; 10; 11 ]
+            let (o2, chDiscOver, c2) = BleL2capEatt.receiveEcfcKFrame chMid (View.asReadOnly (View.ofArray f2)) (Faults.create 9) sduV
+            match o2 with
+            | EcfcRxError (BleErrSduTooLarge 11) ->
+                if Faults.isFaulted c1 || c2.Fault <> FaultKind.FaultLengthOverflow || not (BleL2capEatt.isChannelDisconnected chDiscOver) then
+                    fails <- fails + 1
+            | _ -> fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+    // 9. ATT / EATT negatives: EATT MTU < 64, ATT MTU < 23, MTU > 517, EATT ExchangeMtu forbidden,
+    //    independent 512-byte ATT attribute cap, single-tuple Multi-Notify refusal, invalid ErrorRsp!
+    match BleL2capEatt.createEattConfig 23 true with
+    | Error (BleErrAttMtuTooSmall 23) -> ()
+    | _ -> fails <- fails + 1
+
+    match BleL2capEatt.createEattConfig 22 false with
+    | Error (BleErrAttMtuTooSmall 22) -> ()
+    | _ -> fails <- fails + 1
+
+    match BleL2capEatt.createEattConfig 518 true with
+    | Error (BleErrAttPduTooLarge 518) -> ()
+    | _ -> fails <- fails + 1
+
+    match BleL2capEatt.createEattConfig 517 true with
+    | Error _ -> fails <- fails + 1
+    | Ok cfgEatt517 ->
+        let emptyRo = View.asReadOnly (View.ofArray [ 0 ])
+        // EATT forbids ExchangeMtuReq on encode AND decode!
+        let mtuReq = { Opcode = AttOpcode.AttExchangeMtuReq; Handle = 0; ReqOpcodeOrMtu = 247; ErrorCode = 0; ValueOff = 0; ValueLen = 0 }
+        let (eEx, cEx) = BleL2capEatt.encodeAttPduInto cfgEatt517 mtuReq emptyRo wireV (Faults.create 256)
+        match eEx with
+        | Error BleErrEattExchangeMtuForbidden ->
+            if cEx.Fault <> FaultKind.FaultProtocolViolation then fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        let exWire : int array = [ 2; 247; 0 ]
+        let (dEx, _) = BleL2capEatt.decodeAttPdu cfgEatt517 (View.asReadOnly (View.ofArray exWire)) (Faults.create 3)
+        match dEx with
+        | Error BleErrEattExchangeMtuForbidden -> ()
+        | _ -> fails <- fails + 1
+
+        // Independent 512-byte ATT cap: valLen = 513 fits in MTU 517 (1+513=514), MUST still be rejected!
+        let val513 : int array = Array.zeroCreate 513
+        let pdu513 = { Opcode = AttOpcode.AttReadRsp; Handle = 0; ReqOpcodeOrMtu = 0; ErrorCode = 0; ValueOff = 0; ValueLen = 513 }
+        let (e513, c513) = BleL2capEatt.encodeAttPduInto cfgEatt517 pdu513 (View.asReadOnly (View.ofArray val513)) wireV (Faults.create 600)
+        match e513 with
+        | Error (BleErrAttPduTooLarge 513) ->
+            if c513.Fault <> FaultKind.FaultLengthOverflow then fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        // Single-tuple MultipleHandleValueNtf -> rejected!
+        let oneTuple : int array = [ 16; 0; 2; 0; 65; 66 ]
+        let pdu1 = { Opcode = AttOpcode.AttMultipleHandleValueNtf; Handle = 0; ReqOpcodeOrMtu = 0; ErrorCode = 0; ValueOff = 0; ValueLen = 6 }
+        let (e1, _) = BleL2capEatt.encodeAttPduInto cfgEatt517 pdu1 (View.asReadOnly (View.ofArray oneTuple)) wireV (Faults.create 256)
+        match e1 with
+        | Error BleErrInvalidL2capParams -> ()
+        | _ -> fails <- fails + 1
+
+        // Invalid ErrorRsp (errorCode = 0) -> rejected!
+        let badErrWire : int array = [ 1; 10; 1; 0; 0 ]
+        let (dBadErr, _) = BleL2capEatt.decodeAttPdu cfgEatt517 (View.asReadOnly (View.ofArray badErrWire)) (Faults.create 5)
+        match dBadErr with
+        | Error BleErrInvalidL2capParams -> ()
+        | _ -> fails <- fails + 1
+    fails
+
+// =========================================================================
+// 3. Layer 3: Extended Advertising, GATT Table & PQ BAREWire Over ECFC
+// =========================================================================
+
+let testExtAdvAndGattTable () : int =
+    let mutable fails = 0
+    let wire : int array = Array.zeroCreate 300
+    let wireV = View.ofArray wire
+    let wireRo = View.asReadOnly wireV
+    let empty : int array = Array.zeroCreate 1
+    let emptyRo = View.asReadOnly (View.ofArray empty)
+
+    // 1. Valid Core 6.0 Connectable ADV_EXT_IND (AdvMode=1, AuxPtr+ADI+TxPower, NO AdvA, NO AdvData)
+    let advA : int array = [ 17; 34; 51; 68; 85; 102 ]
+    let auxPtr : int array = [ 12; 1; 32 ] // Channel 12 (0..36), AUX_PHY = 1 (LE 2M, bits 5..7 of byte 2 = 1<<5 = 32)
+    let acad : int array = [ 2; 10; 4 ]
+    let advData : int array = [ 2; 1; 6; 5; 9; 67; 76; 69; 70 ]
+    let advExtFlags = BleGapGattPq.extFlagAdi () ||| BleGapGattPq.extFlagAuxPtr () ||| BleGapGattPq.extFlagTxPower ()
+    let (eExt, cExt) =
+        BleGapGattPq.encodeExtAdvInto
+            ExtAdvPduType.PduAdvExtInd 1 advExtFlags
+            emptyRo emptyRo 0 4660 (View.asReadOnly (View.ofArray auxPtr)) emptyRo 250
+            emptyRo 0 0 emptyRo 0 0 wireV (Faults.create 300)
+    match eExt with
+    | Ok n ->
+        if Faults.isFaulted cExt then fails <- fails + 1
+        let (dExt, cDec) = BleGapGattPq.decodeExtAdv ExtAdvPduType.PduAdvExtInd wireRo (Faults.create n)
+        match dExt with
+        | Ok hdr ->
+            if Faults.isFaulted cDec || hdr.AdvMode <> 1 || hdr.HasAdvA || not hdr.HasAdi || hdr.Adi <> 4660 || not hdr.HasAuxPtr || hdr.AdvDataLen <> 0 then
+                fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    // 2. Valid Core 6.0 Connectable AUX_ADV_IND (AdvMode=1, AdvA+ADI+TxPower+ACAD+AdvData, NO AuxPtr)
+    let auxAdvFlags = BleGapGattPq.extFlagAdvA () ||| BleGapGattPq.extFlagAdi () ||| BleGapGattPq.extFlagTxPower ()
+    let (eAux, cAux) =
+        BleGapGattPq.encodeExtAdvInto
+            ExtAdvPduType.PduAuxAdvInd 1 auxAdvFlags
+            (View.asReadOnly (View.ofArray advA)) emptyRo 0 4660 emptyRo emptyRo 250
+            (View.asReadOnly (View.ofArray acad)) 0 3
+            (View.asReadOnly (View.ofArray advData)) 0 advData.Length
+            wireV (Faults.create 300)
+    match eAux with
+    | Ok n ->
+        if Faults.isFaulted cAux then fails <- fails + 1
+        let (dAux, cDec) = BleGapGattPq.decodeExtAdv ExtAdvPduType.PduAuxAdvInd wireRo (Faults.create n)
+        match dAux with
+        | Ok hdr ->
+            if Faults.isFaulted cDec || hdr.AdvMode <> 1 || not hdr.HasAdvA || hdr.HasAuxPtr || hdr.AcadLen <> 3 || hdr.AdvDataLen <> advData.Length then
+                fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    // 3. Valid non-connectable AUX_ADV_IND with fragmented AD + AUX_CHAIN_IND continuation supplying all 20 of 20 AD bytes!
+    let fragAd : int array = [ 2; 1; 6; 20; 9; 67; 76; 69 ] // 3-byte Flags + 4 of 20 declared Name AD bytes ("CLE")
+    let chainFlags = BleGapGattPq.extFlagAdvA () ||| BleGapGattPq.extFlagAdi () ||| BleGapGattPq.extFlagAuxPtr ()
+    let chainBuf : int array = Array.zeroCreate 64
+    let chainBufV = View.ofArray chainBuf
+    let (eFrag, _) =
+        BleGapGattPq.encodeExtAdvInto
+            ExtAdvPduType.PduAuxAdvInd 0 chainFlags
+            (View.asReadOnly (View.ofArray advA)) emptyRo 0 100 (View.asReadOnly (View.ofArray auxPtr)) emptyRo 0
+            emptyRo 0 0 (View.asReadOnly (View.ofArray fragAd)) 0 fragAd.Length wireV (Faults.create 300)
+    match eFrag with
+    | Ok n ->
+        let (dChain1, cChain1) =
+            BleGapGattPq.decodeExtAdvChainInto (BleGapGattPq.createExtAdvChainState ()) ExtAdvPduType.PduAuxAdvInd wireRo (Faults.create n) chainBufV
+        match dChain1 with
+        | Ok (_, chainSt1, isDone1) ->
+            if Faults.isFaulted cChain1 || isDone1 || not chainSt1.ExpectingChain || chainSt1.AssembledLen <> 8 then
+                fails <- fails + 1
+            // Remaining 16 of 20 declared Name AD bytes ("F-BLE-60-CHAINED") -> complete 24-byte AD stream (3 + 1 + 20)
+            let chainTailFull : int array = [ 70; 45; 66; 76; 69; 45; 54; 48; 45; 67; 72; 65; 73; 78; 69; 68 ]
+            let (eChain, _) =
+                BleGapGattPq.encodeExtAdvInto
+                    ExtAdvPduType.PduAuxChainInd 0 (BleGapGattPq.extFlagAdi ())
+                    emptyRo emptyRo 0 100 emptyRo emptyRo 0
+                    emptyRo 0 0 (View.asReadOnly (View.ofArray chainTailFull)) 0 chainTailFull.Length wireV (Faults.create 300)
+            match eChain with
+            | Ok n2 ->
+                let (dChain2, cChain2) =
+                    BleGapGattPq.decodeExtAdvChainInto chainSt1 ExtAdvPduType.PduAuxChainInd wireRo (Faults.create n2) chainBufV
+                match dChain2 with
+                | Ok (h, chainSt2, isDone2) ->
+                    if Faults.isFaulted cChain2 || not isDone2 || h.AdvDataLen <> 16 || chainSt2.AssembledLen <> 24 || chainSt2.ExpectingChain then
+                        fails <- fails + 1
+                | Error _ -> fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+
+            // Negative chain test: final AUX_CHAIN_IND supplying only 5 of 16 remaining bytes (9/20 total) MUST fail LTV check!
+            let chainTailShort : int array = [ 70; 45; 66; 76; 69 ]
+            let (eShortChain, _) =
+                BleGapGattPq.encodeExtAdvInto
+                    ExtAdvPduType.PduAuxChainInd 0 (BleGapGattPq.extFlagAdi ())
+                    emptyRo emptyRo 0 100 emptyRo emptyRo 0
+                    emptyRo 0 0 (View.asReadOnly (View.ofArray chainTailShort)) 0 chainTailShort.Length wireV (Faults.create 300)
+            match eShortChain with
+            | Ok nShort ->
+                let (dShortChain, cShortChain) =
+                    BleGapGattPq.decodeExtAdvChainInto chainSt1 ExtAdvPduType.PduAuxChainInd wireRo (Faults.create nShort) chainBufV
+                match dShortChain with
+                | Error BleErrInvalidAdvHeader ->
+                    if cShortChain.Fault <> FaultKind.FaultInvalidSyntax then fails <- fails + 1
+                | _ -> fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    // Valid mode-0 ADV_EXT_IND without AuxPtr WITH mandatory AdvA (Core 6.0 Table 2.4)
+    let (eMode0AdvA, cMode0AdvA) =
+        BleGapGattPq.encodeExtAdvInto
+            ExtAdvPduType.PduAdvExtInd 0 (BleGapGattPq.extFlagAdvA ())
+            (View.asReadOnly (View.ofArray advA)) emptyRo 0 0 emptyRo emptyRo 0
+            emptyRo 0 0 emptyRo 0 0 wireV (Faults.create 300)
+    match eMode0AdvA with
+    | Ok n ->
+        let (dM0, cDM0) = BleGapGattPq.decodeExtAdv ExtAdvPduType.PduAdvExtInd wireRo (Faults.create n)
+        match dM0 with
+        | Ok h -> if Faults.isFaulted cMode0AdvA || Faults.isFaulted cDM0 || not h.HasAdvA then fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    // 4. Extended Advertising negatives (Core 6.0 Tables 2.4, 2.5, 2.7 + truncated PDU fault injection):
+    //    - Mode-0 ADV_EXT_IND without AuxPtr and without mandatory AdvA -> BleErrInvalidAdvHeader!
+    let (eMode0NoAdvA, _) =
+        BleGapGattPq.encodeExtAdvInto
+            ExtAdvPduType.PduAdvExtInd 0 0
+            emptyRo emptyRo 0 0 emptyRo emptyRo 0
+            emptyRo 0 0 emptyRo 0 0 wireV (Faults.create 300)
+    match eMode0NoAdvA with
+    | Error BleErrInvalidAdvHeader -> ()
+    | _ -> fails <- fails + 1
+
+    //    - AUX_ADV_IND without mandatory ADI -> BleErrInvalidAdvHeader!
+    let (eAuxNoAdi, _) =
+        BleGapGattPq.encodeExtAdvInto
+            ExtAdvPduType.PduAuxAdvInd 0 (BleGapGattPq.extFlagAdvA ())
+            (View.asReadOnly (View.ofArray advA)) emptyRo 0 0 emptyRo emptyRo 0
+            emptyRo 0 0 emptyRo 0 0 wireV (Faults.create 300)
+    match eAuxNoAdi with
+    | Error BleErrInvalidAdvHeader -> ()
+    | _ -> fails <- fails + 1
+
+    //    - AUX_CHAIN_IND with prohibited ACAD -> BleErrInvalidAdvHeader!
+    let (eChainAcad, _) =
+        BleGapGattPq.encodeExtAdvInto
+            ExtAdvPduType.PduAuxChainInd 0 (BleGapGattPq.extFlagAdi ())
+            emptyRo emptyRo 0 100 emptyRo emptyRo 0
+            (View.asReadOnly (View.ofArray acad)) 0 3 emptyRo 0 0 wireV (Faults.create 300)
+    match eChainAcad with
+    | Error BleErrInvalidAdvHeader -> ()
+    | _ -> fails <- fails + 1
+
+    //    - Truncated Extended Advertising PDU fault injection -> exact error + sticky FaultTruncated!
+    let truncAdv : int array = [ 74; 24; 52 ] // AdvMode=1, ExtHeaderLen=10, only 2 bytes follow!
+    let (dTrunc, cTrunc) = BleGapGattPq.decodeExtAdv ExtAdvPduType.PduAdvExtInd (View.asReadOnly (View.ofArray truncAdv)) (Faults.create 3)
+    match dTrunc with
+    | Error BleErrInvalidAdvHeader ->
+        if cTrunc.Fault <> FaultKind.FaultTruncated then fails <- fails + 1
+        // Sticky check: reusing faulted cursor preserves FaultTruncated
+        let (dTruncSticky, cTruncSticky) = BleGapGattPq.decodeExtAdv ExtAdvPduType.PduAdvExtInd wireRo cTrunc
+        match dTruncSticky with
+        | Error (BleErrCursorFault FaultKind.FaultTruncated) ->
+            if cTruncSticky.Fault <> FaultKind.FaultTruncated then fails <- fails + 1
+        | _ -> fails <- fails + 1
+    | _ -> fails <- fails + 1
+
+    //    - Illegal mixed connectable ADV_EXT_IND with AdvA + AdvData -> BleErrInvalidAdvHeader!
+    let illegalFlags = BleGapGattPq.extFlagAdvA () ||| BleGapGattPq.extFlagAdi () ||| BleGapGattPq.extFlagAuxPtr ()
+    let (eIll, _) =
+        BleGapGattPq.encodeExtAdvInto
+            ExtAdvPduType.PduAdvExtInd 1 illegalFlags
+            (View.asReadOnly (View.ofArray advA)) emptyRo 0 4660 (View.asReadOnly (View.ofArray auxPtr)) emptyRo 0
+            emptyRo 0 0 (View.asReadOnly (View.ofArray advData)) 0 advData.Length wireV (Faults.create 300)
+    match eIll with
+    | Error BleErrInvalidAdvHeader -> ()
+    | _ -> fails <- fails + 1
+
+    //    - Payload > 255 octets -> BleErrInvalidAdvHeader!
+    let big256 : int array = Array.zeroCreate 256
+    let (d256, _) = BleGapGattPq.decodeExtAdv ExtAdvPduType.PduAuxChainInd (View.asReadOnly (View.ofArray big256)) (Faults.create 256)
+    match d256 with
+    | Error BleErrInvalidAdvHeader -> ()
+    | _ -> fails <- fails + 1
+
+    //    - 0x00 AD length followed by non-zero trailing byte -> BleErrInvalidAdvHeader!
+    let badZeroPad : int array = [ 2; 1; 6; 0; 99 ]
+    match BleGapGattPq.validateAdStructures (View.asReadOnly (View.ofArray badZeroPad)) 0 5 false with
+    | Error BleErrInvalidAdvHeader -> ()
+    | _ -> fails <- fails + 1
+
+    //    - Bad AuxPtr channel (37 > 36) -> BleErrInvalidAdvHeader!
+    let badAuxPtr : int array = [ 37; 0; 0 ]
+    let (eBadAux, _) =
+        BleGapGattPq.encodeExtAdvInto
+            ExtAdvPduType.PduAdvExtInd 1 (BleGapGattPq.extFlagAdi () ||| BleGapGattPq.extFlagAuxPtr ())
+            emptyRo emptyRo 0 1 (View.asReadOnly (View.ofArray badAuxPtr)) emptyRo 0
+            emptyRo 0 0 emptyRo 0 0 wireV (Faults.create 300)
+    match eBadAux with
+    | Error BleErrInvalidAdvHeader -> ()
+    | _ -> fails <- fails + 1
+
+    //    - Invalid octet (256) inside AdvA -> FaultInvalidOctet!
+    let badAdvA : int array = [ 17; 256; 51; 68; 85; 102 ]
+    let (eBadOct, _) =
+        BleGapGattPq.encodeExtAdvInto
+            ExtAdvPduType.PduAuxAdvInd 1 (BleGapGattPq.extFlagAdvA () ||| BleGapGattPq.extFlagAdi ())
+            (View.asReadOnly (View.ofArray badAdvA)) emptyRo 0 1 emptyRo emptyRo 0
+            emptyRo 0 0 emptyRo 0 0 wireV (Faults.create 300)
+    match eBadOct with
+    | Error (BleErrCursorFault FaultKind.FaultInvalidOctet) -> ()
+    | _ -> fails <- fails + 1
+
+    //    - AD Flags without BR/EDR Not Supported (0x02) -> BleErrBrEdrForbidden!
+    let badBrEdrAd : int array = [ 2; 1; 2 ]
+    match BleGapGattPq.validateAdStructures (View.asReadOnly (View.ofArray badBrEdrAd)) 0 3 false with
+    | Error BleErrBrEdrForbidden -> ()
+    | _ -> fails <- fails + 1
+
+    // 5. GATT Table: 0x2803 char decl, mandatory EATT encryption, ExchangeMtu server-Rx + update,
+    //    long-read truncation, faulted-response write atomicity, cross-client & cross-char CCCD
+    //    isolation, Notify/Indicate property checks, and Indication-before-Confirm interlock!
+    match BleGapGattPq.createGattTable 16 64,
+          BleHciPolicy.createLinkSecurity 64,
+          establishScEncryptedLink 64,
+          BleL2capEatt.createEattConfig 128 true,
+          BleL2capEatt.createEattConfig 247 false,
+          BleL2capEatt.createEattConfig 23 false with
+    | Ok tbl0, Ok secUnenc, Ok secReady, Ok eattCfg, Ok att247, Ok att23 ->
+        let initValA = String.toBytes "init-A"
+        let initValB = String.toBytes "0123456789012345678901234567890123456789" // 40 bytes for long-read truncation test!
+        // Char A: public read/write/notify (NO RequireScEnc bit!) -> still blocked on unencrypted EATT!
+        let permsA = BleGapGattPq.gattPermRead () ||| BleGapGattPq.gattPermWrite () ||| BleGapGattPq.gattPermNotify ()
+        // Char B: SC-encrypted read/write/indicate (NO Notify bit!)
+        let permsB = BleGapGattPq.gattPermRead () ||| BleGapGattPq.gattPermWrite () ||| BleGapGattPq.gattPermIndicate () ||| BleGapGattPq.gattPermRequireScEnc ()
+        match BleGapGattPq.gattAddService tbl0 1 6144 with
+        | Error _ -> fails <- fails + 1
+        | Ok tbl1 ->
+            // Char A: decl=2 (0x2803), value=3, CCCD=4
+            match BleGapGattPq.gattAddCharacteristic tbl1 2 3 10777 permsA (View.asReadOnly (View.ofArray initValA)) 0 initValA.Length with
+            | Error _ -> fails <- fails + 1
+            | Ok tbl2 ->
+                match BleGapGattPq.gattAddCccDescriptor tbl2 4 3 0 with
+                | Error _ -> fails <- fails + 1
+                | Ok tbl3 ->
+                    // Char B: decl=5 (0x2803), value=6, CCCD=7
+                    match BleGapGattPq.gattAddCharacteristic tbl3 5 6 10778 permsB (View.asReadOnly (View.ofArray initValB)) 0 initValB.Length with
+                    | Error _ -> fails <- fails + 1
+                    | Ok tbl4 ->
+                        match BleGapGattPq.gattAddCccDescriptor tbl4 7 6 (BleGapGattPq.gattPermRequireScEnc ()) with
+                        | Error _ -> fails <- fails + 1
+                        | Ok tbl ->
+                            let reqBuf : int array = Array.zeroCreate 64
+                            let rspBuf : int array = Array.zeroCreate 64
+                            let reqV = View.ofArray reqBuf
+                            let rspV = View.ofArray rspBuf
+
+                            // Verify mandatory 0x2803 Characteristic Declaration at handle 2 (5 bytes)
+                            let declOut : int array = Array.zeroCreate 16
+                            match BleGapGattPq.gattReadValueInto tbl 1 secUnenc att247 2 (View.ofArray declOut) 0 with
+                            | Ok 5 ->
+                                // valueHandle = 3 (LE: 3, 0), uuid16 = 10777 (0x2A19 -> 25, 42)
+                                if declOut.[1] <> 3 || declOut.[2] <> 0 || declOut.[3] <> 25 || declOut.[4] <> 42 then
+                                    fails <- fails + 1
+                            | _ -> fails <- fails + 1
+
+                            // Mandatory EATT encryption: unencrypted EATT ReadReq on PUBLIC Char A MUST fail with BleErrGattAuthRequired!
+                            let readA = { Opcode = AttOpcode.AttReadReq; Handle = 3; ReqOpcodeOrMtu = 0; ErrorCode = 0; ValueOff = 0; ValueLen = 0 }
+                            let (eRdA, _) = BleL2capEatt.encodeAttPduInto eattCfg readA emptyRo reqV (Faults.create 64)
+                            match eRdA with
+                            | Ok nRd ->
+                                let (rUnencEatt, _, cRspUnenc) = BleGapGattPq.gattHandleAttPduInto tbl 1 64 secUnenc eattCfg (View.asReadOnly reqV) (Faults.create nRd) rspV (Faults.create 64)
+                                match rUnencEatt with
+                                | Error BleErrGattAuthRequired ->
+                                    if cRspUnenc.Fault <> FaultKind.FaultProtocolViolation then fails <- fails + 1
+                                | _ -> fails <- fails + 1
+                            | Error _ -> fails <- fails + 1
+
+                            // Ordinary ATT ExchangeMtuReq: server (247) receives client (128) -> responds with 247, returns updated cfg (128)!
+                            let exReq = { Opcode = AttOpcode.AttExchangeMtuReq; Handle = 0; ReqOpcodeOrMtu = 128; ErrorCode = 0; ValueOff = 0; ValueLen = 0 }
+                            let (eEx, _) = BleL2capEatt.encodeAttPduInto att247 exReq emptyRo reqV (Faults.create 64)
+                            match eEx with
+                            | Ok 3 ->
+                                let (rEx, _, cRspEx) = BleGapGattPq.gattHandleAttPduInto tbl 1 4 secUnenc att247 (View.asReadOnly reqV) (Faults.create 3) rspV (Faults.create 64)
+                                match rEx with
+                                | Ok (3, nextCfg) ->
+                                    let srvMtu = (rspBuf.[1] &&& 255) ||| ((rspBuf.[2] &&& 255) <<< 8)
+                                    if Faults.isFaulted cRspEx || rspBuf.[0] <> 3 || srvMtu <> 247 || nextCfg.NegotiatedMtu <> 128 then
+                                        fails <- fails + 1
+                                | _ -> fails <- fails + 1
+                            | _ -> fails <- fails + 1
+
+                            // Long attribute read truncation: reading 40-byte Char B on 23-byte ATT bearer -> 22 value bytes (23 total)!
+                            let readB = { Opcode = AttOpcode.AttReadReq; Handle = 6; ReqOpcodeOrMtu = 0; ErrorCode = 0; ValueOff = 0; ValueLen = 0 }
+                            let (eRdB, _) = BleL2capEatt.encodeAttPduInto att23 readB emptyRo reqV (Faults.create 64)
+                            match eRdB with
+                            | Ok nRdB ->
+                                let (rLong, _, cRspLong) = BleGapGattPq.gattHandleAttPduInto tbl 1 4 secReady att23 (View.asReadOnly reqV) (Faults.create nRdB) rspV (Faults.create 64)
+                                match rLong with
+                                | Ok (23, _) ->
+                                    if Faults.isFaulted cRspLong || rspBuf.[0] <> 11 then fails <- fails + 1
+                                    if not (slicesEqual (View.asReadOnly rspV) 1 (View.asReadOnly (View.ofArray initValB)) 0 22) then
+                                        fails <- fails + 1
+                                | _ -> fails <- fails + 1
+                            | Error _ -> fails <- fails + 1
+
+                            // Faulted-response write atomicity: response cursor with 0 capacity MUST NOT mutate Char A!
+                            let mutVal = String.toBytes "MUTATED"
+                            let wrA = { Opcode = AttOpcode.AttWriteReq; Handle = 3; ReqOpcodeOrMtu = 0; ErrorCode = 0; ValueOff = 0; ValueLen = mutVal.Length }
+                            let (eWrA, _) = BleL2capEatt.encodeAttPduInto eattCfg wrA (View.asReadOnly (View.ofArray mutVal)) reqV (Faults.create 64)
+                            match eWrA with
+                            | Ok nWr ->
+                                let (rFailWr, _, cFailRsp) = BleGapGattPq.gattHandleAttPduInto tbl 1 64 secReady eattCfg (View.asReadOnly reqV) (Faults.create nWr) rspV (Faults.create 0)
+                                match rFailWr with
+                                | Error BleErrBufferTooSmall ->
+                                    if cFailRsp.Fault <> FaultKind.FaultBoundsExceeded then fails <- fails + 1
+                                    // Verify Char A STILL holds "init-A" (unchanged!)
+                                    let chk : int array = Array.zeroCreate 16
+                                    match BleGapGattPq.gattReadValueInto tbl 1 secReady eattCfg 3 (View.ofArray chk) 0 with
+                                    | Ok nChk ->
+                                        if nChk <> initValA.Length || not (slicesEqual (View.asReadOnly (View.ofArray chk)) 0 (View.asReadOnly (View.ofArray initValA)) 0 initValA.Length) then
+                                            fails <- fails + 1
+                                    | Error _ -> fails <- fails + 1
+                                | _ -> fails <- fails + 1
+                            | Error _ -> fails <- fails + 1
+
+                            // CCCD property check: writing Notify (1) to Char B (Indicate-only) MUST fail!
+                            let cccNotify : int array = [ 1; 0 ]
+                            let cccIndicate : int array = [ 2; 0 ]
+                            match BleGapGattPq.gattWriteValue tbl 1 secReady eattCfg 7 (View.asReadOnly (View.ofArray cccNotify)) 0 2 with
+                            | Error BleErrGattPermissionDenied -> ()
+                            | _ -> fails <- fails + 1
+
+                            // Cross-client & cross-characteristic CCCD isolation:
+                            // Client 1 enables Notify on Char A (CCCD 4).
+                            match BleGapGattPq.gattWriteValue tbl 1 secReady eattCfg 4 (View.asReadOnly (View.ofArray cccNotify)) 0 2 with
+                            | Error _ -> fails <- fails + 1
+                            | Ok () ->
+                                // Client 2 attempting notify on Char A MUST fail (isolated per client)!
+                                let (rCli2, _) = BleGapGattPq.gattBuildNotificationInto tbl 2 64 secReady eattCfg 3 4 rspV (Faults.create 64)
+                                match rCli2 with
+                                | Error BleErrGattPermissionDenied -> ()
+                                | _ -> fails <- fails + 1
+
+                                // Client 1 attempting notify on Char B using Char A's CCCD handle 4 MUST fail (isolated per char)!
+                                let (rCrossChar, _) = BleGapGattPq.gattBuildNotificationInto tbl 1 64 secReady eattCfg 6 4 rspV (Faults.create 64)
+                                match rCrossChar with
+                                | Error BleErrGattPermissionDenied -> ()
+                                | _ -> fails <- fails + 1
+
+                                // Client 1 notify on Char A succeeds!
+                                let (rCli1, cCli1) = BleGapGattPq.gattBuildNotificationInto tbl 1 64 secReady eattCfg 3 4 rspV (Faults.create 64)
+                                match rCli1 with
+                                | Ok nNtf ->
+                                    if Faults.isFaulted cCli1 || rspBuf.[0] <> 27 || nNtf <> 3 + initValA.Length then fails <- fails + 1
+                                | Error _ -> fails <- fails + 1
+
+                            // Per-(ClientId, BearerId) indication-before-confirmation refusal + cross-bearer HandleValueCfm isolation (ATT §3.3.3)!
+                            match BleGapGattPq.gattWriteValue tbl 1 secReady eattCfg 7 (View.asReadOnly (View.ofArray cccIndicate)) 0 2 with
+                            | Error _ -> fails <- fails + 1
+                            | Ok () ->
+                                let (rInd1, cInd1) = BleGapGattPq.gattBuildNotificationInto tbl 1 64 secReady eattCfg 6 7 rspV (Faults.create 64)
+                                match rInd1 with
+                                | Ok _ ->
+                                    if Faults.isFaulted cInd1 || rspBuf.[0] <> 29 || not (BleGapGattPq.gattIsIndicationPending tbl 1 64) || BleGapGattPq.gattIsIndicationPending tbl 1 65 then
+                                        fails <- fails + 1
+                                    // Second indication BEFORE confirmation on Bearer 64 -> BleErrGattIndicationPending!
+                                    let (rInd2, _) = BleGapGattPq.gattBuildNotificationInto tbl 1 64 secReady eattCfg 6 7 rspV (Faults.create 64)
+                                    match rInd2 with
+                                    | Error BleErrGattIndicationPending -> ()
+                                    | _ -> fails <- fails + 1
+
+                                    // Cross-bearer HandleValueCfm on Bearer 65 MUST fail and MUST NOT clear Bearer 64's pending indication!
+                                    let cfmWire : int array = [ 30 ]
+                                    let (rWrongBearerCfm, _, cWrongBearer) = BleGapGattPq.gattHandleAttPduInto tbl 1 65 secReady eattCfg (View.asReadOnly (View.ofArray cfmWire)) (Faults.create 1) rspV (Faults.create 64)
+                                    match rWrongBearerCfm with
+                                    | Error BleErrInvalidState ->
+                                        if cWrongBearer.Fault <> FaultKind.FaultProtocolViolation || not (BleGapGattPq.gattIsIndicationPending tbl 1 64) then
+                                            fails <- fails + 1
+                                        // Bearer 64 is STILL blocked until confirmation arrives on Bearer 64!
+                                        let (rStillPending, _) = BleGapGattPq.gattBuildNotificationInto tbl 1 64 secReady eattCfg 6 7 rspV (Faults.create 64)
+                                        match rStillPending with
+                                        | Error BleErrGattIndicationPending -> ()
+                                        | _ -> fails <- fails + 1
+                                    | _ -> fails <- fails + 1
+
+                                    // Matching HandleValueCfm (0x1E = 30) on Bearer 64 -> clears pending indication!
+                                    let (rCfm, _, _) = BleGapGattPq.gattHandleAttPduInto tbl 1 64 secReady eattCfg (View.asReadOnly (View.ofArray cfmWire)) (Faults.create 1) rspV (Faults.create 64)
+                                    match rCfm with
+                                    | Ok (0, _) ->
+                                        if BleGapGattPq.gattIsIndicationPending tbl 1 64 then fails <- fails + 1
+                                        // Next indication on Bearer 64 now succeeds!
+                                        let (rInd3, _) = BleGapGattPq.gattBuildNotificationInto tbl 1 64 secReady eattCfg 6 7 rspV (Faults.create 64)
+                                        match rInd3 with
+                                        | Ok _ -> ()
+                                        | Error _ -> fails <- fails + 1
+                                    | _ -> fails <- fails + 1
+                                | Error _ -> fails <- fails + 1
+    | _ -> fails <- fails + 1
+    fails
+
+let testPqBareWireOverEcfc () : int =
+    let mutable fails = 0
+
+    // 1. Exact-reason negatives (TR-013): PqAuthNone refused; disabled replay window refused!
+    match BleGapGattPq.createPqOverlayConfig 4096 PqAuthAlgorithm.PqAuthNone with
+    | Error BleErrPqAuthFailed -> ()
+    | _ -> fails <- fails + 1
+
+    match BareEnvelopeFramer.createConfig 4096 PqAuthAlgorithm.PqAuthMlDsa65 false,
+          BleL2capEatt.createEcfcChannel 64 65 128 4096 247 4096 247 64 64 with
+    | Ok noReplayCfg, Ok chTmp ->
+        let dummyPk : int array = Array.zeroCreate 1952
+        match BleGapGattPq.createPqSession noReplayCfg chTmp 1 1 (View.asReadOnly (View.ofArray dummyPk)) with
+        | Error BleErrPqAuthFailed -> ()
+        | _ -> fails <- fails + 1
+    | _ -> fails <- fails + 1
+
+    // 2. ML-KEM-768 (FIPS 203) session establishment + ML-DSA-65 (FIPS 204) PQ overlay over ECFC
+    let dSeed : int array = Array.zeroCreate 32
+    let zSeed : int array = Array.zeroCreate 32
+    let mSeed : int array = Array.zeroCreate 32
+    let sigSeed : int array = Array.zeroCreate 32
+    let sigSeedOther : int array = Array.zeroCreate 32
+    let rnd32 : int array = Array.zeroCreate 32
+    let mutable i = 0
+    while i < 32 do
+        dSeed.[i] <- (i * 11 + 3) &&& 255
+        zSeed.[i] <- (i * 17 + 7) &&& 255
+        mSeed.[i] <- (i * 29 + 13) &&& 255
+        sigSeed.[i] <- (i * 19 + 5) &&& 255
+        sigSeedOther.[i] <- (i * 23 + 9) &&& 255
+        rnd32.[i] <- (i * 31 + 11) &&& 255
+        i <- i + 1
+
+    let kemEk : int array = Array.zeroCreate 1184
+    let kemDk : int array = Array.zeroCreate 2400
+    let kemCt : int array = Array.zeroCreate 1088
+    let initKey32 : int array = Array.zeroCreate 32
+    let respKey32 : int array = Array.zeroCreate 32
+    let pk : int array = Array.zeroCreate 1952
+    let sk : int array = Array.zeroCreate 4032
+    let otherPk : int array = Array.zeroCreate 1952
+    let otherSk : int array = Array.zeroCreate 4032
+
+    match MlKem.keygenInternal MlKem768Param (View.asReadOnly (View.ofArray dSeed)) (View.asReadOnly (View.ofArray zSeed)) (View.ofArray kemEk) (View.ofArray kemDk),
+          MlDsa.keygenInternal MlDsa65Param (View.asReadOnly (View.ofArray sigSeed)) (View.ofArray pk) (View.ofArray sk),
+          MlDsa.keygenInternal MlDsa65Param (View.asReadOnly (View.ofArray sigSeedOther)) (View.ofArray otherPk) (View.ofArray otherSk) with
+    | Ok (), Ok (), Ok () ->
+        match BleGapGattPq.createPqOverlayConfig 4096 PqAuthAlgorithm.PqAuthMlDsa65,
+              BleL2capEatt.createEcfcChannel 64 65 128 4096 247 4096 247 64 64,
+              BleL2capEatt.createEcfcChannel 65 64 128 4096 247 4096 247 64 64 with
+        | Ok envCfg, Ok txCh, Ok rxCh ->
+            let pkRo = View.asReadOnly (View.ofArray pk)
+            let skRo = View.asReadOnly (View.ofArray sk)
+            let otherPkRo = View.asReadOnly (View.ofArray otherPk)
+            let rndRo = View.asReadOnly (View.ofArray rnd32)
+
+            // SessionEpoch u32 upper-bound rejection (zero 32-bit truncation): epoch 0 and 4294967296 rejected!
+            match BleGapGattPq.createPqSession envCfg txCh 1 4294967296 pkRo with
+            | Error BleErrPqSessionMismatch -> ()
+            | _ -> fails <- fails + 1
+
+            match BleGapGattPq.createPqSession envCfg txCh 1 0 pkRo with
+            | Error BleErrPqSessionMismatch -> ()
+            | _ -> fails <- fails + 1
+
+            match BleGapGattPq.establishPqSessionMlKem768Initiator envCfg txCh 4294967296 (View.asReadOnly (View.ofArray kemEk)) (View.asReadOnly (View.ofArray mSeed)) pkRo (View.ofArray kemCt) (View.ofArray initKey32) with
+            | Error BleErrPqSessionMismatch -> ()
+            | _ -> fails <- fails + 1
+
+            match BleGapGattPq.establishPqSessionMlKem768Initiator envCfg txCh 1 (View.asReadOnly (View.ofArray kemEk)) (View.asReadOnly (View.ofArray mSeed)) pkRo (View.ofArray kemCt) (View.ofArray initKey32) with
+            | Error _ -> fails <- fails + 1
+            | Ok txSess0 ->
+                match BleGapGattPq.establishPqSessionMlKem768Responder envCfg rxCh 1 (View.asReadOnly (View.ofArray kemDk)) (View.asReadOnly (View.ofArray kemCt)) pkRo (View.ofArray respKey32) with
+                | Error _ -> fails <- fails + 1
+                | Ok rxSess0 ->
+                    // Both sides derived identical ML-KEM-768 32-byte transcript key and SessionId!
+                    if txSess0.SessionId <> rxSess0.SessionId || not (slicesEqual (View.asReadOnly (View.ofArray initKey32)) 0 (View.asReadOnly (View.ofArray respKey32)) 0 32) then
+                        fails <- fails + 1
+
+                    let pay = String.toBytes "ble60-pq-mlkem768-mldsa65-ecfc"
+                    let payRo = View.asReadOnly (View.ofArray pay)
+                    let sduScratch : int array = Array.zeroCreate 4200
+                    let tinyScratch : int array = Array.zeroCreate 32
+                    let txWire : int array = Array.zeroCreate 5000
+                    let rxSduBuf : int array = Array.zeroCreate 4200
+                    let bareStaging : int array = Array.zeroCreate (BareEnvelopeFramer.requiredStagingBytes envCfg)
+                    let txWireV = View.ofArray txWire
+                    let rxSduV = View.ofArray rxSduBuf
+                    let bareStagingV = View.ofArray bareStaging
+
+                    // Distinct error: capacity fault returns BleErrBufferTooSmall (NOT BleErrPqAuthFailed)!
+                    let (rTiny, _) = BleGapGattPq.sendPqMlDsa65OverEcfcInto txSess0 KindControl payRo 0 pay.Length skRo rndRo (View.ofArray tinyScratch) txWireV (Faults.create 5000)
+                    match rTiny with
+                    | Error BleErrBufferTooSmall -> ()
+                    | _ -> fails <- fails + 1
+
+                    // Positive send
+                    let (sendRes, cSend) =
+                        BleGapGattPq.sendPqMlDsa65OverEcfcInto
+                            txSess0 KindControl payRo 0 pay.Length skRo rndRo
+                            (View.ofArray sduScratch) txWireV (Faults.create 5000)
+                    match sendRes with
+                    | Error _ -> fails <- fails + 1
+                    | Ok (txSess1, frameCount) ->
+                        if Faults.isFaulted cSend || frameCount < 10 || txSess1.NextTxSeq <> 2 then fails <- fails + 1
+                        let txWireRo = View.asReadOnly txWireV
+
+                        // Negative A: Peer public-key mismatch -> BleErrPqPeerKeyMismatch!
+                        let (outBadPk, _, cBadPk) = BleGapGattPq.receivePqKFrame rxSess0 otherPkRo txWireRo (Faults.create cSend.Offset) rxSduV bareStagingV
+                        match outBadPk with
+                        | BlePqError BleErrPqPeerKeyMismatch ->
+                            if cBadPk.Fault <> FaultKind.FaultProtocolViolation then fails <- fails + 1
+                        | _ -> fails <- fails + 1
+
+                        // Negative B: Tampered K-frame signature -> BleErrPqAuthFailed, ReplayWin untouched!
+                        let tampered : int array = Array.zeroCreate cSend.Offset
+                        let mutable k = 0
+                        while k < cSend.Offset do
+                            tampered.[k] <- txWire.[k]
+                            k <- k + 1
+                        tampered.[cSend.Offset - 20] <- tampered.[cSend.Offset - 20] ^^^ 1
+                        let mutable rSessTamp = rxSess0
+                        let mutable curTamp = Faults.create cSend.Offset
+                        let mutable gotAuthErr = false
+                        let mutable tSteps = 0
+                        while curTamp.Offset < curTamp.Limit && not gotAuthErr && tSteps < 64 do
+                            let (outc, rsNext, cNext) = BleGapGattPq.receivePqKFrame rSessTamp pkRo (View.asReadOnly (View.ofArray tampered)) curTamp rxSduV bareStagingV
+                            rSessTamp <- rsNext
+                            curTamp <- cNext
+                            tSteps <- tSteps + 1
+                            match outc with
+                            | BlePqNeedMore _ -> ()
+                            | BlePqError BleErrPqAuthFailed -> gotAuthErr <- true
+                            | _ -> fails <- fails + 1
+                        if not gotAuthErr || rSessTamp.ReplayWin.HighestSeq <> 0 then fails <- fails + 1
+
+                        // Positive receive on rxSess0
+                        let mutable rSess = rxSess0
+                        let mutable curRx = Faults.create cSend.Offset
+                        let mutable decodedOk = false
+                        let mutable rxSteps = 0
+                        while curRx.Offset < curRx.Limit && not decodedOk && rxSteps < 64 do
+                            let (outc, rsNext, cNext) = BleGapGattPq.receivePqKFrame rSess pkRo txWireRo curRx rxSduV bareStagingV
+                            rSess <- rsNext
+                            curRx <- cNext
+                            rxSteps <- rxSteps + 1
+                            match outc with
+                            | BlePqNeedMore _ -> ()
+                            | BlePqMessage hdr ->
+                                decodedOk <- true
+                                if Faults.isFaulted cNext || hdr.SeqNo <> 1 || hdr.AuthAlg <> PqAuthAlgorithm.PqAuthMlDsa65 || hdr.PayloadLen <> pay.Length then
+                                    fails <- fails + 1
+                                if not (slicesEqual (View.asReadOnly bareStagingV) hdr.PayloadOffset payRo 0 pay.Length) then
+                                    fails <- fails + 1
+                            | BlePqError _ -> fails <- fails + 1
+                        if not decodedOk || rxSteps <> frameCount || rSess.ReplayWin.HighestSeq <> 1 then fails <- fails + 1
+
+                        // Negative C: Same-session replay -> BleErrPqReplayRejected!
+                        let mutable rSessRep = rSess
+                        let mutable curRep = Faults.create cSend.Offset
+                        let mutable gotReplayErr = false
+                        let mutable repSteps = 0
+                        while curRep.Offset < curRep.Limit && not gotReplayErr && repSteps < 64 do
+                            let (outc, rsNext, cNext) = BleGapGattPq.receivePqKFrame rSessRep pkRo txWireRo curRep rxSduV bareStagingV
+                            rSessRep <- rsNext
+                            curRep <- cNext
+                            repSteps <- repSteps + 1
+                            match outc with
+                            | BlePqNeedMore _ -> ()
+                            | BlePqError BleErrPqReplayRejected ->
+                                gotReplayErr <- true
+                                if cNext.Fault <> FaultKind.FaultReplayRejected then fails <- fails + 1
+                            | _ -> fails <- fails + 1
+                        if not gotReplayErr then fails <- fails + 1
+
+                        // Negative D: Session-reset / epoch replay (fresh session at Epoch = 2 rejects Epoch = 1 wire frames)!
+                        match BleGapGattPq.createPqSession envCfg rxCh rxSess0.SessionId 2 pkRo with
+                        | Error _ -> fails <- fails + 1
+                        | Ok rxEpoch2 ->
+                            let mutable rEp = rxEpoch2
+                            let mutable curEp = Faults.create cSend.Offset
+                            let mutable gotSessErr = false
+                            let mutable epSteps = 0
+                            while curEp.Offset < curEp.Limit && not gotSessErr && epSteps < 64 do
+                                let (outc, rsNext, cNext) = BleGapGattPq.receivePqKFrame rEp pkRo txWireRo curEp rxSduV bareStagingV
+                                rEp <- rsNext
+                                curEp <- cNext
+                                epSteps <- epSteps + 1
+                                match outc with
+                                | BlePqNeedMore _ -> ()
+                                | BlePqError BleErrPqSessionMismatch -> gotSessErr <- true
+                                | _ -> fails <- fails + 1
+                            if not gotSessErr || rEp.ReplayWin.HighestSeq <> 0 then fails <- fails + 1
+
+                        // Negative E: Trailing garbage byte appended inside SDU after valid BAREWire envelope -> BleErrPqFramingFailed!
+                        let envLen = 4 + 24 + pay.Length + 3309
+                        let trailSdu : int array = Array.zeroCreate (envLen + 1)
+                        let mutable ti = 0
+                        while ti < envLen do
+                            trailSdu.[ti] <- sduScratch.[ti]
+                            ti <- ti + 1
+                        trailSdu.[envLen] <- 0xFF
+                        let trailWire : int array = Array.zeroCreate 5000
+                        let trailWireV = View.ofArray trailWire
+                        let (eTr, cTr) = BleL2capEatt.encodeEcfcSduInto txCh (View.asReadOnly (View.ofArray trailSdu)) 0 (envLen + 1) trailWireV (Faults.create 5000)
+                        match eTr with
+                        | Error _ -> fails <- fails + 1
+                        | Ok _ ->
+                            let mutable rTr = rxSess0
+                            let mutable curTr = Faults.create cTr.Offset
+                            let mutable gotTrailErr = false
+                            let mutable trSteps = 0
+                            while curTr.Offset < curTr.Limit && not gotTrailErr && trSteps < 64 do
+                                let (outc, rsNext, cNext) = BleGapGattPq.receivePqKFrame rTr pkRo (View.asReadOnly trailWireV) curTr rxSduV bareStagingV
+                                rTr <- rsNext
+                                curTr <- cNext
+                                trSteps <- trSteps + 1
+                                match outc with
+                                | BlePqNeedMore _ -> ()
+                                | BlePqError BleErrPqFramingFailed -> gotTrailErr <- true
+                                | _ -> fails <- fails + 1
+                            if not gotTrailErr then fails <- fails + 1
+
+                        // Negative F: Tampered ML-KEM-768 ciphertext causes implicit rejection -> mismatched SessionId!
+                        let badCt : int array = Array.zeroCreate 1088
+                        let mutable ci = 0
+                        while ci < 1088 do
+                            badCt.[ci] <- kemCt.[ci]
+                            ci <- ci + 1
+                        badCt.[0] <- badCt.[0] ^^^ 1
+                        let badRespKey : int array = Array.zeroCreate 32
+                        match BleGapGattPq.establishPqSessionMlKem768Responder envCfg rxCh 1 (View.asReadOnly (View.ofArray kemDk)) (View.asReadOnly (View.ofArray badCt)) pkRo (View.ofArray badRespKey) with
+                        | Ok rxBadKem ->
+                            if rxBadKem.SessionId = txSess0.SessionId && slicesEqual (View.asReadOnly (View.ofArray initKey32)) 0 (View.asReadOnly (View.ofArray badRespKey)) 0 32 then
+                                fails <- fails + 1
+                        | Error _ -> fails <- fails + 1
+        | _ -> fails <- fails + 1
+    | _ -> fails <- fails + 1
+
+    // 3. Real FN-DSA-512 (FIPS 206 IPD) PQ BAREWire overlay round-trip over L2CAP ECFC!
+    let f = decodeSignedByteHex512 "817d818481837f80867f82817e807e8282847f847b817e817c817d847a7e7f847f8a7f7d897c828581817d8585788a83828681888782867f817f87837e7c857f7f808380838d807f8785867b7f8083838081807c7c857d8384807e8386788082857d7e7d84808786857d7a7d877e7a8180807d88827e7c7e7f80897f87858580817d837d78817e877c837d7a80807e7b848180847e827e7d7f7d7f7b847e7a7c7e7f8180857d7e827f7f807e8086827b817a7f83827f7c8b7c8486817d827f7c82817c887a7f8382867f857d848187837d857e82868081827f807a7f80847682827c7c867b87808382887e837d807f827f7a77827e80867f817d817e7d7f808582847d7e858882827b7c867d8481827d817e80827f828381837f7f7d817d82867c7f7f837d8279777e7582837d7a87817d7d7d8581827f8083817f82858182817e857f807b7e807c8184847e837e807d7d80808188817c76807d787f817e7f7c7d847a818083837f7b89797e7d848081837c7f7b867779808881857b887d817d817e84797f8178838085817880817b80857f7b868379837a8085808081848681847783807a7c807f84847e7e7f7d87867a7c8a7d7e8384817d7c847f838a8d84897d83828788807e837b7a7f80827a8685837e7c7d847e81877a7c828280807d85817b7c7b7f7b808079838181767a767f7f797e7a82848079817d7a8280877f"
+    let g = decodeSignedByteHex512 "8185848281897a837c8485867b8087807f858981787b787f80857c7e7f847e828288847c8b8680827d807e7885797c7b7d7f7d85817f7f7e8977827c867d7b87847e847c7f77857f7e7e82797e8384818287817d7c7f827c817b858983818079837f867e7f847a7d7e7987877f82827d81847f847d7f867d807e7c7f828a86777d847b7d7683817f8082837f827e7e7783807f7f7d847c8384817a81847c7d8080807d8188867d7f807f758481807d7f7d7e7a7c80818582847c8088837e85757a7880807f7e8083877a85867f83847a7d827c8984827c827d7f807c837e7b82817a7c7f7e7f80787b7f80808182827a807f7580878380817e7c7b7c847d8283847e807d817b817b7e7f7a81827c867c7d7c82817e827c807d8280818182877f837b7e7a7f807d817d837f8282857e7b807d8281827e7c80807d81788181858185857a81807d85817b7e84817c867a7e7c838380857d81877f838177828380817d82877e7e868884827b8186828287817d827c7e8285837d7f828680807b7c7e7f85747d7d7e7e8180827a837c807d84777f797c827d87847b7f877d7d85857f8a7e8385808483817d7f807a8083817784857f7c8780877a7b7f7d84807b8481757d7d84848181837a7c82838289817f7e8285857f81837f8382848183847f82807f81807d83867d8282817e79817f7c82808283807e7e7c7d867e827c838082"
+    let bigF = decodeSignedByteHex512 "a58e8176827a925b838d6387a4597e98926489719b6c62a255627ab9835380a99a72748e9d90788f835a9345778376a389999f906c7a756484878c8f60926b67646385558ca8ac6d6d468492768ba15b877a82bf5c95b07b855c996b6b8e97987e8f76877a7e98818681b06884886b767a988a828d977e8354768b9dad7c91818880576a747e908b977e67748b759b8456b2798879ad7b549992827d7c9b768d9d79919069836ba4857e504f6c7d818b757a6fb26aa5678b54456b77a26f819c7960838d454376544e72658a5689598b4e5e856c8e8e975c50829b60656d8e789c93748e7f9867675c988276847072ac8f696755a971a8ae798f70bd8b875f848b4d73908680687f867b879f63809cc66c616d826a5773677a618b917d76736e4ba77564898245704c986a8aa8b07e6d728b8e64a39b8c909398b07d899f53697eac86ad97a198a48a6085756373909ea5782e8e8a7985d07d6d82828b668d8394798a7cad587b9073819169932d8882906b9c7a9399837989c38f7e93ab6f716c95697c48727672a2948b584f5f8da183527b7374928a5b948b5f80947e70637e346d527c678d6c738b77955677909c8780656575627885897887a28a9185808b726d6c987f7b36a097955e76826c76955e806ac48c7f7f7163679c6faa888e959750898e6f80aaac714f8f8d5a58997972799ca9678791887a7ea4757483ac"
+    let bigG = decodeSignedByteHex512 "64517b848b987d6a4e6694ac968e8c82556a5d9c72637aa496956a649784a57a8a50987a847388b17d94ac6d6d747b726db48297686373b0adaab0839e8648505d646d6691ab7c93687557aea07f878b554d8295627c908d8458768c8c71949a557c67906963907c52a08f9c88517d6f579d92846d8b7c59939a676090856d6146829096c99687786976698a6c9f66899f789094a6659a7e9e6b606da188bd75897f69717d8d868d595f57835d84a88da06b8fb9b74d4f7e4f687592959d82836b5c74a473877a6085697f8ca482725c7f8d967c6e8786787f91976ba067582c66705f7970a28c7ab176827a888d669c4f906b5cad69759c8d8c706680b68e969279626a85a4858f96668b79a9976e906f5e6f979ca99f98b7634676a9a35286b86a7b9f8f797a72636fa2a56e7759837a6e997a839583aa7f8f66624e677ca77680b5714da38a986f546e865d8389918477a34577848d80a065a452606b8f52aa91a77299afc065937b487bb8ac88866ba35b7aa0818c8b9091a12994ab6d84a37d5e5a85718e64628f93807b7a5aa088798f96896970adbf5b7ab48e877577857975b387707fb04b85647a8873a8996c857e616365925d79638b79626ea97e7695743d8c77916f8ac56c81957c8a5da690aa998968a45966b86996828c75619a806e9174ad8fbb5b5f6c858174894f5957537b967b937289657e6a6c584a95"
+    match FnDsaFixedPoint.expandAdmittedSecretKey FnDsa512Param (View.asReadOnly (View.ofArray f)) (View.asReadOnly (View.ofArray g)) (View.asReadOnly (View.ofArray bigF)) (View.asReadOnly (View.ofArray bigG)) with
+    | Error _ -> fails <- fails + 1
+    | Ok ek ->
+        let fnPk : int array = Array.zeroCreate 897
+        match FnDsaFixedPoint.exportPublicKeyInto ek FnDsaIpdV1 (View.ofArray fnPk) with
+        | Error _ ->
+            FnDsaFixedPoint.zeroizeExpandedKey ek
+            fails <- fails + 1
+        | Ok () ->
+            let ent32 : int array = Array.zeroCreate 32
+            let nonce16 : int array = Array.zeroCreate 16
+            let mutable ei = 0
+            while ei < 32 do
+                ent32.[ei] <- (ei * 23 + 11) &&& 255
+                ei <- ei + 1
+            let mutable ni = 0
+            while ni < 16 do
+                nonce16.[ni] <- (ni * 31 + 5) &&& 255
+                ni <- ni + 1
+            let pers = String.toBytes "Fidelity.Transport.BleTests.FnDsa512.v1"
+            match Drbg.ctrDrbgInstantiate true (View.asReadOnly (View.ofArray ent32)) (View.asReadOnly (View.ofArray nonce16)) (View.asReadOnly (View.ofArray pers)) 1024 1024 with
+            | Error _ ->
+                FnDsaFixedPoint.zeroizeExpandedKey ek
+                fails <- fails + 1
+            | Ok drbg ->
+                let scratch = FnDsaFixedPoint.createSignScratch FnDsa512Param
+                match BleGapGattPq.createPqOverlayConfig 2048 PqAuthAlgorithm.PqAuthFnDsa512,
+                      BleL2capEatt.createEcfcChannel 66 67 129 2048 128 2048 128 32 32,
+                      BleL2capEatt.createEcfcChannel 67 66 129 2048 128 2048 128 32 32 with
+                | Ok fnCfg, Ok fnTxCh, Ok fnRxCh ->
+                    let fnPkRo = View.asReadOnly (View.ofArray fnPk)
+                    match BleGapGattPq.createPqSession fnCfg fnTxCh 7777 1 fnPkRo,
+                          BleGapGattPq.createPqSession fnCfg fnRxCh 7777 1 fnPkRo with
+                    | Ok fnTx0, Ok fnRx0 ->
+                        let payFn = String.toBytes "ble60-pq-fndsa512-ecfc"
+                        let payFnRo = View.asReadOnly (View.ofArray payFn)
+                        let sduBuf : int array = Array.zeroCreate 2048
+                        let wireBuf : int array = Array.zeroCreate 3000
+                        let rxSduBuf : int array = Array.zeroCreate 2048
+                        let stgBuf : int array = Array.zeroCreate (BareEnvelopeFramer.requiredStagingBytes fnCfg)
+                        let wireV = View.ofArray wireBuf
+                        let rxSduV = View.ofArray rxSduBuf
+                        let stgV = View.ofArray stgBuf
+                        let (rSendFn, cSendFn) =
+                            BleGapGattPq.sendPqFnDsa512OverEcfcInto fnTx0 KindAsk payFnRo 0 payFn.Length ek drbg scratch (View.ofArray sduBuf) wireV (Faults.create 3000)
+                        match rSendFn with
+                        | Error _ -> fails <- fails + 1
+                        | Ok (fnTx1, fcFn) ->
+                            if Faults.isFaulted cSendFn || fcFn < 5 || fnTx1.NextTxSeq <> 2 then fails <- fails + 1
+                            let mutable rFn = fnRx0
+                            let mutable curFn = Faults.create cSendFn.Offset
+                            let mutable gotFn = false
+                            let mutable stepsFn = 0
+                            while curFn.Offset < curFn.Limit && not gotFn && stepsFn < 32 do
+                                let (outc, rNext, cNext) = BleGapGattPq.receivePqKFrame rFn fnPkRo (View.asReadOnly wireV) curFn rxSduV stgV
+                                rFn <- rNext
+                                curFn <- cNext
+                                stepsFn <- stepsFn + 1
+                                match outc with
+                                | BlePqNeedMore _ -> ()
+                                | BlePqMessage hdr ->
+                                    gotFn <- true
+                                    if hdr.AuthAlg <> PqAuthAlgorithm.PqAuthFnDsa512 || hdr.SeqNo <> 1 || hdr.PayloadLen <> payFn.Length then
+                                        fails <- fails + 1
+                                    if not (slicesEqual (View.asReadOnly stgV) hdr.PayloadOffset payFnRo 0 payFn.Length) then
+                                        fails <- fails + 1
+                                | BlePqError _ -> fails <- fails + 1
+                            if not gotFn || rFn.ReplayWin.HighestSeq <> 1 then fails <- fails + 1
+                    | _ -> fails <- fails + 1
+                | _ -> fails <- fails + 1
+                FnDsaFixedPoint.zeroizeSignScratch scratch
+                Drbg.ctrDrbgZeroize drbg
+                FnDsaFixedPoint.zeroizeExpandedKey ek
+    fails
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let fHciPos = testHciFramingAndSecurityPositive ()
+    let fHciNeg = testHciAndSecurityNegativesAndKnob ()
+    let fEcfcPos = testL2capEcfcAndEattPositive ()
+    let fEcfcNeg = testL2capAndAttNegativesAndCorruption ()
+    let fGapGatt = testExtAdvAndGattTable ()
+    let fPq = testPqBareWireOverEcfc ()
+    let total = fHciPos + fHciNeg + fEcfcPos + fEcfcNeg + fGapGatt + fPq
+    if total = 0 then
+        Console.writeln $"BleTests: ALL PASSED (hciPos={fHciPos} hciNegKnob={fHciNeg} ecfcEattPos={fEcfcPos} ecfcAttNeg={fEcfcNeg} gapGatt={fGapGatt} pqEcfc={fPq})"
+        0
+    else
+        Console.ewriteln $"BleTests: FAILED (hciPos={fHciPos} hciNegKnob={fHciNeg} ecfcEattPos={fEcfcPos} ecfcAttNeg={fEcfcNeg} gapGatt={fGapGatt} pqEcfc={fPq})"
+        1

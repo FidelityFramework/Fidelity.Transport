@@ -1,0 +1,894 @@
+///{ Stratum 2B (Link/Radio/Ble): Layer 1 LE-only HCI packet framing (Command 0x01, ACL 0x02,
+     Event 0x04) and BLE 5.3/5.4/6.0 Link Security & PHY Policy state machine over bounded
+     ReadOnlyView<int> / View<int> cursors with sticky Cursor.Fault propagation
+     (Fidelity.Transport #43, TR-002, TR-003, TR-004, TR-005, TR-010, TR-013).
+     Enforces LE-only HCI command/event allowlists, direction-aware ACL PB validation,
+     two-sided LE Secure Connections (SC = 1) SMP negotiation with LinkKey cross-transport
+     prohibition (while permitting CT2 h7 support) and strict 16-octet key-size enforcement
+     (rejecting KNOB < 16-byte attacks), LE Encryption_Change_V2 (0x59) / Encryption_Change (0x08)
+     (ignoring the BR/EDR Encryption_Key_Size byte on LE per Core 6.0 HCI section 7.7.8),
+     and mandatory credential revocation on re-pairing or failed encryption transitions.
+}///
+module Fidelity.Transport.Link.Radio.Ble.BleHciPolicy
+
+open Fidelity.Transport.Contracts.Faults
+
+/// Closed structured BLE protocol and policy error taxonomy (zero native exceptions CCS8300).
+type BleError =
+    | BleErrBrEdrForbidden
+    | BleErrLegacyPairingForbidden
+    | BleErrWeakKeySize of int
+    | BleErrInvalidHciPacketType of int
+    | BleErrInvalidHciHeader
+    | BleErrUnsupportedPhy of int
+    | BleErrInvalidL2capCid of int
+    | BleErrDuplicateCid of int
+    | BleErrCreditOverflow of int
+    | BleErrNoCredits
+    | BleErrSduTooLarge of int
+    | BleErrMpsExceeded of int
+    | BleErrInvalidL2capParams
+    | BleErrInvalidAttHandle of int
+    | BleErrAttMtuTooSmall of int
+    | BleErrAttPduTooLarge of int
+    | BleErrUnsupportedAttOpcode of int
+    | BleErrEattExchangeMtuForbidden
+    | BleErrGattAuthRequired
+    | BleErrGattAttrNotFound of int
+    | BleErrGattPermissionDenied
+    | BleErrGattTableFull
+    | BleErrGattIndicationPending
+    | BleErrInvalidAdvHeader
+    | BleErrPqAuthFailed
+    | BleErrPqReplayRejected
+    | BleErrPqPeerKeyMismatch
+    | BleErrPqSessionMismatch
+    | BleErrPqFramingFailed
+    | BleErrBufferTooSmall
+    | BleErrCursorFault of FaultKind
+    | BleErrInvalidState
+
+/// HCI H4 packet indicator codes admitted on modern LE-only controllers (Vol 4 Part A / Part E).
+/// Legacy SCO (0x03) is intentionally excluded and fails closed with BleErrBrEdrForbidden.
+type HciPacketType =
+    | HciCommand = 1
+    | HciAclData = 2
+    | HciEvent = 4
+
+/// Explicit HCI ACL traffic direction for Core 6.0 Vol 4 Part E section 5.4.2 PB flag rules.
+/// Host-to-Controller permits PB = 0 (first non-auto-flush) and PB = 1 (continuing).
+/// Controller-to-Host permits PB = 2 (first auto-flush) and PB = 1 (continuing).
+type HciDirection =
+    | HciHostToController = 0
+    | HciControllerToHost = 1
+
+/// Bluetooth 5.0/5.2/5.3/5.4/6.0 LE PHY modes (Vol 4 Part E section 7.8.47 / 7.8.49).
+type BlePhy =
+    | PhyLe1M = 1
+    | PhyLe2M = 2
+    | PhyLeCoded = 3
+
+/// Decoded HCI ACL Data packet header (Vol 4 Part E section 5.4.2).
+/// Handle is 12-bit LE connection handle (0x0000..0x0EFF); PB is 0..2; BC must be 0 (point-to-point).
+type HciAclHeader : struct = {
+    Handle: int
+    PbFlag: int
+    DataLen: int
+}
+    invariant (0 <= Handle && Handle <= 3839 && 0 <= PbFlag && PbFlag <= 2 && 0 <= DataLen && DataLen <= 65535)
+
+/// Decoded HCI Command packet header (Vol 4 Part E section 5.4.1).
+type HciCommandHeader : struct = {
+    Opcode: int
+    ParamLen: int
+}
+    invariant (0 <= Opcode && Opcode <= 65535 && 0 <= ParamLen && ParamLen <= 255)
+
+/// Decoded HCI Event packet header (Vol 4 Part E section 5.4.4).
+type HciEventHeader : struct = {
+    EventCode: int
+    ParamLen: int
+}
+    invariant (0 <= EventCode && EventCode <= 255 && 0 <= ParamLen && ParamLen <= 255)
+
+/// Explicit LE link encryption state tracked statically by ProofKernel.
+type BleEncState =
+    | LinkUnencrypted = 0
+    | LinkEncrypted = 1
+
+/// Explicit LE Secure Connections pairing state tracked statically by ProofKernel.
+type BleScState =
+    | ScUnestablished = 0
+    | ScEstablished = 1
+
+/// Explicit LE SMP MITM authentication state tracked statically by ProofKernel.
+type BleMitmState =
+    | MitmNone = 0
+    | MitmAuthenticated = 1
+
+/// Pure sans-IO BLE link PHY and security policy state machine.
+/// SecurityLevel:
+///   0 = initial or revoked
+///   1 = local SMP Pairing Request validated (SC=1, max key 16, no LinkKey)
+///   2 = peer SMP Pairing Response validated (both sides SC=1, max key 16, no LinkKey)
+///   3 = authenticated LE Secure Connections pairing completed (ScState = ScEstablished)
+///   4 = encrypted LE Secure Connections link (EncState = LinkEncrypted, EncryptionKeyBytes = 16)
+/// ProofKernel invariant statically guarantees LinkEncrypted => (ScEstablished && KeySize = 16 && SecurityLevel >= 3).
+type BleLinkSecurityState : struct = {
+    Handle: int
+    TxPhy: BlePhy
+    RxPhy: BlePhy
+    SecurityLevel: int
+    LocalMitmRequested: bool
+    PeerMitmRequested: bool
+    NegotiatedMaxKeySize: int
+    ScState: BleScState
+    MitmState: BleMitmState
+    EncState: BleEncState
+    EncryptionKeyBytes: int
+    Fault: FaultKind
+}
+    invariant (0 <= Handle && Handle <= 3839 && 0 <= SecurityLevel && SecurityLevel <= 4 && 0 <= NegotiatedMaxKeySize && NegotiatedMaxKeySize <= 16 && 0 <= EncryptionKeyBytes && EncryptionKeyBytes <= 16 && (EncState = BleEncState.LinkUnencrypted || (ScState = BleScState.ScEstablished && EncryptionKeyBytes = 16 && SecurityLevel >= 3)) && (EncState = BleEncState.LinkEncrypted || EncryptionKeyBytes = 0) && (ScState = BleScState.ScUnestablished || SecurityLevel >= 3) && (MitmState = BleMitmState.MitmNone || ScState = BleScState.ScEstablished))
+
+signature
+    val hciMaxLeHandle () : int
+    val minEncryptionKeyBytes () : int
+    val smpAuthBondingBit () : int
+    val smpAuthMitmBit () : int
+    val smpAuthScBit () : int
+    val smpAuthKeypressBit () : int
+    val smpAuthCt2Bit () : int
+    val smpKeyDistEncKeyBit () : int
+    val smpKeyDistIdKeyBit () : int
+    val smpKeyDistSignKeyBit () : int
+    val smpKeyDistLinkKeyBit () : int
+    val hciEvtEncryptionChangeV1 () : int
+    val hciEvtEncryptionChangeV2 () : int
+    val bleErrorToFaultKind (err: BleError) : FaultKind
+    val tryReadU16Le (src: ReadOnlyView<int>) (c: Cursor) : int * Cursor
+    val writeU16Le (dst: View<int>) (c: Cursor) (v: int) : Cursor
+    val tryDecodePacketType (raw: int) : Result<HciPacketType, BleError>
+    val tryDecodePhy (raw: int) : Result<BlePhy, BleError>
+    val isValidPbForDirection (dir: HciDirection) (pb: int) : bool
+    val isAllowedLeHciOpcode (opcode: int) : bool
+    val isAllowedLeHciEventCode (evtCode: int) : bool
+    val encodeHciAclInto (dir: HciDirection) (hdr: HciAclHeader) (payload: ReadOnlyView<int>) (payloadOff: int) (dst: View<int>) (cur: Cursor) : Result<int, BleError> * Cursor
+    val decodeHciAcl (dir: HciDirection) (src: ReadOnlyView<int>) (cur: Cursor) : Result<HciAclHeader * int, BleError> * Cursor
+    val encodeHciCommandInto (hdr: HciCommandHeader) (paramsBuf: ReadOnlyView<int>) (paramsOff: int) (dst: View<int>) (cur: Cursor) : Result<int, BleError> * Cursor
+    val decodeHciCommand (src: ReadOnlyView<int>) (cur: Cursor) : Result<HciCommandHeader * int, BleError> * Cursor
+    val encodeHciEventInto (hdr: HciEventHeader) (paramsBuf: ReadOnlyView<int>) (paramsOff: int) (dst: View<int>) (cur: Cursor) : Result<int, BleError> * Cursor
+    val decodeHciEvent (src: ReadOnlyView<int>) (cur: Cursor) : Result<HciEventHeader * int, BleError> * Cursor
+    val createLinkSecurity (handle: int) : Result<BleLinkSecurityState, BleError>
+    val revokeLinkSecurity (st: BleLinkSecurityState) (fault: FaultKind) : BleLinkSecurityState
+    val isLinkEncrypted (st: BleLinkSecurityState) : bool
+    val isSecureConnectionsEstablished (st: BleLinkSecurityState) : bool
+    val isMitmProtected (st: BleLinkSecurityState) : bool
+    val isSecureConnectionReady (st: BleLinkSecurityState) : bool
+    val negotiatePhy (st: BleLinkSecurityState) (txPhyRaw: int) (rxPhyRaw: int) : Result<BleLinkSecurityState, BleError>
+    val beginSmpPairingRequest (st: BleLinkSecurityState) (authReq: int) (maxEncKeySize: int) (initKeyDist: int) (respKeyDist: int) (isBrEdrTransport: bool) : Result<BleLinkSecurityState, BleError> * BleLinkSecurityState
+    val applySmpPairingResponse (st: BleLinkSecurityState) (authReq: int) (maxEncKeySize: int) (initKeyDist: int) (respKeyDist: int) (isBrEdrTransport: bool) : Result<BleLinkSecurityState, BleError> * BleLinkSecurityState
+    val completeSmpPairing (st: BleLinkSecurityState) (authenticatedMitmVerified: bool) (pairingSucceeded: bool) : Result<BleLinkSecurityState, BleError> * BleLinkSecurityState
+    val applyEncryptionChange (st: BleLinkSecurityState) (encEnabled: int) (keySizeBytes: int) (isBrEdrLink: bool) (cur: Cursor) : Result<BleLinkSecurityState, BleError> * BleLinkSecurityState * Cursor
+    val applyHciEncryptionChangeV2Event (st: BleLinkSecurityState) (src: ReadOnlyView<int>) (cur: Cursor) : Result<BleLinkSecurityState, BleError> * BleLinkSecurityState * Cursor
+    val applyHciEncryptionChangeV1Event (st: BleLinkSecurityState) (src: ReadOnlyView<int>) (cur: Cursor) : Result<BleLinkSecurityState, BleError> * BleLinkSecurityState * Cursor
+end
+module BleHciPolicy : gradeZero =
+    let literal HCI_TYPE_CMD = 1
+    let literal HCI_TYPE_ACL = 2
+    let literal HCI_TYPE_SCO = 3
+    let literal HCI_TYPE_EVT = 4
+    let literal HCI_MAX_LE_HANDLE = 3839
+    let literal MIN_ENC_KEY_BYTES = 16
+
+    // SMP AuthReq bitfield (Core 6.0 Vol 3 Part H section 3.5.1)
+    let literal SMP_AUTH_BONDING = 1
+    let literal SMP_AUTH_MITM = 4
+    let literal SMP_AUTH_SC = 8
+    let literal SMP_AUTH_KEYPRESS = 16
+    let literal SMP_AUTH_CT2 = 32
+    let literal SMP_AUTH_RESERVED_MASK = 192
+
+    // SMP Initiator / Responder Key Distribution bitfield (Core 6.0 Vol 3 Part H section 3.6.1)
+    let literal SMP_KEYDIST_ENC_KEY = 1
+    let literal SMP_KEYDIST_ID_KEY = 2
+    let literal SMP_KEYDIST_SIGN_KEY = 4
+    let literal SMP_KEYDIST_LINK_KEY = 8
+    let literal SMP_KEYDIST_RESERVED_MASK = 240
+
+    // LE-applicable HCI Event codes (Core 6.0 Vol 4 Part E section 7.7)
+    let literal HCI_EVT_DISCONN_COMPLETE = 5
+    let literal HCI_EVT_ENCRYPTION_CHANGE_V1 = 8
+    let literal HCI_EVT_READ_REMOTE_VER_COMPLETE = 12
+    let literal HCI_EVT_COMMAND_COMPLETE = 14
+    let literal HCI_EVT_COMMAND_STATUS = 15
+    let literal HCI_EVT_HARDWARE_ERROR = 16
+    let literal HCI_EVT_NUM_COMPLETED_PACKETS = 19
+    let literal HCI_EVT_DATA_BUFFER_OVERFLOW = 26
+    let literal HCI_EVT_ENC_KEY_REFRESH_COMPLETE = 48
+    let literal HCI_EVT_LE_META = 62
+    let literal HCI_EVT_AUTH_PAYLOAD_TIMEOUT = 87
+    let literal HCI_EVT_ENCRYPTION_CHANGE_V2 = 89
+
+    let hciMaxLeHandle () : int = HCI_MAX_LE_HANDLE
+    let minEncryptionKeyBytes () : int = MIN_ENC_KEY_BYTES
+    let smpAuthBondingBit () : int = SMP_AUTH_BONDING
+    let smpAuthMitmBit () : int = SMP_AUTH_MITM
+    let smpAuthScBit () : int = SMP_AUTH_SC
+    let smpAuthKeypressBit () : int = SMP_AUTH_KEYPRESS
+    let smpAuthCt2Bit () : int = SMP_AUTH_CT2
+    let smpKeyDistEncKeyBit () : int = SMP_KEYDIST_ENC_KEY
+    let smpKeyDistIdKeyBit () : int = SMP_KEYDIST_ID_KEY
+    let smpKeyDistSignKeyBit () : int = SMP_KEYDIST_SIGN_KEY
+    let smpKeyDistLinkKeyBit () : int = SMP_KEYDIST_LINK_KEY
+    let hciEvtEncryptionChangeV1 () : int = HCI_EVT_ENCRYPTION_CHANGE_V1
+    let hciEvtEncryptionChangeV2 () : int = HCI_EVT_ENCRYPTION_CHANGE_V2
+
+    let bleErrorToFaultKind (err: BleError) : FaultKind =
+        ensure (fun r -> r <> FaultKind.FaultNone)
+        match err with
+        | BleErrPqReplayRejected -> FaultKind.FaultReplayRejected
+        | BleErrBufferTooSmall -> FaultKind.FaultBoundsExceeded
+        | BleErrCreditOverflow _ -> FaultKind.FaultLengthOverflow
+        | BleErrSduTooLarge _ -> FaultKind.FaultLengthOverflow
+        | BleErrMpsExceeded _ -> FaultKind.FaultLengthOverflow
+        | BleErrAttPduTooLarge _ -> FaultKind.FaultLengthOverflow
+        | BleErrInvalidHciHeader -> FaultKind.FaultInvalidSyntax
+        | BleErrInvalidAdvHeader -> FaultKind.FaultInvalidSyntax
+        | BleErrInvalidL2capParams -> FaultKind.FaultInvalidSyntax
+        | BleErrPqFramingFailed -> FaultKind.FaultInvalidSyntax
+        | BleErrCursorFault fk ->
+            if fk = FaultKind.FaultNone then FaultKind.FaultProtocolViolation else fk
+        | _ -> FaultKind.FaultProtocolViolation
+
+    let tryReadU16Le (src: ReadOnlyView<int>) (c: Cursor) : int * Cursor =
+        let (b0, c1) = Faults.tryReadOctet src c
+        let (b1, c2) = Faults.tryReadOctet src c1
+        if Faults.isFaulted c2 then (-1, c2)
+        else ((b0 ||| (b1 <<< 8)), c2)
+
+    let writeU16Le (dst: View<int>) (c: Cursor) (v: int) : Cursor =
+        if v < 0 || v > 65535 then
+            Faults.fail c FaultKind.FaultLengthOverflow
+        else
+            let c1 = Faults.writeOctet dst c (v &&& 255)
+            Faults.writeOctet dst c1 ((v >>> 8) &&& 255)
+
+    let tryDecodePacketType (raw: int) : Result<HciPacketType, BleError> =
+        if raw = HCI_TYPE_CMD then Ok HciPacketType.HciCommand
+        elif raw = HCI_TYPE_ACL then Ok HciPacketType.HciAclData
+        elif raw = HCI_TYPE_EVT then Ok HciPacketType.HciEvent
+        elif raw = HCI_TYPE_SCO then Error BleErrBrEdrForbidden
+        else Error (BleErrInvalidHciPacketType raw)
+
+    let tryDecodePhy (raw: int) : Result<BlePhy, BleError> =
+        if raw = 1 then Ok BlePhy.PhyLe1M
+        elif raw = 2 then Ok BlePhy.PhyLe2M
+        elif raw = 3 then Ok BlePhy.PhyLeCoded
+        else Error (BleErrUnsupportedPhy raw)
+
+    /// Core 6.0 Vol 4 Part E section 5.4.2 direction-aware LE-U ACL Packet_Boundary_Flag check.
+    let isValidPbForDirection (dir: HciDirection) (pb: int) : bool =
+        if dir = HciDirection.HciHostToController then
+            pb = 0 || pb = 1
+        elif dir = HciDirection.HciControllerToHost then
+            pb = 2 || pb = 1
+        else
+            false
+
+    /// Strict LE-only HCI command opcode allowlist (Core 6.0 Vol 4 Part E sections 7.1..7.8).
+    /// Rejects all BR/EDR-only commands including Read_Encryption_Key_Size (0x1408) and Inquiry/Create_Connection.
+    let isAllowedLeHciOpcode (opcode: int) : bool =
+        if opcode < 0 || opcode > 65535 then
+            false
+        else
+            let ogf = (opcode >>> 10) &&& 63
+            let ocf = opcode &&& 1023
+            if ogf = 8 then
+                // OGF 0x08: LE Controller Commands (0x0001..0x009D across Core 5.3/5.4/6.0, excluding unassigned 0x0004)
+                ocf >= 1 && ocf <= 157 && ocf <> 4
+            elif ogf = 1 then
+                // OGF 0x01 Link Control: LE-applicable Disconnect (0x0006) and Read_Remote_Version_Info (0x001D)
+                ocf = 6 || ocf = 29
+            elif ogf = 3 then
+                // OGF 0x03 Controller & Baseband: LE-applicable control and flow-control commands
+                ocf = 1 || ocf = 3 || ocf = 45 || ocf = 49 || ocf = 51 || ocf = 53 || ocf = 99 || ocf = 123 || ocf = 124
+            elif ogf = 4 then
+                // OGF 0x04 Informational Parameters: local version, commands, features, BD_ADDR, codecs v2
+                ocf = 1 || ocf = 2 || ocf = 3 || ocf = 9 || ocf = 13
+            elif ogf = 5 then
+                // OGF 0x05 Status Parameters: LE-applicable Read_RSSI (0x0005) only; excludes Read_Encryption_Key_Size (0x0008)
+                ocf = 5
+            else
+                false
+
+    /// Strict LE-only HCI event code allowlist (Core 6.0 Vol 4 Part E section 7.7).
+    let isAllowedLeHciEventCode (evtCode: int) : bool =
+        evtCode = HCI_EVT_DISCONN_COMPLETE
+        || evtCode = HCI_EVT_ENCRYPTION_CHANGE_V1
+        || evtCode = HCI_EVT_READ_REMOTE_VER_COMPLETE
+        || evtCode = HCI_EVT_COMMAND_COMPLETE
+        || evtCode = HCI_EVT_COMMAND_STATUS
+        || evtCode = HCI_EVT_HARDWARE_ERROR
+        || evtCode = HCI_EVT_NUM_COMPLETED_PACKETS
+        || evtCode = HCI_EVT_DATA_BUFFER_OVERFLOW
+        || evtCode = HCI_EVT_ENC_KEY_REFRESH_COMPLETE
+        || evtCode = HCI_EVT_LE_META
+        || evtCode = HCI_EVT_AUTH_PAYLOAD_TIMEOUT
+        || evtCode = HCI_EVT_ENCRYPTION_CHANGE_V2
+
+    let encodeHciAclInto
+        (dir: HciDirection)
+        (hdr: HciAclHeader)
+        (payload: ReadOnlyView<int>)
+        (payloadOff: int)
+        (dst: View<int>)
+        (cur: Cursor) : Result<int, BleError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error (BleErrCursorFault cur.Fault), cur)
+        elif hdr.Handle < 0 || hdr.Handle > HCI_MAX_LE_HANDLE || hdr.DataLen < 0 || hdr.DataLen > 65535 then
+            let fc = Faults.fail cur FaultKind.FaultInvalidSyntax
+            (Error BleErrInvalidHciHeader, fc)
+        elif not (isValidPbForDirection dir hdr.PbFlag) then
+            let fc = Faults.fail cur FaultKind.FaultProtocolViolation
+            (Error BleErrInvalidHciHeader, fc)
+        elif payloadOff < 0 || payloadOff > View.length payload || hdr.DataLen > View.length payload - payloadOff then
+            let fc = Faults.fail cur FaultKind.FaultBoundsExceeded
+            (Error BleErrBufferTooSmall, fc)
+        elif 5 + hdr.DataLen > cur.Limit - cur.Offset || cur.Limit > View.length dst then
+            let fc = Faults.fail cur FaultKind.FaultBoundsExceeded
+            (Error BleErrBufferTooSmall, fc)
+        else
+            let handleAndFlags = (hdr.Handle &&& 4095) ||| ((hdr.PbFlag &&& 3) <<< 12)
+            let c1 = Faults.writeOctet dst cur HCI_TYPE_ACL
+            let c2 = writeU16Le dst c1 handleAndFlags
+            let c3 = writeU16Le dst c2 hdr.DataLen
+            let c4 = Faults.writeFrom dst c3 payload payloadOff hdr.DataLen
+            if Faults.isFaulted c4 then
+                (Error (BleErrCursorFault c4.Fault), c4)
+            else
+                (Ok (5 + hdr.DataLen), c4)
+
+    let decodeHciAcl (dir: HciDirection) (src: ReadOnlyView<int>) (cur: Cursor) : Result<HciAclHeader * int, BleError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error (BleErrCursorFault cur.Fault), cur)
+        else
+            let (pktRaw, c1) = Faults.tryReadOctet src cur
+            if Faults.isFaulted c1 then
+                (Error (BleErrCursorFault c1.Fault), c1)
+            else
+                match tryDecodePacketType pktRaw with
+                | Error err ->
+                    let fc = Faults.fail c1 (bleErrorToFaultKind err)
+                    (Error err, fc)
+                | Ok ptype ->
+                    if ptype <> HciPacketType.HciAclData then
+                        let fc = Faults.fail c1 FaultKind.FaultProtocolViolation
+                        (Error (BleErrInvalidHciPacketType pktRaw), fc)
+                    else
+                        let (handleWord, c2) = tryReadU16Le src c1
+                        let (dataLen, c3) = tryReadU16Le src c2
+                        if Faults.isFaulted c3 then
+                            (Error (BleErrCursorFault c3.Fault), c3)
+                        else
+                            let handle = handleWord &&& 4095
+                            let pb = (handleWord >>> 12) &&& 3
+                            let bc = (handleWord >>> 14) &&& 3
+                            if bc <> 0 then
+                                let fc = Faults.fail c3 FaultKind.FaultProtocolViolation
+                                (Error BleErrBrEdrForbidden, fc)
+                            elif not (isValidPbForDirection dir pb) then
+                                let fc = Faults.fail c3 FaultKind.FaultProtocolViolation
+                                (Error BleErrInvalidHciHeader, fc)
+                            elif handle < 0 || handle > HCI_MAX_LE_HANDLE || pb < 0 || pb > 2 || dataLen < 0 || dataLen > 65535 then
+                                let fc = Faults.fail c3 FaultKind.FaultInvalidSyntax
+                                (Error BleErrInvalidHciHeader, fc)
+                            elif dataLen > c3.Limit - c3.Offset then
+                                let fc = Faults.fail c3 FaultKind.FaultTruncated
+                                (Error (BleErrCursorFault FaultKind.FaultTruncated), fc)
+                            elif Faults.findInvalidOctetInRange src c3.Offset dataLen <> -1 then
+                                let fc = Faults.fail c3 FaultKind.FaultInvalidOctet
+                                (Error (BleErrCursorFault FaultKind.FaultInvalidOctet), fc)
+                            else
+                                let payloadOff = c3.Offset
+                                let c4 = Faults.advance c3 dataLen
+                                if Faults.isFaulted c4 then
+                                    (Error (BleErrCursorFault c4.Fault), c4)
+                                else
+                                    let hdr = { Handle = handle; PbFlag = pb; DataLen = dataLen }
+                                    (Ok (hdr, payloadOff), c4)
+
+    let encodeHciCommandInto
+        (hdr: HciCommandHeader)
+        (paramsBuf: ReadOnlyView<int>)
+        (paramsOff: int)
+        (dst: View<int>)
+        (cur: Cursor) : Result<int, BleError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error (BleErrCursorFault cur.Fault), cur)
+        elif hdr.Opcode < 0 || hdr.Opcode > 65535 || hdr.ParamLen < 0 || hdr.ParamLen > 255 then
+            let fc = Faults.fail cur FaultKind.FaultInvalidSyntax
+            (Error BleErrInvalidHciHeader, fc)
+        elif not (isAllowedLeHciOpcode hdr.Opcode) then
+            let fc = Faults.fail cur FaultKind.FaultProtocolViolation
+            (Error BleErrBrEdrForbidden, fc)
+        elif paramsOff < 0 || paramsOff > View.length paramsBuf || hdr.ParamLen > View.length paramsBuf - paramsOff then
+            let fc = Faults.fail cur FaultKind.FaultBoundsExceeded
+            (Error BleErrBufferTooSmall, fc)
+        elif 4 + hdr.ParamLen > cur.Limit - cur.Offset || cur.Limit > View.length dst then
+            let fc = Faults.fail cur FaultKind.FaultBoundsExceeded
+            (Error BleErrBufferTooSmall, fc)
+        else
+            let c1 = Faults.writeOctet dst cur HCI_TYPE_CMD
+            let c2 = writeU16Le dst c1 hdr.Opcode
+            let c3 = Faults.writeOctet dst c2 hdr.ParamLen
+            let c4 = Faults.writeFrom dst c3 paramsBuf paramsOff hdr.ParamLen
+            if Faults.isFaulted c4 then
+                (Error (BleErrCursorFault c4.Fault), c4)
+            else
+                (Ok (4 + hdr.ParamLen), c4)
+
+    let decodeHciCommand (src: ReadOnlyView<int>) (cur: Cursor) : Result<HciCommandHeader * int, BleError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error (BleErrCursorFault cur.Fault), cur)
+        else
+            let (pktRaw, c1) = Faults.tryReadOctet src cur
+            if Faults.isFaulted c1 then
+                (Error (BleErrCursorFault c1.Fault), c1)
+            else
+                match tryDecodePacketType pktRaw with
+                | Error err ->
+                    let fc = Faults.fail c1 (bleErrorToFaultKind err)
+                    (Error err, fc)
+                | Ok ptype ->
+                    if ptype <> HciPacketType.HciCommand then
+                        let fc = Faults.fail c1 FaultKind.FaultProtocolViolation
+                        (Error (BleErrInvalidHciPacketType pktRaw), fc)
+                    else
+                        let (opcode, c2) = tryReadU16Le src c1
+                        let (paramLen, c3) = Faults.tryReadOctet src c2
+                        if Faults.isFaulted c3 then
+                            (Error (BleErrCursorFault c3.Fault), c3)
+                        elif opcode < 0 || opcode > 65535 || paramLen < 0 || paramLen > 255 then
+                            let fc = Faults.fail c3 FaultKind.FaultInvalidSyntax
+                            (Error BleErrInvalidHciHeader, fc)
+                        elif not (isAllowedLeHciOpcode opcode) then
+                            let fc = Faults.fail c3 FaultKind.FaultProtocolViolation
+                            (Error BleErrBrEdrForbidden, fc)
+                        elif paramLen > c3.Limit - c3.Offset then
+                            let fc = Faults.fail c3 FaultKind.FaultTruncated
+                            (Error (BleErrCursorFault FaultKind.FaultTruncated), fc)
+                        elif Faults.findInvalidOctetInRange src c3.Offset paramLen <> -1 then
+                            let fc = Faults.fail c3 FaultKind.FaultInvalidOctet
+                            (Error (BleErrCursorFault FaultKind.FaultInvalidOctet), fc)
+                        else
+                            let paramOff = c3.Offset
+                            let c4 = Faults.advance c3 paramLen
+                            if Faults.isFaulted c4 then
+                                (Error (BleErrCursorFault c4.Fault), c4)
+                            else
+                                let hdr = { Opcode = opcode; ParamLen = paramLen }
+                                (Ok (hdr, paramOff), c4)
+
+    let validateEventEmbeddedOpcode (evtCode: int) (paramsBuf: ReadOnlyView<int>) (paramsOff: int) (paramLen: int) : Result<unit, BleError> =
+        if evtCode = HCI_EVT_COMMAND_COMPLETE then
+            if paramLen < 3 then Error BleErrInvalidHciHeader
+            else
+                let cmdOp = (paramsBuf.[paramsOff + 1] &&& 255) ||| ((paramsBuf.[paramsOff + 2] &&& 255) <<< 8)
+                if cmdOp <> 0 && not (isAllowedLeHciOpcode cmdOp) then
+                    Error BleErrBrEdrForbidden
+                else
+                    Ok ()
+        elif evtCode = HCI_EVT_COMMAND_STATUS then
+            if paramLen < 4 then Error BleErrInvalidHciHeader
+            else
+                let cmdOp = (paramsBuf.[paramsOff + 2] &&& 255) ||| ((paramsBuf.[paramsOff + 3] &&& 255) <<< 8)
+                if cmdOp <> 0 && not (isAllowedLeHciOpcode cmdOp) then
+                    Error BleErrBrEdrForbidden
+                else
+                    Ok ()
+        else
+            Ok ()
+
+    let encodeHciEventInto
+        (hdr: HciEventHeader)
+        (paramsBuf: ReadOnlyView<int>)
+        (paramsOff: int)
+        (dst: View<int>)
+        (cur: Cursor) : Result<int, BleError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error (BleErrCursorFault cur.Fault), cur)
+        elif hdr.EventCode < 0 || hdr.EventCode > 255 || hdr.ParamLen < 0 || hdr.ParamLen > 255 then
+            let fc = Faults.fail cur FaultKind.FaultInvalidSyntax
+            (Error BleErrInvalidHciHeader, fc)
+        elif not (isAllowedLeHciEventCode hdr.EventCode) then
+            let fc = Faults.fail cur FaultKind.FaultProtocolViolation
+            (Error BleErrBrEdrForbidden, fc)
+        elif paramsOff < 0 || paramsOff > View.length paramsBuf || hdr.ParamLen > View.length paramsBuf - paramsOff then
+            let fc = Faults.fail cur FaultKind.FaultBoundsExceeded
+            (Error BleErrBufferTooSmall, fc)
+        elif 3 + hdr.ParamLen > cur.Limit - cur.Offset || cur.Limit > View.length dst then
+            let fc = Faults.fail cur FaultKind.FaultBoundsExceeded
+            (Error BleErrBufferTooSmall, fc)
+        else
+            match validateEventEmbeddedOpcode hdr.EventCode paramsBuf paramsOff hdr.ParamLen with
+            | Error err ->
+                let fc = Faults.fail cur (bleErrorToFaultKind err)
+                (Error err, fc)
+            | Ok () ->
+                let c1 = Faults.writeOctet dst cur HCI_TYPE_EVT
+                let c2 = Faults.writeOctet dst c1 hdr.EventCode
+                let c3 = Faults.writeOctet dst c2 hdr.ParamLen
+                let c4 = Faults.writeFrom dst c3 paramsBuf paramsOff hdr.ParamLen
+                if Faults.isFaulted c4 then
+                    (Error (BleErrCursorFault c4.Fault), c4)
+                else
+                    (Ok (3 + hdr.ParamLen), c4)
+
+    let decodeHciEvent (src: ReadOnlyView<int>) (cur: Cursor) : Result<HciEventHeader * int, BleError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error (BleErrCursorFault cur.Fault), cur)
+        else
+            let (pktRaw, c1) = Faults.tryReadOctet src cur
+            if Faults.isFaulted c1 then
+                (Error (BleErrCursorFault c1.Fault), c1)
+            else
+                match tryDecodePacketType pktRaw with
+                | Error err ->
+                    let fc = Faults.fail c1 (bleErrorToFaultKind err)
+                    (Error err, fc)
+                | Ok ptype ->
+                    if ptype <> HciPacketType.HciEvent then
+                        let fc = Faults.fail c1 FaultKind.FaultProtocolViolation
+                        (Error (BleErrInvalidHciPacketType pktRaw), fc)
+                    else
+                        let (evtCode, c2) = Faults.tryReadOctet src c1
+                        let (paramLen, c3) = Faults.tryReadOctet src c2
+                        if Faults.isFaulted c3 then
+                            (Error (BleErrCursorFault c3.Fault), c3)
+                        elif evtCode < 0 || evtCode > 255 || paramLen < 0 || paramLen > 255 then
+                            let fc = Faults.fail c3 FaultKind.FaultInvalidSyntax
+                            (Error BleErrInvalidHciHeader, fc)
+                        elif not (isAllowedLeHciEventCode evtCode) then
+                            let fc = Faults.fail c3 FaultKind.FaultProtocolViolation
+                            (Error BleErrBrEdrForbidden, fc)
+                        elif paramLen > c3.Limit - c3.Offset then
+                            let fc = Faults.fail c3 FaultKind.FaultTruncated
+                            (Error (BleErrCursorFault FaultKind.FaultTruncated), fc)
+                        elif Faults.findInvalidOctetInRange src c3.Offset paramLen <> -1 then
+                            let fc = Faults.fail c3 FaultKind.FaultInvalidOctet
+                            (Error (BleErrCursorFault FaultKind.FaultInvalidOctet), fc)
+                        else
+                            let paramOff = c3.Offset
+                            match validateEventEmbeddedOpcode evtCode src paramOff paramLen with
+                            | Error err ->
+                                let fc = Faults.fail c3 (bleErrorToFaultKind err)
+                                (Error err, fc)
+                            | Ok () ->
+                                let c4 = Faults.advance c3 paramLen
+                                if Faults.isFaulted c4 then
+                                    (Error (BleErrCursorFault c4.Fault), c4)
+                                else
+                                    let hdr = { EventCode = evtCode; ParamLen = paramLen }
+                                    (Ok (hdr, paramOff), c4)
+
+    let createLinkSecurity (handle: int) : Result<BleLinkSecurityState, BleError> =
+        if handle < 0 || handle > HCI_MAX_LE_HANDLE then
+            Error BleErrInvalidHciHeader
+        else
+            Ok {
+                Handle = handle
+                TxPhy = BlePhy.PhyLe1M
+                RxPhy = BlePhy.PhyLe1M
+                SecurityLevel = 0
+                LocalMitmRequested = false
+                PeerMitmRequested = false
+                NegotiatedMaxKeySize = 0
+                ScState = BleScState.ScUnestablished
+                MitmState = BleMitmState.MitmNone
+                EncState = BleEncState.LinkUnencrypted
+                EncryptionKeyBytes = 0
+                Fault = FaultKind.FaultNone
+            }
+
+    /// Deterministically revoke all security credentials on re-pairing start or failed encryption/KNOB.
+    let revokeLinkSecurity (st: BleLinkSecurityState) (fault: FaultKind) : BleLinkSecurityState =
+        ensure (fun r -> r.EncState = BleEncState.LinkUnencrypted && r.ScState = BleScState.ScUnestablished && r.MitmState = BleMitmState.MitmNone && r.EncryptionKeyBytes = 0 && r.SecurityLevel = 0)
+        let actualFault =
+            if st.Fault <> FaultKind.FaultNone then st.Fault
+            else fault
+        {
+            Handle = st.Handle
+            TxPhy = st.TxPhy
+            RxPhy = st.RxPhy
+            SecurityLevel = 0
+            LocalMitmRequested = false
+            PeerMitmRequested = false
+            NegotiatedMaxKeySize = 0
+            ScState = BleScState.ScUnestablished
+            MitmState = BleMitmState.MitmNone
+            EncState = BleEncState.LinkUnencrypted
+            EncryptionKeyBytes = 0
+            Fault = actualFault
+        }
+
+    let isLinkEncrypted (st: BleLinkSecurityState) : bool =
+        st.EncState = BleEncState.LinkEncrypted
+
+    let isSecureConnectionsEstablished (st: BleLinkSecurityState) : bool =
+        st.ScState = BleScState.ScEstablished
+
+    let isMitmProtected (st: BleLinkSecurityState) : bool =
+        st.MitmState = BleMitmState.MitmAuthenticated
+
+    let isSecureConnectionReady (st: BleLinkSecurityState) : bool =
+        ensure (fun ok -> ok = false || (st.SecurityLevel = 4 && st.EncState = BleEncState.LinkEncrypted && st.ScState = BleScState.ScEstablished && st.EncryptionKeyBytes = 16 && st.Fault = FaultKind.FaultNone))
+        if st.Fault = FaultKind.FaultNone && st.SecurityLevel = 4 && st.EncState = BleEncState.LinkEncrypted && st.ScState = BleScState.ScEstablished && st.EncryptionKeyBytes = MIN_ENC_KEY_BYTES then
+            true
+        else
+            false
+
+    let negotiatePhy (st: BleLinkSecurityState) (txPhyRaw: int) (rxPhyRaw: int) : Result<BleLinkSecurityState, BleError> =
+        if st.Fault <> FaultKind.FaultNone then
+            Error (BleErrCursorFault st.Fault)
+        else
+            match tryDecodePhy txPhyRaw, tryDecodePhy rxPhyRaw with
+            | Ok txPhy, Ok rxPhy ->
+                Ok {
+                    Handle = st.Handle
+                    TxPhy = txPhy
+                    RxPhy = rxPhy
+                    SecurityLevel = st.SecurityLevel
+                    LocalMitmRequested = st.LocalMitmRequested
+                    PeerMitmRequested = st.PeerMitmRequested
+                    NegotiatedMaxKeySize = st.NegotiatedMaxKeySize
+                    ScState = st.ScState
+                    MitmState = st.MitmState
+                    EncState = st.EncState
+                    EncryptionKeyBytes = st.EncryptionKeyBytes
+                    Fault = FaultKind.FaultNone
+                }
+            | Error e, _ -> Error e
+            | _, Error e -> Error e
+
+    /// Shared SMP Pairing Request/Response parameter validation (Core 6.0 Vol 3 Part H sections 3.5.1, 3.6.1).
+    /// Allows CT2 (AuthReq bit 5, h7 function support); forbids BR/EDR transport, SMP LinkKey
+    /// cross-transport distribution bit (0x08 in Initiator/Responder key distribution),
+    /// Legacy Pairing (SC = 0), reserved bits, and Max Encryption Key Size <> 16 octets (KNOB).
+    let validateSmpParams
+        (authReq: int)
+        (maxEncKeySize: int)
+        (initKeyDist: int)
+        (respKeyDist: int)
+        (isBrEdrTransport: bool) : Result<bool, BleError> =
+        if isBrEdrTransport then
+            Error BleErrBrEdrForbidden
+        elif authReq < 0 || authReq > 255 || initKeyDist < 0 || initKeyDist > 255 || respKeyDist < 0 || respKeyDist > 255 then
+            Error BleErrInvalidHciHeader
+        elif (initKeyDist &&& SMP_KEYDIST_LINK_KEY) <> 0 || (respKeyDist &&& SMP_KEYDIST_LINK_KEY) <> 0 then
+            Error BleErrBrEdrForbidden
+        elif (initKeyDist &&& SMP_KEYDIST_RESERVED_MASK) <> 0 || (respKeyDist &&& SMP_KEYDIST_RESERVED_MASK) <> 0 then
+            Error BleErrInvalidHciHeader
+        elif (authReq &&& SMP_AUTH_RESERVED_MASK) <> 0 then
+            Error BleErrLegacyPairingForbidden
+        elif (authReq &&& SMP_AUTH_SC) = 0 then
+            Error BleErrLegacyPairingForbidden
+        elif maxEncKeySize < MIN_ENC_KEY_BYTES || maxEncKeySize > MIN_ENC_KEY_BYTES then
+            Error (BleErrWeakKeySize maxEncKeySize)
+        else
+            Ok ((authReq &&& SMP_AUTH_MITM) <> 0)
+
+    /// Step 1 of two-sided LE SMP negotiation: validate local Pairing Request.
+    /// Always revokes any prior encryption/SC credentials when re-pairing starts.
+    let beginSmpPairingRequest
+        (st: BleLinkSecurityState)
+        (authReq: int)
+        (maxEncKeySize: int)
+        (initKeyDist: int)
+        (respKeyDist: int)
+        (isBrEdrTransport: bool) : Result<BleLinkSecurityState, BleError> * BleLinkSecurityState =
+        let revoked = revokeLinkSecurity st FaultKind.FaultNone
+        if st.Fault <> FaultKind.FaultNone then
+            (Error (BleErrCursorFault st.Fault), revoked)
+        else
+            match validateSmpParams authReq maxEncKeySize initKeyDist respKeyDist isBrEdrTransport with
+            | Error err -> (Error err, revoked)
+            | Ok localMitm ->
+                let nextSt = {
+                    Handle = revoked.Handle
+                    TxPhy = revoked.TxPhy
+                    RxPhy = revoked.RxPhy
+                    SecurityLevel = 1
+                    LocalMitmRequested = localMitm
+                    PeerMitmRequested = false
+                    NegotiatedMaxKeySize = MIN_ENC_KEY_BYTES
+                    ScState = BleScState.ScUnestablished
+                    MitmState = BleMitmState.MitmNone
+                    EncState = BleEncState.LinkUnencrypted
+                    EncryptionKeyBytes = 0
+                    Fault = FaultKind.FaultNone
+                }
+                (Ok nextSt, nextSt)
+
+    /// Step 2 of two-sided LE SMP negotiation: validate peer Pairing Response after local Pairing Request.
+    /// Does NOT yet establish SecureConnections or MitmProtected until explicit pairing completion.
+    let applySmpPairingResponse
+        (st: BleLinkSecurityState)
+        (authReq: int)
+        (maxEncKeySize: int)
+        (initKeyDist: int)
+        (respKeyDist: int)
+        (isBrEdrTransport: bool) : Result<BleLinkSecurityState, BleError> * BleLinkSecurityState =
+        let revoked = revokeLinkSecurity st FaultKind.FaultNone
+        if st.Fault <> FaultKind.FaultNone then
+            (Error (BleErrCursorFault st.Fault), revoked)
+        elif st.SecurityLevel <> 1 || st.NegotiatedMaxKeySize <> MIN_ENC_KEY_BYTES then
+            (Error BleErrInvalidState, revoked)
+        else
+            match validateSmpParams authReq maxEncKeySize initKeyDist respKeyDist isBrEdrTransport with
+            | Error err -> (Error err, revoked)
+            | Ok peerMitm ->
+                let nextSt = {
+                    Handle = st.Handle
+                    TxPhy = st.TxPhy
+                    RxPhy = st.RxPhy
+                    SecurityLevel = 2
+                    LocalMitmRequested = st.LocalMitmRequested
+                    PeerMitmRequested = peerMitm
+                    NegotiatedMaxKeySize = MIN_ENC_KEY_BYTES
+                    ScState = BleScState.ScUnestablished
+                    MitmState = BleMitmState.MitmNone
+                    EncState = BleEncState.LinkUnencrypted
+                    EncryptionKeyBytes = 0
+                    Fault = FaultKind.FaultNone
+                }
+                (Ok nextSt, nextSt)
+
+    /// Step 3 of two-sided LE SMP negotiation: record completion of LE Secure Connections pairing
+    /// after DHKey check and optional authenticated MITM verification (Numeric Comparison / Passkey / OOB).
+    let completeSmpPairing
+        (st: BleLinkSecurityState)
+        (authenticatedMitmVerified: bool)
+        (pairingSucceeded: bool) : Result<BleLinkSecurityState, BleError> * BleLinkSecurityState =
+        let revoked = revokeLinkSecurity st FaultKind.FaultNone
+        if st.Fault <> FaultKind.FaultNone then
+            (Error (BleErrCursorFault st.Fault), revoked)
+        elif st.SecurityLevel <> 2 || st.NegotiatedMaxKeySize <> MIN_ENC_KEY_BYTES then
+            (Error BleErrInvalidState, revoked)
+        elif not pairingSucceeded then
+            (Error BleErrLegacyPairingForbidden, revoked)
+        else
+            let mitmState =
+                if authenticatedMitmVerified && st.LocalMitmRequested && st.PeerMitmRequested then
+                    BleMitmState.MitmAuthenticated
+                else
+                    BleMitmState.MitmNone
+            let nextSt = {
+                Handle = st.Handle
+                TxPhy = st.TxPhy
+                RxPhy = st.RxPhy
+                SecurityLevel = 3
+                LocalMitmRequested = st.LocalMitmRequested
+                PeerMitmRequested = st.PeerMitmRequested
+                NegotiatedMaxKeySize = MIN_ENC_KEY_BYTES
+                ScState = BleScState.ScEstablished
+                MitmState = mitmState
+                EncState = BleEncState.LinkUnencrypted
+                EncryptionKeyBytes = 0
+                Fault = FaultKind.FaultNone
+            }
+            (Ok nextSt, nextSt)
+
+    /// Apply LE HCI Encryption Change transition with strict 16-octet key size enforcement.
+    /// On ANY error (KNOB < 16 bytes, encryption disable, BR/EDR link, uncompleted SC pairing),
+    /// revokes previously accepted security credentials and returns the revoked state + sticky Cursor.Fault.
+    let applyEncryptionChange
+        (st: BleLinkSecurityState)
+        (encEnabled: int)
+        (keySizeBytes: int)
+        (isBrEdrLink: bool)
+        (cur: Cursor) : Result<BleLinkSecurityState, BleError> * BleLinkSecurityState * Cursor =
+        if Faults.isFaulted cur then
+            let revoked = revokeLinkSecurity st cur.Fault
+            (Error (BleErrCursorFault cur.Fault), revoked, cur)
+        elif st.Fault <> FaultKind.FaultNone then
+            let fc = Faults.fail cur st.Fault
+            let revoked = revokeLinkSecurity st st.Fault
+            (Error (BleErrCursorFault st.Fault), revoked, fc)
+        elif isBrEdrLink || encEnabled = 2 then
+            let fc = Faults.fail cur FaultKind.FaultProtocolViolation
+            let revoked = revokeLinkSecurity st FaultKind.FaultProtocolViolation
+            (Error BleErrBrEdrForbidden, revoked, fc)
+        elif st.ScState <> BleScState.ScEstablished || st.SecurityLevel < 3 then
+            let fc = Faults.fail cur FaultKind.FaultProtocolViolation
+            let revoked = revokeLinkSecurity st FaultKind.FaultProtocolViolation
+            (Error BleErrLegacyPairingForbidden, revoked, fc)
+        elif st.NegotiatedMaxKeySize <> MIN_ENC_KEY_BYTES then
+            let fc = Faults.fail cur FaultKind.FaultProtocolViolation
+            let revoked = revokeLinkSecurity st FaultKind.FaultProtocolViolation
+            (Error (BleErrWeakKeySize st.NegotiatedMaxKeySize), revoked, fc)
+        elif encEnabled <> 1 then
+            let fc = Faults.fail cur FaultKind.FaultProtocolViolation
+            let revoked = revokeLinkSecurity st FaultKind.FaultProtocolViolation
+            (Error BleErrLegacyPairingForbidden, revoked, fc)
+        elif keySizeBytes < MIN_ENC_KEY_BYTES || keySizeBytes > MIN_ENC_KEY_BYTES then
+            let fc = Faults.fail cur FaultKind.FaultProtocolViolation
+            let revoked = revokeLinkSecurity st FaultKind.FaultProtocolViolation
+            (Error (BleErrWeakKeySize keySizeBytes), revoked, fc)
+        else
+            let nextSt = {
+                Handle = st.Handle
+                TxPhy = st.TxPhy
+                RxPhy = st.RxPhy
+                SecurityLevel = 4
+                LocalMitmRequested = st.LocalMitmRequested
+                PeerMitmRequested = st.PeerMitmRequested
+                NegotiatedMaxKeySize = MIN_ENC_KEY_BYTES
+                ScState = BleScState.ScEstablished
+                MitmState = st.MitmState
+                EncState = BleEncState.LinkEncrypted
+                EncryptionKeyBytes = MIN_ENC_KEY_BYTES
+                Fault = FaultKind.FaultNone
+            }
+            (Ok nextSt, nextSt, cur)
+
+    /// Decode and apply LE HCI Encryption Change v2 event (Event Code 0x59, Core 5.3+/6.0 Vol 4 Part E section 7.7.8).
+    /// Wire params (5 bytes): [Status: u8][Connection_Handle: u16 LE][Encryption_Enabled: u8][Encryption_Key_Size: u8].
+    /// Per Core 6.0 HCI section 7.7.8, Encryption_Key_Size applies to BR/EDR only and MUST be ignored on LE links;
+    /// LE 16-octet key-size enforcement comes strictly from completed two-sided SMP negotiation (st.NegotiatedMaxKeySize = 16).
+    /// Fails closed with credential revocation on non-zero status, mismatched handle, encEnabled <> 1, or unnegotiated key size.
+    let applyHciEncryptionChangeV2Event
+        (st: BleLinkSecurityState)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor) : Result<BleLinkSecurityState, BleError> * BleLinkSecurityState * Cursor =
+        let (evtRes, cAfterEvt) = decodeHciEvent src cur
+        match evtRes with
+        | Error err ->
+            let fk = bleErrorToFaultKind err
+            let revoked = revokeLinkSecurity st fk
+            (Error err, revoked, cAfterEvt)
+        | Ok (hdr, paramOff) ->
+            if hdr.EventCode <> HCI_EVT_ENCRYPTION_CHANGE_V2 || hdr.ParamLen <> 5 then
+                let fc = Faults.fail cAfterEvt FaultKind.FaultInvalidSyntax
+                let revoked = revokeLinkSecurity st FaultKind.FaultInvalidSyntax
+                (Error BleErrInvalidHciHeader, revoked, fc)
+            else
+                let status = src.[paramOff] &&& 255
+                let handle = ((src.[paramOff + 1] &&& 255) ||| ((src.[paramOff + 2] &&& 255) <<< 8)) &&& 4095
+                let encEnabled = src.[paramOff + 3] &&& 255
+                if status <> 0 || handle <> st.Handle then
+                    let fc = Faults.fail cAfterEvt FaultKind.FaultProtocolViolation
+                    let revoked = revokeLinkSecurity st FaultKind.FaultProtocolViolation
+                    (Error BleErrInvalidHciHeader, revoked, fc)
+                else
+                    // Per Core 6.0 HCI section 7.7.8, ignore wire Encryption_Key_Size (paramOff + 4) on LE connections
+                    // and enforce the two-sided SMP negotiated 16-octet key size (st.NegotiatedMaxKeySize).
+                    applyEncryptionChange st encEnabled st.NegotiatedMaxKeySize false cAfterEvt
+
+    /// Decode and apply LE HCI Encryption Change v1 event (Event Code 0x08, Core 6.0 Vol 4 Part E section 7.7.8)
+    /// paired with the completed two-sided SMP negotiated key size (must be 16 octets).
+    /// Wire params (4 bytes): [Status: u8][Connection_Handle: u16 LE][Encryption_Enabled: u8].
+    let applyHciEncryptionChangeV1Event
+        (st: BleLinkSecurityState)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor) : Result<BleLinkSecurityState, BleError> * BleLinkSecurityState * Cursor =
+        let (evtRes, cAfterEvt) = decodeHciEvent src cur
+        match evtRes with
+        | Error err ->
+            let fk = bleErrorToFaultKind err
+            let revoked = revokeLinkSecurity st fk
+            (Error err, revoked, cAfterEvt)
+        | Ok (hdr, paramOff) ->
+            if hdr.EventCode <> HCI_EVT_ENCRYPTION_CHANGE_V1 || hdr.ParamLen <> 4 then
+                let fc = Faults.fail cAfterEvt FaultKind.FaultInvalidSyntax
+                let revoked = revokeLinkSecurity st FaultKind.FaultInvalidSyntax
+                (Error BleErrInvalidHciHeader, revoked, fc)
+            else
+                let status = src.[paramOff] &&& 255
+                let handle = ((src.[paramOff + 1] &&& 255) ||| ((src.[paramOff + 2] &&& 255) <<< 8)) &&& 4095
+                let encEnabled = src.[paramOff + 3] &&& 255
+                if status <> 0 || handle <> st.Handle then
+                    let fc = Faults.fail cAfterEvt FaultKind.FaultProtocolViolation
+                    let revoked = revokeLinkSecurity st FaultKind.FaultProtocolViolation
+                    (Error BleErrInvalidHciHeader, revoked, fc)
+                else
+                    applyEncryptionChange st encEnabled st.NegotiatedMaxKeySize false cAfterEvt

@@ -1,0 +1,2016 @@
+///{ Stratum 2B (Link/Radio/Ble): Layer 3 GAP Extended Advertising (ADV_EXT_IND / AUX_ADV_IND /
+     AUX_CHAIN_IND, Core 6.0 Vol 6 Part B sections 2.3.1.5..2.3.1.6 Tables 2.4, 2.5, 2.7 & section 2.3.4),
+     GATT bounded flat SoA attribute/characteristic-declaration/per-client CCCD & per-(ClientId, BearerId)
+     indication table (ATT section 3.3.3) enforcing mandatory EATT encryption and LE Secure Connections
+     (SC = 1) with zero per-PDU heap allocation, and Post-Quantum BAREWire Session Overlay over L2CAP ECFC
+     (ML-KEM-768 FIPS 203 session establishment + ML-DSA-65 FIPS 204 / FN-DSA-512 FIPS 206 IPD + 64-entry
+     anti-replay window + SHA-256 peer-key binding; Fidelity.Transport #43, TR-002..TR-005, TR-010, TR-013).
+}///
+module Fidelity.Transport.Link.Radio.Ble.BleGapGattPq
+
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Framing.BareEnvelopeFramer
+open Fidelity.Transport.Link.Radio.Ble.BleHciPolicy
+open Fidelity.Transport.Link.Radio.Ble.BleL2capEatt
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Hash.Sha256
+open Fidelity.Cryptography.Hash.Shake
+open Fidelity.Cryptography.Kem.Contracts
+open Fidelity.Cryptography.Kem.MlKem
+open Fidelity.Cryptography.Random.Drbg
+open Fidelity.Cryptography.Signature.FnDsaFixedPoint
+
+// =========================================================================
+// 1. GAP Extended Advertising (Core 6.0 Vol 6 Part B Tables 2.4..2.5, 2.3.4)
+// =========================================================================
+
+/// Explicit Extended Advertising PDU type governing Core 6.0 Link Layer Tables 2.4..2.5 field rules.
+type ExtAdvPduType =
+    | PduAdvExtInd = 0
+    | PduAuxAdvInd = 1
+    | PduAuxChainInd = 2
+
+/// Decoded zero-copy Extended Advertising PDU descriptor referencing offsets in caller's src buffer.
+type ExtAdvHeader : struct = {
+    PduType: ExtAdvPduType
+    AdvMode: int
+    ExtHeaderLen: int
+    Flags: int
+    HasAdvA: bool
+    AdvAOff: int
+    HasTargetA: bool
+    TargetAOff: int
+    HasCteInfo: bool
+    CteInfo: int
+    HasAdi: bool
+    Adi: int
+    HasAuxPtr: bool
+    AuxPtrOff: int
+    HasSyncInfo: bool
+    SyncInfoOff: int
+    HasTxPower: bool
+    TxPower: int
+    AcadOff: int
+    AcadLen: int
+    AdvDataOff: int
+    AdvDataLen: int
+    TotalPayloadLen: int
+}
+    invariant (0 <= AdvMode && AdvMode <= 2 && 0 <= ExtHeaderLen && ExtHeaderLen <= 63 && 0 <= Flags && Flags <= 127 && 0 <= AdvAOff && 0 <= TargetAOff && 0 <= CteInfo && CteInfo <= 255 && 0 <= Adi && Adi <= 65535 && 0 <= AuxPtrOff && 0 <= SyncInfoOff && 0 <= TxPower && TxPower <= 255 && 0 <= AcadOff && 0 <= AcadLen && 0 <= AdvDataOff && 0 <= AdvDataLen && 1 <= TotalPayloadLen && TotalPayloadLen <= 255 && ExtHeaderLen < TotalPayloadLen && AdvDataLen < TotalPayloadLen)
+
+/// Stateful zero-allocation Extended Advertising chain reassembler (AUX_ADV_IND -> 0..N AUX_CHAIN_IND).
+/// Tracks ADI continuity across chained PDUs, copies AdvData into caller-owned chainBuf,
+/// and enforces complete GAP AD LTV validation (allowFragmented = false) on the final PDU (HasAuxPtr = false).
+type ExtAdvChainState : struct = {
+    ExpectedAdi: int
+    AssembledLen: int
+    ExpectingChain: bool
+}
+    invariant (0 <= ExpectedAdi && ExpectedAdi <= 65535 && 0 <= AssembledLen && AssembledLen <= 1650)
+
+// =========================================================================
+// 2. GATT Bounded Flat Primitive SoA Table (Zero Per-PDU Heap Allocation)
+// =========================================================================
+
+/// Flat Struct-of-Arrays (SoA) GATT service/characteristic/CCCD/indication table preallocated once.
+/// Includes mandatory 0x2803 characteristic declarations, per-(ClientId, CharValueHandle) CCCD
+/// isolation, and per-(ClientId, BearerId) outstanding indication confirmation tracking (ATT section 3.3.3).
+/// Steady-state ATT PDU handling performs zero heap allocations.
+type BleGattTable = {
+    MaxEntries: int
+    MaxValLen: int
+    MaxCccdSlots: int
+    MaxIndSlots: int
+    Count: int
+    LastHandle: int
+    Handles: int array
+    Uuids16: int array
+    Kinds: int array
+    Perms: int array
+    ParentCharHandles: int array
+    ValueLens: int array
+    ValueSlab: int array
+    CccdClientIds: int array
+    CccdCharHandles: int array
+    CccdValues: int array
+    IndPendingClientIds: int array
+    IndPendingBearerIds: int array
+    IndPendingCharHandles: int array
+}
+    invariant (1 <= MaxEntries && MaxEntries <= 64 && 5 <= MaxValLen && MaxValLen <= 512 && MaxCccdSlots = 64 && MaxIndSlots = 64 && 0 <= Count && Count <= MaxEntries && 0 <= LastHandle && LastHandle <= 65535)
+
+// =========================================================================
+// 3. Post-Quantum BAREWire Session Overlay over L2CAP ECFC (TR-013)
+// =========================================================================
+
+/// Explicit PQ anti-replay enforcement mode tracked statically by ProofKernel.
+type PqReplayMode =
+    | ReplayDisabled = 0
+    | ReplayWindow64 = 1
+
+/// Pure sans-IO Post-Quantum BAREWire session layered over an L2CAP ECFC channel.
+/// Struct invariant statically mandates non-None PQ authentication (ML-DSA-65 or FN-DSA-512),
+/// enabled 64-entry anti-replay window, non-zero 32-bit SessionId and SessionEpoch (1..4294967295),
+/// and positive NextTxSeq. Stores the 32-byte SHA-256 peer public-key fingerprint across 8 unsigned
+/// 32-bit words (zero heap allocation) verified at runtime on every received K-frame.
+type BlePqSession : struct = {
+    EnvCfg: BareEnvelopeConfig
+    AuthAlg: PqAuthAlgorithm
+    ReplayMode: PqReplayMode
+    Channel: BleEcfcChannel
+    ReplayWin: ReplayWindow
+    SessionId: int
+    SessionEpoch: int
+    PeerKeyHash0: int
+    PeerKeyHash1: int
+    PeerKeyHash2: int
+    PeerKeyHash3: int
+    PeerKeyHash4: int
+    PeerKeyHash5: int
+    PeerKeyHash6: int
+    PeerKeyHash7: int
+    NextTxSeq: int
+}
+    invariant (AuthAlg <> PqAuthAlgorithm.PqAuthNone && ReplayMode = PqReplayMode.ReplayWindow64 && 1 <= SessionId && SessionId <= 4294967295 && 1 <= SessionEpoch && SessionEpoch <= 4294967295 && NextTxSeq >= 1)
+
+/// Outcome of feeding one L2CAP ECFC K-frame into a Post-Quantum BAREWire overlay session.
+type BlePqRxOutcome =
+    | BlePqNeedMore of int
+    | BlePqMessage of BareEnvelopeHeader
+    | BlePqError of BleError
+
+signature
+    val extAdvMaxPayloadBytes () : int
+    val extFlagAdvA () : int
+    val extFlagTargetA () : int
+    val extFlagCteInfo () : int
+    val extFlagAdi () : int
+    val extFlagAuxPtr () : int
+    val extFlagSyncInfo () : int
+    val extFlagTxPower () : int
+    val gattPermRead () : int
+    val gattPermWrite () : int
+    val gattPermNotify () : int
+    val gattPermIndicate () : int
+    val gattPermRequireScEnc () : int
+    val gattKindService () : int
+    val gattKindCharacteristic () : int
+    val gattKindCccd () : int
+    val gattKindCharDecl () : int
+    val validateAdStructures (src: ReadOnlyView<int>) (off: int) (len: int) (allowFragmented: bool) : Result<unit, BleError>
+    val encodeExtAdvInto
+        (pduType: ExtAdvPduType)
+        (advMode: int)
+        (flags: int)
+        (advA: ReadOnlyView<int>)
+        (targetA: ReadOnlyView<int>)
+        (cteInfo: int)
+        (adi: int)
+        (auxPtr: ReadOnlyView<int>)
+        (syncInfo: ReadOnlyView<int>)
+        (txPower: int)
+        (acad: ReadOnlyView<int>)
+        (acadOff: int)
+        (acadLen: int)
+        (advData: ReadOnlyView<int>)
+        (advDataOff: int)
+        (advDataLen: int)
+        (dst: View<int>)
+        (cur: Cursor) : Result<int, BleError> * Cursor
+    val decodeExtAdv (pduType: ExtAdvPduType) (src: ReadOnlyView<int>) (cur: Cursor) : Result<ExtAdvHeader, BleError> * Cursor
+    val createExtAdvChainState () : ExtAdvChainState
+    val decodeExtAdvChainInto (st: ExtAdvChainState) (pduType: ExtAdvPduType) (src: ReadOnlyView<int>) (cur: Cursor) (chainBuf: View<int>) : Result<ExtAdvHeader * ExtAdvChainState * bool, BleError> * Cursor
+    val createGattTable (maxEntries: int) (maxValLen: int) : Result<BleGattTable, BleError>
+    val gattAddService (tbl: BleGattTable) (handle: int) (serviceUuid16: int) : Result<BleGattTable, BleError>
+    val gattAddCharacteristic (tbl: BleGattTable) (declHandle: int) (valueHandle: int) (charUuid16: int) (perms: int) (initVal: ReadOnlyView<int>) (initOff: int) (initLen: int) : Result<BleGattTable, BleError>
+    val gattAddCccDescriptor (tbl: BleGattTable) (handle: int) (charValueHandle: int) (perms: int) : Result<BleGattTable, BleError>
+    val gattFindHandle (tbl: BleGattTable) (handle: int) : int
+    val gattGetCccConfig (tbl: BleGattTable) (clientId: int) (charValueHandle: int) : Result<int, BleError>
+    val gattIsIndicationPending (tbl: BleGattTable) (clientId: int) (bearerId: int) : bool
+    val gattReadValueInto (tbl: BleGattTable) (clientId: int) (linkSec: BleLinkSecurityState) (cfg: EattBearerConfig) (handle: int) (dst: View<int>) (dstOff: int) : Result<int, BleError>
+    val gattWriteValue (tbl: BleGattTable) (clientId: int) (linkSec: BleLinkSecurityState) (cfg: EattBearerConfig) (handle: int) (src: ReadOnlyView<int>) (srcOff: int) (srcLen: int) : Result<unit, BleError>
+    val gattHandleAttPduInto (tbl: BleGattTable) (clientId: int) (bearerId: int) (linkSec: BleLinkSecurityState) (cfg: EattBearerConfig) (reqSrc: ReadOnlyView<int>) (reqCur: Cursor) (rspDst: View<int>) (rspCur: Cursor) : Result<int * EattBearerConfig, BleError> * Cursor * Cursor
+    val gattBuildNotificationInto (tbl: BleGattTable) (clientId: int) (bearerId: int) (linkSec: BleLinkSecurityState) (cfg: EattBearerConfig) (charHandle: int) (cccdHandle: int) (dst: View<int>) (cur: Cursor) : Result<int, BleError> * Cursor
+    val createPqOverlayConfig (maxFrameBytes: int) (alg: PqAuthAlgorithm) : Result<BareEnvelopeConfig, BleError>
+    val createPqSession (envCfg: BareEnvelopeConfig) (ch: BleEcfcChannel) (sessionId: int) (sessionEpoch: int) (peerPk: ReadOnlyView<int>) : Result<BlePqSession, BleError>
+    val establishPqSessionMlKem768Initiator
+        (envCfg: BareEnvelopeConfig)
+        (ch: BleEcfcChannel)
+        (sessionEpoch: int)
+        (peerKemEk: ReadOnlyView<int>)
+        (mSeed32: ReadOnlyView<int>)
+        (peerSigPk: ReadOnlyView<int>)
+        (ctOut: View<int>)
+        (sessionKeyOut32: View<int>) : Result<BlePqSession, BleError>
+    val establishPqSessionMlKem768Responder
+        (envCfg: BareEnvelopeConfig)
+        (ch: BleEcfcChannel)
+        (sessionEpoch: int)
+        (localKemDk: ReadOnlyView<int>)
+        (ct: ReadOnlyView<int>)
+        (peerSigPk: ReadOnlyView<int>)
+        (sessionKeyOut32: View<int>) : Result<BlePqSession, BleError>
+    val sendPqMlDsa65OverEcfcInto
+        (sess: BlePqSession)
+        (kind: int)
+        (payload: ReadOnlyView<int>)
+        (payloadOff: int)
+        (payloadLen: int)
+        (sk: ReadOnlyView<int>)
+        (rnd32: ReadOnlyView<int>)
+        (sduScratch: View<int>)
+        (txDst: View<int>)
+        (txCur: Cursor) : Result<BlePqSession * int, BleError> * Cursor
+    val sendPqFnDsa512OverEcfcInto
+        (sess: BlePqSession)
+        (kind: int)
+        (payload: ReadOnlyView<int>)
+        (payloadOff: int)
+        (payloadLen: int)
+        (ek: FnDsaExpandedKey)
+        (drbg: CtrDrbgState)
+        (scratch: FnDsaSignScratch)
+        (sduScratch: View<int>)
+        (txDst: View<int>)
+        (txCur: Cursor) : Result<BlePqSession * int, BleError> * Cursor
+    val receivePqKFrame
+        (sess: BlePqSession)
+        (peerPk: ReadOnlyView<int>)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor)
+        (rxSduBuf: View<int>)
+        (bareStagingBuf: View<int>) : BlePqRxOutcome * BlePqSession * Cursor
+end
+module BleGapGattPq : gradeZero =
+    let literal EXT_ADV_MAX_PAYLOAD = 255
+    let literal EXT_ADV_MAX_CHAIN_DATA = 1650
+    let literal EXT_FLAG_ADVA = 1
+    let literal EXT_FLAG_TARGETA = 2
+    let literal EXT_FLAG_CTEINFO = 4
+    let literal EXT_FLAG_ADI = 8
+    let literal EXT_FLAG_AUXPTR = 16
+    let literal EXT_FLAG_SYNCINFO = 32
+    let literal EXT_FLAG_TXPOWER = 64
+    let literal EXT_FLAG_RFU = 128
+
+    let literal AD_TYPE_FLAGS = 1
+    let literal AD_FLAG_BREDR_NOT_SUPPORTED = 4
+    let literal AD_FLAG_SIMULTANEOUS_BREDR_MASK = 24
+
+    let literal GATT_PERM_READ = 1
+    let literal GATT_PERM_WRITE = 2
+    let literal GATT_PERM_NOTIFY = 4
+    let literal GATT_PERM_INDICATE = 8
+    let literal GATT_PERM_REQUIRE_SC_ENC = 16
+
+    let literal GATT_KIND_SERVICE = 0
+    let literal GATT_KIND_CHAR = 1
+    let literal GATT_KIND_CCCD = 2
+    let literal GATT_KIND_CHAR_DECL = 3
+
+    let literal GATT_UUID_PRIMARY_SERVICE = 10240
+    let literal GATT_UUID_CHAR_DECL = 10243
+    let literal GATT_UUID_CCCD = 10498
+    let literal MAX_CCCD_SLOTS = 64
+    let literal MAX_IND_SLOTS = 64
+    let literal MAX_U32 = 4294967295
+    let literal MAX_SEQ = 4611686018427387903
+
+    let extAdvMaxPayloadBytes () : int = EXT_ADV_MAX_PAYLOAD
+    let extFlagAdvA () : int = EXT_FLAG_ADVA
+    let extFlagTargetA () : int = EXT_FLAG_TARGETA
+    let extFlagCteInfo () : int = EXT_FLAG_CTEINFO
+    let extFlagAdi () : int = EXT_FLAG_ADI
+    let extFlagAuxPtr () : int = EXT_FLAG_AUXPTR
+    let extFlagSyncInfo () : int = EXT_FLAG_SYNCINFO
+    let extFlagTxPower () : int = EXT_FLAG_TXPOWER
+
+    let gattPermRead () : int = GATT_PERM_READ
+    let gattPermWrite () : int = GATT_PERM_WRITE
+    let gattPermNotify () : int = GATT_PERM_NOTIFY
+    let gattPermIndicate () : int = GATT_PERM_INDICATE
+    let gattPermRequireScEnc () : int = GATT_PERM_REQUIRE_SC_ENC
+
+    let gattKindService () : int = GATT_KIND_SERVICE
+    let gattKindCharacteristic () : int = GATT_KIND_CHAR
+    let gattKindCccd () : int = GATT_KIND_CCCD
+    let gattKindCharDecl () : int = GATT_KIND_CHAR_DECL
+
+    let fixedExtFieldsLen (flags: int) : int =
+        ensure (fun n -> 0 <= n && n <= 37)
+        let f0 = if (flags &&& EXT_FLAG_ADVA) <> 0 then 6 else 0
+        let f1 = if (flags &&& EXT_FLAG_TARGETA) <> 0 then 6 else 0
+        let f2 = if (flags &&& EXT_FLAG_CTEINFO) <> 0 then 1 else 0
+        let f3 = if (flags &&& EXT_FLAG_ADI) <> 0 then 2 else 0
+        let f4 = if (flags &&& EXT_FLAG_AUXPTR) <> 0 then 3 else 0
+        let f5 = if (flags &&& EXT_FLAG_SYNCINFO) <> 0 then 18 else 0
+        let f6 = if (flags &&& EXT_FLAG_TXPOWER) <> 0 then 1 else 0
+        f0 + f1 + f2 + f3 + f4 + f5 + f6
+
+    /// Validate AuxPtr 3-byte field (Core 6.0 Vol 6 Part B section 2.3.4.5):
+    /// valid octets, Channel Index in 0..36, and AUX_PHY in 0..2 (1M, 2M, Coded).
+    let validateAuxPtr (src: ReadOnlyView<int>) (off: int) : Result<unit, BleError> =
+        if off < 0 || off > View.length src || 3 > View.length src - off then
+            Error BleErrBufferTooSmall
+        elif Faults.findInvalidOctetInRange src off 3 <> -1 then
+            Error (BleErrCursorFault FaultKind.FaultInvalidOctet)
+        else
+            let b0 = src.[off] &&& 255
+            let b2 = src.[off + 2] &&& 255
+            let chanIdx = b0 &&& 63
+            let auxPhy = (b2 >>> 5) &&& 7
+            if chanIdx > 36 || auxPhy > 2 then
+                Error BleErrInvalidAdvHeader
+            else
+                Ok ()
+
+    /// Validate SyncInfo 18-byte field (Core 6.0 Vol 6 Part B section 2.3.4.6):
+    /// valid octets and Interval >= 6 (non-zero, >= 7.5 ms).
+    let validateSyncInfo (src: ReadOnlyView<int>) (off: int) : Result<unit, BleError> =
+        if off < 0 || off > View.length src || 18 > View.length src - off then
+            Error BleErrBufferTooSmall
+        elif Faults.findInvalidOctetInRange src off 18 <> -1 then
+            Error (BleErrCursorFault FaultKind.FaultInvalidOctet)
+        else
+            let interval = (src.[off + 2] &&& 255) ||| ((src.[off + 3] &&& 255) <<< 8)
+            if interval < 6 then
+                Error BleErrInvalidAdvHeader
+            else
+                Ok ()
+
+    /// Enforce Core 6.0 Link Layer Tables 2.4, 2.5, 2.7 legal field combinations per PDU type and AdvMode.
+    let validateExtAdvLayout (pduType: ExtAdvPduType) (advMode: int) (flags: int) (acadLen: int) (advDataLen: int) : Result<unit, BleError> =
+        let hasAdvA = (flags &&& EXT_FLAG_ADVA) <> 0
+        let hasTargetA = (flags &&& EXT_FLAG_TARGETA) <> 0
+        let hasCte = (flags &&& EXT_FLAG_CTEINFO) <> 0
+        let hasAdi = (flags &&& EXT_FLAG_ADI) <> 0
+        let hasAuxPtr = (flags &&& EXT_FLAG_AUXPTR) <> 0
+        let hasSyncInfo = (flags &&& EXT_FLAG_SYNCINFO) <> 0
+        if advMode < 0 || advMode > 2 || flags < 0 || flags > 127 || (flags &&& EXT_FLAG_RFU) <> 0 then
+            Error BleErrInvalidAdvHeader
+        elif pduType = ExtAdvPduType.PduAdvExtInd then
+            // Table 2.4: ADV_EXT_IND never carries AdvData, SyncInfo, ACAD, or CTEInfo.
+            if advDataLen > 0 || acadLen > 0 || hasSyncInfo || hasCte then
+                Error BleErrInvalidAdvHeader
+            elif advMode = 1 || advMode = 2 then
+                // Connectable or scannable ADV_EXT_IND must carry AuxPtr + ADI and must NOT carry AdvA or TargetA.
+                if (not hasAuxPtr) || (not hasAdi) || hasAdvA || hasTargetA then
+                    Error BleErrInvalidAdvHeader
+                else
+                    Ok ()
+            else
+                // Non-connectable non-scannable ADV_EXT_IND (Table 2.4):
+                // With AuxPtr -> ADI mandatory, AdvA/TargetA prohibited;
+                // Without AuxPtr -> AdvA mandatory, ADI prohibited.
+                if hasAuxPtr && ((not hasAdi) || hasAdvA || hasTargetA) then
+                    Error BleErrInvalidAdvHeader
+                elif (not hasAuxPtr) && ((not hasAdvA) || hasAdi) then
+                    Error BleErrInvalidAdvHeader
+                else
+                    Ok ()
+        elif pduType = ExtAdvPduType.PduAuxAdvInd then
+            // Table 2.5: AUX_ADV_IND never carries CTEInfo and always requires ADI.
+            if hasCte || (not hasAdi) then
+                Error BleErrInvalidAdvHeader
+            elif advMode = 1 then
+                // Connectable AUX_ADV_IND: AdvA + ADI mandatory; AuxPtr and SyncInfo prohibited.
+                if (not hasAdvA) || hasAuxPtr || hasSyncInfo then
+                    Error BleErrInvalidAdvHeader
+                else
+                    Ok ()
+            elif advMode = 2 then
+                // Scannable AUX_ADV_IND: AdvA + ADI mandatory; AuxPtr, SyncInfo, and AdvData prohibited.
+                if (not hasAdvA) || hasAuxPtr || hasSyncInfo || advDataLen > 0 then
+                    Error BleErrInvalidAdvHeader
+                else
+                    Ok ()
+            else
+                Ok ()
+        elif pduType = ExtAdvPduType.PduAuxChainInd then
+            // Table 2.7: AUX_CHAIN_IND is always AdvMode = 0 and prohibits AdvA, TargetA, SyncInfo, CTEInfo, and ACAD.
+            if advMode <> 0 || hasAdvA || hasTargetA || hasSyncInfo || hasCte || acadLen > 0 then
+                Error BleErrInvalidAdvHeader
+            else
+                Ok ()
+        else
+            Error BleErrInvalidAdvHeader
+
+    /// Validate GAP AD structures (Core 6.0 Vol 3 Part C section 11).
+    /// A 0x00 length octet is accepted ONLY when ALL remaining bytes are 0x00 padding.
+    /// Rejects AD Flags lacking BR/EDR Not Supported (0x04) or setting Simultaneous BR/EDR bits (0x08/0x10).
+    /// When allowFragmented = true, a trailing partial AD structure continuing into AUX_CHAIN_IND is allowed.
+    let validateAdStructures (src: ReadOnlyView<int>) (off: int) (len: int) (allowFragmented: bool) : Result<unit, BleError> =
+        if off < 0 || len < 0 || off > View.length src || len > View.length src - off then
+            Error BleErrBufferTooSmall
+        elif Faults.findInvalidOctetInRange src off len <> -1 then
+            Error (BleErrCursorFault FaultKind.FaultInvalidOctet)
+        else
+            let mutable pos = 0
+            let mutable iter = 0
+            let mutable failed = false
+            let mutable errOut = BleErrInvalidAdvHeader
+            while pos < len && iter < len && not failed do
+                invariant (0 <= iter && iter <= len)
+                decreases (len - iter)
+                let adLen = src.[off + pos] &&& 255
+                if adLen = 0 then
+                    // Verify ALL remaining bytes are 0x00 padding (no trailing non-zero data).
+                    let mutable padIdx = pos + 1
+                    while padIdx < len && not failed do
+                        invariant (pos + 1 <= padIdx && padIdx <= len)
+                        decreases (len - padIdx)
+                        if (src.[off + padIdx] &&& 255) <> 0 then
+                            failed <- true
+                            errOut <- BleErrInvalidAdvHeader
+                        padIdx <- padIdx + 1
+                    pos <- len
+                elif adLen > len - pos - 1 then
+                    if allowFragmented then
+                        // Validate AD Flags if present before chain cut.
+                        if pos + 2 < len then
+                            let adType = src.[off + pos + 1] &&& 255
+                            if adType = AD_TYPE_FLAGS then
+                                if adLen <> 2 then
+                                    failed <- true
+                                    errOut <- BleErrInvalidAdvHeader
+                                else
+                                    let flagByte = src.[off + pos + 2] &&& 255
+                                    if (flagByte &&& AD_FLAG_BREDR_NOT_SUPPORTED) = 0 || (flagByte &&& AD_FLAG_SIMULTANEOUS_BREDR_MASK) <> 0 then
+                                        failed <- true
+                                        errOut <- BleErrBrEdrForbidden
+                        pos <- len
+                    else
+                        failed <- true
+                        errOut <- BleErrInvalidAdvHeader
+                else
+                    let adType = src.[off + pos + 1] &&& 255
+                    if adType = AD_TYPE_FLAGS then
+                        if adLen <> 2 then
+                            failed <- true
+                            errOut <- BleErrInvalidAdvHeader
+                        else
+                            let flagByte = src.[off + pos + 2] &&& 255
+                            if (flagByte &&& AD_FLAG_BREDR_NOT_SUPPORTED) = 0 || (flagByte &&& AD_FLAG_SIMULTANEOUS_BREDR_MASK) <> 0 then
+                                failed <- true
+                                errOut <- BleErrBrEdrForbidden
+                            else
+                                pos <- pos + 1 + adLen
+                    else
+                        pos <- pos + 1 + adLen
+                iter <- iter + 1
+            if failed then Error errOut
+            elif pos < len then Error BleErrInvalidAdvHeader
+            else Ok ()
+
+    let validateExtAdvData (pduType: ExtAdvPduType) (hasAuxPtr: bool) (src: ReadOnlyView<int>) (off: int) (len: int) : Result<unit, BleError> =
+        if len = 0 then Ok ()
+        elif pduType = ExtAdvPduType.PduAuxChainInd then
+            // Chained fragment may start mid-AD-structure; validate bounded valid octets.
+            if off < 0 || len < 0 || off > View.length src || len > View.length src - off then
+                Error BleErrBufferTooSmall
+            elif Faults.findInvalidOctetInRange src off len <> -1 then
+                Error (BleErrCursorFault FaultKind.FaultInvalidOctet)
+            else
+                Ok ()
+        else
+            validateAdStructures src off len hasAuxPtr
+
+    let encodeExtAdvInto
+        (pduType: ExtAdvPduType)
+        (advMode: int)
+        (flags: int)
+        (advA: ReadOnlyView<int>)
+        (targetA: ReadOnlyView<int>)
+        (cteInfo: int)
+        (adi: int)
+        (auxPtr: ReadOnlyView<int>)
+        (syncInfo: ReadOnlyView<int>)
+        (txPower: int)
+        (acad: ReadOnlyView<int>)
+        (acadOff: int)
+        (acadLen: int)
+        (advData: ReadOnlyView<int>)
+        (advDataOff: int)
+        (advDataLen: int)
+        (dst: View<int>)
+        (cur: Cursor) : Result<int, BleError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error (BleErrCursorFault cur.Fault), cur)
+        elif cteInfo < 0 || cteInfo > 255 || adi < 0 || adi > 65535 || txPower < 0 || txPower > 255 then
+            let fc = Faults.fail cur FaultKind.FaultInvalidSyntax
+            (Error BleErrInvalidAdvHeader, fc)
+        elif acadLen < 0 || acadOff < 0 || acadOff > View.length acad || acadLen > View.length acad - acadOff then
+            let fc = Faults.fail cur FaultKind.FaultBoundsExceeded
+            (Error BleErrBufferTooSmall, fc)
+        elif advDataLen < 0 || advDataOff < 0 || advDataOff > View.length advData || advDataLen > View.length advData - advDataOff then
+            let fc = Faults.fail cur FaultKind.FaultBoundsExceeded
+            (Error BleErrBufferTooSmall, fc)
+        else
+            match validateExtAdvLayout pduType advMode flags acadLen advDataLen with
+            | Error err ->
+                let fc = Faults.fail cur (BleHciPolicy.bleErrorToFaultKind err)
+                (Error err, fc)
+            | Ok () ->
+                let hasAdvA = (flags &&& EXT_FLAG_ADVA) <> 0
+                let hasTargetA = (flags &&& EXT_FLAG_TARGETA) <> 0
+                let hasAuxPtr = (flags &&& EXT_FLAG_AUXPTR) <> 0
+                let hasSyncInfo = (flags &&& EXT_FLAG_SYNCINFO) <> 0
+                let fixedLen = fixedExtFieldsLen flags
+                let extHdrLen =
+                    if flags = 0 && acadLen = 0 then 0
+                    else 1 + fixedLen + acadLen
+                let totalLen = 1 + extHdrLen + advDataLen
+                if extHdrLen > 63 || totalLen > EXT_ADV_MAX_PAYLOAD then
+                    let fc = Faults.fail cur FaultKind.FaultInvalidSyntax
+                    (Error BleErrInvalidAdvHeader, fc)
+                elif hasAdvA && (View.length advA < 6 || Faults.findInvalidOctetInRange advA 0 6 <> -1) then
+                    let fk = if View.length advA < 6 then FaultKind.FaultBoundsExceeded else FaultKind.FaultInvalidOctet
+                    let err = if View.length advA < 6 then BleErrBufferTooSmall else BleErrCursorFault FaultKind.FaultInvalidOctet
+                    (Error err, Faults.fail cur fk)
+                elif hasTargetA && (View.length targetA < 6 || Faults.findInvalidOctetInRange targetA 0 6 <> -1) then
+                    let fk = if View.length targetA < 6 then FaultKind.FaultBoundsExceeded else FaultKind.FaultInvalidOctet
+                    let err = if View.length targetA < 6 then BleErrBufferTooSmall else BleErrCursorFault FaultKind.FaultInvalidOctet
+                    (Error err, Faults.fail cur fk)
+                else
+                    let auxCheck : Result<unit, BleError> = if hasAuxPtr then validateAuxPtr auxPtr 0 else Ok ()
+                    let syncCheck : Result<unit, BleError> =
+                        match auxCheck with
+                        | Error e -> Error e
+                        | Ok () -> if hasSyncInfo then validateSyncInfo syncInfo 0 else Ok ()
+                    let acadCheck : Result<unit, BleError> =
+                        match syncCheck with
+                        | Error e -> Error e
+                        | Ok () -> if acadLen > 0 then validateAdStructures acad acadOff acadLen false else Ok ()
+                    let dataCheck : Result<unit, BleError> =
+                        match acadCheck with
+                        | Error e -> Error e
+                        | Ok () -> validateExtAdvData pduType hasAuxPtr advData advDataOff advDataLen
+                    match dataCheck with
+                    | Error err ->
+                        let fc = Faults.fail cur (BleHciPolicy.bleErrorToFaultKind err)
+                        (Error err, fc)
+                    | Ok () ->
+                        if totalLen > cur.Limit - cur.Offset || cur.Limit > View.length dst then
+                            let fc = Faults.fail cur FaultKind.FaultBoundsExceeded
+                            (Error BleErrBufferTooSmall, fc)
+                        else
+                            let byte0 = (extHdrLen &&& 63) ||| ((advMode &&& 3) <<< 6)
+                            let mutable c = Faults.writeOctet dst cur byte0
+                            if extHdrLen > 0 then
+                                c <- Faults.writeOctet dst c flags
+                                if hasAdvA then
+                                    c <- Faults.writeFrom dst c advA 0 6
+                                if hasTargetA then
+                                    c <- Faults.writeFrom dst c targetA 0 6
+                                if (flags &&& EXT_FLAG_CTEINFO) <> 0 then
+                                    c <- Faults.writeOctet dst c cteInfo
+                                if (flags &&& EXT_FLAG_ADI) <> 0 then
+                                    c <- BleHciPolicy.writeU16Le dst c adi
+                                if hasAuxPtr then
+                                    c <- Faults.writeFrom dst c auxPtr 0 3
+                                if hasSyncInfo then
+                                    c <- Faults.writeFrom dst c syncInfo 0 18
+                                if (flags &&& EXT_FLAG_TXPOWER) <> 0 then
+                                    c <- Faults.writeOctet dst c txPower
+                                if acadLen > 0 then
+                                    c <- Faults.writeFrom dst c acad acadOff acadLen
+                            if advDataLen > 0 then
+                                c <- Faults.writeFrom dst c advData advDataOff advDataLen
+                            if Faults.isFaulted c then
+                                (Error (BleErrCursorFault c.Fault), c)
+                            else
+                                (Ok totalLen, c)
+
+    let decodeExtAdv (pduType: ExtAdvPduType) (src: ReadOnlyView<int>) (cur: Cursor) : Result<ExtAdvHeader, BleError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error (BleErrCursorFault cur.Fault), cur)
+        elif cur.Limit - cur.Offset > EXT_ADV_MAX_PAYLOAD then
+            let fc = Faults.fail cur FaultKind.FaultLengthOverflow
+            (Error BleErrInvalidAdvHeader, fc)
+        else
+            let (b0, c1) = Faults.tryReadOctet src cur
+            if Faults.isFaulted c1 then
+                (Error (BleErrCursorFault c1.Fault), c1)
+            else
+                let extHdrLen = b0 &&& 63
+                let advMode = (b0 >>> 6) &&& 3
+                if advMode > 2 then
+                    let fc = Faults.fail c1 FaultKind.FaultInvalidSyntax
+                    (Error BleErrInvalidAdvHeader, fc)
+                elif extHdrLen > c1.Limit - c1.Offset then
+                    let fc = Faults.fail c1 FaultKind.FaultTruncated
+                    (Error BleErrInvalidAdvHeader, fc)
+                else
+                    let mutable c = c1
+                    let mutable flags = 0
+                    let mutable hasAdvA = false
+                    let mutable advAOff = 0
+                    let mutable hasTargetA = false
+                    let mutable targetAOff = 0
+                    let mutable hasCteInfo = false
+                    let mutable cteInfo = 0
+                    let mutable hasAdi = false
+                    let mutable adi = 0
+                    let mutable hasAuxPtr = false
+                    let mutable auxPtrOff = 0
+                    let mutable hasSyncInfo = false
+                    let mutable syncInfoOff = 0
+                    let mutable hasTxPower = false
+                    let mutable txPower = 0
+                    let mutable acadOff = 0
+                    let mutable acadLen = 0
+                    let mutable hdrErr = false
+                    let mutable hdrErrVal = BleErrInvalidAdvHeader
+
+                    if extHdrLen > 0 then
+                        let (fl, cFlags) = Faults.tryReadOctet src c
+                        c <- cFlags
+                        if Faults.isFaulted c || (fl &&& EXT_FLAG_RFU) <> 0 || fl > 127 then
+                            hdrErr <- true
+                        else
+                            flags <- fl
+                            let needFixed = fixedExtFieldsLen flags
+                            if 1 + needFixed > extHdrLen then
+                                hdrErr <- true
+                            else
+                                if (flags &&& EXT_FLAG_ADVA) <> 0 then
+                                    hasAdvA <- true
+                                    advAOff <- c.Offset
+                                    if Faults.findInvalidOctetInRange src advAOff 6 <> -1 then
+                                        c <- Faults.fail c FaultKind.FaultInvalidOctet
+                                    else
+                                        c <- Faults.advance c 6
+                                if (flags &&& EXT_FLAG_TARGETA) <> 0 && not (Faults.isFaulted c) then
+                                    hasTargetA <- true
+                                    targetAOff <- c.Offset
+                                    if Faults.findInvalidOctetInRange src targetAOff 6 <> -1 then
+                                        c <- Faults.fail c FaultKind.FaultInvalidOctet
+                                    else
+                                        c <- Faults.advance c 6
+                                if (flags &&& EXT_FLAG_CTEINFO) <> 0 && not (Faults.isFaulted c) then
+                                    hasCteInfo <- true
+                                    let (v, cNext) = Faults.tryReadOctet src c
+                                    c <- cNext
+                                    if v >= 0 && v <= 255 then cteInfo <- v
+                                if (flags &&& EXT_FLAG_ADI) <> 0 && not (Faults.isFaulted c) then
+                                    hasAdi <- true
+                                    let (v, cNext) = BleHciPolicy.tryReadU16Le src c
+                                    c <- cNext
+                                    if v >= 0 && v <= 65535 then adi <- v
+                                if (flags &&& EXT_FLAG_AUXPTR) <> 0 && not (Faults.isFaulted c) then
+                                    hasAuxPtr <- true
+                                    auxPtrOff <- c.Offset
+                                    match validateAuxPtr src auxPtrOff with
+                                    | Error e ->
+                                        hdrErr <- true
+                                        hdrErrVal <- e
+                                    | Ok () ->
+                                        c <- Faults.advance c 3
+                                if (flags &&& EXT_FLAG_SYNCINFO) <> 0 && not (Faults.isFaulted c) && not hdrErr then
+                                    hasSyncInfo <- true
+                                    syncInfoOff <- c.Offset
+                                    match validateSyncInfo src syncInfoOff with
+                                    | Error e ->
+                                        hdrErr <- true
+                                        hdrErrVal <- e
+                                    | Ok () ->
+                                        c <- Faults.advance c 18
+                                if (flags &&& EXT_FLAG_TXPOWER) <> 0 && not (Faults.isFaulted c) && not hdrErr then
+                                    hasTxPower <- true
+                                    let (v, cNext) = Faults.tryReadOctet src c
+                                    c <- cNext
+                                    if v >= 0 && v <= 255 then txPower <- v
+                                if not (Faults.isFaulted c) && not hdrErr then
+                                    acadLen <- extHdrLen - 1 - needFixed
+                                    acadOff <- c.Offset
+                                    if acadLen > 0 then
+                                        match validateAdStructures src acadOff acadLen false with
+                                        | Error e ->
+                                            hdrErr <- true
+                                            hdrErrVal <- e
+                                        | Ok () ->
+                                            c <- Faults.advance c acadLen
+
+                    if hdrErr then
+                        let fc = Faults.fail c (BleHciPolicy.bleErrorToFaultKind hdrErrVal)
+                        (Error hdrErrVal, fc)
+                    elif Faults.isFaulted c then
+                        (Error (BleErrCursorFault c.Fault), c)
+                    else
+                        let advDataOff = c.Offset
+                        let advDataLen = c.Limit - c.Offset
+                        if 1 + extHdrLen + advDataLen > EXT_ADV_MAX_PAYLOAD then
+                            let fc = Faults.fail c FaultKind.FaultLengthOverflow
+                            (Error BleErrInvalidAdvHeader, fc)
+                        else
+                            match validateExtAdvLayout pduType advMode flags acadLen advDataLen with
+                            | Error err ->
+                                let fc = Faults.fail c (BleHciPolicy.bleErrorToFaultKind err)
+                                (Error err, fc)
+                            | Ok () ->
+                                match validateExtAdvData pduType hasAuxPtr src advDataOff advDataLen with
+                                | Error err ->
+                                    let fc = Faults.fail c (BleHciPolicy.bleErrorToFaultKind err)
+                                    (Error err, fc)
+                                | Ok () ->
+                                    let cDone = Faults.advance c advDataLen
+                                    let totalPayloadLen = 1 + extHdrLen + advDataLen
+                                    if Faults.isFaulted cDone then
+                                        (Error (BleErrCursorFault cDone.Fault), cDone)
+                                    elif advMode >= 0 && advMode <= 2 && extHdrLen >= 0 && extHdrLen <= 63 && flags >= 0 && flags <= 127 && advAOff >= 0 && targetAOff >= 0 && cteInfo >= 0 && cteInfo <= 255 && adi >= 0 && adi <= 65535 && auxPtrOff >= 0 && syncInfoOff >= 0 && txPower >= 0 && txPower <= 255 && acadOff >= 0 && acadLen >= 0 && advDataOff >= 0 && advDataLen >= 0 && totalPayloadLen >= 1 && totalPayloadLen <= 255 && extHdrLen < totalPayloadLen && advDataLen < totalPayloadLen then
+                                        let hdr = {
+                                            PduType = pduType
+                                            AdvMode = advMode
+                                            ExtHeaderLen = extHdrLen
+                                            Flags = flags
+                                            HasAdvA = hasAdvA
+                                            AdvAOff = advAOff
+                                            HasTargetA = hasTargetA
+                                            TargetAOff = targetAOff
+                                            HasCteInfo = hasCteInfo
+                                            CteInfo = cteInfo
+                                            HasAdi = hasAdi
+                                            Adi = adi
+                                            HasAuxPtr = hasAuxPtr
+                                            AuxPtrOff = auxPtrOff
+                                            HasSyncInfo = hasSyncInfo
+                                            SyncInfoOff = syncInfoOff
+                                            HasTxPower = hasTxPower
+                                            TxPower = txPower
+                                            AcadOff = acadOff
+                                            AcadLen = acadLen
+                                            AdvDataOff = advDataOff
+                                            AdvDataLen = advDataLen
+                                            TotalPayloadLen = totalPayloadLen
+                                        }
+                                        (Ok hdr, cDone)
+                                    else
+                                        let fc = Faults.fail cDone FaultKind.FaultInvalidSyntax
+                                        (Error BleErrInvalidAdvHeader, fc)
+
+    let createExtAdvChainState () : ExtAdvChainState =
+        { ExpectedAdi = 0; AssembledLen = 0; ExpectingChain = false }
+
+    /// Decode one Extended Advertising chain PDU (AUX_ADV_IND followed by 0..N AUX_CHAIN_IND)
+    /// into caller-owned chainBuf. On intermediate PDUs (HasAuxPtr = true), appends AdvData and
+    /// enforces ADI continuity. On the final PDU (HasAuxPtr = false), executes full non-fragmented
+    /// GAP AD LTV validation (validateAdStructures ... false) over the entire reassembled chain so
+    /// zero trailing incomplete AD elements or forbidden BR/EDR flags survive across AUX_CHAIN_IND.
+    let decodeExtAdvChainInto
+        (st: ExtAdvChainState)
+        (pduType: ExtAdvPduType)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor)
+        (chainBuf: View<int>) : Result<ExtAdvHeader * ExtAdvChainState * bool, BleError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error (BleErrCursorFault cur.Fault), cur)
+        elif (not st.ExpectingChain) && pduType <> ExtAdvPduType.PduAuxAdvInd then
+            let fc = Faults.fail cur FaultKind.FaultProtocolViolation
+            (Error BleErrInvalidAdvHeader, fc)
+        elif st.ExpectingChain && pduType <> ExtAdvPduType.PduAuxChainInd then
+            let fc = Faults.fail cur FaultKind.FaultProtocolViolation
+            (Error BleErrInvalidAdvHeader, fc)
+        else
+            let (decRes, cNext) = decodeExtAdv pduType src cur
+            match decRes with
+            | Error err -> (Error err, cNext)
+            | Ok hdr ->
+                if st.ExpectingChain && hdr.HasAdi && hdr.Adi <> st.ExpectedAdi then
+                    let fc = Faults.fail cNext FaultKind.FaultProtocolViolation
+                    (Error BleErrInvalidAdvHeader, fc)
+                elif hdr.AdvDataLen < 0 || hdr.AdvDataOff < 0 then
+                    let fc = Faults.fail cNext FaultKind.FaultInvalidSyntax
+                    (Error BleErrInvalidAdvHeader, fc)
+                elif hdr.AdvDataLen > EXT_ADV_MAX_CHAIN_DATA - st.AssembledLen || hdr.AdvDataLen > View.length chainBuf - st.AssembledLen then
+                    let fc = Faults.fail cNext FaultKind.FaultBoundsExceeded
+                    (Error BleErrBufferTooSmall, fc)
+                elif hdr.AdvDataOff > View.length src || hdr.AdvDataLen > View.length src - hdr.AdvDataOff then
+                    let fc = Faults.fail cNext FaultKind.FaultBoundsExceeded
+                    (Error BleErrBufferTooSmall, fc)
+                else
+                    let mutable i = 0
+                    while i < hdr.AdvDataLen do
+                        invariant (0 <= i && i <= hdr.AdvDataLen)
+                        decreases (hdr.AdvDataLen - i)
+                        chainBuf.[st.AssembledLen + i] <- src.[hdr.AdvDataOff + i]
+                        i <- i + 1
+                    let nextLen = st.AssembledLen + hdr.AdvDataLen
+                    let nextAdi = if st.ExpectingChain then st.ExpectedAdi else hdr.Adi
+                    if nextLen < 0 || nextLen > EXT_ADV_MAX_CHAIN_DATA || nextAdi < 0 || nextAdi > 65535 then
+                        let fc = Faults.fail cNext FaultKind.FaultLengthOverflow
+                        (Error BleErrInvalidAdvHeader, fc)
+                    elif hdr.HasAuxPtr then
+                        let nextSt = { ExpectedAdi = nextAdi; AssembledLen = nextLen; ExpectingChain = true }
+                        (Ok (hdr, nextSt, false), cNext)
+                    else
+                        match validateAdStructures (View.asReadOnly chainBuf) 0 nextLen false with
+                        | Error err ->
+                            let fc = Faults.fail cNext (BleHciPolicy.bleErrorToFaultKind err)
+                            (Error err, fc)
+                        | Ok () ->
+                            let doneSt = { ExpectedAdi = 0; AssembledLen = nextLen; ExpectingChain = false }
+                            (Ok (hdr, doneSt, true), cNext)
+
+    // =========================================================================
+    // 2. GATT Bounded Flat Primitive SoA Table State Machine
+    // =========================================================================
+
+    let createGattTable (maxEntries: int) (maxValLen: int) : Result<BleGattTable, BleError> =
+        if maxEntries < 1 || maxEntries > 64 || maxValLen < 5 || maxValLen > 512 then
+            Error BleErrInvalidL2capParams
+        else
+            let handles : int array = Array.zeroCreate maxEntries
+            let uuids : int array = Array.zeroCreate maxEntries
+            let kinds : int array = Array.zeroCreate maxEntries
+            let perms : int array = Array.zeroCreate maxEntries
+            let parents : int array = Array.zeroCreate maxEntries
+            let vlens : int array = Array.zeroCreate maxEntries
+            let slab : int array = Array.zeroCreate (maxEntries * maxValLen)
+            let cccdClients : int array = Array.zeroCreate MAX_CCCD_SLOTS
+            let cccdChars : int array = Array.zeroCreate MAX_CCCD_SLOTS
+            let cccdVals : int array = Array.zeroCreate MAX_CCCD_SLOTS
+            let indClients : int array = Array.zeroCreate MAX_IND_SLOTS
+            let indBearers : int array = Array.zeroCreate MAX_IND_SLOTS
+            let indHandles : int array = Array.zeroCreate MAX_IND_SLOTS
+            Ok {
+                MaxEntries = maxEntries
+                MaxValLen = maxValLen
+                MaxCccdSlots = MAX_CCCD_SLOTS
+                MaxIndSlots = MAX_IND_SLOTS
+                Count = 0
+                LastHandle = 0
+                Handles = handles
+                Uuids16 = uuids
+                Kinds = kinds
+                Perms = perms
+                ParentCharHandles = parents
+                ValueLens = vlens
+                ValueSlab = slab
+                CccdClientIds = cccdClients
+                CccdCharHandles = cccdChars
+                CccdValues = cccdVals
+                IndPendingClientIds = indClients
+                IndPendingBearerIds = indBearers
+                IndPendingCharHandles = indHandles
+            }
+
+    let gattAddEntry
+        (tbl: BleGattTable)
+        (handle: int)
+        (uuid16: int)
+        (kind: int)
+        (perms: int)
+        (parentCharHandle: int)
+        (initVal: ReadOnlyView<int>)
+        (initOff: int)
+        (initLen: int) : Result<BleGattTable, BleError> =
+        if handle < 1 || handle > 65535 || handle <= tbl.LastHandle then
+            Error (BleErrInvalidAttHandle handle)
+        elif uuid16 < 0 || uuid16 > 65535 || perms < 0 || perms > 31 then
+            Error BleErrInvalidL2capParams
+        elif tbl.Count >= tbl.MaxEntries then
+            Error BleErrGattTableFull
+        elif initLen < 0 || initLen > tbl.MaxValLen || initOff < 0 || initOff > View.length initVal || initLen > View.length initVal - initOff then
+            Error BleErrBufferTooSmall
+        elif Faults.findInvalidOctetInRange initVal initOff initLen <> -1 then
+            Error (BleErrCursorFault FaultKind.FaultInvalidOctet)
+        else
+            let idx = tbl.Count
+            tbl.Handles.[idx] <- handle
+            tbl.Uuids16.[idx] <- uuid16
+            tbl.Kinds.[idx] <- kind
+            tbl.Perms.[idx] <- perms
+            tbl.ParentCharHandles.[idx] <- parentCharHandle
+            tbl.ValueLens.[idx] <- initLen
+            let slabOff = idx * tbl.MaxValLen
+            let mutable i = 0
+            while i < initLen do
+                invariant (0 <= i && i <= initLen)
+                decreases (initLen - i)
+                tbl.ValueSlab.[slabOff + i] <- initVal.[initOff + i]
+                i <- i + 1
+            Ok {
+                MaxEntries = tbl.MaxEntries
+                MaxValLen = tbl.MaxValLen
+                MaxCccdSlots = tbl.MaxCccdSlots
+                MaxIndSlots = tbl.MaxIndSlots
+                Count = tbl.Count + 1
+                LastHandle = handle
+                Handles = tbl.Handles
+                Uuids16 = tbl.Uuids16
+                Kinds = tbl.Kinds
+                Perms = tbl.Perms
+                ParentCharHandles = tbl.ParentCharHandles
+                ValueLens = tbl.ValueLens
+                ValueSlab = tbl.ValueSlab
+                CccdClientIds = tbl.CccdClientIds
+                CccdCharHandles = tbl.CccdCharHandles
+                CccdValues = tbl.CccdValues
+                IndPendingClientIds = tbl.IndPendingClientIds
+                IndPendingBearerIds = tbl.IndPendingBearerIds
+                IndPendingCharHandles = tbl.IndPendingCharHandles
+            }
+
+    let gattFindHandle (tbl: BleGattTable) (handle: int) : int =
+        ensure (fun idx -> -1 <= idx && idx < tbl.Count)
+        if handle < 1 || handle > 65535 then
+            -1
+        else
+            let mutable i = 0
+            let mutable found = -1
+            while i < tbl.Count && found = -1 do
+                invariant (0 <= i && i <= tbl.Count && -1 <= found && found < tbl.Count)
+                decreases (tbl.Count - i)
+                if tbl.Handles.[i] = handle then
+                    found <- i
+                i <- i + 1
+            found
+
+    let gattAddService (tbl: BleGattTable) (handle: int) (serviceUuid16: int) : Result<BleGattTable, BleError> =
+        if serviceUuid16 < 0 || serviceUuid16 > 65535 then
+            Error BleErrInvalidL2capParams
+        else
+            let uuidBytes : int array = [ serviceUuid16 &&& 255; (serviceUuid16 >>> 8) &&& 255 ]
+            let ro = View.asReadOnly (View.ofArray uuidBytes)
+            gattAddEntry tbl handle GATT_UUID_PRIMARY_SERVICE GATT_KIND_SERVICE GATT_PERM_READ 0 ro 0 2
+
+    /// Insert mandatory 0x2803 Characteristic Declaration at declHandle followed immediately by
+    /// the Characteristic Value attribute at valueHandle (Core 6.0 Vol 3 Part G section 3.3.1).
+    let gattAddCharacteristic
+        (tbl: BleGattTable)
+        (declHandle: int)
+        (valueHandle: int)
+        (charUuid16: int)
+        (perms: int)
+        (initVal: ReadOnlyView<int>)
+        (initOff: int)
+        (initLen: int) : Result<BleGattTable, BleError> =
+        if declHandle < 1 || valueHandle <= declHandle || valueHandle > 65535 || declHandle <= tbl.LastHandle then
+            Error (BleErrInvalidAttHandle declHandle)
+        elif charUuid16 < 0 || charUuid16 > 65535 || perms < 0 || perms > 31 then
+            Error BleErrInvalidL2capParams
+        elif tbl.Count + 2 > tbl.MaxEntries then
+            Error BleErrGattTableFull
+        elif initLen < 0 || initLen > tbl.MaxValLen || initOff < 0 || initOff > View.length initVal || initLen > View.length initVal - initOff then
+            Error BleErrBufferTooSmall
+        elif Faults.findInvalidOctetInRange initVal initOff initLen <> -1 then
+            Error (BleErrCursorFault FaultKind.FaultInvalidOctet)
+        else
+            let pRead = if (perms &&& GATT_PERM_READ) <> 0 then 2 else 0
+            let pWrite = if (perms &&& GATT_PERM_WRITE) <> 0 then 8 else 0
+            let pNtf = if (perms &&& GATT_PERM_NOTIFY) <> 0 then 16 else 0
+            let pInd = if (perms &&& GATT_PERM_INDICATE) <> 0 then 32 else 0
+            let propsByte = pRead ||| pWrite ||| pNtf ||| pInd
+            let declBytes : int array = [
+                propsByte
+                valueHandle &&& 255
+                (valueHandle >>> 8) &&& 255
+                charUuid16 &&& 255
+                (charUuid16 >>> 8) &&& 255
+            ]
+            let declRo = View.asReadOnly (View.ofArray declBytes)
+            match gattAddEntry tbl declHandle GATT_UUID_CHAR_DECL GATT_KIND_CHAR_DECL GATT_PERM_READ valueHandle declRo 0 5 with
+            | Error e -> Error e
+            | Ok tbl1 ->
+                gattAddEntry tbl1 valueHandle charUuid16 GATT_KIND_CHAR perms valueHandle initVal initOff initLen
+
+    /// Insert a Client Characteristic Configuration Descriptor (0x2902) explicitly bound to charValueHandle.
+    let gattAddCccDescriptor (tbl: BleGattTable) (handle: int) (charValueHandle: int) (perms: int) : Result<BleGattTable, BleError> =
+        let cIdx = gattFindHandle tbl charValueHandle
+        if cIdx < 0 then
+            Error (BleErrGattAttrNotFound charValueHandle)
+        elif tbl.Kinds.[cIdx] <> GATT_KIND_CHAR then
+            Error BleErrGattPermissionDenied
+        else
+            let z : int array = [ 0; 0 ]
+            let ro = View.asReadOnly (View.ofArray z)
+            gattAddEntry tbl handle GATT_UUID_CCCD GATT_KIND_CCCD (perms ||| GATT_PERM_READ ||| GATT_PERM_WRITE) charValueHandle ro 0 2
+
+    let findCccdSlot (tbl: BleGattTable) (clientId: int) (charValueHandle: int) : int =
+        ensure (fun idx -> -1 <= idx && idx < tbl.MaxCccdSlots)
+        let mutable i = 0
+        let mutable found = -1
+        while i < tbl.MaxCccdSlots && found = -1 do
+            invariant (0 <= i && i <= tbl.MaxCccdSlots && -1 <= found && found < tbl.MaxCccdSlots)
+            decreases (tbl.MaxCccdSlots - i)
+            if tbl.CccdClientIds.[i] = clientId && tbl.CccdCharHandles.[i] = charValueHandle then
+                found <- i
+            i <- i + 1
+        found
+
+    let findFreeCccdSlot (tbl: BleGattTable) : int =
+        ensure (fun idx -> -1 <= idx && idx < tbl.MaxCccdSlots)
+        let mutable i = 0
+        let mutable found = -1
+        while i < tbl.MaxCccdSlots && found = -1 do
+            invariant (0 <= i && i <= tbl.MaxCccdSlots && -1 <= found && found < tbl.MaxCccdSlots)
+            decreases (tbl.MaxCccdSlots - i)
+            if tbl.CccdClientIds.[i] = 0 then
+                found <- i
+            i <- i + 1
+        found
+
+    let setCccdForClient (tbl: BleGattTable) (clientId: int) (charValueHandle: int) (cccVal: int) : Result<unit, BleError> =
+        let existing = findCccdSlot tbl clientId charValueHandle
+        if existing >= 0 then
+            tbl.CccdValues.[existing] <- cccVal
+            Ok ()
+        else
+            let freeSlot = findFreeCccdSlot tbl
+            if freeSlot < 0 then
+                Error BleErrGattTableFull
+            else
+                tbl.CccdClientIds.[freeSlot] <- clientId
+                tbl.CccdCharHandles.[freeSlot] <- charValueHandle
+                tbl.CccdValues.[freeSlot] <- cccVal
+                Ok ()
+
+    let gattGetCccConfig (tbl: BleGattTable) (clientId: int) (charValueHandle: int) : Result<int, BleError> =
+        if clientId < 1 then
+            Error BleErrInvalidL2capParams
+        else
+            let cIdx = gattFindHandle tbl charValueHandle
+            if cIdx < 0 then Error (BleErrGattAttrNotFound charValueHandle)
+            elif tbl.Kinds.[cIdx] <> GATT_KIND_CHAR then Error BleErrGattPermissionDenied
+            else
+                let slot = findCccdSlot tbl clientId charValueHandle
+                if slot < 0 then Ok 0
+                else Ok tbl.CccdValues.[slot]
+
+    let findClientBearerIndSlot (tbl: BleGattTable) (clientId: int) (bearerId: int) : int =
+        ensure (fun idx -> -1 <= idx && idx < tbl.MaxIndSlots)
+        let mutable i = 0
+        let mutable found = -1
+        while i < tbl.MaxIndSlots && found = -1 do
+            invariant (0 <= i && i <= tbl.MaxIndSlots && -1 <= found && found < tbl.MaxIndSlots)
+            decreases (tbl.MaxIndSlots - i)
+            if tbl.IndPendingClientIds.[i] = clientId && tbl.IndPendingBearerIds.[i] = bearerId then
+                found <- i
+            i <- i + 1
+        found
+
+    let gattIsIndicationPending (tbl: BleGattTable) (clientId: int) (bearerId: int) : bool =
+        if clientId < 1 || bearerId < 1 then false
+        else
+            let slot = findClientBearerIndSlot tbl clientId bearerId
+            if slot < 0 then false
+            else tbl.IndPendingCharHandles.[slot] > 0
+
+    let setIndicationPending (tbl: BleGattTable) (clientId: int) (bearerId: int) (charHandle: int) : Result<unit, BleError> =
+        if clientId < 1 || bearerId < 1 then
+            Error BleErrInvalidL2capParams
+        else
+            let slot = findClientBearerIndSlot tbl clientId bearerId
+            if slot >= 0 then
+                tbl.IndPendingCharHandles.[slot] <- charHandle
+                Ok ()
+            else
+                let mutable i = 0
+                let mutable freeSlot = -1
+                while i < tbl.MaxIndSlots && freeSlot = -1 do
+                    invariant (0 <= i && i <= tbl.MaxIndSlots && -1 <= freeSlot && freeSlot < tbl.MaxIndSlots)
+                    decreases (tbl.MaxIndSlots - i)
+                    if tbl.IndPendingClientIds.[i] = 0 || tbl.IndPendingCharHandles.[i] = 0 then
+                        freeSlot <- i
+                    i <- i + 1
+                if freeSlot < 0 then Error BleErrGattTableFull
+                else
+                    tbl.IndPendingClientIds.[freeSlot] <- clientId
+                    tbl.IndPendingBearerIds.[freeSlot] <- bearerId
+                    tbl.IndPendingCharHandles.[freeSlot] <- charHandle
+                    Ok ()
+
+    let clearIndicationPending (tbl: BleGattTable) (clientId: int) (bearerId: int) : Result<unit, BleError> =
+        if clientId < 1 || bearerId < 1 then
+            Error BleErrInvalidL2capParams
+        else
+            let slot = findClientBearerIndSlot tbl clientId bearerId
+            if slot < 0 || tbl.IndPendingCharHandles.[slot] = 0 then
+                Error BleErrInvalidState
+            else
+                tbl.IndPendingClientIds.[slot] <- 0
+                tbl.IndPendingBearerIds.[slot] <- 0
+                tbl.IndPendingCharHandles.[slot] <- 0
+                Ok ()
+
+    /// Mandatory bearer + attribute security gate:
+    /// Core 6.0 Vol 3 Part G section 5.3.2 requires encryption on ALL EATT bearers independently of
+    /// per-attribute permissions.
+    let checkGattBearerSecurity (linkSec: BleLinkSecurityState) (cfg: EattBearerConfig) (attrPerms: int) : Result<unit, BleError> =
+        if BleL2capEatt.isEattBearer cfg && not (BleHciPolicy.isSecureConnectionReady linkSec) then
+            Error BleErrGattAuthRequired
+        elif (attrPerms &&& GATT_PERM_REQUIRE_SC_ENC) <> 0 && not (BleHciPolicy.isSecureConnectionReady linkSec) then
+            Error BleErrGattAuthRequired
+        else
+            Ok ()
+
+    let gattReadValueInto
+        (tbl: BleGattTable)
+        (clientId: int)
+        (linkSec: BleLinkSecurityState)
+        (cfg: EattBearerConfig)
+        (handle: int)
+        (dst: View<int>)
+        (dstOff: int) : Result<int, BleError> =
+        if clientId < 1 then
+            Error BleErrInvalidL2capParams
+        elif handle < 1 || handle > 65535 then
+            Error (BleErrInvalidAttHandle handle)
+        else
+            let idx = gattFindHandle tbl handle
+            if idx < 0 then
+                Error (BleErrGattAttrNotFound handle)
+            else
+                let perms = tbl.Perms.[idx]
+                if (perms &&& GATT_PERM_READ) = 0 then
+                    Error BleErrGattPermissionDenied
+                else
+                    match checkGattBearerSecurity linkSec cfg perms with
+                    | Error e -> Error e
+                    | Ok () ->
+                        if tbl.Kinds.[idx] = GATT_KIND_CCCD then
+                            if dstOff < 0 || dstOff > View.length dst || 2 > View.length dst - dstOff then
+                                Error BleErrBufferTooSmall
+                            else
+                                let slot = findCccdSlot tbl clientId tbl.ParentCharHandles.[idx]
+                                let cccVal = if slot < 0 then 0 else tbl.CccdValues.[slot]
+                                dst.[dstOff] <- cccVal &&& 255
+                                dst.[dstOff + 1] <- (cccVal >>> 8) &&& 255
+                                Ok 2
+                        else
+                            let vlen = tbl.ValueLens.[idx]
+                            if vlen < 0 || vlen > tbl.MaxValLen || dstOff < 0 || dstOff > View.length dst || vlen > View.length dst - dstOff then
+                                Error BleErrBufferTooSmall
+                            else
+                                let slabOff = idx * tbl.MaxValLen
+                                let mutable i = 0
+                                while i < vlen do
+                                    invariant (0 <= i && i <= vlen)
+                                    decreases (vlen - i)
+                                    dst.[dstOff + i] <- tbl.ValueSlab.[slabOff + i]
+                                    i <- i + 1
+                                Ok vlen
+
+    let gattWriteValue
+        (tbl: BleGattTable)
+        (clientId: int)
+        (linkSec: BleLinkSecurityState)
+        (cfg: EattBearerConfig)
+        (handle: int)
+        (src: ReadOnlyView<int>)
+        (srcOff: int)
+        (srcLen: int) : Result<unit, BleError> =
+        if clientId < 1 then
+            Error BleErrInvalidL2capParams
+        elif handle < 1 || handle > 65535 then
+            Error (BleErrInvalidAttHandle handle)
+        elif srcOff < 0 || srcLen < 0 || srcOff > View.length src || srcLen > View.length src - srcOff then
+            Error BleErrBufferTooSmall
+        elif Faults.findInvalidOctetInRange src srcOff srcLen <> -1 then
+            Error (BleErrCursorFault FaultKind.FaultInvalidOctet)
+        else
+            let idx = gattFindHandle tbl handle
+            if idx < 0 then
+                Error (BleErrGattAttrNotFound handle)
+            else
+                let perms = tbl.Perms.[idx]
+                if (perms &&& GATT_PERM_WRITE) = 0 then
+                    Error BleErrGattPermissionDenied
+                else
+                    match checkGattBearerSecurity linkSec cfg perms with
+                    | Error e -> Error e
+                    | Ok () ->
+                        if srcLen > tbl.MaxValLen then
+                            Error BleErrBufferTooSmall
+                        elif tbl.Kinds.[idx] = GATT_KIND_CCCD then
+                            if srcLen <> 2 then
+                                Error BleErrInvalidL2capParams
+                            else
+                                let cccVal = (src.[srcOff] &&& 255) ||| ((src.[srcOff + 1] &&& 255) <<< 8)
+                                if cccVal < 0 || cccVal > 3 then
+                                    Error BleErrInvalidL2capParams
+                                else
+                                    let parentHandle = tbl.ParentCharHandles.[idx]
+                                    let cIdx = gattFindHandle tbl parentHandle
+                                    if cIdx < 0 || tbl.Kinds.[cIdx] <> GATT_KIND_CHAR then
+                                        Error BleErrGattPermissionDenied
+                                    else
+                                        let charPerms = tbl.Perms.[cIdx]
+                                        if (cccVal &&& 1) <> 0 && (charPerms &&& GATT_PERM_NOTIFY) = 0 then
+                                            Error BleErrGattPermissionDenied
+                                        elif (cccVal &&& 2) <> 0 && (charPerms &&& GATT_PERM_INDICATE) = 0 then
+                                            Error BleErrGattPermissionDenied
+                                        else
+                                            setCccdForClient tbl clientId parentHandle cccVal
+                        else
+                            let slabOff = idx * tbl.MaxValLen
+                            let mutable i = 0
+                            while i < srcLen do
+                                invariant (0 <= i && i <= srcLen)
+                                decreases (srcLen - i)
+                                tbl.ValueSlab.[slabOff + i] <- src.[srcOff + i]
+                                i <- i + 1
+                            tbl.ValueLens.[idx] <- srcLen
+                            Ok ()
+
+    /// Process one incoming ATT request/confirmation PDU against BleGattTable and write the ATT response into rspDst.
+    /// Enforces mandatory EATT encryption, atomic sticky-fault response cursor preflight BEFORE any write mutation,
+    /// GATT section 4.3.1 Exchange MTU server-Rx response + negotiated bearer update, GATT section 4.8.1 long-read
+    /// truncation to ATT_MTU - 1, and HandleValueCfm per-(ClientId, BearerId) indication clearance (ATT section 3.3.3).
+    let gattHandleAttPduInto
+        (tbl: BleGattTable)
+        (clientId: int)
+        (bearerId: int)
+        (linkSec: BleLinkSecurityState)
+        (cfg: EattBearerConfig)
+        (reqSrc: ReadOnlyView<int>)
+        (reqCur: Cursor)
+        (rspDst: View<int>)
+        (rspCur: Cursor) : Result<int * EattBearerConfig, BleError> * Cursor * Cursor =
+        if Faults.isFaulted rspCur then
+            (Error (BleErrCursorFault rspCur.Fault), reqCur, rspCur)
+        elif clientId < 1 || bearerId < 1 then
+            let fc = Faults.fail rspCur FaultKind.FaultInvalidSyntax
+            (Error BleErrInvalidL2capParams, reqCur, fc)
+        elif BleL2capEatt.isEattBearer cfg && not (BleHciPolicy.isSecureConnectionReady linkSec) then
+            let fc = Faults.fail rspCur FaultKind.FaultProtocolViolation
+            (Error BleErrGattAuthRequired, reqCur, fc)
+        else
+            let (decRes, cReqNext) = BleL2capEatt.decodeAttPdu cfg reqSrc reqCur
+            match decRes with
+            | Error err ->
+                let fk = BleHciPolicy.bleErrorToFaultKind err
+                (Error err, cReqNext, Faults.fail rspCur fk)
+            | Ok pdu ->
+                if pdu.Opcode = AttOpcode.AttExchangeMtuReq then
+                    // decodeAttPdu already rejected ExchangeMtuReq on EATT bearers.
+                    // Core 6.0 GATT section 4.3.1: respond with Server Rx MTU and update negotiated bearer MTU to min(client, server).
+                    let serverRxMtu = cfg.NegotiatedMtu
+                    let clientRxMtu = pdu.ReqOpcodeOrMtu
+                    let effectiveMtu = if clientRxMtu < serverRxMtu then clientRxMtu else serverRxMtu
+                    match BleL2capEatt.createEattConfig effectiveMtu false with
+                    | Error err ->
+                        let fc = Faults.fail rspCur (BleHciPolicy.bleErrorToFaultKind err)
+                        (Error err, cReqNext, fc)
+                    | Ok nextCfg ->
+                        if serverRxMtu < 0 || serverRxMtu > 65535 then
+                            let fc = Faults.fail rspCur FaultKind.FaultInvalidSyntax
+                            (Error (BleErrAttMtuTooSmall serverRxMtu), cReqNext, fc)
+                        else
+                            let rspPdu = {
+                                Opcode = AttOpcode.AttExchangeMtuRsp
+                                Handle = 0
+                                ReqOpcodeOrMtu = serverRxMtu
+                                ErrorCode = 0
+                                ValueOff = 0
+                                ValueLen = 0
+                            }
+                            let (encRes, cRspNext) = BleL2capEatt.encodeAttPduInto cfg rspPdu reqSrc rspDst rspCur
+                            match encRes with
+                            | Error e -> (Error e, cReqNext, cRspNext)
+                            | Ok n -> (Ok (n, nextCfg), cReqNext, cRspNext)
+                elif pdu.Opcode = AttOpcode.AttReadReq then
+                    let idx = gattFindHandle tbl pdu.Handle
+                    if idx < 0 then
+                        let fc = Faults.fail rspCur FaultKind.FaultProtocolViolation
+                        (Error (BleErrGattAttrNotFound pdu.Handle), cReqNext, fc)
+                    else
+                        let perms = tbl.Perms.[idx]
+                        if (perms &&& GATT_PERM_READ) = 0 then
+                            let fc = Faults.fail rspCur FaultKind.FaultProtocolViolation
+                            (Error BleErrGattPermissionDenied, cReqNext, fc)
+                        else
+                            match checkGattBearerSecurity linkSec cfg perms with
+                            | Error err ->
+                                let fc = Faults.fail rspCur FaultKind.FaultProtocolViolation
+                                (Error err, cReqNext, fc)
+                            | Ok () ->
+                                if tbl.Kinds.[idx] = GATT_KIND_CCCD then
+                                    let slot = findCccdSlot tbl clientId tbl.ParentCharHandles.[idx]
+                                    let cccVal = if slot < 0 then 0 else tbl.CccdValues.[slot]
+                                    if 3 > rspCur.Limit - rspCur.Offset || rspCur.Limit > View.length rspDst then
+                                        let fc = Faults.fail rspCur FaultKind.FaultBoundsExceeded
+                                        (Error BleErrBufferTooSmall, cReqNext, fc)
+                                    else
+                                        let c1 = Faults.writeOctet rspDst rspCur (int AttOpcode.AttReadRsp)
+                                        let c2 = BleHciPolicy.writeU16Le rspDst c1 cccVal
+                                        if Faults.isFaulted c2 then
+                                            (Error (BleErrCursorFault c2.Fault), cReqNext, c2)
+                                        else
+                                            (Ok (3, cfg), cReqNext, c2)
+                                else
+                                    let vOff = idx * tbl.MaxValLen
+                                    let vlen = tbl.ValueLens.[idx]
+                                    let maxReadVal = cfg.NegotiatedMtu - 1
+                                    let truncLen = if vlen <= maxReadVal then vlen else maxReadVal
+                                    if vOff < 0 || truncLen < 0 || pdu.Handle < 0 || pdu.Handle > 65535 then
+                                        let fc = Faults.fail rspCur FaultKind.FaultBoundsExceeded
+                                        (Error BleErrBufferTooSmall, cReqNext, fc)
+                                    else
+                                        let slabRo = View.asReadOnly (View.ofArray tbl.ValueSlab)
+                                        let rspPdu = {
+                                            Opcode = AttOpcode.AttReadRsp
+                                            Handle = pdu.Handle
+                                            ReqOpcodeOrMtu = 0
+                                            ErrorCode = 0
+                                            ValueOff = vOff
+                                            ValueLen = truncLen
+                                        }
+                                        let (encRes, cRspNext) = BleL2capEatt.encodeAttPduInto cfg rspPdu slabRo rspDst rspCur
+                                        match encRes with
+                                        | Error e -> (Error e, cReqNext, cRspNext)
+                                        | Ok n -> (Ok (n, cfg), cReqNext, cRspNext)
+                elif pdu.Opcode = AttOpcode.AttWriteReq then
+                    // Preflight response cursor capacity BEFORE mutating table (atomic sticky-fault safety).
+                    if 1 > rspCur.Limit - rspCur.Offset || rspCur.Limit > View.length rspDst then
+                        let fc = Faults.fail rspCur FaultKind.FaultBoundsExceeded
+                        (Error BleErrBufferTooSmall, cReqNext, fc)
+                    else
+                        match gattWriteValue tbl clientId linkSec cfg pdu.Handle reqSrc pdu.ValueOff pdu.ValueLen with
+                        | Error err ->
+                            let fk = BleHciPolicy.bleErrorToFaultKind err
+                            (Error err, cReqNext, Faults.fail rspCur fk)
+                        | Ok () ->
+                            let rspPdu = {
+                                Opcode = AttOpcode.AttWriteRsp
+                                Handle = 0
+                                ReqOpcodeOrMtu = 0
+                                ErrorCode = 0
+                                ValueOff = 0
+                                ValueLen = 0
+                            }
+                            let (encRes, cRspNext) = BleL2capEatt.encodeAttPduInto cfg rspPdu reqSrc rspDst rspCur
+                            match encRes with
+                            | Error e -> (Error e, cReqNext, cRspNext)
+                            | Ok n -> (Ok (n, cfg), cReqNext, cRspNext)
+                elif pdu.Opcode = AttOpcode.AttHandleValueCfm then
+                    match clearIndicationPending tbl clientId bearerId with
+                    | Error err ->
+                        let fc = Faults.fail rspCur FaultKind.FaultProtocolViolation
+                        (Error err, cReqNext, fc)
+                    | Ok () ->
+                        (Ok (0, cfg), cReqNext, rspCur)
+                else
+                    let fc = Faults.fail rspCur FaultKind.FaultProtocolViolation
+                    (Error (BleErrUnsupportedAttOpcode (int pdu.Opcode)), cReqNext, fc)
+
+    /// Build a GATT Handle Value Notification (0x1B) or Indication (0x1D) for (clientId, bearerId, charHandle).
+    /// Verifies CCCD belongs to charHandle, checks per-client CCCD enablement, enforces mandatory EATT
+    /// encryption and attribute SC=1 requirements, enforces single outstanding indication per (clientId, bearerId)
+    /// until HandleValueCfm on that same bearer (ATT section 3.3.3), and truncates value length to ATT_MTU - 3.
+    let gattBuildNotificationInto
+        (tbl: BleGattTable)
+        (clientId: int)
+        (bearerId: int)
+        (linkSec: BleLinkSecurityState)
+        (cfg: EattBearerConfig)
+        (charHandle: int)
+        (cccdHandle: int)
+        (dst: View<int>)
+        (cur: Cursor) : Result<int, BleError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error (BleErrCursorFault cur.Fault), cur)
+        elif clientId < 1 || bearerId < 1 then
+            let fc = Faults.fail cur FaultKind.FaultInvalidSyntax
+            (Error BleErrInvalidL2capParams, fc)
+        else
+            let cIdx = gattFindHandle tbl charHandle
+            let dIdx = gattFindHandle tbl cccdHandle
+            if cIdx < 0 then
+                let fc = Faults.fail cur FaultKind.FaultProtocolViolation
+                (Error (BleErrGattAttrNotFound charHandle), fc)
+            elif dIdx < 0 then
+                let fc = Faults.fail cur FaultKind.FaultProtocolViolation
+                (Error (BleErrGattAttrNotFound cccdHandle), fc)
+            elif tbl.Kinds.[cIdx] <> GATT_KIND_CHAR || tbl.Kinds.[dIdx] <> GATT_KIND_CCCD || tbl.ParentCharHandles.[dIdx] <> charHandle then
+                let fc = Faults.fail cur FaultKind.FaultProtocolViolation
+                (Error BleErrGattPermissionDenied, fc)
+            else
+                let perms = tbl.Perms.[cIdx]
+                match checkGattBearerSecurity linkSec cfg perms with
+                | Error err ->
+                    let fc = Faults.fail cur FaultKind.FaultProtocolViolation
+                    (Error err, fc)
+                | Ok () ->
+                    let slot = findCccdSlot tbl clientId charHandle
+                    let cccVal = if slot < 0 then 0 else tbl.CccdValues.[slot]
+                    let vOff = cIdx * tbl.MaxValLen
+                    let vLen = tbl.ValueLens.[cIdx]
+                    let maxPay = cfg.NegotiatedMtu - 3
+                    let sendLen = if vLen <= maxPay then vLen else maxPay
+                    if (cccVal &&& 1) <> 0 && (perms &&& GATT_PERM_NOTIFY) <> 0 then
+                        if charHandle < 1 || charHandle > 65535 || vOff < 0 || sendLen < 0 then
+                            let fc = Faults.fail cur FaultKind.FaultBoundsExceeded
+                            (Error BleErrBufferTooSmall, fc)
+                        else
+                            let slabRo = View.asReadOnly (View.ofArray tbl.ValueSlab)
+                            let pdu = {
+                                Opcode = AttOpcode.AttHandleValueNtf
+                                Handle = charHandle
+                                ReqOpcodeOrMtu = 0
+                                ErrorCode = 0
+                                ValueOff = vOff
+                                ValueLen = sendLen
+                            }
+                            BleL2capEatt.encodeAttPduInto cfg pdu slabRo dst cur
+                    elif (cccVal &&& 2) <> 0 && (perms &&& GATT_PERM_INDICATE) <> 0 then
+                        if gattIsIndicationPending tbl clientId bearerId then
+                            let fc = Faults.fail cur FaultKind.FaultProtocolViolation
+                            (Error BleErrGattIndicationPending, fc)
+                        elif charHandle < 1 || charHandle > 65535 || vOff < 0 || sendLen < 0 then
+                            let fc = Faults.fail cur FaultKind.FaultBoundsExceeded
+                            (Error BleErrBufferTooSmall, fc)
+                        else
+                            let slabRo = View.asReadOnly (View.ofArray tbl.ValueSlab)
+                            let pdu = {
+                                Opcode = AttOpcode.AttHandleValueInd
+                                Handle = charHandle
+                                ReqOpcodeOrMtu = 0
+                                ErrorCode = 0
+                                ValueOff = vOff
+                                ValueLen = sendLen
+                            }
+                            let (encRes, cNext) = BleL2capEatt.encodeAttPduInto cfg pdu slabRo dst cur
+                            match encRes with
+                            | Error e -> (Error e, cNext)
+                            | Ok n ->
+                                match setIndicationPending tbl clientId bearerId charHandle with
+                                | Error e -> (Error e, Faults.fail cNext FaultKind.FaultBoundsExceeded)
+                                | Ok () -> (Ok n, cNext)
+                    else
+                        let fc = Faults.fail cur FaultKind.FaultProtocolViolation
+                        (Error BleErrGattPermissionDenied, fc)
+
+    // =========================================================================
+    // 3. Post-Quantum BAREWire Session Overlay Over L2CAP ECFC (TR-013)
+    // =========================================================================
+
+    let readU32LeFromArr (a: int array) (off: int) : int =
+        let b0 = a.[off] &&& 255
+        let b1 = a.[off + 1] &&& 255
+        let b2 = a.[off + 2] &&& 255
+        let b3 = a.[off + 3] &&& 255
+        b0 ||| (b1 <<< 8) ||| (b2 <<< 16) ||| (b3 <<< 24)
+
+    let writeU32LeToArr (a: int array) (off: int) (v: int) : unit =
+        a.[off] <- v &&& 255
+        a.[off + 1] <- (v >>> 8) &&& 255
+        a.[off + 2] <- (v >>> 16) &&& 255
+        a.[off + 3] <- (v >>> 24) &&& 255
+
+    let computeSessionCorrelationTag (sessionId: int) (sessionEpoch: int) : int =
+        require (1 <= sessionId && sessionId <= 4294967295 && 1 <= sessionEpoch && sessionEpoch <= 4294967295)
+        ensure (fun r -> 1 <= r && r <= 4294967295)
+        let label = String.toBytes "Fidelity.Transport.BlePq.SessionTag.v1"
+        let buf : int array = Array.zeroCreate (label.Length + 8)
+        let mutable i = 0
+        while i < label.Length do
+            invariant (0 <= i && i <= label.Length)
+            decreases (label.Length - i)
+            buf.[i] <- label.[i]
+            i <- i + 1
+        writeU32LeToArr buf label.Length sessionId
+        writeU32LeToArr buf (label.Length + 4) sessionEpoch
+        let digest : int array = Array.zeroCreate 32
+        match Sha256.hashViewInto (View.asReadOnly (View.ofArray buf)) (View.ofArray digest) with
+        | Ok () ->
+            let raw = readU32LeFromArr digest 0
+            Octets.zeroize (View.ofArray digest)
+            if raw < 1 || raw > MAX_U32 then 1 else raw
+        | Error _ ->
+            Octets.zeroize (View.ofArray digest)
+            1
+
+    let verifyPeerKeyMatches (sess: BlePqSession) (peerPk: ReadOnlyView<int>) : bool =
+        let expPkLen = BareEnvelopeFramer.expectedPublicKeyLen sess.EnvCfg.RequireAuthAlg
+        if expPkLen <= 0 || View.length peerPk <> expPkLen then
+            false
+        else
+            let digest : int array = Array.zeroCreate 32
+            match Sha256.hashViewInto peerPk (View.ofArray digest) with
+            | Error _ ->
+                Octets.zeroize (View.ofArray digest)
+                false
+            | Ok () ->
+                let d0 = (readU32LeFromArr digest 0) ^^^ sess.PeerKeyHash0
+                let d1 = (readU32LeFromArr digest 4) ^^^ sess.PeerKeyHash1
+                let d2 = (readU32LeFromArr digest 8) ^^^ sess.PeerKeyHash2
+                let d3 = (readU32LeFromArr digest 12) ^^^ sess.PeerKeyHash3
+                let d4 = (readU32LeFromArr digest 16) ^^^ sess.PeerKeyHash4
+                let d5 = (readU32LeFromArr digest 20) ^^^ sess.PeerKeyHash5
+                let d6 = (readU32LeFromArr digest 24) ^^^ sess.PeerKeyHash6
+                let d7 = (readU32LeFromArr digest 28) ^^^ sess.PeerKeyHash7
+                let diff = d0 ||| d1 ||| d2 ||| d3 ||| d4 ||| d5 ||| d6 ||| d7
+                Octets.zeroize (View.ofArray digest)
+                diff = 0
+
+    let mapBareFaultToBleError (fk: FaultKind) : BleError =
+        if fk = FaultKind.FaultReplayRejected then BleErrPqReplayRejected
+        elif fk = FaultKind.FaultBoundsExceeded || fk = FaultKind.FaultLengthOverflow then BleErrBufferTooSmall
+        elif fk = FaultKind.FaultInvalidSyntax || fk = FaultKind.FaultTruncated then BleErrPqFramingFailed
+        elif fk = FaultKind.FaultInvalidOctet then BleErrCursorFault FaultKind.FaultInvalidOctet
+        else BleErrPqAuthFailed
+
+    /// Strict TR-013 PQ overlay config: refuses PqAuthNone and mandates 64-entry anti-replay window.
+    let createPqOverlayConfig (maxFrameBytes: int) (alg: PqAuthAlgorithm) : Result<BareEnvelopeConfig, BleError> =
+        if alg = PqAuthAlgorithm.PqAuthNone then
+            Error BleErrPqAuthFailed
+        else
+            match BareEnvelopeFramer.createConfig maxFrameBytes alg true with
+            | Ok cfg -> Ok cfg
+            | Error fk -> Error (BleErrCursorFault fk)
+
+    /// Create a PQ BAREWire overlay session bound to SessionId, SessionEpoch, and SHA-256(peerPk).
+    let createPqSession
+        (envCfg: BareEnvelopeConfig)
+        (ch: BleEcfcChannel)
+        (sessionId: int)
+        (sessionEpoch: int)
+        (peerPk: ReadOnlyView<int>) : Result<BlePqSession, BleError> =
+        if envCfg.RequireAuthAlg = PqAuthAlgorithm.PqAuthNone || not envCfg.EnableReplayWindow then
+            Error BleErrPqAuthFailed
+        elif ch.Fault <> FaultKind.FaultNone then
+            Error (BleErrCursorFault ch.Fault)
+        elif BleL2capEatt.isChannelDisconnected ch then
+            Error BleErrInvalidState
+        elif sessionId < 1 || sessionId > MAX_U32 || sessionEpoch < 1 || sessionEpoch > MAX_U32 then
+            Error BleErrPqSessionMismatch
+        else
+            let expPkLen = BareEnvelopeFramer.expectedPublicKeyLen envCfg.RequireAuthAlg
+            if expPkLen <= 0 || View.length peerPk <> expPkLen then
+                Error BleErrPqPeerKeyMismatch
+            elif Faults.findInvalidOctetInRange peerPk 0 expPkLen <> -1 then
+                Error (BleErrCursorFault FaultKind.FaultInvalidOctet)
+            else
+                let digest : int array = Array.zeroCreate 32
+                match Sha256.hashViewInto peerPk (View.ofArray digest) with
+                | Error _ ->
+                    Octets.zeroize (View.ofArray digest)
+                    Error BleErrPqPeerKeyMismatch
+                | Ok () ->
+                    let h0 = readU32LeFromArr digest 0
+                    let h1 = readU32LeFromArr digest 4
+                    let h2 = readU32LeFromArr digest 8
+                    let h3 = readU32LeFromArr digest 12
+                    let h4 = readU32LeFromArr digest 16
+                    let h5 = readU32LeFromArr digest 20
+                    let h6 = readU32LeFromArr digest 24
+                    let h7 = readU32LeFromArr digest 28
+                    Octets.zeroize (View.ofArray digest)
+                    Ok {
+                        EnvCfg = envCfg
+                        AuthAlg = envCfg.RequireAuthAlg
+                        ReplayMode = PqReplayMode.ReplayWindow64
+                        Channel = ch
+                        ReplayWin = BareEnvelopeFramer.createReplayWindow ()
+                        SessionId = sessionId
+                        SessionEpoch = sessionEpoch
+                        PeerKeyHash0 = h0
+                        PeerKeyHash1 = h1
+                        PeerKeyHash2 = h2
+                        PeerKeyHash3 = h3
+                        PeerKeyHash4 = h4
+                        PeerKeyHash5 = h5
+                        PeerKeyHash6 = h6
+                        PeerKeyHash7 = h7
+                        NextTxSeq = 1
+                    }
+
+    /// Derive bound 32-byte session key and non-zero 32-bit SessionId from ML-KEM-768 shared secret,
+    /// ciphertext transcript, and sessionEpoch using domain-separated SHAKE256.
+    let deriveMlKem768SessionTranscript
+        (ss32: ReadOnlyView<int>)
+        (ct: ReadOnlyView<int>)
+        (sessionEpoch: int)
+        (sessionKeyOut32: View<int>) : Result<int, BleError> =
+        if sessionEpoch < 1 || sessionEpoch > MAX_U32 then
+            Error BleErrPqSessionMismatch
+        elif View.length sessionKeyOut32 <> 32 then
+            Error BleErrBufferTooSmall
+        else
+            let label = String.toBytes "Fidelity.Transport.BlePq.MlKem768.v1"
+            let epochBytes : int array = Array.zeroCreate 4
+            writeU32LeToArr epochBytes 0 sessionEpoch
+            let out36 : int array = Array.zeroCreate 36
+            let xof = Shake.openShake256 ()
+            let r1 = Shake.absorbXof xof (View.asReadOnly (View.ofArray label))
+            let r2 =
+                match r1 with
+                | Ok _ -> Shake.absorbXof xof ss32
+                | Error e -> Error e
+            let r3 =
+                match r2 with
+                | Ok _ -> Shake.absorbXof xof ct
+                | Error e -> Error e
+            let r4 =
+                match r3 with
+                | Ok _ -> Shake.absorbXof xof (View.asReadOnly (View.ofArray epochBytes))
+                | Error e -> Error e
+            let r5 =
+                match r4 with
+                | Ok _ -> Shake.squeezeXofInto xof (View.ofArray out36)
+                | Error e -> Error e
+            Shake.closeXof xof
+            match r5 with
+            | Error _ ->
+                Octets.zeroize (View.ofArray out36)
+                Error BleErrPqAuthFailed
+            | Ok _ ->
+                let mutable i = 0
+                while i < 32 do
+                    invariant (0 <= i && i <= 32)
+                    decreases (32 - i)
+                    sessionKeyOut32.[i] <- out36.[i]
+                    i <- i + 1
+                let rawSid = readU32LeFromArr out36 32
+                Octets.zeroize (View.ofArray out36)
+                let sid = if rawSid < 1 || rawSid > MAX_U32 then 1 else rawSid
+                Ok sid
+
+    /// Initiator ML-KEM-768 (FIPS 203) session establishment over BLE L2CAP ECFC.
+    /// Encapsulates against peerKemEk, outputs 1088-byte ciphertext ctOut and 32-byte transcript
+    /// sessionKeyOut32, zeroizes intermediate shared secret, and binds the returned BlePqSession.
+    let establishPqSessionMlKem768Initiator
+        (envCfg: BareEnvelopeConfig)
+        (ch: BleEcfcChannel)
+        (sessionEpoch: int)
+        (peerKemEk: ReadOnlyView<int>)
+        (mSeed32: ReadOnlyView<int>)
+        (peerSigPk: ReadOnlyView<int>)
+        (ctOut: View<int>)
+        (sessionKeyOut32: View<int>) : Result<BlePqSession, BleError> =
+        if sessionEpoch < 1 || sessionEpoch > MAX_U32 then
+            Error BleErrPqSessionMismatch
+        elif View.length ctOut <> 1088 || View.length sessionKeyOut32 <> 32 then
+            Error BleErrBufferTooSmall
+        else
+            let ss32 : int array = Array.zeroCreate 32
+            let ssV = View.ofArray ss32
+            match MlKem.encapsInternal MlKem768Param peerKemEk mSeed32 ctOut ssV with
+            | Error _ ->
+                Octets.zeroize ssV
+                Error BleErrPqAuthFailed
+            | Ok () ->
+                let derived = deriveMlKem768SessionTranscript (View.asReadOnly ssV) (View.asReadOnly ctOut) sessionEpoch sessionKeyOut32
+                Octets.zeroize ssV
+                match derived with
+                | Error err -> Error err
+                | Ok sid -> createPqSession envCfg ch sid sessionEpoch peerSigPk
+
+    /// Responder ML-KEM-768 (FIPS 203) session establishment over BLE L2CAP ECFC.
+    /// Decapsulates ct with localKemDk, derives matching 32-byte sessionKeyOut32 and SessionId,
+    /// zeroizes intermediate shared secret, and binds the returned BlePqSession.
+    let establishPqSessionMlKem768Responder
+        (envCfg: BareEnvelopeConfig)
+        (ch: BleEcfcChannel)
+        (sessionEpoch: int)
+        (localKemDk: ReadOnlyView<int>)
+        (ct: ReadOnlyView<int>)
+        (peerSigPk: ReadOnlyView<int>)
+        (sessionKeyOut32: View<int>) : Result<BlePqSession, BleError> =
+        if sessionEpoch < 1 || sessionEpoch > MAX_U32 then
+            Error BleErrPqSessionMismatch
+        elif View.length ct <> 1088 || View.length sessionKeyOut32 <> 32 then
+            Error BleErrBufferTooSmall
+        else
+            let ss32 : int array = Array.zeroCreate 32
+            let ssV = View.ofArray ss32
+            match MlKem.decapsInternal MlKem768Param localKemDk ct ssV with
+            | Error _ ->
+                Octets.zeroize ssV
+                Error BleErrPqAuthFailed
+            | Ok () ->
+                let derived = deriveMlKem768SessionTranscript (View.asReadOnly ssV) ct sessionEpoch sessionKeyOut32
+                Octets.zeroize ssV
+                match derived with
+                | Error err -> Error err
+                | Ok sid -> createPqSession envCfg ch sid sessionEpoch peerSigPk
+
+    /// Stage and sign an ML-DSA-65 BAREWire envelope bound to (SessionId, SessionEpoch) into
+    /// caller-owned sduScratch, then atomically segment across L2CAP ECFC K-frames into txDst.
+    let sendPqMlDsa65OverEcfcInto
+        (sess: BlePqSession)
+        (kind: int)
+        (payload: ReadOnlyView<int>)
+        (payloadOff: int)
+        (payloadLen: int)
+        (sk: ReadOnlyView<int>)
+        (rnd32: ReadOnlyView<int>)
+        (sduScratch: View<int>)
+        (txDst: View<int>)
+        (txCur: Cursor) : Result<BlePqSession * int, BleError> * Cursor =
+        if Faults.isFaulted txCur then
+            (Error (BleErrCursorFault txCur.Fault), txCur)
+        elif sess.EnvCfg.RequireAuthAlg <> PqAuthAlgorithm.PqAuthMlDsa65 || sess.AuthAlg <> PqAuthAlgorithm.PqAuthMlDsa65 || sess.ReplayMode <> PqReplayMode.ReplayWindow64 || not sess.EnvCfg.EnableReplayWindow then
+            let fc = Faults.fail txCur FaultKind.FaultProtocolViolation
+            (Error BleErrPqAuthFailed, fc)
+        elif sess.NextTxSeq < 1 || sess.NextTxSeq >= MAX_SEQ then
+            let fc = Faults.fail txCur FaultKind.FaultLengthOverflow
+            (Error BleErrInvalidState, fc)
+        else
+            let sessionTag = computeSessionCorrelationTag sess.SessionId sess.SessionEpoch
+            let scratchCap = View.length sduScratch
+            let cEnv =
+                BareEnvelopeFramer.encodeMlDsa65Into
+                    sess.EnvCfg kind sessionTag sess.NextTxSeq
+                    payload payloadOff payloadLen sk rnd32
+                    sduScratch (Faults.create scratchCap)
+            if Faults.isFaulted cEnv then
+                let fc = Faults.fail txCur cEnv.Fault
+                (Error (mapBareFaultToBleError cEnv.Fault), fc)
+            else
+                let sduRo = View.asReadOnly sduScratch
+                let (ecfcRes, cTxNext) = BleL2capEatt.encodeEcfcSduInto sess.Channel sduRo 0 cEnv.Offset txDst txCur
+                match ecfcRes with
+                | Error err -> (Error err, cTxNext)
+                | Ok (nextCh, frameCount) ->
+                    let nextSeq = sess.NextTxSeq + 1
+                    if nextSeq >= 1 then
+                        let nextSess = {
+                            EnvCfg = sess.EnvCfg
+                            AuthAlg = sess.AuthAlg
+                            ReplayMode = sess.ReplayMode
+                            Channel = nextCh
+                            ReplayWin = sess.ReplayWin
+                            SessionId = sess.SessionId
+                            SessionEpoch = sess.SessionEpoch
+                            PeerKeyHash0 = sess.PeerKeyHash0
+                            PeerKeyHash1 = sess.PeerKeyHash1
+                            PeerKeyHash2 = sess.PeerKeyHash2
+                            PeerKeyHash3 = sess.PeerKeyHash3
+                            PeerKeyHash4 = sess.PeerKeyHash4
+                            PeerKeyHash5 = sess.PeerKeyHash5
+                            PeerKeyHash6 = sess.PeerKeyHash6
+                            PeerKeyHash7 = sess.PeerKeyHash7
+                            NextTxSeq = nextSeq
+                        }
+                        (Ok (nextSess, frameCount), cTxNext)
+                    else
+                        let fc = Faults.fail cTxNext FaultKind.FaultLengthOverflow
+                        (Error BleErrInvalidState, fc)
+
+    /// Stage and sign an FN-DSA-512 BAREWire envelope bound to (SessionId, SessionEpoch) into
+    /// caller-owned sduScratch, then atomically segment across L2CAP ECFC K-frames into txDst.
+    let sendPqFnDsa512OverEcfcInto
+        (sess: BlePqSession)
+        (kind: int)
+        (payload: ReadOnlyView<int>)
+        (payloadOff: int)
+        (payloadLen: int)
+        (ek: FnDsaExpandedKey)
+        (drbg: CtrDrbgState)
+        (scratch: FnDsaSignScratch)
+        (sduScratch: View<int>)
+        (txDst: View<int>)
+        (txCur: Cursor) : Result<BlePqSession * int, BleError> * Cursor =
+        if Faults.isFaulted txCur then
+            (Error (BleErrCursorFault txCur.Fault), txCur)
+        elif sess.EnvCfg.RequireAuthAlg <> PqAuthAlgorithm.PqAuthFnDsa512 || sess.AuthAlg <> PqAuthAlgorithm.PqAuthFnDsa512 || sess.ReplayMode <> PqReplayMode.ReplayWindow64 || not sess.EnvCfg.EnableReplayWindow then
+            let fc = Faults.fail txCur FaultKind.FaultProtocolViolation
+            (Error BleErrPqAuthFailed, fc)
+        elif sess.NextTxSeq < 1 || sess.NextTxSeq >= MAX_SEQ then
+            let fc = Faults.fail txCur FaultKind.FaultLengthOverflow
+            (Error BleErrInvalidState, fc)
+        else
+            let sessionTag = computeSessionCorrelationTag sess.SessionId sess.SessionEpoch
+            let scratchCap = View.length sduScratch
+            let cEnv =
+                BareEnvelopeFramer.encodeFnDsa512Into
+                    sess.EnvCfg kind sessionTag sess.NextTxSeq
+                    payload payloadOff payloadLen ek drbg scratch
+                    sduScratch (Faults.create scratchCap)
+            if Faults.isFaulted cEnv then
+                let fc = Faults.fail txCur cEnv.Fault
+                (Error (mapBareFaultToBleError cEnv.Fault), fc)
+            else
+                let sduRo = View.asReadOnly sduScratch
+                let (ecfcRes, cTxNext) = BleL2capEatt.encodeEcfcSduInto sess.Channel sduRo 0 cEnv.Offset txDst txCur
+                match ecfcRes with
+                | Error err -> (Error err, cTxNext)
+                | Ok (nextCh, frameCount) ->
+                    let nextSeq = sess.NextTxSeq + 1
+                    if nextSeq >= 1 && sess.SessionId >= 1 && sess.SessionId <= MAX_U32 && sess.SessionEpoch >= 1 && sess.SessionEpoch <= MAX_U32 then
+                        let nextSess = {
+                            EnvCfg = sess.EnvCfg
+                            AuthAlg = PqAuthAlgorithm.PqAuthFnDsa512
+                            ReplayMode = PqReplayMode.ReplayWindow64
+                            Channel = nextCh
+                            ReplayWin = sess.ReplayWin
+                            SessionId = sess.SessionId
+                            SessionEpoch = sess.SessionEpoch
+                            PeerKeyHash0 = sess.PeerKeyHash0
+                            PeerKeyHash1 = sess.PeerKeyHash1
+                            PeerKeyHash2 = sess.PeerKeyHash2
+                            PeerKeyHash3 = sess.PeerKeyHash3
+                            PeerKeyHash4 = sess.PeerKeyHash4
+                            PeerKeyHash5 = sess.PeerKeyHash5
+                            PeerKeyHash6 = sess.PeerKeyHash6
+                            PeerKeyHash7 = sess.PeerKeyHash7
+                            NextTxSeq = nextSeq
+                        }
+                        (Ok (nextSess, frameCount), cTxNext)
+                    else
+                        let fc = Faults.fail cTxNext FaultKind.FaultLengthOverflow
+                        (Error BleErrInvalidState, fc)
+
+    /// Receive one L2CAP ECFC K-frame into caller-owned rxSduBuf; once the complete SDU reassembles,
+    /// verify peer public-key SHA-256 binding, mandatory PQ signature (ML-DSA-65 / FN-DSA-512),
+    /// exact SDU framing (zero trailing bytes), (SessionId, SessionEpoch) binding, and 64-entry replay window.
+    let receivePqKFrame
+        (sess: BlePqSession)
+        (peerPk: ReadOnlyView<int>)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor)
+        (rxSduBuf: View<int>)
+        (bareStagingBuf: View<int>) : BlePqRxOutcome * BlePqSession * Cursor =
+        if Faults.isFaulted cur then
+            (BlePqError (BleErrCursorFault cur.Fault), sess, cur)
+        elif sess.EnvCfg.RequireAuthAlg = PqAuthAlgorithm.PqAuthNone || not sess.EnvCfg.EnableReplayWindow then
+            let fc = Faults.fail cur FaultKind.FaultProtocolViolation
+            (BlePqError BleErrPqAuthFailed, sess, fc)
+        elif not (verifyPeerKeyMatches sess peerPk) then
+            let fc = Faults.fail cur FaultKind.FaultProtocolViolation
+            (BlePqError BleErrPqPeerKeyMismatch, sess, fc)
+        else
+            let (ecfcOut, nextCh, cNext) = BleL2capEatt.receiveEcfcKFrame sess.Channel src cur rxSduBuf
+            match ecfcOut with
+            | EcfcNeedMore rem ->
+                let nextSess = {
+                    EnvCfg = sess.EnvCfg
+                    AuthAlg = sess.AuthAlg
+                    ReplayMode = sess.ReplayMode
+                    Channel = nextCh
+                    ReplayWin = sess.ReplayWin
+                    SessionId = sess.SessionId
+                    SessionEpoch = sess.SessionEpoch
+                    PeerKeyHash0 = sess.PeerKeyHash0
+                    PeerKeyHash1 = sess.PeerKeyHash1
+                    PeerKeyHash2 = sess.PeerKeyHash2
+                    PeerKeyHash3 = sess.PeerKeyHash3
+                    PeerKeyHash4 = sess.PeerKeyHash4
+                    PeerKeyHash5 = sess.PeerKeyHash5
+                    PeerKeyHash6 = sess.PeerKeyHash6
+                    PeerKeyHash7 = sess.PeerKeyHash7
+                    NextTxSeq = sess.NextTxSeq
+                }
+                (BlePqNeedMore rem, nextSess, cNext)
+            | EcfcRxError err ->
+                let nextSess = {
+                    EnvCfg = sess.EnvCfg
+                    AuthAlg = sess.AuthAlg
+                    ReplayMode = sess.ReplayMode
+                    Channel = nextCh
+                    ReplayWin = sess.ReplayWin
+                    SessionId = sess.SessionId
+                    SessionEpoch = sess.SessionEpoch
+                    PeerKeyHash0 = sess.PeerKeyHash0
+                    PeerKeyHash1 = sess.PeerKeyHash1
+                    PeerKeyHash2 = sess.PeerKeyHash2
+                    PeerKeyHash3 = sess.PeerKeyHash3
+                    PeerKeyHash4 = sess.PeerKeyHash4
+                    PeerKeyHash5 = sess.PeerKeyHash5
+                    PeerKeyHash6 = sess.PeerKeyHash6
+                    PeerKeyHash7 = sess.PeerKeyHash7
+                    NextTxSeq = sess.NextTxSeq
+                }
+                (BlePqError err, nextSess, cNext)
+            | EcfcSduComplete sduLen ->
+                let sduRo = View.asReadOnly rxSduBuf
+                let (bareOut, _, nextWin, cBare) =
+                    BareEnvelopeFramer.stepDecode
+                        sess.EnvCfg
+                        (BareEnvelopeFramer.createDecodeState ())
+                        sess.ReplayWin
+                        peerPk
+                        sduRo
+                        (Faults.create sduLen)
+                        bareStagingBuf
+                match bareOut with
+                | BareDecoded hdr ->
+                    let expectedTag = computeSessionCorrelationTag sess.SessionId sess.SessionEpoch
+                    if cBare.Offset <> sduLen then
+                        let fc = Faults.fail cNext FaultKind.FaultInvalidSyntax
+                        let nextSess = {
+                            EnvCfg = sess.EnvCfg
+                            AuthAlg = sess.AuthAlg
+                            ReplayMode = sess.ReplayMode
+                            Channel = nextCh
+                            ReplayWin = sess.ReplayWin
+                            SessionId = sess.SessionId
+                            SessionEpoch = sess.SessionEpoch
+                            PeerKeyHash0 = sess.PeerKeyHash0
+                            PeerKeyHash1 = sess.PeerKeyHash1
+                            PeerKeyHash2 = sess.PeerKeyHash2
+                            PeerKeyHash3 = sess.PeerKeyHash3
+                            PeerKeyHash4 = sess.PeerKeyHash4
+                            PeerKeyHash5 = sess.PeerKeyHash5
+                            PeerKeyHash6 = sess.PeerKeyHash6
+                            PeerKeyHash7 = sess.PeerKeyHash7
+                            NextTxSeq = sess.NextTxSeq
+                        }
+                        (BlePqError BleErrPqFramingFailed, nextSess, fc)
+                    elif hdr.AuthAlg <> sess.EnvCfg.RequireAuthAlg then
+                        let fc = Faults.fail cNext FaultKind.FaultProtocolViolation
+                        let nextSess = {
+                            EnvCfg = sess.EnvCfg
+                            AuthAlg = sess.AuthAlg
+                            ReplayMode = sess.ReplayMode
+                            Channel = nextCh
+                            ReplayWin = sess.ReplayWin
+                            SessionId = sess.SessionId
+                            SessionEpoch = sess.SessionEpoch
+                            PeerKeyHash0 = sess.PeerKeyHash0
+                            PeerKeyHash1 = sess.PeerKeyHash1
+                            PeerKeyHash2 = sess.PeerKeyHash2
+                            PeerKeyHash3 = sess.PeerKeyHash3
+                            PeerKeyHash4 = sess.PeerKeyHash4
+                            PeerKeyHash5 = sess.PeerKeyHash5
+                            PeerKeyHash6 = sess.PeerKeyHash6
+                            PeerKeyHash7 = sess.PeerKeyHash7
+                            NextTxSeq = sess.NextTxSeq
+                        }
+                        (BlePqError BleErrPqAuthFailed, nextSess, fc)
+                    elif hdr.Correlation <> expectedTag then
+                        let fc = Faults.fail cNext FaultKind.FaultProtocolViolation
+                        let nextSess = {
+                            EnvCfg = sess.EnvCfg
+                            AuthAlg = sess.AuthAlg
+                            ReplayMode = sess.ReplayMode
+                            Channel = nextCh
+                            ReplayWin = sess.ReplayWin
+                            SessionId = sess.SessionId
+                            SessionEpoch = sess.SessionEpoch
+                            PeerKeyHash0 = sess.PeerKeyHash0
+                            PeerKeyHash1 = sess.PeerKeyHash1
+                            PeerKeyHash2 = sess.PeerKeyHash2
+                            PeerKeyHash3 = sess.PeerKeyHash3
+                            PeerKeyHash4 = sess.PeerKeyHash4
+                            PeerKeyHash5 = sess.PeerKeyHash5
+                            PeerKeyHash6 = sess.PeerKeyHash6
+                            PeerKeyHash7 = sess.PeerKeyHash7
+                            NextTxSeq = sess.NextTxSeq
+                        }
+                        (BlePqError BleErrPqSessionMismatch, nextSess, fc)
+                    else
+                        let nextSess = {
+                            EnvCfg = sess.EnvCfg
+                            AuthAlg = sess.AuthAlg
+                            ReplayMode = sess.ReplayMode
+                            Channel = nextCh
+                            ReplayWin = nextWin
+                            SessionId = sess.SessionId
+                            SessionEpoch = sess.SessionEpoch
+                            PeerKeyHash0 = sess.PeerKeyHash0
+                            PeerKeyHash1 = sess.PeerKeyHash1
+                            PeerKeyHash2 = sess.PeerKeyHash2
+                            PeerKeyHash3 = sess.PeerKeyHash3
+                            PeerKeyHash4 = sess.PeerKeyHash4
+                            PeerKeyHash5 = sess.PeerKeyHash5
+                            PeerKeyHash6 = sess.PeerKeyHash6
+                            PeerKeyHash7 = sess.PeerKeyHash7
+                            NextTxSeq = sess.NextTxSeq
+                        }
+                        (BlePqMessage hdr, nextSess, cNext)
+                | BareRejected fk ->
+                    let fc = Faults.fail cNext fk
+                    let err = mapBareFaultToBleError fk
+                    let nextSess = {
+                        EnvCfg = sess.EnvCfg
+                        AuthAlg = sess.AuthAlg
+                        ReplayMode = sess.ReplayMode
+                        Channel = nextCh
+                        ReplayWin = sess.ReplayWin
+                        SessionId = sess.SessionId
+                        SessionEpoch = sess.SessionEpoch
+                        PeerKeyHash0 = sess.PeerKeyHash0
+                        PeerKeyHash1 = sess.PeerKeyHash1
+                        PeerKeyHash2 = sess.PeerKeyHash2
+                        PeerKeyHash3 = sess.PeerKeyHash3
+                        PeerKeyHash4 = sess.PeerKeyHash4
+                        PeerKeyHash5 = sess.PeerKeyHash5
+                        PeerKeyHash6 = sess.PeerKeyHash6
+                        PeerKeyHash7 = sess.PeerKeyHash7
+                        NextTxSeq = sess.NextTxSeq
+                    }
+                    (BlePqError err, nextSess, fc)
+                | BareNeedMore ->
+                    let fc = Faults.fail cNext FaultKind.FaultTruncated
+                    let nextSess = {
+                        EnvCfg = sess.EnvCfg
+                        AuthAlg = sess.AuthAlg
+                        ReplayMode = sess.ReplayMode
+                        Channel = nextCh
+                        ReplayWin = sess.ReplayWin
+                        SessionId = sess.SessionId
+                        SessionEpoch = sess.SessionEpoch
+                        PeerKeyHash0 = sess.PeerKeyHash0
+                        PeerKeyHash1 = sess.PeerKeyHash1
+                        PeerKeyHash2 = sess.PeerKeyHash2
+                        PeerKeyHash3 = sess.PeerKeyHash3
+                        PeerKeyHash4 = sess.PeerKeyHash4
+                        PeerKeyHash5 = sess.PeerKeyHash5
+                        PeerKeyHash6 = sess.PeerKeyHash6
+                        PeerKeyHash7 = sess.PeerKeyHash7
+                        NextTxSeq = sess.NextTxSeq
+                    }
+                    (BlePqError BleErrPqFramingFailed, nextSess, fc)
