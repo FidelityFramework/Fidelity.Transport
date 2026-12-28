@@ -1,0 +1,2617 @@
+///{ Stratum Http/Http1: Zero-copy sans-IO RFC 9110/9112 HTTP/1.1 request and response parser,
+     single-pass SIMD array scanning (fdFindByte1), flat SoA HeaderSpanTable (zero per-request
+     allocation), KeepAlivePipelineState state machine, strict anti-smuggling guards, zero-allocation
+     streaming response body decoding, and RFC 1952/1950 GzipInflate integration
+     (Fidelity.Transport #18, #19, TR-004, TR-006, TR-007, TR-019, TR-025).
+     Pure-NTU Zone A core: zero FFI, zero OS/network deps, signature-sealed gradeZero.
+}///
+module Fidelity.Transport.Http.Http1.Http1Parser
+
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Http.Core.HttpTypes
+open Fidelity.Transport.Http.Core.GzipInflate
+open Fidelity.Transport.Http.Core.Uri
+open Fidelity.Transport.Http.Http1.SimdScan
+open Fidelity.Transport.Http.Http1.ChunkedCodec
+
+/// Exact-reason RFC 9110 / RFC 9112 HTTP/1.1 parse and anti-smuggling error codes.
+type Http1ParseError =
+    | ParseErrNone = 0
+    | ParseErrInvalidOctet = 1
+    | ParseErrStartLineTooLong = 2
+    | ParseErrMalformedStartLine = 3
+    | ParseErrInvalidMethod = 4
+    | ParseErrInvalidTarget = 5
+    | ParseErrUnsupportedVersion = 6
+    | ParseErrInvalidStatusCode = 7
+    | ParseErrBareLf = 8
+    | ParseErrBareCr = 9
+    | ParseErrNulByte = 10
+    | ParseErrObsFold = 11
+    | ParseErrWhitespaceBeforeColon = 12
+    | ParseErrInvalidHeaderName = 13
+    | ParseErrMissingColon = 14
+    | ParseErrInvalidHeaderValue = 15
+    | ParseErrTooManyHeaders = 16
+    | ParseErrHeadersTooLarge = 17
+    | ParseErrConflictingClTe = 18
+    | ParseErrDuplicateContentLength = 19
+    | ParseErrInvalidContentLength = 20
+    | ParseErrInvalidTransferEncoding = 21
+    | ParseErrBodyTooLarge = 22
+    | ParseErrMissingHost = 23
+    | ParseErrDuplicateHost = 24
+    | ParseErrInvalidHost = 25
+    | ParseErrChunkedFault = 26
+    | ParseErrDecompressionFailed = 27
+    | ParseErrDecompressionLimit = 28
+    | ParseErrTruncatedDecompression = 29
+    | ParseErrPipelineClosed = 30
+    | ParseErrBoundsExceeded = 31
+
+/// Message body framing classification determined strictly from validated headers (RFC 9112 Section 6.3).
+type BodyFramingKind =
+    | BodyNone = 0
+    | BodyContentLength = 1
+    | BodyChunked = 2
+    | BodyCloseDelimited = 3
+    | BodyTunnel = 4
+
+/// Supported RFC 9110 Content-Encoding values for HTTP/1.1 responses.
+type ContentCodingKind =
+    | CodingIdentity = 0
+    | CodingGzip = 1
+    | CodingDeflate = 2
+
+/// Bounded HTTP/1.1 parser resource limits.
+type Http1Limits : struct = {
+    MaxRequestLineBytes: int
+    MaxHeaders: int
+    MaxHeaderBytes: int
+    MaxBodyBytes: int
+    MaxChunkExtensionBytes: int
+    MaxTrailers: int
+    MaxTrailerBytes: int
+}
+    invariant (0 < MaxRequestLineBytes && 0 < MaxHeaders && 0 < MaxHeaderBytes && 0 <= MaxBodyBytes && 0 <= MaxChunkExtensionBytes && 0 <= MaxTrailers && 0 <= MaxTrailerBytes)
+
+/// Reusable flat Structure-of-Arrays (SoA) table of zero-copy header name/value byte spans.
+/// Uses primitive int arrays only (zero per-request allocation).
+type HeaderSpanTable = {
+    Capacity: int
+    NameOff: int array
+    NameLen: int array
+    ValOff: int array
+    ValLen: int array
+    mutable Count: int
+}
+
+/// Zero-copy parsed HTTP/1.1 request head metadata.
+type ParsedRequestHead : struct = {
+    Version: HttpVersion
+    Method: HttpMethod
+    MethodOff: int
+    MethodLen: int
+    TargetOff: int
+    TargetLen: int
+    HeaderCount: int
+    BodyStart: int
+    Framing: BodyFramingKind
+    ContentLength: int
+    KeepAlive: bool
+    Expect100Continue: bool
+    MustClose: bool
+    ConsumedHeadBytes: int
+}
+    invariant (0 <= MethodOff && 0 <= MethodLen && 0 <= TargetOff && 0 <= TargetLen && 0 <= HeaderCount && 0 <= BodyStart && 0 <= ContentLength && 0 <= ConsumedHeadBytes)
+
+/// Zero-copy parsed HTTP/1.1 response head metadata.
+type ParsedResponseHead : struct = {
+    Version: HttpVersion
+    StatusCode: int
+    HeaderCount: int
+    BodyStart: int
+    Framing: BodyFramingKind
+    ContentLength: int
+    ContentCoding: ContentCodingKind
+    KeepAlive: bool
+    IsBodyless: bool
+    MustClose: bool
+    RetryAfterSeconds: int
+    ConsumedHeadBytes: int
+}
+    invariant (0 <= StatusCode && StatusCode <= 999 && 0 <= HeaderCount && 0 <= BodyStart && 0 <= ContentLength && 0 <= ConsumedHeadBytes)
+
+/// Outcome of a zero-copy HTTP/1.1 request head parse.
+type RequestParseOutcome =
+    | ReqNeedMore
+    | ReqHeadReady of ParsedRequestHead
+    | ReqFailed of Http1ParseError * bool
+
+/// Outcome of a zero-copy HTTP/1.1 response head parse.
+type ResponseParseOutcome =
+    | RespNeedMore
+    | RespHeadReady of ParsedResponseHead
+    | RespFailed of Http1ParseError * bool
+
+/// Register-friendly incremental zero-allocation response body decoder state.
+type ResponseBodyDecoderState : struct = {
+    Framing: BodyFramingKind
+    BodyRemaining: int
+    TotalBodyBytes: int
+    Complete: bool
+    Chunked: ChunkedDecoderState
+    Error: Http1ParseError
+    MustClose: bool
+}
+    invariant (0 <= BodyRemaining && 0 <= TotalBodyBytes)
+
+/// Persistent keep-alive and pipelined connection state machine phase.
+type PipelinePhase =
+    | PipeIdle = 0
+    | PipeAwaitingContinue = 1
+    | PipeReadingBodyCl = 2
+    | PipeReadingBodyChunked = 3
+    | PipeClosing = 4
+    | PipeFaulted = 5
+
+/// Sans-IO persistent connection framing state tracking keep-alive, Expect: 100-continue,
+/// Content-Length remaining countdown, incremental chunked decoding, and sticky MustClose on fault.
+type KeepAlivePipelineState : struct = {
+    Phase: PipelinePhase
+    KeepAlive: bool
+    MustClose: bool
+    Expect100Pending: bool
+    PendingFraming: BodyFramingKind
+    BodyRemaining: int
+    RequestsCompleted: int
+    MaxPipelinedRequests: int
+    Chunked: ChunkedDecoderState
+    LastError: Http1ParseError
+    Fault: FaultKind
+}
+    invariant (0 <= BodyRemaining && 0 <= RequestsCompleted && 0 <= MaxPipelinedRequests)
+
+signature
+    val defaultLimits () : Http1Limits
+    val makeLimits (maxReqLine: int) (maxHeaders: int) (maxHeaderBytes: int) (maxBodyBytes: int) (maxChunkExt: int) (maxTrailers: int) (maxTrailerBytes: int) : Result<Http1Limits, Http1ParseError>
+    val createHeaderTable (capacity: int) : HeaderSpanTable
+    val resetHeaderTable (tbl: HeaderSpanTable) : unit
+    val getHeaderSpan (tbl: HeaderSpanTable) (idx: int) : Result<HttpHeaderSpan, Http1ParseError>
+    val findHeaderIndex (src: ReadOnlyView<int>) (tbl: HeaderSpanTable) (nameLower: string) : int
+    val isBodylessResponse (reqMethod: HttpMethod) (statusCode: int) : bool
+    val isConnectTunnelResponse (reqMethod: HttpMethod) (statusCode: int) : bool
+    val mapErrorToFault (err: Http1ParseError) : FaultKind
+
+    /// Verified header block consumed-byte calculation (`0 <= consumed <= maxHdr && startOff + consumed <= lim`).
+    val checkedHeadConsumed (startOff: int) (bodyStart: int) (lim: int) (maxHdr: int) : int
+
+    /// Verified remaining header line budget (`0 <= budget <= maxHdr && used + budget + 2 = maxHdr`).
+    val checkedLineBudget (used: int) (maxHdr: int) : int
+
+    /// Verified Content-Length body remaining countdown (`0 <= rem - take < rem`).
+    val checkedBodyRemainingStep (rem: int) (take: int) : int
+
+    /// Primary single-pass SIMD HTTP/1.1 request head parser directly over an `int array` slice `[off .. endIdx)`.
+    val parseRequestHeadArray
+        (limits: Http1Limits)
+        (buf: int array)
+        (off: int)
+        (endIdx: int)
+        (tbl: HeaderSpanTable) : RequestParseOutcome * Cursor
+
+    /// Thin `ReadOnlyView<int>` overload for zero-copy HTTP/1.1 request head parsing.
+    val parseRequestHead
+        (limits: Http1Limits)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor)
+        (tbl: HeaderSpanTable) : RequestParseOutcome * Cursor
+
+    /// Primary single-pass SIMD HTTP/1.1 response head parser directly over an `int array` slice `[off .. endIdx)`.
+    val parseResponseHeadArray
+        (reqMethod: HttpMethod)
+        (limits: Http1Limits)
+        (buf: int array)
+        (off: int)
+        (endIdx: int)
+        (tbl: HeaderSpanTable) : ResponseParseOutcome * Cursor
+
+    /// Thin `ReadOnlyView<int>` overload for zero-copy HTTP/1.1 response head parsing.
+    val parseResponseHead
+        (reqMethod: HttpMethod)
+        (limits: Http1Limits)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor)
+        (tbl: HeaderSpanTable) : ResponseParseOutcome * Cursor
+
+    /// Primary single-pass SIMD final HTTP/1.1 response head parser, skipping up to 16 leading 1xx (non-101) interim responses.
+    val parseFinalResponseHeadArray
+        (reqMethod: HttpMethod)
+        (limits: Http1Limits)
+        (buf: int array)
+        (off: int)
+        (endIdx: int)
+        (tbl: HeaderSpanTable) : ResponseParseOutcome * Cursor
+
+    /// Thin `ReadOnlyView<int>` overload for final HTTP/1.1 response head parsing.
+    val parseFinalResponseHead
+        (reqMethod: HttpMethod)
+        (limits: Http1Limits)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor)
+        (tbl: HeaderSpanTable) : ResponseParseOutcome * Cursor
+
+    /// Create zero-allocation incremental response body decoder state from a parsed response head.
+    val createResponseBodyDecoder (head: ParsedResponseHead) : ResponseBodyDecoderState
+
+    /// Stream decoded response wire body directly into caller-owned `dst` (zero heap allocation).
+    val stepDecodeResponseBody
+        (limits: Http1Limits)
+        (st: ResponseBodyDecoderState)
+        (src: ReadOnlyView<int>)
+        (srcCur: Cursor)
+        (dst: View<int>)
+        (dstCur: Cursor) : ChunkedStepOutcome * ResponseBodyDecoderState * Cursor * Cursor
+
+    /// Zero-allocation caller-owned-destination response body decode with RFC 1952 gzip / RFC 1950 deflate support.
+    /// For `CodingIdentity`, writes directly into `dst` without touching `wireScratch`.
+    /// For `CodingGzip` / `CodingDeflate`, stages wire body into caller-owned `wireScratch` before inflating into `dst`.
+    val decodeResponseBodyInto
+        (head: ParsedResponseHead)
+        (limits: Http1Limits)
+        (src: ReadOnlyView<int>)
+        (bodyCur: Cursor)
+        (wireScratch: View<int>)
+        (dst: View<int>)
+        (dstCur: Cursor) : Result<Cursor * Cursor, Http1ParseError>
+
+    /// Create a fresh keep-alive pipeline state with a bounded max pipelined request count.
+    val createPipeline (maxPipelinedRequests: int) : KeepAlivePipelineState
+
+    /// Primary single-pass SIMD persistent connection state machine head step over `int array`.
+    /// Rejects immediately with ParseErrPipelineClosed once MustClose = true (zero pipeline bleed-through).
+    val stepPipelineRequestHeadArray
+        (limits: Http1Limits)
+        (pipe: KeepAlivePipelineState)
+        (buf: int array)
+        (cur: Cursor)
+        (tbl: HeaderSpanTable) : RequestParseOutcome * KeepAlivePipelineState * Cursor
+
+    /// Thin `ReadOnlyView<int>` persistent connection state machine head step.
+    val stepPipelineRequestHead
+        (limits: Http1Limits)
+        (pipe: KeepAlivePipelineState)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor)
+        (tbl: HeaderSpanTable) : RequestParseOutcome * KeepAlivePipelineState * Cursor
+
+    /// Explicitly release an `Expect: 100-continue` gate after sending `100 Continue`, entering body read phase.
+    val acknowledge100Continue (pipe: KeepAlivePipelineState) : KeepAlivePipelineState
+
+    /// Reject an `Expect: 100-continue` request (e.g. 417/413) and force connection close.
+    val reject100Continue (pipe: KeepAlivePipelineState) : KeepAlivePipelineState
+
+    /// Step persistent connection body reader (Content-Length or Chunked) into caller-owned `dst`.
+    /// On any framing or smuggling error, transitions permanently to PipeFaulted with MustClose = true.
+    val stepPipelineRequestBody
+        (limits: Http1Limits)
+        (pipe: KeepAlivePipelineState)
+        (src: ReadOnlyView<int>)
+        (srcCur: Cursor)
+        (dst: View<int>)
+        (dstCur: Cursor) : ChunkedStepOutcome * KeepAlivePipelineState * Cursor * Cursor
+end
+module Http1Parser : gradeZero =
+    let defaultLimits () : Http1Limits =
+        {
+            MaxRequestLineBytes = 8192
+            MaxHeaders = 64
+            MaxHeaderBytes = 16384
+            MaxBodyBytes = 1048576
+            MaxChunkExtensionBytes = 256
+            MaxTrailers = 16
+            MaxTrailerBytes = 4096
+        }
+
+    let makeLimits
+        (maxReqLine: int)
+        (maxHeaders: int)
+        (maxHeaderBytes: int)
+        (maxBodyBytes: int)
+        (maxChunkExt: int)
+        (maxTrailers: int)
+        (maxTrailerBytes: int) : Result<Http1Limits, Http1ParseError> =
+        if maxReqLine <= 0 || maxHeaders <= 0 || maxHeaderBytes <= 0
+           || maxBodyBytes < 0 || maxChunkExt < 0 || maxTrailers < 0 || maxTrailerBytes < 0 then
+            Error Http1ParseError.ParseErrBoundsExceeded
+        else
+            Ok {
+                MaxRequestLineBytes = maxReqLine
+                MaxHeaders = maxHeaders
+                MaxHeaderBytes = maxHeaderBytes
+                MaxBodyBytes = maxBodyBytes
+                MaxChunkExtensionBytes = maxChunkExt
+                MaxTrailers = maxTrailers
+                MaxTrailerBytes = maxTrailerBytes
+            }
+
+    let createHeaderTable (capacity: int) : HeaderSpanTable =
+        let cap = if capacity > 0 then capacity else 1
+        {
+            Capacity = cap
+            NameOff = Array.zeroCreate cap
+            NameLen = Array.zeroCreate cap
+            ValOff = Array.zeroCreate cap
+            ValLen = Array.zeroCreate cap
+            Count = 0
+        }
+
+    let resetHeaderTable (tbl: HeaderSpanTable) : unit =
+        tbl.Count <- 0
+
+    let getHeaderSpan (tbl: HeaderSpanTable) (idx: int) : Result<HttpHeaderSpan, Http1ParseError> =
+        if idx < 0 || idx >= tbl.Count || idx >= tbl.Capacity
+           || idx >= tbl.NameOff.Length || idx >= tbl.NameLen.Length
+           || idx >= tbl.ValOff.Length || idx >= tbl.ValLen.Length then
+            Error Http1ParseError.ParseErrBoundsExceeded
+        else
+            let no = tbl.NameOff.[idx]
+            let nl = tbl.NameLen.[idx]
+            let vo = tbl.ValOff.[idx]
+            let vl = tbl.ValLen.[idx]
+            if no >= 0 && nl >= 0 && vo >= 0 && vl >= 0 then
+                Ok { NameOff = no; NameLen = nl; ValOff = vo; ValLen = vl }
+            else
+                Error Http1ParseError.ParseErrBoundsExceeded
+
+    let findHeaderIndex (src: ReadOnlyView<int>) (tbl: HeaderSpanTable) (nameLower: string) : int =
+        let mutable i = 0
+        let mutable found = -1
+        while i < tbl.Count && i < tbl.Capacity && found < 0 do
+            if SimdScan.lowerEqualView src tbl.NameOff.[i] tbl.NameLen.[i] nameLower then
+                found <- i
+            i <- i + 1
+        found
+
+    // RFC 9112 Section 6.3 Rule 1: ONLY HEAD responses, 1xx, 204, and 304 are unconditionally bodyless.
+    // Status 205 Reset Content is NOT in this category (RFC 9110 Section 15.3.6).
+    let isBodylessResponse (reqMethod: HttpMethod) (statusCode: int) : bool =
+        (match reqMethod with | Head -> true | _ -> false)
+        || (statusCode >= 100 && statusCode <= 199)
+        || statusCode = 204
+        || statusCode = 304
+
+    // RFC 9112 Section 6.3 Rule 2: Any 2xx response to CONNECT transitions the connection into a tunnel.
+    let isConnectTunnelResponse (reqMethod: HttpMethod) (statusCode: int) : bool =
+        (match reqMethod with | Connect -> true | _ -> false)
+        && statusCode >= 200 && statusCode <= 299
+
+    let mapErrorToFault (err: Http1ParseError) : FaultKind =
+        match err with
+        | Http1ParseError.ParseErrNone -> FaultKind.FaultNone
+        | Http1ParseError.ParseErrInvalidOctet -> FaultKind.FaultInvalidOctet
+        | Http1ParseError.ParseErrStartLineTooLong -> FaultKind.FaultLengthOverflow
+        | Http1ParseError.ParseErrTooManyHeaders -> FaultKind.FaultLengthOverflow
+        | Http1ParseError.ParseErrHeadersTooLarge -> FaultKind.FaultLengthOverflow
+        | Http1ParseError.ParseErrBodyTooLarge -> FaultKind.FaultLengthOverflow
+        | Http1ParseError.ParseErrDecompressionLimit -> FaultKind.FaultDecompressionLimit
+        | Http1ParseError.ParseErrTruncatedDecompression -> FaultKind.FaultTruncated
+        | Http1ParseError.ParseErrBoundsExceeded -> FaultKind.FaultBoundsExceeded
+        | Http1ParseError.ParseErrConflictingClTe -> FaultKind.FaultProtocolViolation
+        | Http1ParseError.ParseErrDuplicateContentLength -> FaultKind.FaultProtocolViolation
+        | Http1ParseError.ParseErrInvalidTransferEncoding -> FaultKind.FaultProtocolViolation
+        | Http1ParseError.ParseErrUnsupportedVersion -> FaultKind.FaultProtocolViolation
+        | Http1ParseError.ParseErrPipelineClosed -> FaultKind.FaultProtocolViolation
+        | _ -> FaultKind.FaultInvalidSyntax
+
+    let checkedHeadConsumed (startOff: int) (bodyStart: int) (lim: int) (maxHdr: int) : int =
+        require (0 <= startOff && startOff <= bodyStart && bodyStart <= lim && bodyStart - startOff <= maxHdr)
+        ensure (fun r -> 0 <= r && r <= maxHdr && startOff + r <= lim)
+        bodyStart - startOff
+
+    let checkedLineBudget (used: int) (maxHdr: int) : int =
+        require (2 <= maxHdr && 0 <= used && used <= maxHdr - 2)
+        ensure (fun r -> 0 <= r && r <= maxHdr)
+        let cap = maxHdr - 2
+        cap - used
+
+    let checkedBodyRemainingStep (rem: int) (take: int) : int =
+        require (0 < take && take <= rem)
+        ensure (fun r -> 0 <= r && r < rem)
+        rem - take
+
+    let isHexChar (b: int) : bool =
+        (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+
+    let isHostNameChar (b: int) : bool =
+        (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+        || b = 45 || b = 46 || b = 95
+
+    let isValidPortBuf (buf: int array) (off: int) (endPos: int) : bool =
+        let pLen = endPos - off
+        if pLen < 1 || pLen > 5 then false
+        else
+            let pv = SimdScan.parseStrictDecimalBuf buf off endPos
+            pv >= 1 && pv <= 65535
+
+    let isValidPortView (src: ReadOnlyView<int>) (off: int) (endPos: int) : bool =
+        let pLen = endPos - off
+        if pLen < 1 || pLen > 5 then false
+        else
+            let pv = SimdScan.parseStrictDecimalView src off endPos
+            pv >= 1 && pv <= 65535
+
+    let isValidHostHeaderBuf (buf: int array) (off: int) (endPos: int) : bool =
+        if off < 0 || endPos <= off || endPos > buf.Length then
+            false
+        elif buf.[off] = 91 then
+            let closeBr = SimdScan.findByteBounded buf (off + 1) endPos 93
+            if closeBr <= off + 1 then
+                false
+            else
+                let ro = View.asReadOnly (View.ofArray buf)
+                if not (Uri.isValidIpv6Literal ro (off + 1) closeBr) then
+                    false
+                elif closeBr + 1 = endPos then
+                    true
+                elif buf.[closeBr + 1] <> 58 then
+                    false
+                else
+                    isValidPortBuf buf (closeBr + 2) endPos
+        else
+            let colon = SimdScan.findByteBounded buf off endPos 58
+            let hostEnd = if colon >= 0 then colon else endPos
+            if hostEnd <= off then
+                false
+            else
+                let mutable ok = true
+                let mutable i = off
+                while i < hostEnd && ok do
+                    if not (isHostNameChar buf.[i]) then
+                        ok <- false
+                    i <- i + 1
+                if not ok then
+                    false
+                elif colon >= 0 then
+                    isValidPortBuf buf (colon + 1) endPos
+                else
+                    true
+
+    let isValidHostHeaderView (src: ReadOnlyView<int>) (off: int) (endPos: int) : bool =
+        let n = View.length src
+        if off < 0 || endPos <= off || endPos > n then
+            false
+        elif src.[off] = 91 then
+            let closeBr = SimdScan.findByteView src (off + 1) endPos 93
+            if closeBr <= off + 1 then
+                false
+            elif not (Uri.isValidIpv6Literal src (off + 1) closeBr) then
+                false
+            elif closeBr + 1 = endPos then
+                true
+            elif src.[closeBr + 1] <> 58 then
+                false
+            else
+                isValidPortView src (closeBr + 2) endPos
+        else
+            let colon = SimdScan.findByteView src off endPos 58
+            let hostEnd = if colon >= 0 then colon else endPos
+            if hostEnd <= off then
+                false
+            else
+                let mutable ok = true
+                let mutable i = off
+                while i < hostEnd && ok do
+                    if not (isHostNameChar src.[i]) then
+                        ok <- false
+                    i <- i + 1
+                if not ok then
+                    false
+                elif colon >= 0 then
+                    isValidPortView src (colon + 1) endPos
+                else
+                    true
+
+    /// Scan `buf.[off .. endPos - 1]` for first framing defect (invalid octet, NUL, bare CR, bare LF).
+    /// Used on cold error/incomplete paths so exact error codes always take priority over generic syntax errors.
+    let findLineControlDefectBuf (buf: int array) (off: int) (endPos: int) (fullEnd: int) : Http1ParseError =
+        let mutable i = off
+        let mutable err = Http1ParseError.ParseErrNone
+        while i < endPos && err = Http1ParseError.ParseErrNone do
+            let b = buf.[i]
+            if b < 0 || b > 255 then
+                err <- Http1ParseError.ParseErrInvalidOctet
+            elif b = 0 then
+                err <- Http1ParseError.ParseErrNulByte
+            elif b = 10 then
+                err <- Http1ParseError.ParseErrBareLf
+            elif b = 13 then
+                if i + 1 < fullEnd then
+                    if buf.[i + 1] <> 10 then
+                        err <- Http1ParseError.ParseErrBareCr
+            i <- i + 1
+        err
+
+    /// Single-pass SIMD line terminator scanner over `int array`:
+    /// Issues ONE SIMD `findByteBounded` (`fdFindByte1`) search for `\n` (10) per line and checks
+    /// the preceding `\r` (13). Line octets are validated in the single pass that parses the line
+    /// itself (header colon/tchar/value or start-line fields), avoiding redundant scans.
+    let scanLineSimd
+        (buf: int array)
+        (pos: int)
+        (endPos: int)
+        (maxLineBytes: int)
+        (tooLongErr: Http1ParseError) : int * Http1ParseError =
+        if pos < 0 || endPos < pos || endPos > buf.Length || maxLineBytes < 0 then
+            (-1, Http1ParseError.ParseErrBoundsExceeded)
+        else
+            let capEnd =
+                if maxLineBytes <= endPos - pos - 2 then pos + maxLineBytes + 2
+                else endPos
+            let lfPos = SimdScan.findByteBounded buf pos capEnd 10
+            if lfPos >= 0 then
+                if lfPos = pos || buf.[lfPos - 1] <> 13 then
+                    // Check whether an earlier invalid octet, NUL, or bare CR precedes the bare LF
+                    let preErr = findLineControlDefectBuf buf pos lfPos endPos
+                    if preErr <> Http1ParseError.ParseErrNone then (-1, preErr)
+                    else (-1, Http1ParseError.ParseErrBareLf)
+                else
+                    let crPos = lfPos - 1
+                    if crPos - pos > maxLineBytes then
+                        let preErr = findLineControlDefectBuf buf pos crPos endPos
+                        if preErr <> Http1ParseError.ParseErrNone then (-1, preErr)
+                        else (-1, tooLongErr)
+                    else
+                        (crPos, Http1ParseError.ParseErrNone)
+            else
+                // Cold path: no '\n' found within capEnd (either incomplete line or line exceeds maxLineBytes)
+                let defect = findLineControlDefectBuf buf pos capEnd endPos
+                if defect <> Http1ParseError.ParseErrNone then
+                    (-1, defect)
+                elif endPos - pos >= maxLineBytes + 2 then
+                    (-1, tooLongErr)
+                elif endPos - pos = maxLineBytes + 1 && buf.[pos + maxLineBytes] <> 13 then
+                    (-1, tooLongErr)
+                else
+                    (-1, Http1ParseError.ParseErrNone)
+
+    /// Strict line-ending scanner over `ReadOnlyView<int>` (parity twin of `scanLineSimd`).
+    let scanLineStrictView
+        (src: ReadOnlyView<int>)
+        (pos: int)
+        (endPos: int)
+        (maxLineBytes: int)
+        (tooLongErr: Http1ParseError) : int * Http1ParseError =
+        let n = View.length src
+        if pos < 0 || endPos < pos || endPos > n || maxLineBytes < 0 then
+            (-1, Http1ParseError.ParseErrBoundsExceeded)
+        else
+            let capEnd =
+                if maxLineBytes <= endPos - pos - 2 then pos + maxLineBytes + 2
+                else endPos
+            let mutable i = pos
+            let mutable crIdx = -1
+            let mutable err = Http1ParseError.ParseErrNone
+            let mutable stop = false
+            while i < capEnd && not stop do
+                let b = src.[i]
+                if b < 0 || b > 255 then
+                    err <- Http1ParseError.ParseErrInvalidOctet
+                    stop <- true
+                elif b = 0 then
+                    err <- Http1ParseError.ParseErrNulByte
+                    stop <- true
+                elif b = 10 then
+                    err <- Http1ParseError.ParseErrBareLf
+                    stop <- true
+                elif b = 13 then
+                    if i - pos > maxLineBytes then
+                        err <- tooLongErr
+                        stop <- true
+                    elif i + 1 >= endPos then
+                        stop <- true
+                    elif src.[i + 1] = 10 then
+                        crIdx <- i
+                        stop <- true
+                    else
+                        err <- Http1ParseError.ParseErrBareCr
+                        stop <- true
+                else
+                    if i - pos >= maxLineBytes then
+                        err <- tooLongErr
+                        stop <- true
+                    else
+                        i <- i + 1
+            (crIdx, err)
+
+    /// Single-pass SIMD header line validator over `int array`:
+    /// Uses ONE SIMD `findByteBounded` (`fdFindByte1`) search for `:` (58), then validates
+    /// header name `[lineStart .. colon)` and value `[colon + 1 .. lineEnd)` in a single pass
+    /// while simultaneously computing OWS-trimmed `[valOff .. valOff + valLen)`.
+    let validateHeaderLineSimd
+        (buf: int array)
+        (lineStart: int)
+        (lineEnd: int) : int * int * int * Http1ParseError =
+        if lineStart >= lineEnd then
+            (-1, 0, 0, Http1ParseError.ParseErrInvalidHeaderName)
+        else
+            let b0 = buf.[lineStart]
+            if b0 < 0 || b0 > 255 then
+                (-1, 0, 0, Http1ParseError.ParseErrInvalidOctet)
+            elif b0 = 0 then
+                (-1, 0, 0, Http1ParseError.ParseErrNulByte)
+            elif b0 = 13 then
+                (-1, 0, 0, Http1ParseError.ParseErrBareCr)
+            elif SimdScan.isInlineWs b0 then
+                (-1, 0, 0, Http1ParseError.ParseErrObsFold)
+            else
+                let colon = SimdScan.findByteBounded buf lineStart lineEnd 58
+                if colon < 0 then
+                    let dErr = findLineControlDefectBuf buf lineStart lineEnd lineEnd
+                    if dErr <> Http1ParseError.ParseErrNone then (-1, 0, 0, dErr)
+                    else (-1, 0, 0, Http1ParseError.ParseErrMissingColon)
+                elif colon = lineStart then
+                    (-1, 0, 0, Http1ParseError.ParseErrInvalidHeaderName)
+                else
+                    let mutable nameErr = Http1ParseError.ParseErrNone
+                    let mutable i = lineStart
+                    while i < colon && nameErr = Http1ParseError.ParseErrNone do
+                        let b = buf.[i]
+                        if b < 0 || b > 255 then
+                            nameErr <- Http1ParseError.ParseErrInvalidOctet
+                        elif b = 0 then
+                            nameErr <- Http1ParseError.ParseErrNulByte
+                        elif b = 13 then
+                            nameErr <- Http1ParseError.ParseErrBareCr
+                        elif SimdScan.isInlineWs b then
+                            nameErr <- Http1ParseError.ParseErrWhitespaceBeforeColon
+                        elif not (SimdScan.isValidTchar b) then
+                            nameErr <- Http1ParseError.ParseErrInvalidHeaderName
+                        i <- i + 1
+                    if nameErr <> Http1ParseError.ParseErrNone then
+                        (-1, 0, 0, nameErr)
+                    else
+                        let mutable valErr = Http1ParseError.ParseErrNone
+                        let mutable firstNonWs = -1
+                        let mutable lastNonWs = -1
+                        let mutable j = colon + 1
+                        while j < lineEnd && valErr = Http1ParseError.ParseErrNone do
+                            let b = buf.[j]
+                            if b < 0 || b > 255 then
+                                valErr <- Http1ParseError.ParseErrInvalidOctet
+                            elif b = 0 then
+                                valErr <- Http1ParseError.ParseErrNulByte
+                            elif b = 13 then
+                                valErr <- Http1ParseError.ParseErrBareCr
+                            elif b = 10 then
+                                valErr <- Http1ParseError.ParseErrBareLf
+                            elif not (SimdScan.isValidFieldValueChar b) then
+                                valErr <- Http1ParseError.ParseErrInvalidHeaderValue
+                            else
+                                if not (SimdScan.isInlineWs b) then
+                                    if firstNonWs < 0 then firstNonWs <- j
+                                    lastNonWs <- j
+                            j <- j + 1
+                        if valErr <> Http1ParseError.ParseErrNone then
+                            (-1, 0, 0, valErr)
+                        elif firstNonWs < 0 then
+                            (colon, colon + 1, 0, Http1ParseError.ParseErrNone)
+                        else
+                            (colon, firstNonWs, (lastNonWs - firstNonWs) + 1, Http1ParseError.ParseErrNone)
+
+    /// Single-pass header line validator over `ReadOnlyView<int>` (parity twin of `validateHeaderLineSimd`).
+    let validateHeaderLineView
+        (src: ReadOnlyView<int>)
+        (lineStart: int)
+        (lineEnd: int) : int * int * int * Http1ParseError =
+        if lineStart >= lineEnd then
+            (-1, 0, 0, Http1ParseError.ParseErrInvalidHeaderName)
+        elif SimdScan.isInlineWs src.[lineStart] then
+            (-1, 0, 0, Http1ParseError.ParseErrObsFold)
+        else
+            let colon = SimdScan.findByteView src lineStart lineEnd 58
+            if colon < 0 then
+                (-1, 0, 0, Http1ParseError.ParseErrMissingColon)
+            elif colon = lineStart then
+                (-1, 0, 0, Http1ParseError.ParseErrInvalidHeaderName)
+            else
+                let mutable nameErr = Http1ParseError.ParseErrNone
+                let mutable i = lineStart
+                while i < colon && nameErr = Http1ParseError.ParseErrNone do
+                    let b = src.[i]
+                    if b < 0 || b > 255 then
+                        nameErr <- Http1ParseError.ParseErrInvalidOctet
+                    elif b = 0 then
+                        nameErr <- Http1ParseError.ParseErrNulByte
+                    elif b = 13 then
+                        nameErr <- Http1ParseError.ParseErrBareCr
+                    elif SimdScan.isInlineWs b then
+                        nameErr <- Http1ParseError.ParseErrWhitespaceBeforeColon
+                    elif not (SimdScan.isValidTchar b) then
+                        nameErr <- Http1ParseError.ParseErrInvalidHeaderName
+                    i <- i + 1
+                if nameErr <> Http1ParseError.ParseErrNone then
+                    (-1, 0, 0, nameErr)
+                else
+                    let mutable valErr = Http1ParseError.ParseErrNone
+                    let mutable firstNonWs = -1
+                    let mutable lastNonWs = -1
+                    let mutable j = colon + 1
+                    while j < lineEnd && valErr = Http1ParseError.ParseErrNone do
+                        let b = src.[j]
+                        if b < 0 || b > 255 then
+                            valErr <- Http1ParseError.ParseErrInvalidOctet
+                        elif b = 0 then
+                            valErr <- Http1ParseError.ParseErrNulByte
+                        elif b = 13 then
+                            valErr <- Http1ParseError.ParseErrBareCr
+                        elif b = 10 then
+                            valErr <- Http1ParseError.ParseErrBareLf
+                        elif not (SimdScan.isValidFieldValueChar b) then
+                            valErr <- Http1ParseError.ParseErrInvalidHeaderValue
+                        else
+                            if not (SimdScan.isInlineWs b) then
+                                if firstNonWs < 0 then firstNonWs <- j
+                                lastNonWs <- j
+                        j <- j + 1
+                    if valErr <> Http1ParseError.ParseErrNone then
+                        (-1, 0, 0, valErr)
+                    elif firstNonWs < 0 then
+                        (colon, colon + 1, 0, Http1ParseError.ParseErrNone)
+                    else
+                        (colon, firstNonWs, (lastNonWs - firstNonWs) + 1, Http1ParseError.ParseErrNone)
+
+    let parseHttpMethodBuf (buf: int array) (off: int) (len: int) : option<HttpMethod> =
+        if len <= 0 || off < 0 || off + len > buf.Length then
+            None
+        elif len = 3 && buf.[off] = 71 && buf.[off + 1] = 69 && buf.[off + 2] = 84 then Some Get
+        elif len = 4 && buf.[off] = 72 && buf.[off + 1] = 69 && buf.[off + 2] = 65 && buf.[off + 3] = 68 then Some Head
+        elif len = 4 && buf.[off] = 80 && buf.[off + 1] = 79 && buf.[off + 2] = 83 && buf.[off + 3] = 84 then Some Post
+        elif len = 3 && buf.[off] = 80 && buf.[off + 1] = 85 && buf.[off + 2] = 84 then Some Put
+        elif len = 5 && buf.[off] = 80 && buf.[off + 1] = 65 && buf.[off + 2] = 84 && buf.[off + 3] = 67 && buf.[off + 4] = 72 then Some Patch
+        elif len = 6 && buf.[off] = 68 && buf.[off + 1] = 69 && buf.[off + 2] = 76 && buf.[off + 3] = 69 && buf.[off + 4] = 84 && buf.[off + 5] = 69 then Some Delete
+        elif len = 7 && buf.[off] = 79 && buf.[off + 1] = 80 && buf.[off + 2] = 84 && buf.[off + 3] = 73 && buf.[off + 4] = 79 && buf.[off + 5] = 78 && buf.[off + 6] = 83 then Some Options
+        elif len = 7 && buf.[off] = 67 && buf.[off + 1] = 79 && buf.[off + 2] = 78 && buf.[off + 3] = 78 && buf.[off + 4] = 69 && buf.[off + 5] = 67 && buf.[off + 6] = 84 then Some Connect
+        elif len = 5 && buf.[off] = 84 && buf.[off + 1] = 82 && buf.[off + 2] = 65 && buf.[off + 3] = 67 && buf.[off + 4] = 69 then Some Trace
+        else None
+
+    let parseHttpMethodView (src: ReadOnlyView<int>) (off: int) (len: int) : option<HttpMethod> =
+        if len <= 0 || off < 0 || off + len > View.length src then
+            None
+        elif len = 3 && src.[off] = 71 && src.[off + 1] = 69 && src.[off + 2] = 84 then Some Get
+        elif len = 4 && src.[off] = 72 && src.[off + 1] = 69 && src.[off + 2] = 65 && src.[off + 3] = 68 then Some Head
+        elif len = 4 && src.[off] = 80 && src.[off + 1] = 79 && src.[off + 2] = 83 && src.[off + 3] = 84 then Some Post
+        elif len = 3 && src.[off] = 80 && src.[off + 1] = 85 && src.[off + 2] = 84 then Some Put
+        elif len = 5 && src.[off] = 80 && src.[off + 1] = 65 && src.[off + 2] = 84 && src.[off + 3] = 67 && src.[off + 4] = 72 then Some Patch
+        elif len = 6 && src.[off] = 68 && src.[off + 1] = 69 && src.[off + 2] = 76 && src.[off + 3] = 69 && src.[off + 4] = 84 && src.[off + 5] = 69 then Some Delete
+        elif len = 7 && src.[off] = 79 && src.[off + 1] = 80 && src.[off + 2] = 84 && src.[off + 3] = 73 && src.[off + 4] = 79 && src.[off + 5] = 78 && src.[off + 6] = 83 then Some Options
+        elif len = 7 && src.[off] = 67 && src.[off + 1] = 79 && src.[off + 2] = 78 && src.[off + 3] = 78 && src.[off + 4] = 69 && src.[off + 5] = 67 && src.[off + 6] = 84 then Some Connect
+        elif len = 5 && src.[off] = 84 && src.[off + 1] = 82 && src.[off + 2] = 65 && src.[off + 3] = 67 && src.[off + 4] = 69 then Some Trace
+        else None
+
+    let parseHttp1VersionBuf (buf: int array) (off: int) (len: int) : option<HttpVersion> =
+        if len <> 8 || off < 0 || off + 8 > buf.Length then
+            None
+        elif buf.[off] = 72 && buf.[off + 1] = 84 && buf.[off + 2] = 84 && buf.[off + 3] = 80
+             && buf.[off + 4] = 47 && buf.[off + 5] = 49 && buf.[off + 6] = 46 then
+            if buf.[off + 7] = 49 then Some Http11
+            elif buf.[off + 7] = 48 then Some Http10
+            else None
+        else
+            None
+
+    let parseHttp1VersionView (src: ReadOnlyView<int>) (off: int) (len: int) : option<HttpVersion> =
+        if len <> 8 || off < 0 || off + 8 > View.length src then
+            None
+        elif src.[off] = 72 && src.[off + 1] = 84 && src.[off + 2] = 84 && src.[off + 3] = 80
+             && src.[off + 4] = 47 && src.[off + 5] = 49 && src.[off + 6] = 46 then
+            if src.[off + 7] = 49 then Some Http11
+            elif src.[off + 7] = 48 then Some Http10
+            else None
+        else
+            None
+
+    let validateRequestTargetBuf (buf: int array) (off: int) (endPos: int) : Http1ParseError =
+        if off < 0 || endPos <= off || endPos > buf.Length then
+            Http1ParseError.ParseErrInvalidTarget
+        else
+            let mutable err = Http1ParseError.ParseErrNone
+            let mutable i = off
+            while i < endPos && err = Http1ParseError.ParseErrNone do
+                let b = buf.[i]
+                if b < 0 || b > 255 then err <- Http1ParseError.ParseErrInvalidOctet
+                elif b = 0 then err <- Http1ParseError.ParseErrNulByte
+                elif b = 13 then err <- Http1ParseError.ParseErrBareCr
+                elif b <= 32 || b >= 127 then err <- Http1ParseError.ParseErrInvalidTarget
+                i <- i + 1
+            err
+
+    let isValidRequestTargetView (src: ReadOnlyView<int>) (off: int) (endPos: int) : bool =
+        if off < 0 || endPos <= off || endPos > View.length src then
+            false
+        else
+            let mutable ok = true
+            let mutable i = off
+            while i < endPos && ok do
+                let b = src.[i]
+                if b <= 32 || b >= 127 then
+                    ok <- false
+                i <- i + 1
+            ok
+
+    /// Validate RFC 9112 Section 6.3 Transfer-Encoding header value (SIMD array path).
+    let validateTransferEncodingBuf
+        (version: HttpVersion)
+        (buf: int array)
+        (vs: int)
+        (ve: int)
+        (alreadySeenChunked: bool) : Result<bool, Http1ParseError> =
+        match version with
+        | Http10 -> Error Http1ParseError.ParseErrInvalidTransferEncoding
+        | Http20 -> Error Http1ParseError.ParseErrUnsupportedVersion
+        | Http30 -> Error Http1ParseError.ParseErrUnsupportedVersion
+        | Http11 ->
+            if vs >= ve then
+                Error Http1ParseError.ParseErrInvalidTransferEncoding
+            else
+                let mutable cur = vs
+                let mutable seenChunked = alreadySeenChunked
+                let mutable tokenCount = 0
+                let mutable err = Http1ParseError.ParseErrNone
+                while cur <= ve && err = Http1ParseError.ParseErrNone do
+                    let comma = SimdScan.findByteBounded buf cur ve 44
+                    let segEnd = if comma >= 0 then comma else ve
+                    let ts = SimdScan.trimStartBuf buf cur segEnd
+                    let te = SimdScan.trimEndBuf buf ts segEnd
+                    if ts >= te || not (SimdScan.isValidTokenRange buf ts te) then
+                        err <- Http1ParseError.ParseErrInvalidTransferEncoding
+                    else
+                        tokenCount <- tokenCount + 1
+                        if SimdScan.lowerEqual buf ts (te - ts) "chunked" then
+                            if seenChunked then
+                                err <- Http1ParseError.ParseErrInvalidTransferEncoding
+                            else
+                                seenChunked <- true
+                        else
+                            err <- Http1ParseError.ParseErrInvalidTransferEncoding
+                    cur <- if comma >= 0 then comma + 1 else ve + 1
+                if err <> Http1ParseError.ParseErrNone then
+                    Error err
+                elif not seenChunked || tokenCount <> 1 then
+                    Error Http1ParseError.ParseErrInvalidTransferEncoding
+                else
+                    Ok true
+
+    /// Validate RFC 9112 Section 6.3 Transfer-Encoding header value (View overload).
+    let validateTransferEncodingView
+        (version: HttpVersion)
+        (src: ReadOnlyView<int>)
+        (vs: int)
+        (ve: int)
+        (alreadySeenChunked: bool) : Result<bool, Http1ParseError> =
+        match version with
+        | Http10 -> Error Http1ParseError.ParseErrInvalidTransferEncoding
+        | Http20 -> Error Http1ParseError.ParseErrUnsupportedVersion
+        | Http30 -> Error Http1ParseError.ParseErrUnsupportedVersion
+        | Http11 ->
+            if vs >= ve then
+                Error Http1ParseError.ParseErrInvalidTransferEncoding
+            else
+                let mutable cur = vs
+                let mutable seenChunked = alreadySeenChunked
+                let mutable tokenCount = 0
+                let mutable err = Http1ParseError.ParseErrNone
+                while cur <= ve && err = Http1ParseError.ParseErrNone do
+                    let comma = SimdScan.findByteView src cur ve 44
+                    let segEnd = if comma >= 0 then comma else ve
+                    let ts = SimdScan.trimStartView src cur segEnd
+                    let te = SimdScan.trimEndView src ts segEnd
+                    if ts >= te || not (SimdScan.isValidTokenRangeView src ts te) then
+                        err <- Http1ParseError.ParseErrInvalidTransferEncoding
+                    else
+                        tokenCount <- tokenCount + 1
+                        if SimdScan.lowerEqualView src ts (te - ts) "chunked" then
+                            if seenChunked then
+                                err <- Http1ParseError.ParseErrInvalidTransferEncoding
+                            else
+                                seenChunked <- true
+                        else
+                            err <- Http1ParseError.ParseErrInvalidTransferEncoding
+                    cur <- if comma >= 0 then comma + 1 else ve + 1
+                if err <> Http1ParseError.ParseErrNone then
+                    Error err
+                elif not seenChunked || tokenCount <> 1 then
+                    Error Http1ParseError.ParseErrInvalidTransferEncoding
+                else
+                    Ok true
+
+    // ---- Primary Single-Pass SIMD Request Head Parser (`int array`) ----
+
+    let parseRequestHeadSimdCursor
+        (limits: Http1Limits)
+        (buf: int array)
+        (cur: Cursor)
+        (tbl: HeaderSpanTable) : RequestParseOutcome * Cursor =
+        if Faults.isFaulted cur then
+            let err =
+                if cur.Fault = FaultKind.FaultInvalidOctet then Http1ParseError.ParseErrInvalidOctet
+                else Http1ParseError.ParseErrBoundsExceeded
+            (ReqFailed (err, true), cur)
+        elif cur.Limit > buf.Length then
+            let fc = Faults.fail cur FaultKind.FaultBoundsExceeded
+            (ReqFailed (Http1ParseError.ParseErrBoundsExceeded, true), fc)
+        elif cur.Offset >= cur.Limit then
+            (ReqNeedMore, cur)
+        else
+            let startOff = cur.Offset
+            let endPos = cur.Limit
+            let (lineEnd, lineErr) = scanLineSimd buf startOff endPos limits.MaxRequestLineBytes Http1ParseError.ParseErrStartLineTooLong
+            if lineErr <> Http1ParseError.ParseErrNone then
+                (ReqFailed (lineErr, true), Faults.fail cur (mapErrorToFault lineErr))
+            elif lineEnd < 0 then
+                (ReqNeedMore, cur)
+            else
+                let lineLen = lineEnd - startOff
+                if lineLen + 2 > limits.MaxHeaderBytes then
+                    let e = Http1ParseError.ParseErrHeadersTooLarge
+                    (ReqFailed (e, true), Faults.fail cur (mapErrorToFault e))
+                else
+                    // Single-pass SIMD SP search for METHOD SP target SP HTTP/1.x
+                    let sp1 = SimdScan.findByteBounded buf startOff lineEnd 32
+                    let sp2 = if sp1 >= 0 then SimdScan.findByteBounded buf (sp1 + 1) lineEnd 32 else -1
+                    let sp3 = if sp2 >= 0 then SimdScan.findByteBounded buf (sp2 + 1) lineEnd 32 else -1
+                    if sp1 <= startOff || sp2 < 0 || sp3 >= 0 then
+                        let dErr = findLineControlDefectBuf buf startOff lineEnd endPos
+                        let e =
+                            if dErr <> Http1ParseError.ParseErrNone then dErr
+                            elif sp1 <= startOff then Http1ParseError.ParseErrInvalidMethod
+                            else Http1ParseError.ParseErrMalformedStartLine
+                        (ReqFailed (e, true), Faults.fail cur (mapErrorToFault e))
+                    else
+                        let methodOff = startOff
+                        let methodLen = sp1 - startOff
+                        let targetOff = sp1 + 1
+                        let targetLen = sp2 - targetOff
+                        let verOff = sp2 + 1
+                        let verLen = lineEnd - verOff
+                        match parseHttpMethodBuf buf methodOff methodLen with
+                        | None ->
+                            let dErr = findLineControlDefectBuf buf methodOff sp1 endPos
+                            let e = if dErr <> Http1ParseError.ParseErrNone then dErr else Http1ParseError.ParseErrInvalidMethod
+                            (ReqFailed (e, true), Faults.fail cur (mapErrorToFault e))
+                        | Some httpMethod ->
+                            let tErr = validateRequestTargetBuf buf targetOff sp2
+                            if tErr <> Http1ParseError.ParseErrNone then
+                                (ReqFailed (tErr, true), Faults.fail cur (mapErrorToFault tErr))
+                            else
+                                match parseHttp1VersionBuf buf verOff verLen with
+                                | None ->
+                                    let dErr = findLineControlDefectBuf buf verOff lineEnd endPos
+                                    let e = if dErr <> Http1ParseError.ParseErrNone then dErr else Http1ParseError.ParseErrUnsupportedVersion
+                                    (ReqFailed (e, true), Faults.fail cur (mapErrorToFault e))
+                                | Some httpVer ->
+                                    if lineEnd < startOff || lineEnd + 1 >= endPos then
+                                        let fc = Faults.fail cur FaultKind.FaultBoundsExceeded
+                                        (ReqFailed (Http1ParseError.ParseErrBoundsExceeded, true), fc)
+                                    else
+                                    let isHttp11 = match httpVer with | Http11 -> true | _ -> false
+                                    tbl.Count <- 0
+                                    let mutable pos = SimdScan.nextLineAfterCrlf lineEnd endPos
+                                    let mutable hCount = 0
+                                    let mutable doneHeaders = false
+                                    let mutable needMore = false
+                                    let mutable err = Http1ParseError.ParseErrNone
+                                    let mutable seenCl = false
+                                    let mutable clVal = 0
+                                    let mutable seenTe = false
+                                    let mutable hostCount = 0
+                                    let mutable keepAlive = isHttp11
+                                    let mutable seenConnClose = false
+                                    let mutable expect100 = false
+
+                                    while (not doneHeaders) && (not needMore) && err = Http1ParseError.ParseErrNone do
+                                        if pos >= endPos then
+                                            needMore <- true
+                                        elif pos < startOff then
+                                            err <- Http1ParseError.ParseErrBoundsExceeded
+                                        elif pos - startOff > limits.MaxHeaderBytes - 2 then
+                                            err <- Http1ParseError.ParseErrHeadersTooLarge
+                                        else
+                                                let maxThisLine = checkedLineBudget (pos - startOff) limits.MaxHeaderBytes
+                                                let (hEnd, hErr) = scanLineSimd buf pos endPos maxThisLine Http1ParseError.ParseErrHeadersTooLarge
+                                                if hErr <> Http1ParseError.ParseErrNone then
+                                                    err <- hErr
+                                                elif hEnd < 0 then
+                                                    needMore <- true
+                                                elif hEnd < pos || hEnd + 1 >= endPos then
+                                                    err <- Http1ParseError.ParseErrBoundsExceeded
+                                                elif hEnd = pos then
+                                                    pos <- SimdScan.nextLineAfterCrlf hEnd endPos
+                                                    doneHeaders <- true
+                                                elif hCount >= limits.MaxHeaders || hCount >= tbl.Capacity then
+                                                    err <- Http1ParseError.ParseErrTooManyHeaders
+                                                else
+                                                    let (colon, valOff, valLen, lErr) = validateHeaderLineSimd buf pos hEnd
+                                                    if lErr <> Http1ParseError.ParseErrNone then
+                                                        err <- lErr
+                                                    else
+                                                        let nameLen = colon - pos
+                                                        tbl.NameOff.[hCount] <- pos
+                                                        tbl.NameLen.[hCount] <- nameLen
+                                                        tbl.ValOff.[hCount] <- valOff
+                                                        tbl.ValLen.[hCount] <- valLen
+                                                        hCount <- hCount + 1
+                                                        if nameLen = 14 && SimdScan.lowerEqual buf pos 14 "content-length" then
+                                                            if seenTe then
+                                                                err <- Http1ParseError.ParseErrConflictingClTe
+                                                            elif seenCl then
+                                                                err <- Http1ParseError.ParseErrDuplicateContentLength
+                                                            else
+                                                                let parsedCl = SimdScan.parseStrictDecimalBuf buf valOff (valOff + valLen)
+                                                                if parsedCl < 0 then
+                                                                    err <- Http1ParseError.ParseErrInvalidContentLength
+                                                                elif parsedCl > limits.MaxBodyBytes then
+                                                                    err <- Http1ParseError.ParseErrBodyTooLarge
+                                                                else
+                                                                    seenCl <- true
+                                                                    clVal <- parsedCl
+                                                        elif nameLen = 17 && SimdScan.lowerEqual buf pos 17 "transfer-encoding" then
+                                                            if seenCl then
+                                                                err <- Http1ParseError.ParseErrConflictingClTe
+                                                            else
+                                                                match validateTransferEncodingBuf httpVer buf valOff (valOff + valLen) seenTe with
+                                                                | Error teErr -> err <- teErr
+                                                                | Ok _ -> seenTe <- true
+                                                        elif nameLen = 4 && SimdScan.lowerEqual buf pos 4 "host" then
+                                                            hostCount <- hostCount + 1
+                                                            if hostCount > 1 then
+                                                                err <- Http1ParseError.ParseErrDuplicateHost
+                                                            elif not (isValidHostHeaderBuf buf valOff (valOff + valLen)) then
+                                                                err <- Http1ParseError.ParseErrInvalidHost
+                                                        elif nameLen = 10 && SimdScan.lowerEqual buf pos 10 "connection" then
+                                                            if SimdScan.headerContainsToken buf valOff (valOff + valLen) "close" then
+                                                                seenConnClose <- true
+                                                                keepAlive <- false
+                                                            elif (not seenConnClose) && SimdScan.headerContainsToken buf valOff (valOff + valLen) "keep-alive" then
+                                                                keepAlive <- true
+                                                        elif nameLen = 6 && SimdScan.lowerEqual buf pos 6 "expect" then
+                                                            // RFC 9110 Section 10.1.1: HTTP/1.0 recipients MUST ignore Expect: 100-continue
+                                                            if isHttp11 && SimdScan.lowerEqual buf valOff valLen "100-continue" then
+                                                                expect100 <- true
+                                                        pos <- SimdScan.nextLineAfterCrlf hEnd endPos
+
+                                    if err <> Http1ParseError.ParseErrNone then
+                                        tbl.Count <- 0
+                                        (ReqFailed (err, true), Faults.fail cur (mapErrorToFault err))
+                                    elif needMore || not doneHeaders then
+                                        tbl.Count <- 0
+                                        (ReqNeedMore, cur)
+                                    elif isHttp11 && hostCount = 0 then
+                                        tbl.Count <- 0
+                                        let e = Http1ParseError.ParseErrMissingHost
+                                        (ReqFailed (e, true), Faults.fail cur (mapErrorToFault e))
+                                    elif pos < startOff || pos > endPos || pos - startOff > limits.MaxHeaderBytes then
+                                        tbl.Count <- 0
+                                        let e = Http1ParseError.ParseErrHeadersTooLarge
+                                        (ReqFailed (e, true), Faults.fail cur (mapErrorToFault e))
+                                    else
+                                        tbl.Count <- hCount
+                                        let consumed = checkedHeadConsumed startOff pos endPos limits.MaxHeaderBytes
+                                        let nextCur = Faults.advance cur consumed
+                                        if Faults.isFaulted nextCur then
+                                            (ReqFailed (Http1ParseError.ParseErrBoundsExceeded, true), nextCur)
+                                        else
+                                            let framing =
+                                                if seenTe then BodyFramingKind.BodyChunked
+                                                elif seenCl && clVal > 0 then BodyFramingKind.BodyContentLength
+                                                else BodyFramingKind.BodyNone
+                                            let finalCl = if framing = BodyFramingKind.BodyContentLength then clVal else 0
+                                            if methodOff >= 0 && methodLen >= 0 && targetOff >= 0 && targetLen >= 0
+                                               && hCount >= 0 && pos >= 0 && finalCl >= 0 && consumed >= 0 then
+                                                let head : ParsedRequestHead = {
+                                                    Version = httpVer
+                                                    Method = httpMethod
+                                                    MethodOff = methodOff
+                                                    MethodLen = methodLen
+                                                    TargetOff = targetOff
+                                                    TargetLen = targetLen
+                                                    HeaderCount = hCount
+                                                    BodyStart = pos
+                                                    Framing = framing
+                                                    ContentLength = finalCl
+                                                    KeepAlive = keepAlive
+                                                    Expect100Continue = expect100
+                                                    MustClose = not keepAlive
+                                                    ConsumedHeadBytes = consumed
+                                                }
+                                                (ReqHeadReady head, nextCur)
+                                            else
+                                                let fc = Faults.fail cur FaultKind.FaultBoundsExceeded
+                                                (ReqFailed (Http1ParseError.ParseErrBoundsExceeded, true), fc)
+
+    let parseRequestHeadArray
+        (limits: Http1Limits)
+        (buf: int array)
+        (off: int)
+        (endIdx: int)
+        (tbl: HeaderSpanTable) : RequestParseOutcome * Cursor =
+        if off < 0 || endIdx < off || endIdx > buf.Length then
+            let fc = Faults.fail (Faults.create 0) FaultKind.FaultBoundsExceeded
+            (ReqFailed (Http1ParseError.ParseErrBoundsExceeded, true), fc)
+        else
+            let cur = Faults.createAt off endIdx
+            parseRequestHeadSimdCursor limits buf cur tbl
+
+    // ---- Thin ReadOnlyView<int> Request Head Parser Overload ----
+
+    let parseRequestHead
+        (limits: Http1Limits)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor)
+        (tbl: HeaderSpanTable) : RequestParseOutcome * Cursor =
+        if Faults.isFaulted cur then
+            let err =
+                if cur.Fault = FaultKind.FaultInvalidOctet then Http1ParseError.ParseErrInvalidOctet
+                else Http1ParseError.ParseErrBoundsExceeded
+            (ReqFailed (err, true), cur)
+        elif cur.Limit > View.length src then
+            let fc = Faults.fail cur FaultKind.FaultBoundsExceeded
+            (ReqFailed (Http1ParseError.ParseErrBoundsExceeded, true), fc)
+        elif cur.Offset >= cur.Limit then
+            (ReqNeedMore, cur)
+        else
+            let startOff = cur.Offset
+            let endPos = cur.Limit
+            let (lineEnd, lineErr) = scanLineStrictView src startOff endPos limits.MaxRequestLineBytes Http1ParseError.ParseErrStartLineTooLong
+            if lineErr <> Http1ParseError.ParseErrNone then
+                (ReqFailed (lineErr, true), Faults.fail cur (mapErrorToFault lineErr))
+            elif lineEnd < 0 then
+                (ReqNeedMore, cur)
+            else
+                let lineLen = lineEnd - startOff
+                if lineLen + 2 > limits.MaxHeaderBytes then
+                    let e = Http1ParseError.ParseErrHeadersTooLarge
+                    (ReqFailed (e, true), Faults.fail cur (mapErrorToFault e))
+                else
+                    let sp1 = SimdScan.findByteView src startOff lineEnd 32
+                    let sp2 = if sp1 >= 0 then SimdScan.findByteView src (sp1 + 1) lineEnd 32 else -1
+                    let sp3 = if sp2 >= 0 then SimdScan.findByteView src (sp2 + 1) lineEnd 32 else -1
+                    if sp1 <= startOff then
+                        let e = Http1ParseError.ParseErrInvalidMethod
+                        (ReqFailed (e, true), Faults.fail cur (mapErrorToFault e))
+                    elif sp2 < 0 || sp3 >= 0 then
+                        let e = Http1ParseError.ParseErrMalformedStartLine
+                        (ReqFailed (e, true), Faults.fail cur (mapErrorToFault e))
+                    else
+                        let methodOff = startOff
+                        let methodLen = sp1 - startOff
+                        let targetOff = sp1 + 1
+                        let targetLen = sp2 - targetOff
+                        let verOff = sp2 + 1
+                        let verLen = lineEnd - verOff
+                        match parseHttpMethodView src methodOff methodLen with
+                        | None ->
+                            let e = Http1ParseError.ParseErrInvalidMethod
+                            (ReqFailed (e, true), Faults.fail cur (mapErrorToFault e))
+                        | Some httpMethod ->
+                            if not (isValidRequestTargetView src targetOff sp2) then
+                                let e = Http1ParseError.ParseErrInvalidTarget
+                                (ReqFailed (e, true), Faults.fail cur (mapErrorToFault e))
+                            else
+                                match parseHttp1VersionView src verOff verLen with
+                                | None ->
+                                    let e = Http1ParseError.ParseErrUnsupportedVersion
+                                    (ReqFailed (e, true), Faults.fail cur (mapErrorToFault e))
+                                | Some httpVer ->
+                                    if lineEnd < startOff || lineEnd + 1 >= endPos then
+                                        let fc = Faults.fail cur FaultKind.FaultBoundsExceeded
+                                        (ReqFailed (Http1ParseError.ParseErrBoundsExceeded, true), fc)
+                                    else
+                                    let isHttp11 = match httpVer with | Http11 -> true | _ -> false
+                                    tbl.Count <- 0
+                                    let mutable pos = SimdScan.nextLineAfterCrlf lineEnd endPos
+                                    let mutable hCount = 0
+                                    let mutable doneHeaders = false
+                                    let mutable needMore = false
+                                    let mutable err = Http1ParseError.ParseErrNone
+                                    let mutable seenCl = false
+                                    let mutable clVal = 0
+                                    let mutable seenTe = false
+                                    let mutable hostCount = 0
+                                    let mutable keepAlive = isHttp11
+                                    let mutable seenConnClose = false
+                                    let mutable expect100 = false
+
+                                    while (not doneHeaders) && (not needMore) && err = Http1ParseError.ParseErrNone do
+                                        if pos >= endPos then
+                                            needMore <- true
+                                        elif pos < startOff then
+                                            err <- Http1ParseError.ParseErrBoundsExceeded
+                                        elif pos - startOff > limits.MaxHeaderBytes - 2 then
+                                            err <- Http1ParseError.ParseErrHeadersTooLarge
+                                        else
+                                                let maxThisLine = checkedLineBudget (pos - startOff) limits.MaxHeaderBytes
+                                                let (hEnd, hErr) = scanLineStrictView src pos endPos maxThisLine Http1ParseError.ParseErrHeadersTooLarge
+                                                if hErr <> Http1ParseError.ParseErrNone then
+                                                    err <- hErr
+                                                elif hEnd < 0 then
+                                                    needMore <- true
+                                                elif hEnd < pos || hEnd + 1 >= endPos then
+                                                    err <- Http1ParseError.ParseErrBoundsExceeded
+                                                elif hEnd = pos then
+                                                    pos <- SimdScan.nextLineAfterCrlf hEnd endPos
+                                                    doneHeaders <- true
+                                                elif hCount >= limits.MaxHeaders || hCount >= tbl.Capacity then
+                                                    err <- Http1ParseError.ParseErrTooManyHeaders
+                                                else
+                                                    let (colon, valOff, valLen, lErr) = validateHeaderLineView src pos hEnd
+                                                    if lErr <> Http1ParseError.ParseErrNone then
+                                                        err <- lErr
+                                                    else
+                                                        let nameLen = colon - pos
+                                                        tbl.NameOff.[hCount] <- pos
+                                                        tbl.NameLen.[hCount] <- nameLen
+                                                        tbl.ValOff.[hCount] <- valOff
+                                                        tbl.ValLen.[hCount] <- valLen
+                                                        hCount <- hCount + 1
+                                                        if nameLen = 14 && SimdScan.lowerEqualView src pos 14 "content-length" then
+                                                            if seenTe then
+                                                                err <- Http1ParseError.ParseErrConflictingClTe
+                                                            elif seenCl then
+                                                                err <- Http1ParseError.ParseErrDuplicateContentLength
+                                                            else
+                                                                let parsedCl = SimdScan.parseStrictDecimalView src valOff (valOff + valLen)
+                                                                if parsedCl < 0 then
+                                                                    err <- Http1ParseError.ParseErrInvalidContentLength
+                                                                elif parsedCl > limits.MaxBodyBytes then
+                                                                    err <- Http1ParseError.ParseErrBodyTooLarge
+                                                                else
+                                                                    seenCl <- true
+                                                                    clVal <- parsedCl
+                                                        elif nameLen = 17 && SimdScan.lowerEqualView src pos 17 "transfer-encoding" then
+                                                            if seenCl then
+                                                                err <- Http1ParseError.ParseErrConflictingClTe
+                                                            else
+                                                                match validateTransferEncodingView httpVer src valOff (valOff + valLen) seenTe with
+                                                                | Error teErr -> err <- teErr
+                                                                | Ok _ -> seenTe <- true
+                                                        elif nameLen = 4 && SimdScan.lowerEqualView src pos 4 "host" then
+                                                            hostCount <- hostCount + 1
+                                                            if hostCount > 1 then
+                                                                err <- Http1ParseError.ParseErrDuplicateHost
+                                                            elif not (isValidHostHeaderView src valOff (valOff + valLen)) then
+                                                                err <- Http1ParseError.ParseErrInvalidHost
+                                                        elif nameLen = 10 && SimdScan.lowerEqualView src pos 10 "connection" then
+                                                            if SimdScan.headerContainsTokenView src valOff (valOff + valLen) "close" then
+                                                                seenConnClose <- true
+                                                                keepAlive <- false
+                                                            elif (not seenConnClose) && SimdScan.headerContainsTokenView src valOff (valOff + valLen) "keep-alive" then
+                                                                keepAlive <- true
+                                                        elif nameLen = 6 && SimdScan.lowerEqualView src pos 6 "expect" then
+                                                            // RFC 9110 Section 10.1.1: HTTP/1.0 recipients MUST ignore Expect: 100-continue
+                                                            if isHttp11 && SimdScan.lowerEqualView src valOff valLen "100-continue" then
+                                                                expect100 <- true
+                                                        pos <- SimdScan.nextLineAfterCrlf hEnd endPos
+
+                                    if err <> Http1ParseError.ParseErrNone then
+                                        tbl.Count <- 0
+                                        (ReqFailed (err, true), Faults.fail cur (mapErrorToFault err))
+                                    elif needMore || not doneHeaders then
+                                        tbl.Count <- 0
+                                        (ReqNeedMore, cur)
+                                    elif isHttp11 && hostCount = 0 then
+                                        tbl.Count <- 0
+                                        let e = Http1ParseError.ParseErrMissingHost
+                                        (ReqFailed (e, true), Faults.fail cur (mapErrorToFault e))
+                                    elif pos < startOff || pos > endPos || pos - startOff > limits.MaxHeaderBytes then
+                                        tbl.Count <- 0
+                                        let e = Http1ParseError.ParseErrHeadersTooLarge
+                                        (ReqFailed (e, true), Faults.fail cur (mapErrorToFault e))
+                                    else
+                                        tbl.Count <- hCount
+                                        let consumed = checkedHeadConsumed startOff pos endPos limits.MaxHeaderBytes
+                                        let nextCur = Faults.advance cur consumed
+                                        if Faults.isFaulted nextCur then
+                                            (ReqFailed (Http1ParseError.ParseErrBoundsExceeded, true), nextCur)
+                                        else
+                                            let framing =
+                                                if seenTe then BodyFramingKind.BodyChunked
+                                                elif seenCl && clVal > 0 then BodyFramingKind.BodyContentLength
+                                                else BodyFramingKind.BodyNone
+                                            let finalCl = if framing = BodyFramingKind.BodyContentLength then clVal else 0
+                                            if methodOff >= 0 && methodLen >= 0 && targetOff >= 0 && targetLen >= 0
+                                               && hCount >= 0 && pos >= 0 && finalCl >= 0 && consumed >= 0 then
+                                                let head : ParsedRequestHead = {
+                                                    Version = httpVer
+                                                    Method = httpMethod
+                                                    MethodOff = methodOff
+                                                    MethodLen = methodLen
+                                                    TargetOff = targetOff
+                                                    TargetLen = targetLen
+                                                    HeaderCount = hCount
+                                                    BodyStart = pos
+                                                    Framing = framing
+                                                    ContentLength = finalCl
+                                                    KeepAlive = keepAlive
+                                                    Expect100Continue = expect100
+                                                    MustClose = not keepAlive
+                                                    ConsumedHeadBytes = consumed
+                                                }
+                                                (ReqHeadReady head, nextCur)
+                                            else
+                                                let fc = Faults.fail cur FaultKind.FaultBoundsExceeded
+                                                (ReqFailed (Http1ParseError.ParseErrBoundsExceeded, true), fc)
+
+    // ---- Shared RFC 9112 Section 6.3 + RFC 9110 Section 15.3.6 Response Framing Classifier ----
+
+    let finalizeResponseHead
+        (reqMethod: HttpMethod)
+        (httpVer: HttpVersion)
+        (statusCode: int)
+        (startOff: int)
+        (pos: int)
+        (endPos: int)
+        (maxHeaderBytes: int)
+        (hCount: int)
+        (seenCl: bool)
+        (clVal: int)
+        (seenTe: bool)
+        (coding: ContentCodingKind)
+        (keepAlive: bool)
+        (retryAfter: int)
+        (cur: Cursor)
+        (tbl: HeaderSpanTable) : ResponseParseOutcome * Cursor =
+        let bodyless = isBodylessResponse reqMethod statusCode
+        let isTunnel = isConnectTunnelResponse reqMethod statusCode
+        // RFC 9110 Section 15.3.6: 205 Reset Content prohibits response content and is NOT unconditionally
+        // header-terminated; reject non-zero Content-Length or Transfer-Encoding: chunked fail-closed.
+        if (not bodyless) && (not isTunnel) && statusCode = 205 then
+            if seenTe then
+                tbl.Count <- 0
+                let e = Http1ParseError.ParseErrInvalidTransferEncoding
+                (RespFailed (e, true), Faults.fail cur (mapErrorToFault e))
+            elif seenCl && clVal > 0 then
+                tbl.Count <- 0
+                let e = Http1ParseError.ParseErrInvalidContentLength
+                (RespFailed (e, true), Faults.fail cur (mapErrorToFault e))
+            elif startOff < 0 || pos < startOff || pos > endPos || pos - startOff > maxHeaderBytes then
+                tbl.Count <- 0
+                let e = Http1ParseError.ParseErrHeadersTooLarge
+                (RespFailed (e, true), Faults.fail cur (mapErrorToFault e))
+            else
+                tbl.Count <- hCount
+                let consumed = checkedHeadConsumed startOff pos endPos maxHeaderBytes
+                let nextCur = Faults.advance cur consumed
+                if Faults.isFaulted nextCur then
+                    (RespFailed (Http1ParseError.ParseErrBoundsExceeded, true), nextCur)
+                elif statusCode >= 0 && statusCode <= 999 && hCount >= 0 && pos >= 0 && consumed >= 0 then
+                    // RFC 9112 Section 6.3 + RFC 9110 Section 15.3.6:
+                    // 205 with explicit Content-Length: 0 is BodyNone (keep-alive allowed);
+                    // 205 with neither Content-Length nor Transfer-Encoding is close-delimited (BodyCloseDelimited, MustClose = true).
+                    let framing205 = if seenCl then BodyFramingKind.BodyNone else BodyFramingKind.BodyCloseDelimited
+                    let ka205 = if seenCl then keepAlive else false
+                    let head : ParsedResponseHead = {
+                        Version = httpVer
+                        StatusCode = statusCode
+                        HeaderCount = hCount
+                        BodyStart = pos
+                        Framing = framing205
+                        ContentLength = 0
+                        ContentCoding = ContentCodingKind.CodingIdentity
+                        KeepAlive = ka205
+                        IsBodyless = seenCl
+                        MustClose = not ka205
+                        RetryAfterSeconds = retryAfter
+                        ConsumedHeadBytes = consumed
+                    }
+                    (RespHeadReady head, nextCur)
+                else
+                    (RespFailed (Http1ParseError.ParseErrBoundsExceeded, true), Faults.fail cur FaultKind.FaultBoundsExceeded)
+        elif startOff < 0 || pos < startOff || pos > endPos || pos - startOff > maxHeaderBytes then
+            tbl.Count <- 0
+            let e = Http1ParseError.ParseErrHeadersTooLarge
+            (RespFailed (e, true), Faults.fail cur (mapErrorToFault e))
+        else
+            tbl.Count <- hCount
+            let consumed = checkedHeadConsumed startOff pos endPos maxHeaderBytes
+            let nextCur = Faults.advance cur consumed
+            if Faults.isFaulted nextCur then
+                (RespFailed (Http1ParseError.ParseErrBoundsExceeded, true), nextCur)
+            else
+                let framing =
+                    if isTunnel then BodyFramingKind.BodyTunnel
+                    elif bodyless then BodyFramingKind.BodyNone
+                    elif seenTe then BodyFramingKind.BodyChunked
+                    elif seenCl then BodyFramingKind.BodyContentLength
+                    else BodyFramingKind.BodyCloseDelimited
+                let finalKeep =
+                    if framing = BodyFramingKind.BodyCloseDelimited || framing = BodyFramingKind.BodyTunnel then false
+                    else keepAlive
+                let finalCl = if framing = BodyFramingKind.BodyContentLength then clVal else 0
+                if statusCode >= 0 && statusCode <= 999 && hCount >= 0 && pos >= 0 && finalCl >= 0 && consumed >= 0 then
+                    let head : ParsedResponseHead = {
+                        Version = httpVer
+                        StatusCode = statusCode
+                        HeaderCount = hCount
+                        BodyStart = pos
+                        Framing = framing
+                        ContentLength = finalCl
+                        ContentCoding = if bodyless || isTunnel then ContentCodingKind.CodingIdentity else coding
+                        KeepAlive = finalKeep
+                        IsBodyless = bodyless || isTunnel
+                        MustClose = not finalKeep
+                        RetryAfterSeconds = retryAfter
+                        ConsumedHeadBytes = consumed
+                    }
+                    (RespHeadReady head, nextCur)
+                else
+                    (RespFailed (Http1ParseError.ParseErrBoundsExceeded, true), Faults.fail cur FaultKind.FaultBoundsExceeded)
+
+    // ---- Primary Single-Pass SIMD Response Head Parser (`int array`) ----
+
+    let parseResponseHeadSimdCursor
+        (reqMethod: HttpMethod)
+        (limits: Http1Limits)
+        (buf: int array)
+        (cur: Cursor)
+        (tbl: HeaderSpanTable) : ResponseParseOutcome * Cursor =
+        if Faults.isFaulted cur then
+            let err =
+                if cur.Fault = FaultKind.FaultInvalidOctet then Http1ParseError.ParseErrInvalidOctet
+                else Http1ParseError.ParseErrBoundsExceeded
+            (RespFailed (err, true), cur)
+        elif cur.Limit > buf.Length then
+            let fc = Faults.fail cur FaultKind.FaultBoundsExceeded
+            (RespFailed (Http1ParseError.ParseErrBoundsExceeded, true), fc)
+        elif cur.Offset >= cur.Limit then
+            (RespNeedMore, cur)
+        else
+            let startOff = cur.Offset
+            let endPos = cur.Limit
+            let (lineEnd, lineErr) = scanLineSimd buf startOff endPos limits.MaxRequestLineBytes Http1ParseError.ParseErrStartLineTooLong
+            if lineErr <> Http1ParseError.ParseErrNone then
+                (RespFailed (lineErr, true), Faults.fail cur (mapErrorToFault lineErr))
+            elif lineEnd < 0 then
+                (RespNeedMore, cur)
+            else
+                let lineLen = lineEnd - startOff
+                if lineLen + 2 > limits.MaxHeaderBytes then
+                    let e = Http1ParseError.ParseErrHeadersTooLarge
+                    (RespFailed (e, true), Faults.fail cur (mapErrorToFault e))
+                elif lineLen < 12 then
+                    let dErr = findLineControlDefectBuf buf startOff lineEnd endPos
+                    let e = if dErr <> Http1ParseError.ParseErrNone then dErr else Http1ParseError.ParseErrMalformedStartLine
+                    (RespFailed (e, true), Faults.fail cur (mapErrorToFault e))
+                else
+                    match parseHttp1VersionBuf buf startOff 8 with
+                    | None ->
+                        let dErr = findLineControlDefectBuf buf startOff lineEnd endPos
+                        let e = if dErr <> Http1ParseError.ParseErrNone then dErr else Http1ParseError.ParseErrUnsupportedVersion
+                        (RespFailed (e, true), Faults.fail cur (mapErrorToFault e))
+                    | Some httpVer ->
+                        if buf.[startOff + 8] <> 32 then
+                            let dErr = findLineControlDefectBuf buf startOff lineEnd endPos
+                            let e = if dErr <> Http1ParseError.ParseErrNone then dErr else Http1ParseError.ParseErrMalformedStartLine
+                            (RespFailed (e, true), Faults.fail cur (mapErrorToFault e))
+                        else
+                            let d0 = buf.[startOff + 9] - 48
+                            let d1 = buf.[startOff + 10] - 48
+                            let d2 = buf.[startOff + 11] - 48
+                            let sepOk = (lineLen = 12) || (buf.[startOff + 12] = 32)
+                            if not sepOk then
+                                let dErr = findLineControlDefectBuf buf startOff lineEnd endPos
+                                let e = if dErr <> Http1ParseError.ParseErrNone then dErr else Http1ParseError.ParseErrMalformedStartLine
+                                (RespFailed (e, true), Faults.fail cur (mapErrorToFault e))
+                            elif d0 < 1 || d0 > 5 || d1 < 0 || d1 > 9 || d2 < 0 || d2 > 9 then
+                                let dErr = findLineControlDefectBuf buf startOff lineEnd endPos
+                                let e = if dErr <> Http1ParseError.ParseErrNone then dErr else Http1ParseError.ParseErrInvalidStatusCode
+                                (RespFailed (e, true), Faults.fail cur (mapErrorToFault e))
+                            else
+                                let mutable reasonErr = Http1ParseError.ParseErrNone
+                                let mutable ri = startOff + 12
+                                while ri < lineEnd && reasonErr = Http1ParseError.ParseErrNone do
+                                    let rb = buf.[ri]
+                                    if rb < 0 || rb > 255 then reasonErr <- Http1ParseError.ParseErrInvalidOctet
+                                    elif rb = 0 then reasonErr <- Http1ParseError.ParseErrNulByte
+                                    elif rb = 13 then reasonErr <- Http1ParseError.ParseErrBareCr
+                                    elif not (SimdScan.isValidFieldValueChar rb) then reasonErr <- Http1ParseError.ParseErrMalformedStartLine
+                                    ri <- ri + 1
+                                if reasonErr <> Http1ParseError.ParseErrNone then
+                                    (RespFailed (reasonErr, true), Faults.fail cur (mapErrorToFault reasonErr))
+                                else
+                                    if lineEnd < startOff || lineEnd + 1 >= endPos then
+                                        let fc = Faults.fail cur FaultKind.FaultBoundsExceeded
+                                        (RespFailed (Http1ParseError.ParseErrBoundsExceeded, true), fc)
+                                    else
+                                    let statusCode = d0 * 100 + d1 * 10 + d2
+                                    let bodyless = isBodylessResponse reqMethod statusCode
+                                    let isTunnel = isConnectTunnelResponse reqMethod statusCode
+                                    tbl.Count <- 0
+                                    let mutable pos = SimdScan.nextLineAfterCrlf lineEnd endPos
+                                    let mutable hCount = 0
+                                    let mutable doneHeaders = false
+                                    let mutable needMore = false
+                                    let mutable err = Http1ParseError.ParseErrNone
+                                    let mutable seenCl = false
+                                    let mutable clVal = 0
+                                    let mutable seenTe = false
+                                    let mutable seenCe = false
+                                    let mutable coding = ContentCodingKind.CodingIdentity
+                                    let mutable keepAlive = (match httpVer with | Http11 -> true | _ -> false)
+                                    let mutable seenConnClose = false
+                                    let mutable retryAfter = -1
+
+                                    while (not doneHeaders) && (not needMore) && err = Http1ParseError.ParseErrNone do
+                                        if pos >= endPos then
+                                            needMore <- true
+                                        elif pos < startOff then
+                                            err <- Http1ParseError.ParseErrBoundsExceeded
+                                        elif pos - startOff > limits.MaxHeaderBytes - 2 then
+                                            err <- Http1ParseError.ParseErrHeadersTooLarge
+                                        else
+                                                let maxThisLine = checkedLineBudget (pos - startOff) limits.MaxHeaderBytes
+                                                let (hEnd, hErr) = scanLineSimd buf pos endPos maxThisLine Http1ParseError.ParseErrHeadersTooLarge
+                                                if hErr <> Http1ParseError.ParseErrNone then
+                                                    err <- hErr
+                                                elif hEnd < 0 then
+                                                    needMore <- true
+                                                elif hEnd < pos || hEnd + 1 >= endPos then
+                                                    err <- Http1ParseError.ParseErrBoundsExceeded
+                                                elif hEnd = pos then
+                                                    pos <- SimdScan.nextLineAfterCrlf hEnd endPos
+                                                    doneHeaders <- true
+                                                elif hCount >= limits.MaxHeaders || hCount >= tbl.Capacity then
+                                                    err <- Http1ParseError.ParseErrTooManyHeaders
+                                                else
+                                                    let (colon, valOff, valLen, lErr) = validateHeaderLineSimd buf pos hEnd
+                                                    if lErr <> Http1ParseError.ParseErrNone then
+                                                        err <- lErr
+                                                    else
+                                                        let nameLen = colon - pos
+                                                        tbl.NameOff.[hCount] <- pos
+                                                        tbl.NameLen.[hCount] <- nameLen
+                                                        tbl.ValOff.[hCount] <- valOff
+                                                        tbl.ValLen.[hCount] <- valLen
+                                                        hCount <- hCount + 1
+                                                        if nameLen = 14 && SimdScan.lowerEqual buf pos 14 "content-length" then
+                                                            if seenTe then
+                                                                err <- Http1ParseError.ParseErrConflictingClTe
+                                                            elif seenCl then
+                                                                err <- Http1ParseError.ParseErrDuplicateContentLength
+                                                            else
+                                                                let parsedCl = SimdScan.parseStrictDecimalBuf buf valOff (valOff + valLen)
+                                                                if parsedCl < 0 then
+                                                                    err <- Http1ParseError.ParseErrInvalidContentLength
+                                                                elif (not bodyless) && (not isTunnel) && parsedCl > limits.MaxBodyBytes then
+                                                                    err <- Http1ParseError.ParseErrBodyTooLarge
+                                                                else
+                                                                    seenCl <- true
+                                                                    clVal <- parsedCl
+                                                        elif nameLen = 17 && SimdScan.lowerEqual buf pos 17 "transfer-encoding" then
+                                                            if seenCl then
+                                                                err <- Http1ParseError.ParseErrConflictingClTe
+                                                            else
+                                                                match validateTransferEncodingBuf httpVer buf valOff (valOff + valLen) seenTe with
+                                                                | Error teErr -> err <- teErr
+                                                                | Ok _ -> seenTe <- true
+                                                        elif nameLen = 16 && SimdScan.lowerEqual buf pos 16 "content-encoding" then
+                                                            if not bodyless && not isTunnel then
+                                                                if seenCe then
+                                                                    err <- Http1ParseError.ParseErrDecompressionFailed
+                                                                else
+                                                                    seenCe <- true
+                                                                    if valLen <= 0 || not (SimdScan.isValidTokenRange buf valOff (valOff + valLen)) then
+                                                                        err <- Http1ParseError.ParseErrDecompressionFailed
+                                                                    elif SimdScan.lowerEqual buf valOff valLen "identity" then
+                                                                        coding <- ContentCodingKind.CodingIdentity
+                                                                    elif SimdScan.lowerEqual buf valOff valLen "gzip" || SimdScan.lowerEqual buf valOff valLen "x-gzip" then
+                                                                        coding <- ContentCodingKind.CodingGzip
+                                                                    elif SimdScan.lowerEqual buf valOff valLen "deflate" then
+                                                                        coding <- ContentCodingKind.CodingDeflate
+                                                                    else
+                                                                        err <- Http1ParseError.ParseErrDecompressionFailed
+                                                        elif nameLen = 10 && SimdScan.lowerEqual buf pos 10 "connection" then
+                                                            if SimdScan.headerContainsToken buf valOff (valOff + valLen) "close" then
+                                                                seenConnClose <- true
+                                                                keepAlive <- false
+                                                            elif (not seenConnClose) && SimdScan.headerContainsToken buf valOff (valOff + valLen) "keep-alive" then
+                                                                keepAlive <- true
+                                                        elif nameLen = 11 && SimdScan.lowerEqual buf pos 11 "retry-after" then
+                                                            let ra = SimdScan.parseStrictDecimalBuf buf valOff (valOff + valLen)
+                                                            if ra >= 0 then retryAfter <- ra
+                                                        pos <- SimdScan.nextLineAfterCrlf hEnd endPos
+
+                                    if err <> Http1ParseError.ParseErrNone then
+                                        tbl.Count <- 0
+                                        (RespFailed (err, true), Faults.fail cur (mapErrorToFault err))
+                                    elif needMore || not doneHeaders then
+                                        tbl.Count <- 0
+                                        (RespNeedMore, cur)
+                                    else
+                                        finalizeResponseHead reqMethod httpVer statusCode startOff pos endPos limits.MaxHeaderBytes hCount seenCl clVal seenTe coding keepAlive retryAfter cur tbl
+
+    let parseResponseHeadArray
+        (reqMethod: HttpMethod)
+        (limits: Http1Limits)
+        (buf: int array)
+        (off: int)
+        (endIdx: int)
+        (tbl: HeaderSpanTable) : ResponseParseOutcome * Cursor =
+        if off < 0 || endIdx < off || endIdx > buf.Length then
+            let fc = Faults.fail (Faults.create 0) FaultKind.FaultBoundsExceeded
+            (RespFailed (Http1ParseError.ParseErrBoundsExceeded, true), fc)
+        else
+            parseResponseHeadSimdCursor reqMethod limits buf (Faults.createAt off endIdx) tbl
+
+    // ---- Thin ReadOnlyView<int> Response Head Parser Overload ----
+
+    let parseResponseHead
+        (reqMethod: HttpMethod)
+        (limits: Http1Limits)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor)
+        (tbl: HeaderSpanTable) : ResponseParseOutcome * Cursor =
+        if Faults.isFaulted cur then
+            let err =
+                if cur.Fault = FaultKind.FaultInvalidOctet then Http1ParseError.ParseErrInvalidOctet
+                else Http1ParseError.ParseErrBoundsExceeded
+            (RespFailed (err, true), cur)
+        elif cur.Limit > View.length src then
+            let fc = Faults.fail cur FaultKind.FaultBoundsExceeded
+            (RespFailed (Http1ParseError.ParseErrBoundsExceeded, true), fc)
+        elif cur.Offset >= cur.Limit then
+            (RespNeedMore, cur)
+        else
+            let startOff = cur.Offset
+            let endPos = cur.Limit
+            let (lineEnd, lineErr) = scanLineStrictView src startOff endPos limits.MaxRequestLineBytes Http1ParseError.ParseErrStartLineTooLong
+            if lineErr <> Http1ParseError.ParseErrNone then
+                (RespFailed (lineErr, true), Faults.fail cur (mapErrorToFault lineErr))
+            elif lineEnd < 0 then
+                (RespNeedMore, cur)
+            else
+                let lineLen = lineEnd - startOff
+                if lineLen + 2 > limits.MaxHeaderBytes then
+                    let e = Http1ParseError.ParseErrHeadersTooLarge
+                    (RespFailed (e, true), Faults.fail cur (mapErrorToFault e))
+                elif lineLen < 12 then
+                    let e = Http1ParseError.ParseErrMalformedStartLine
+                    (RespFailed (e, true), Faults.fail cur (mapErrorToFault e))
+                else
+                    match parseHttp1VersionView src startOff 8 with
+                    | None ->
+                        let e = Http1ParseError.ParseErrUnsupportedVersion
+                        (RespFailed (e, true), Faults.fail cur (mapErrorToFault e))
+                    | Some httpVer ->
+                        if src.[startOff + 8] <> 32 then
+                            let e = Http1ParseError.ParseErrMalformedStartLine
+                            (RespFailed (e, true), Faults.fail cur (mapErrorToFault e))
+                        else
+                            let d0 = src.[startOff + 9] - 48
+                            let d1 = src.[startOff + 10] - 48
+                            let d2 = src.[startOff + 11] - 48
+                            let sepOk = (lineLen = 12) || (src.[startOff + 12] = 32)
+                            if not sepOk then
+                                let e = Http1ParseError.ParseErrMalformedStartLine
+                                (RespFailed (e, true), Faults.fail cur (mapErrorToFault e))
+                            elif d0 < 1 || d0 > 5 || d1 < 0 || d1 > 9 || d2 < 0 || d2 > 9 then
+                                let e = Http1ParseError.ParseErrInvalidStatusCode
+                                (RespFailed (e, true), Faults.fail cur (mapErrorToFault e))
+                            else
+                                let mutable reasonOk = true
+                                let mutable ri = startOff + 12
+                                while ri < lineEnd && reasonOk do
+                                    if not (SimdScan.isValidFieldValueChar src.[ri]) then
+                                        reasonOk <- false
+                                    ri <- ri + 1
+                                if not reasonOk then
+                                    let e = Http1ParseError.ParseErrMalformedStartLine
+                                    (RespFailed (e, true), Faults.fail cur (mapErrorToFault e))
+                                elif lineEnd < startOff || lineEnd + 1 >= endPos then
+                                    let fc = Faults.fail cur FaultKind.FaultBoundsExceeded
+                                    (RespFailed (Http1ParseError.ParseErrBoundsExceeded, true), fc)
+                                else
+                                    let statusCode = d0 * 100 + d1 * 10 + d2
+                                    let bodyless = isBodylessResponse reqMethod statusCode
+                                    let isTunnel = isConnectTunnelResponse reqMethod statusCode
+                                    tbl.Count <- 0
+                                    let mutable pos = SimdScan.nextLineAfterCrlf lineEnd endPos
+                                    let mutable hCount = 0
+                                    let mutable doneHeaders = false
+                                    let mutable needMore = false
+                                    let mutable err = Http1ParseError.ParseErrNone
+                                    let mutable seenCl = false
+                                    let mutable clVal = 0
+                                    let mutable seenTe = false
+                                    let mutable seenCe = false
+                                    let mutable coding = ContentCodingKind.CodingIdentity
+                                    let mutable keepAlive = (match httpVer with | Http11 -> true | _ -> false)
+                                    let mutable seenConnClose = false
+                                    let mutable retryAfter = -1
+
+                                    while (not doneHeaders) && (not needMore) && err = Http1ParseError.ParseErrNone do
+                                        if pos >= endPos then
+                                            needMore <- true
+                                        elif pos < startOff then
+                                            err <- Http1ParseError.ParseErrBoundsExceeded
+                                        elif pos - startOff > limits.MaxHeaderBytes - 2 then
+                                            err <- Http1ParseError.ParseErrHeadersTooLarge
+                                        else
+                                                let maxThisLine = checkedLineBudget (pos - startOff) limits.MaxHeaderBytes
+                                                let (hEnd, hErr) = scanLineStrictView src pos endPos maxThisLine Http1ParseError.ParseErrHeadersTooLarge
+                                                if hErr <> Http1ParseError.ParseErrNone then
+                                                    err <- hErr
+                                                elif hEnd < 0 then
+                                                    needMore <- true
+                                                elif hEnd < pos || hEnd + 1 >= endPos then
+                                                    err <- Http1ParseError.ParseErrBoundsExceeded
+                                                elif hEnd = pos then
+                                                    pos <- SimdScan.nextLineAfterCrlf hEnd endPos
+                                                    doneHeaders <- true
+                                                elif hCount >= limits.MaxHeaders || hCount >= tbl.Capacity then
+                                                    err <- Http1ParseError.ParseErrTooManyHeaders
+                                                else
+                                                    let (colon, valOff, valLen, lErr) = validateHeaderLineView src pos hEnd
+                                                    if lErr <> Http1ParseError.ParseErrNone then
+                                                        err <- lErr
+                                                    else
+                                                        let nameLen = colon - pos
+                                                        tbl.NameOff.[hCount] <- pos
+                                                        tbl.NameLen.[hCount] <- nameLen
+                                                        tbl.ValOff.[hCount] <- valOff
+                                                        tbl.ValLen.[hCount] <- valLen
+                                                        hCount <- hCount + 1
+                                                        if nameLen = 14 && SimdScan.lowerEqualView src pos 14 "content-length" then
+                                                            if seenTe then
+                                                                err <- Http1ParseError.ParseErrConflictingClTe
+                                                            elif seenCl then
+                                                                err <- Http1ParseError.ParseErrDuplicateContentLength
+                                                            else
+                                                                let parsedCl = SimdScan.parseStrictDecimalView src valOff (valOff + valLen)
+                                                                if parsedCl < 0 then
+                                                                    err <- Http1ParseError.ParseErrInvalidContentLength
+                                                                elif (not bodyless) && (not isTunnel) && parsedCl > limits.MaxBodyBytes then
+                                                                    err <- Http1ParseError.ParseErrBodyTooLarge
+                                                                else
+                                                                    seenCl <- true
+                                                                    clVal <- parsedCl
+                                                        elif nameLen = 17 && SimdScan.lowerEqualView src pos 17 "transfer-encoding" then
+                                                            if seenCl then
+                                                                err <- Http1ParseError.ParseErrConflictingClTe
+                                                            else
+                                                                match validateTransferEncodingView httpVer src valOff (valOff + valLen) seenTe with
+                                                                | Error teErr -> err <- teErr
+                                                                | Ok _ -> seenTe <- true
+                                                        elif nameLen = 16 && SimdScan.lowerEqualView src pos 16 "content-encoding" then
+                                                            if not bodyless && not isTunnel then
+                                                                if seenCe then
+                                                                    err <- Http1ParseError.ParseErrDecompressionFailed
+                                                                else
+                                                                    seenCe <- true
+                                                                    if valLen <= 0 || not (SimdScan.isValidTokenRangeView src valOff (valOff + valLen)) then
+                                                                        err <- Http1ParseError.ParseErrDecompressionFailed
+                                                                    elif SimdScan.lowerEqualView src valOff valLen "identity" then
+                                                                        coding <- ContentCodingKind.CodingIdentity
+                                                                    elif SimdScan.lowerEqualView src valOff valLen "gzip" || SimdScan.lowerEqualView src valOff valLen "x-gzip" then
+                                                                        coding <- ContentCodingKind.CodingGzip
+                                                                    elif SimdScan.lowerEqualView src valOff valLen "deflate" then
+                                                                        coding <- ContentCodingKind.CodingDeflate
+                                                                    else
+                                                                        err <- Http1ParseError.ParseErrDecompressionFailed
+                                                        elif nameLen = 10 && SimdScan.lowerEqualView src pos 10 "connection" then
+                                                            if SimdScan.headerContainsTokenView src valOff (valOff + valLen) "close" then
+                                                                seenConnClose <- true
+                                                                keepAlive <- false
+                                                            elif (not seenConnClose) && SimdScan.headerContainsTokenView src valOff (valOff + valLen) "keep-alive" then
+                                                                keepAlive <- true
+                                                        elif nameLen = 11 && SimdScan.lowerEqualView src pos 11 "retry-after" then
+                                                            let ra = SimdScan.parseStrictDecimalView src valOff (valOff + valLen)
+                                                            if ra >= 0 then retryAfter <- ra
+                                                        pos <- SimdScan.nextLineAfterCrlf hEnd endPos
+
+                                    if err <> Http1ParseError.ParseErrNone then
+                                        tbl.Count <- 0
+                                        (RespFailed (err, true), Faults.fail cur (mapErrorToFault err))
+                                    elif needMore || not doneHeaders then
+                                        tbl.Count <- 0
+                                        (RespNeedMore, cur)
+                                    else
+                                        finalizeResponseHead reqMethod httpVer statusCode startOff pos endPos limits.MaxHeaderBytes hCount seenCl clVal seenTe coding keepAlive retryAfter cur tbl
+
+    let parseFinalResponseHeadArray
+        (reqMethod: HttpMethod)
+        (limits: Http1Limits)
+        (buf: int array)
+        (off: int)
+        (endIdx: int)
+        (tbl: HeaderSpanTable) : ResponseParseOutcome * Cursor =
+        if off < 0 || endIdx < off || endIdx > buf.Length then
+            let fc = Faults.fail (Faults.create 0) FaultKind.FaultBoundsExceeded
+            (RespFailed (Http1ParseError.ParseErrBoundsExceeded, true), fc)
+        else
+            let mutable c = Faults.createAt off endIdx
+            let mutable interim = 0
+            let mutable doneLoop = false
+            let mutable outRes : ResponseParseOutcome = RespNeedMore
+            while not doneLoop do
+                let (r, cNext) = parseResponseHeadSimdCursor reqMethod limits buf c tbl
+                match r with
+                | RespNeedMore ->
+                    outRes <- RespNeedMore
+                    c <- cNext
+                    doneLoop <- true
+                | RespFailed (e, mc) ->
+                    outRes <- RespFailed (e, mc)
+                    c <- cNext
+                    doneLoop <- true
+                | RespHeadReady h ->
+                    if h.StatusCode = 101 then
+                        outRes <- RespHeadReady h
+                        c <- cNext
+                        doneLoop <- true
+                    elif h.StatusCode >= 100 && h.StatusCode <= 199 then
+                        interim <- interim + 1
+                        if interim > 16 then
+                            let e = Http1ParseError.ParseErrTooManyHeaders
+                            outRes <- RespFailed (e, true)
+                            c <- Faults.fail cNext (mapErrorToFault e)
+                            doneLoop <- true
+                        else
+                            c <- cNext
+                    else
+                        outRes <- RespHeadReady h
+                        c <- cNext
+                        doneLoop <- true
+            (outRes, c)
+
+    let parseFinalResponseHead
+        (reqMethod: HttpMethod)
+        (limits: Http1Limits)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor)
+        (tbl: HeaderSpanTable) : ResponseParseOutcome * Cursor =
+        let mutable c = cur
+        let mutable interim = 0
+        let mutable doneLoop = false
+        let mutable outRes : ResponseParseOutcome = RespNeedMore
+        while not doneLoop do
+            let (r, cNext) = parseResponseHead reqMethod limits src c tbl
+            match r with
+            | RespNeedMore ->
+                outRes <- RespNeedMore
+                c <- cNext
+                doneLoop <- true
+            | RespFailed (e, mc) ->
+                outRes <- RespFailed (e, mc)
+                c <- cNext
+                doneLoop <- true
+            | RespHeadReady h ->
+                if h.StatusCode = 101 then
+                    outRes <- RespHeadReady h
+                    c <- cNext
+                    doneLoop <- true
+                elif h.StatusCode >= 100 && h.StatusCode <= 199 then
+                    interim <- interim + 1
+                    if interim > 16 then
+                        let e = Http1ParseError.ParseErrTooManyHeaders
+                        outRes <- RespFailed (e, true)
+                        c <- Faults.fail cNext (mapErrorToFault e)
+                        doneLoop <- true
+                    else
+                        c <- cNext
+                else
+                    outRes <- RespHeadReady h
+                    c <- cNext
+                    doneLoop <- true
+        (outRes, c)
+
+    // ---- Zero-Allocation Streaming Response Body Decoder ----
+
+    let mapGzipError (e: HttpError) : Http1ParseError =
+        match e with
+        | DecompressionLimitExceeded _ -> Http1ParseError.ParseErrDecompressionLimit
+        | TruncatedDecompression -> Http1ParseError.ParseErrTruncatedDecompression
+        | HttpFault FaultKind.FaultInvalidOctet -> Http1ParseError.ParseErrInvalidOctet
+        | _ -> Http1ParseError.ParseErrDecompressionFailed
+
+    let createResponseBodyDecoder (head: ParsedResponseHead) : ResponseBodyDecoderState =
+        let isDone = head.IsBodyless || head.Framing = BodyFramingKind.BodyNone || head.Framing = BodyFramingKind.BodyTunnel
+        let rem = if head.Framing = BodyFramingKind.BodyContentLength then head.ContentLength else 0
+        {
+            Framing = head.Framing
+            BodyRemaining = rem
+            TotalBodyBytes = 0
+            Complete = isDone || (head.Framing = BodyFramingKind.BodyContentLength && rem = 0)
+            Chunked = ChunkedCodec.createDecoder ()
+            Error = Http1ParseError.ParseErrNone
+            MustClose = false
+        }
+
+    let stepDecodeResponseBody
+        (limits: Http1Limits)
+        (st: ResponseBodyDecoderState)
+        (src: ReadOnlyView<int>)
+        (srcCur: Cursor)
+        (dst: View<int>)
+        (dstCur: Cursor) : ChunkedStepOutcome * ResponseBodyDecoderState * Cursor * Cursor =
+        if st.MustClose || st.Error <> Http1ParseError.ParseErrNone then
+            let fk = mapErrorToFault st.Error
+            (ChunkFailed ChunkedError.ChunkErrBoundsExceeded, st, Faults.fail srcCur fk, dstCur)
+        elif Faults.isFaulted srcCur || Faults.isFaulted dstCur || srcCur.Limit > View.length src || dstCur.Limit > View.length dst then
+            let fst : ResponseBodyDecoderState = {
+                Framing = st.Framing
+                BodyRemaining = st.BodyRemaining
+                TotalBodyBytes = st.TotalBodyBytes
+                Complete = false
+                Chunked = st.Chunked
+                Error = Http1ParseError.ParseErrBoundsExceeded
+                MustClose = true
+            }
+            (ChunkFailed ChunkedError.ChunkErrBoundsExceeded, fst, Faults.fail srcCur FaultKind.FaultBoundsExceeded, dstCur)
+        elif st.Complete || st.Framing = BodyFramingKind.BodyNone || st.Framing = BodyFramingKind.BodyTunnel then
+            (ChunkComplete 0, st, srcCur, dstCur)
+        elif st.Framing = BodyFramingKind.BodyContentLength then
+            if st.BodyRemaining = 0 then
+                let nst : ResponseBodyDecoderState = {
+                    Framing = st.Framing
+                    BodyRemaining = 0
+                    TotalBodyBytes = st.TotalBodyBytes
+                    Complete = true
+                    Chunked = st.Chunked
+                    Error = Http1ParseError.ParseErrNone
+                    MustClose = false
+                }
+                (ChunkComplete 0, nst, srcCur, dstCur)
+            else
+                let sAvail = srcCur.Limit - srcCur.Offset
+                let dAvail = dstCur.Limit - dstCur.Offset
+                if sAvail <= 0 then
+                    (ChunkNeedMore 0, st, srcCur, dstCur)
+                elif dAvail <= 0 then
+                    (ChunkOutputFull 0, st, srcCur, dstCur)
+                else
+                    let t1 = if st.BodyRemaining <= sAvail then st.BodyRemaining else sAvail
+                    let take = if t1 <= dAvail then t1 else dAvail
+                    if st.TotalBodyBytes > limits.MaxBodyBytes || take > limits.MaxBodyBytes - st.TotalBodyBytes then
+                        let fst : ResponseBodyDecoderState = {
+                            Framing = st.Framing
+                            BodyRemaining = st.BodyRemaining
+                            TotalBodyBytes = st.TotalBodyBytes
+                            Complete = false
+                            Chunked = st.Chunked
+                            Error = Http1ParseError.ParseErrBodyTooLarge
+                            MustClose = true
+                        }
+                        (ChunkFailed ChunkedError.ChunkErrBodyLimitExceeded, fst, Faults.fail srcCur FaultKind.FaultLengthOverflow, dstCur)
+                    elif Faults.findInvalidOctetInRange src srcCur.Offset take <> -1 then
+                        let fst : ResponseBodyDecoderState = {
+                            Framing = st.Framing
+                            BodyRemaining = st.BodyRemaining
+                            TotalBodyBytes = st.TotalBodyBytes
+                            Complete = false
+                            Chunked = st.Chunked
+                            Error = Http1ParseError.ParseErrInvalidOctet
+                            MustClose = true
+                        }
+                        (ChunkFailed ChunkedError.ChunkErrInvalidOctet, fst, Faults.fail srcCur FaultKind.FaultInvalidOctet, dstCur)
+                    else
+                        let nextD = Faults.writeFrom dst dstCur src srcCur.Offset take
+                        let nextS = Faults.advance srcCur take
+                        if Faults.isFaulted nextD || Faults.isFaulted nextS then
+                            let fst : ResponseBodyDecoderState = {
+                                Framing = st.Framing
+                                BodyRemaining = st.BodyRemaining
+                                TotalBodyBytes = st.TotalBodyBytes
+                                Complete = false
+                                Chunked = st.Chunked
+                                Error = Http1ParseError.ParseErrBoundsExceeded
+                                MustClose = true
+                            }
+                            (ChunkFailed ChunkedError.ChunkErrBoundsExceeded, fst, Faults.fail srcCur FaultKind.FaultBoundsExceeded, dstCur)
+                        else
+                            let rem = checkedBodyRemainingStep st.BodyRemaining take
+                            let nextTot = ChunkedCodec.checkedAddBodyTotal st.TotalBodyBytes take limits.MaxBodyBytes
+                            let doneNow = rem = 0
+                            let nst : ResponseBodyDecoderState = {
+                                Framing = st.Framing
+                                BodyRemaining = rem
+                                TotalBodyBytes = nextTot
+                                Complete = doneNow
+                                Chunked = st.Chunked
+                                Error = Http1ParseError.ParseErrNone
+                                MustClose = false
+                            }
+                            if doneNow then (ChunkComplete take, nst, nextS, nextD)
+                            elif nextD.Offset = nextD.Limit then (ChunkOutputFull take, nst, nextS, nextD)
+                            else (ChunkNeedMore take, nst, nextS, nextD)
+        elif st.Framing = BodyFramingKind.BodyCloseDelimited then
+            let sAvail = srcCur.Limit - srcCur.Offset
+            let dAvail = dstCur.Limit - dstCur.Offset
+            if sAvail <= 0 then
+                (ChunkNeedMore 0, st, srcCur, dstCur)
+            elif dAvail <= 0 then
+                (ChunkOutputFull 0, st, srcCur, dstCur)
+            else
+                let take = if sAvail <= dAvail then sAvail else dAvail
+                if st.TotalBodyBytes > limits.MaxBodyBytes || take > limits.MaxBodyBytes - st.TotalBodyBytes then
+                    let fst : ResponseBodyDecoderState = {
+                        Framing = st.Framing
+                        BodyRemaining = 0
+                        TotalBodyBytes = st.TotalBodyBytes
+                        Complete = false
+                        Chunked = st.Chunked
+                        Error = Http1ParseError.ParseErrBodyTooLarge
+                        MustClose = true
+                    }
+                    (ChunkFailed ChunkedError.ChunkErrBodyLimitExceeded, fst, Faults.fail srcCur FaultKind.FaultLengthOverflow, dstCur)
+                elif Faults.findInvalidOctetInRange src srcCur.Offset take <> -1 then
+                    let fst : ResponseBodyDecoderState = {
+                        Framing = st.Framing
+                        BodyRemaining = 0
+                        TotalBodyBytes = st.TotalBodyBytes
+                        Complete = false
+                        Chunked = st.Chunked
+                        Error = Http1ParseError.ParseErrInvalidOctet
+                        MustClose = true
+                    }
+                    (ChunkFailed ChunkedError.ChunkErrInvalidOctet, fst, Faults.fail srcCur FaultKind.FaultInvalidOctet, dstCur)
+                else
+                    let nextD = Faults.writeFrom dst dstCur src srcCur.Offset take
+                    let nextS = Faults.advance srcCur take
+                    if Faults.isFaulted nextD || Faults.isFaulted nextS then
+                        let fst : ResponseBodyDecoderState = {
+                            Framing = st.Framing
+                            BodyRemaining = 0
+                            TotalBodyBytes = st.TotalBodyBytes
+                            Complete = false
+                            Chunked = st.Chunked
+                            Error = Http1ParseError.ParseErrBoundsExceeded
+                            MustClose = true
+                        }
+                        (ChunkFailed ChunkedError.ChunkErrBoundsExceeded, fst, Faults.fail srcCur FaultKind.FaultBoundsExceeded, dstCur)
+                    else
+                        let nextTot = ChunkedCodec.checkedAddBodyTotal st.TotalBodyBytes take limits.MaxBodyBytes
+                        let nst : ResponseBodyDecoderState = {
+                            Framing = st.Framing
+                            BodyRemaining = 0
+                            TotalBodyBytes = nextTot
+                            Complete = false
+                            Chunked = st.Chunked
+                            Error = Http1ParseError.ParseErrNone
+                            MustClose = false
+                        }
+                        if nextD.Offset = nextD.Limit && nextS.Offset < nextS.Limit then
+                            (ChunkOutputFull take, nst, nextS, nextD)
+                        else
+                            (ChunkNeedMore take, nst, nextS, nextD)
+        else
+            match ChunkedCodec.makeLimits limits.MaxBodyBytes limits.MaxChunkExtensionBytes limits.MaxTrailers limits.MaxTrailerBytes with
+            | Error _ ->
+                let fst : ResponseBodyDecoderState = {
+                    Framing = st.Framing
+                    BodyRemaining = 0
+                    TotalBodyBytes = st.TotalBodyBytes
+                    Complete = false
+                    Chunked = st.Chunked
+                    Error = Http1ParseError.ParseErrBoundsExceeded
+                    MustClose = true
+                }
+                (ChunkFailed ChunkedError.ChunkErrBoundsExceeded, fst, Faults.fail srcCur FaultKind.FaultBoundsExceeded, dstCur)
+            | Ok cLim ->
+                let (cRes, nextCh, nextS, nextD) = ChunkedCodec.stepDecode cLim st.Chunked src srcCur dst dstCur
+                let chTot = if nextCh.TotalBodyBytes >= 0 then nextCh.TotalBodyBytes else 0
+                match cRes with
+                | ChunkComplete n ->
+                    let nst : ResponseBodyDecoderState = {
+                        Framing = st.Framing
+                        BodyRemaining = 0
+                        TotalBodyBytes = chTot
+                        Complete = true
+                        Chunked = nextCh
+                        Error = Http1ParseError.ParseErrNone
+                        MustClose = false
+                    }
+                    (ChunkComplete n, nst, nextS, nextD)
+                | ChunkFailed ce ->
+                    let pErr =
+                        if ce = ChunkedError.ChunkErrBodyLimitExceeded then Http1ParseError.ParseErrBodyTooLarge
+                        elif ce = ChunkedError.ChunkErrInvalidOctet then Http1ParseError.ParseErrInvalidOctet
+                        else Http1ParseError.ParseErrChunkedFault
+                    let fst : ResponseBodyDecoderState = {
+                        Framing = st.Framing
+                        BodyRemaining = 0
+                        TotalBodyBytes = chTot
+                        Complete = false
+                        Chunked = nextCh
+                        Error = pErr
+                        MustClose = true
+                    }
+                    (ChunkFailed ce, fst, nextS, nextD)
+                | ChunkOutputFull n ->
+                    let nst : ResponseBodyDecoderState = {
+                        Framing = st.Framing
+                        BodyRemaining = 0
+                        TotalBodyBytes = chTot
+                        Complete = false
+                        Chunked = nextCh
+                        Error = Http1ParseError.ParseErrNone
+                        MustClose = false
+                    }
+                    (ChunkOutputFull n, nst, nextS, nextD)
+                | ChunkNeedMore n ->
+                    let nst : ResponseBodyDecoderState = {
+                        Framing = st.Framing
+                        BodyRemaining = 0
+                        TotalBodyBytes = chTot
+                        Complete = false
+                        Chunked = nextCh
+                        Error = Http1ParseError.ParseErrNone
+                        MustClose = false
+                    }
+                    (ChunkNeedMore n, nst, nextS, nextD)
+
+    let decodeWireBodyInto
+        (head: ParsedResponseHead)
+        (limits: Http1Limits)
+        (src: ReadOnlyView<int>)
+        (bodyCur: Cursor)
+        (dst: View<int>)
+        (dstCur: Cursor) : Result<Cursor * Cursor, Http1ParseError> =
+        if Faults.isFaulted bodyCur || Faults.isFaulted dstCur
+           || bodyCur.Limit > View.length src || dstCur.Limit > View.length dst then
+            Error Http1ParseError.ParseErrBoundsExceeded
+        elif head.IsBodyless || head.Framing = BodyFramingKind.BodyNone || head.Framing = BodyFramingKind.BodyTunnel then
+            Ok (bodyCur, dstCur)
+        elif head.Framing = BodyFramingKind.BodyContentLength then
+            let cl = head.ContentLength
+            if cl > limits.MaxBodyBytes then
+                Error Http1ParseError.ParseErrBodyTooLarge
+            elif cl > bodyCur.Limit - bodyCur.Offset || cl > dstCur.Limit - dstCur.Offset then
+                Error Http1ParseError.ParseErrBoundsExceeded
+            else
+                let dNext = Faults.writeFrom dst dstCur src bodyCur.Offset cl
+                let sNext = Faults.advance bodyCur cl
+                if Faults.isFaulted dNext then
+                    if dNext.Fault = FaultKind.FaultInvalidOctet then Error Http1ParseError.ParseErrInvalidOctet
+                    else Error Http1ParseError.ParseErrBoundsExceeded
+                elif Faults.isFaulted sNext then
+                    Error Http1ParseError.ParseErrBoundsExceeded
+                else
+                    Ok (sNext, dNext)
+        elif head.Framing = BodyFramingKind.BodyCloseDelimited then
+            let avail = bodyCur.Limit - bodyCur.Offset
+            if avail > limits.MaxBodyBytes then
+                Error Http1ParseError.ParseErrBodyTooLarge
+            elif avail > dstCur.Limit - dstCur.Offset then
+                Error Http1ParseError.ParseErrBoundsExceeded
+            else
+                let dNext = Faults.writeFrom dst dstCur src bodyCur.Offset avail
+                let sNext = Faults.advance bodyCur avail
+                if Faults.isFaulted dNext then
+                    if dNext.Fault = FaultKind.FaultInvalidOctet then Error Http1ParseError.ParseErrInvalidOctet
+                    else Error Http1ParseError.ParseErrBoundsExceeded
+                elif Faults.isFaulted sNext then
+                    Error Http1ParseError.ParseErrBoundsExceeded
+                else
+                    Ok (sNext, dNext)
+        else
+            match ChunkedCodec.makeLimits limits.MaxBodyBytes limits.MaxChunkExtensionBytes limits.MaxTrailers limits.MaxTrailerBytes with
+            | Error _ -> Error Http1ParseError.ParseErrBoundsExceeded
+            | Ok cLim ->
+                let (stepRes, _, nextS, nextD) =
+                    ChunkedCodec.stepDecode cLim (ChunkedCodec.createDecoder ()) src bodyCur dst dstCur
+                match stepRes with
+                | ChunkComplete _ -> Ok (nextS, nextD)
+                | ChunkOutputFull _ -> Error Http1ParseError.ParseErrBoundsExceeded
+                | ChunkNeedMore _ -> Error Http1ParseError.ParseErrChunkedFault
+                | ChunkFailed ce ->
+                    if ce = ChunkedError.ChunkErrBodyLimitExceeded then Error Http1ParseError.ParseErrBodyTooLarge
+                    elif ce = ChunkedError.ChunkErrInvalidOctet then Error Http1ParseError.ParseErrInvalidOctet
+                    else Error Http1ParseError.ParseErrChunkedFault
+
+    let decodeResponseBodyInto
+        (head: ParsedResponseHead)
+        (limits: Http1Limits)
+        (src: ReadOnlyView<int>)
+        (bodyCur: Cursor)
+        (wireScratch: View<int>)
+        (dst: View<int>)
+        (dstCur: Cursor) : Result<Cursor * Cursor, Http1ParseError> =
+        if head.ContentCoding = ContentCodingKind.CodingIdentity then
+            decodeWireBodyInto head limits src bodyCur dst dstCur
+        else
+            let scratchCap = View.length wireScratch
+            let scratchCur0 = Faults.create scratchCap
+            match decodeWireBodyInto head limits src bodyCur wireScratch scratchCur0 with
+            | Error e -> Error e
+            | Ok (nextS, wireEnd) ->
+                let wireLen = wireEnd.Offset
+                if wireLen <= 0 then
+                    Error Http1ParseError.ParseErrTruncatedDecompression
+                elif wireLen > scratchCap then
+                    Error Http1ParseError.ParseErrBoundsExceeded
+                else
+                    let wireSlice = View.asReadOnly (View.slice 0 (wireLen - 1) wireScratch)
+                    let decRes =
+                        if head.ContentCoding = ContentCodingKind.CodingGzip then
+                            GzipInflate.gunzipViewInto wireSlice limits.MaxBodyBytes dst dstCur
+                        else
+                            GzipInflate.inflateZlibViewInto wireSlice limits.MaxBodyBytes dst dstCur
+                    match decRes with
+                    | Error ge -> Error (mapGzipError ge)
+                    | Ok nextD -> Ok (nextS, nextD)
+
+    // ---- KeepAlivePipelineState sans-IO connection state machine ----
+
+    let createPipeline (maxPipelinedRequests: int) : KeepAlivePipelineState =
+        let cap = if maxPipelinedRequests > 0 then maxPipelinedRequests else 1
+        {
+            Phase = PipelinePhase.PipeIdle
+            KeepAlive = true
+            MustClose = false
+            Expect100Pending = false
+            PendingFraming = BodyFramingKind.BodyNone
+            BodyRemaining = 0
+            RequestsCompleted = 0
+            MaxPipelinedRequests = cap
+            Chunked = ChunkedCodec.createDecoder ()
+            LastError = Http1ParseError.ParseErrNone
+            Fault = FaultKind.FaultNone
+        }
+
+    let makeFaultedPipeline (pipe: KeepAlivePipelineState) (err: Http1ParseError) : KeepAlivePipelineState =
+        if pipe.Phase = PipelinePhase.PipeFaulted && pipe.LastError <> Http1ParseError.ParseErrNone then
+            pipe
+        else
+            let actualErr =
+                if err = Http1ParseError.ParseErrNone then Http1ParseError.ParseErrPipelineClosed
+                else err
+            {
+                Phase = PipelinePhase.PipeFaulted
+                KeepAlive = false
+                MustClose = true
+                Expect100Pending = false
+                PendingFraming = BodyFramingKind.BodyNone
+                BodyRemaining = 0
+                RequestsCompleted = pipe.RequestsCompleted
+                MaxPipelinedRequests = pipe.MaxPipelinedRequests
+                Chunked = pipe.Chunked
+                LastError = actualErr
+                Fault = mapErrorToFault actualErr
+            }
+
+    let transitionPipelineAfterHead
+        (pipe: KeepAlivePipelineState)
+        (outcome: RequestParseOutcome)
+        (nextCur: Cursor) : RequestParseOutcome * KeepAlivePipelineState * Cursor =
+        match outcome with
+        | ReqNeedMore ->
+            (ReqNeedMore, pipe, nextCur)
+        | ReqFailed (err, _) ->
+            let fp = makeFaultedPipeline pipe err
+            (ReqFailed (err, true), fp, Faults.fail nextCur (mapErrorToFault err))
+        | ReqHeadReady head ->
+            let allowMoreAfter = head.KeepAlive && (pipe.RequestsCompleted + 1 < pipe.MaxPipelinedRequests)
+            let headCl = if head.ContentLength >= 0 then head.ContentLength else 0
+            let isHttp11 = match head.Version with | Http11 -> true | _ -> false
+            if head.Framing = BodyFramingKind.BodyNone then
+                let nextDone = if pipe.RequestsCompleted < pipe.MaxPipelinedRequests then pipe.RequestsCompleted + 1 else pipe.MaxPipelinedRequests
+                let nextPhase = if allowMoreAfter then PipelinePhase.PipeIdle else PipelinePhase.PipeClosing
+                let np : KeepAlivePipelineState = {
+                    Phase = nextPhase
+                    KeepAlive = allowMoreAfter
+                    MustClose = not allowMoreAfter
+                    Expect100Pending = false
+                    PendingFraming = BodyFramingKind.BodyNone
+                    BodyRemaining = 0
+                    RequestsCompleted = nextDone
+                    MaxPipelinedRequests = pipe.MaxPipelinedRequests
+                    Chunked = ChunkedCodec.createDecoder ()
+                    LastError = Http1ParseError.ParseErrNone
+                    Fault = FaultKind.FaultNone
+                }
+                (ReqHeadReady head, np, nextCur)
+            elif isHttp11 && head.Expect100Continue then
+                let np : KeepAlivePipelineState = {
+                    Phase = PipelinePhase.PipeAwaitingContinue
+                    KeepAlive = allowMoreAfter
+                    MustClose = false
+                    Expect100Pending = true
+                    PendingFraming = head.Framing
+                    BodyRemaining = headCl
+                    RequestsCompleted = pipe.RequestsCompleted
+                    MaxPipelinedRequests = pipe.MaxPipelinedRequests
+                    Chunked = ChunkedCodec.createDecoder ()
+                    LastError = Http1ParseError.ParseErrNone
+                    Fault = FaultKind.FaultNone
+                }
+                (ReqHeadReady head, np, nextCur)
+            elif head.Framing = BodyFramingKind.BodyContentLength then
+                let np : KeepAlivePipelineState = {
+                    Phase = PipelinePhase.PipeReadingBodyCl
+                    KeepAlive = allowMoreAfter
+                    MustClose = false
+                    Expect100Pending = false
+                    PendingFraming = BodyFramingKind.BodyContentLength
+                    BodyRemaining = headCl
+                    RequestsCompleted = pipe.RequestsCompleted
+                    MaxPipelinedRequests = pipe.MaxPipelinedRequests
+                    Chunked = ChunkedCodec.createDecoder ()
+                    LastError = Http1ParseError.ParseErrNone
+                    Fault = FaultKind.FaultNone
+                }
+                (ReqHeadReady head, np, nextCur)
+            else
+                let np : KeepAlivePipelineState = {
+                    Phase = PipelinePhase.PipeReadingBodyChunked
+                    KeepAlive = allowMoreAfter
+                    MustClose = false
+                    Expect100Pending = false
+                    PendingFraming = BodyFramingKind.BodyChunked
+                    BodyRemaining = 0
+                    RequestsCompleted = pipe.RequestsCompleted
+                    MaxPipelinedRequests = pipe.MaxPipelinedRequests
+                    Chunked = ChunkedCodec.createDecoder ()
+                    LastError = Http1ParseError.ParseErrNone
+                    Fault = FaultKind.FaultNone
+                }
+                (ReqHeadReady head, np, nextCur)
+
+    let stepPipelineRequestHeadArray
+        (limits: Http1Limits)
+        (pipe: KeepAlivePipelineState)
+        (buf: int array)
+        (cur: Cursor)
+        (tbl: HeaderSpanTable) : RequestParseOutcome * KeepAlivePipelineState * Cursor =
+        if pipe.MustClose || pipe.Phase = PipelinePhase.PipeFaulted || pipe.Phase = PipelinePhase.PipeClosing then
+            let err =
+                if pipe.LastError <> Http1ParseError.ParseErrNone then pipe.LastError
+                else Http1ParseError.ParseErrPipelineClosed
+            let fp = makeFaultedPipeline pipe err
+            (ReqFailed (Http1ParseError.ParseErrPipelineClosed, true), fp, Faults.fail cur FaultKind.FaultProtocolViolation)
+        elif pipe.Phase <> PipelinePhase.PipeIdle then
+            let fp = makeFaultedPipeline pipe Http1ParseError.ParseErrPipelineClosed
+            (ReqFailed (Http1ParseError.ParseErrPipelineClosed, true), fp, Faults.fail cur FaultKind.FaultProtocolViolation)
+        elif pipe.RequestsCompleted >= pipe.MaxPipelinedRequests then
+            let fp = makeFaultedPipeline pipe Http1ParseError.ParseErrPipelineClosed
+            (ReqFailed (Http1ParseError.ParseErrPipelineClosed, true), fp, Faults.fail cur FaultKind.FaultProtocolViolation)
+        elif Faults.isFaulted cur then
+            let err =
+                if cur.Fault = FaultKind.FaultInvalidOctet then Http1ParseError.ParseErrInvalidOctet
+                else Http1ParseError.ParseErrBoundsExceeded
+            let fp = makeFaultedPipeline pipe err
+            (ReqFailed (err, true), fp, cur)
+        else
+            let (outcome, nextCur) = parseRequestHeadSimdCursor limits buf cur tbl
+            transitionPipelineAfterHead pipe outcome nextCur
+
+    let stepPipelineRequestHead
+        (limits: Http1Limits)
+        (pipe: KeepAlivePipelineState)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor)
+        (tbl: HeaderSpanTable) : RequestParseOutcome * KeepAlivePipelineState * Cursor =
+        if pipe.MustClose || pipe.Phase = PipelinePhase.PipeFaulted || pipe.Phase = PipelinePhase.PipeClosing then
+            let err =
+                if pipe.LastError <> Http1ParseError.ParseErrNone then pipe.LastError
+                else Http1ParseError.ParseErrPipelineClosed
+            let fp = makeFaultedPipeline pipe err
+            (ReqFailed (Http1ParseError.ParseErrPipelineClosed, true), fp, Faults.fail cur FaultKind.FaultProtocolViolation)
+        elif pipe.Phase <> PipelinePhase.PipeIdle then
+            let fp = makeFaultedPipeline pipe Http1ParseError.ParseErrPipelineClosed
+            (ReqFailed (Http1ParseError.ParseErrPipelineClosed, true), fp, Faults.fail cur FaultKind.FaultProtocolViolation)
+        elif pipe.RequestsCompleted >= pipe.MaxPipelinedRequests then
+            let fp = makeFaultedPipeline pipe Http1ParseError.ParseErrPipelineClosed
+            (ReqFailed (Http1ParseError.ParseErrPipelineClosed, true), fp, Faults.fail cur FaultKind.FaultProtocolViolation)
+        elif Faults.isFaulted cur then
+            let err =
+                if cur.Fault = FaultKind.FaultInvalidOctet then Http1ParseError.ParseErrInvalidOctet
+                else Http1ParseError.ParseErrBoundsExceeded
+            let fp = makeFaultedPipeline pipe err
+            (ReqFailed (err, true), fp, cur)
+        else
+            let (outcome, nextCur) = parseRequestHead limits src cur tbl
+            transitionPipelineAfterHead pipe outcome nextCur
+
+    let acknowledge100Continue (pipe: KeepAlivePipelineState) : KeepAlivePipelineState =
+        if pipe.MustClose || pipe.Phase <> PipelinePhase.PipeAwaitingContinue then
+            pipe
+        else
+            let nextPhase =
+                if pipe.PendingFraming = BodyFramingKind.BodyChunked then PipelinePhase.PipeReadingBodyChunked
+                else PipelinePhase.PipeReadingBodyCl
+            {
+                Phase = nextPhase
+                KeepAlive = pipe.KeepAlive
+                MustClose = pipe.MustClose
+                Expect100Pending = false
+                PendingFraming = pipe.PendingFraming
+                BodyRemaining = pipe.BodyRemaining
+                RequestsCompleted = pipe.RequestsCompleted
+                MaxPipelinedRequests = pipe.MaxPipelinedRequests
+                Chunked = ChunkedCodec.createDecoder ()
+                LastError = pipe.LastError
+                Fault = pipe.Fault
+            }
+
+    let reject100Continue (pipe: KeepAlivePipelineState) : KeepAlivePipelineState =
+        {
+            Phase = PipelinePhase.PipeClosing
+            KeepAlive = false
+            MustClose = true
+            Expect100Pending = false
+            PendingFraming = BodyFramingKind.BodyNone
+            BodyRemaining = 0
+            RequestsCompleted = pipe.RequestsCompleted
+            MaxPipelinedRequests = pipe.MaxPipelinedRequests
+            Chunked = pipe.Chunked
+            LastError = pipe.LastError
+            Fault = pipe.Fault
+        }
+
+    let stepPipelineRequestBody
+        (limits: Http1Limits)
+        (pipe: KeepAlivePipelineState)
+        (src: ReadOnlyView<int>)
+        (srcCur: Cursor)
+        (dst: View<int>)
+        (dstCur: Cursor) : ChunkedStepOutcome * KeepAlivePipelineState * Cursor * Cursor =
+        if pipe.MustClose || pipe.Phase = PipelinePhase.PipeFaulted || pipe.Phase = PipelinePhase.PipeClosing then
+            let fp = makeFaultedPipeline pipe Http1ParseError.ParseErrPipelineClosed
+            (ChunkFailed ChunkedError.ChunkErrBoundsExceeded, fp, Faults.fail srcCur FaultKind.FaultProtocolViolation, dstCur)
+        elif pipe.Phase = PipelinePhase.PipeAwaitingContinue then
+            (ChunkNeedMore 0, pipe, srcCur, dstCur)
+        elif pipe.Phase = PipelinePhase.PipeReadingBodyCl then
+            if Faults.isFaulted srcCur || Faults.isFaulted dstCur || srcCur.Limit > View.length src || dstCur.Limit > View.length dst then
+                let fp = makeFaultedPipeline pipe Http1ParseError.ParseErrBoundsExceeded
+                (ChunkFailed ChunkedError.ChunkErrBoundsExceeded, fp, Faults.fail srcCur FaultKind.FaultBoundsExceeded, dstCur)
+            elif pipe.BodyRemaining = 0 then
+                let nextDone = if pipe.RequestsCompleted < pipe.MaxPipelinedRequests then pipe.RequestsCompleted + 1 else pipe.MaxPipelinedRequests
+                let nextPhase = if pipe.KeepAlive then PipelinePhase.PipeIdle else PipelinePhase.PipeClosing
+                let np : KeepAlivePipelineState = {
+                    Phase = nextPhase
+                    KeepAlive = pipe.KeepAlive
+                    MustClose = not pipe.KeepAlive
+                    Expect100Pending = false
+                    PendingFraming = BodyFramingKind.BodyNone
+                    BodyRemaining = 0
+                    RequestsCompleted = nextDone
+                    MaxPipelinedRequests = pipe.MaxPipelinedRequests
+                    Chunked = pipe.Chunked
+                    LastError = Http1ParseError.ParseErrNone
+                    Fault = FaultKind.FaultNone
+                }
+                (ChunkComplete 0, np, srcCur, dstCur)
+            else
+                let sAvail = srcCur.Limit - srcCur.Offset
+                let dAvail = dstCur.Limit - dstCur.Offset
+                if sAvail <= 0 then
+                    (ChunkNeedMore 0, pipe, srcCur, dstCur)
+                elif dAvail <= 0 then
+                    (ChunkOutputFull 0, pipe, srcCur, dstCur)
+                else
+                    let t1 = if pipe.BodyRemaining <= sAvail then pipe.BodyRemaining else sAvail
+                    let take = if t1 <= dAvail then t1 else dAvail
+                    if Faults.findInvalidOctetInRange src srcCur.Offset take <> -1 then
+                        let fp = makeFaultedPipeline pipe Http1ParseError.ParseErrInvalidOctet
+                        (ChunkFailed ChunkedError.ChunkErrInvalidOctet, fp, Faults.fail srcCur FaultKind.FaultInvalidOctet, dstCur)
+                    else
+                        let nextD = Faults.writeFrom dst dstCur src srcCur.Offset take
+                        let nextS = Faults.advance srcCur take
+                        if Faults.isFaulted nextD || Faults.isFaulted nextS then
+                            let fp = makeFaultedPipeline pipe Http1ParseError.ParseErrBoundsExceeded
+                            (ChunkFailed ChunkedError.ChunkErrBoundsExceeded, fp, Faults.fail srcCur FaultKind.FaultBoundsExceeded, dstCur)
+                        else
+                            let rem = checkedBodyRemainingStep pipe.BodyRemaining take
+                            if rem = 0 then
+                                let nextDone = if pipe.RequestsCompleted < pipe.MaxPipelinedRequests then pipe.RequestsCompleted + 1 else pipe.MaxPipelinedRequests
+                                let nextPhase = if pipe.KeepAlive then PipelinePhase.PipeIdle else PipelinePhase.PipeClosing
+                                let np : KeepAlivePipelineState = {
+                                    Phase = nextPhase
+                                    KeepAlive = pipe.KeepAlive
+                                    MustClose = not pipe.KeepAlive
+                                    Expect100Pending = false
+                                    PendingFraming = BodyFramingKind.BodyNone
+                                    BodyRemaining = 0
+                                    RequestsCompleted = nextDone
+                                    MaxPipelinedRequests = pipe.MaxPipelinedRequests
+                                    Chunked = pipe.Chunked
+                                    LastError = Http1ParseError.ParseErrNone
+                                    Fault = FaultKind.FaultNone
+                                }
+                                (ChunkComplete take, np, nextS, nextD)
+                            else
+                                let np : KeepAlivePipelineState = {
+                                    Phase = PipelinePhase.PipeReadingBodyCl
+                                    KeepAlive = pipe.KeepAlive
+                                    MustClose = false
+                                    Expect100Pending = false
+                                    PendingFraming = BodyFramingKind.BodyContentLength
+                                    BodyRemaining = rem
+                                    RequestsCompleted = pipe.RequestsCompleted
+                                    MaxPipelinedRequests = pipe.MaxPipelinedRequests
+                                    Chunked = pipe.Chunked
+                                    LastError = Http1ParseError.ParseErrNone
+                                    Fault = FaultKind.FaultNone
+                                }
+                                if nextD.Offset = nextD.Limit then
+                                    (ChunkOutputFull take, np, nextS, nextD)
+                                else
+                                    (ChunkNeedMore take, np, nextS, nextD)
+        elif pipe.Phase = PipelinePhase.PipeReadingBodyChunked then
+            match ChunkedCodec.makeLimits limits.MaxBodyBytes limits.MaxChunkExtensionBytes limits.MaxTrailers limits.MaxTrailerBytes with
+            | Error _ ->
+                let fp = makeFaultedPipeline pipe Http1ParseError.ParseErrBoundsExceeded
+                (ChunkFailed ChunkedError.ChunkErrBoundsExceeded, fp, Faults.fail srcCur FaultKind.FaultBoundsExceeded, dstCur)
+            | Ok cLim ->
+                let (res, nextChunked, nextS, nextD) = ChunkedCodec.stepDecode cLim pipe.Chunked src srcCur dst dstCur
+                match res with
+                | ChunkComplete n ->
+                    let nextDone = if pipe.RequestsCompleted < pipe.MaxPipelinedRequests then pipe.RequestsCompleted + 1 else pipe.MaxPipelinedRequests
+                    let nextPhase = if pipe.KeepAlive then PipelinePhase.PipeIdle else PipelinePhase.PipeClosing
+                    let np : KeepAlivePipelineState = {
+                        Phase = nextPhase
+                        KeepAlive = pipe.KeepAlive
+                        MustClose = not pipe.KeepAlive
+                        Expect100Pending = false
+                        PendingFraming = BodyFramingKind.BodyNone
+                        BodyRemaining = 0
+                        RequestsCompleted = nextDone
+                        MaxPipelinedRequests = pipe.MaxPipelinedRequests
+                        Chunked = nextChunked
+                        LastError = Http1ParseError.ParseErrNone
+                        Fault = FaultKind.FaultNone
+                    }
+                    (ChunkComplete n, np, nextS, nextD)
+                | ChunkFailed ce ->
+                    let pErr =
+                        if ce = ChunkedError.ChunkErrBodyLimitExceeded then Http1ParseError.ParseErrBodyTooLarge
+                        elif ce = ChunkedError.ChunkErrInvalidOctet then Http1ParseError.ParseErrInvalidOctet
+                        else Http1ParseError.ParseErrChunkedFault
+                    let fp : KeepAlivePipelineState = {
+                        Phase = PipelinePhase.PipeFaulted
+                        KeepAlive = false
+                        MustClose = true
+                        Expect100Pending = false
+                        PendingFraming = BodyFramingKind.BodyNone
+                        BodyRemaining = 0
+                        RequestsCompleted = pipe.RequestsCompleted
+                        MaxPipelinedRequests = pipe.MaxPipelinedRequests
+                        Chunked = nextChunked
+                        LastError = pErr
+                        Fault = ChunkedCodec.mapErrorToFault ce
+                    }
+                    (ChunkFailed ce, fp, nextS, nextD)
+                | ChunkOutputFull n ->
+                    let np : KeepAlivePipelineState = {
+                        Phase = PipelinePhase.PipeReadingBodyChunked
+                        KeepAlive = pipe.KeepAlive
+                        MustClose = false
+                        Expect100Pending = false
+                        PendingFraming = BodyFramingKind.BodyChunked
+                        BodyRemaining = 0
+                        RequestsCompleted = pipe.RequestsCompleted
+                        MaxPipelinedRequests = pipe.MaxPipelinedRequests
+                        Chunked = nextChunked
+                        LastError = Http1ParseError.ParseErrNone
+                        Fault = FaultKind.FaultNone
+                    }
+                    (ChunkOutputFull n, np, nextS, nextD)
+                | ChunkNeedMore n ->
+                    let np : KeepAlivePipelineState = {
+                        Phase = PipelinePhase.PipeReadingBodyChunked
+                        KeepAlive = pipe.KeepAlive
+                        MustClose = false
+                        Expect100Pending = false
+                        PendingFraming = BodyFramingKind.BodyChunked
+                        BodyRemaining = 0
+                        RequestsCompleted = pipe.RequestsCompleted
+                        MaxPipelinedRequests = pipe.MaxPipelinedRequests
+                        Chunked = nextChunked
+                        LastError = Http1ParseError.ParseErrNone
+                        Fault = FaultKind.FaultNone
+                    }
+                    (ChunkNeedMore n, np, nextS, nextD)
+        else
+            let fp = makeFaultedPipeline pipe Http1ParseError.ParseErrPipelineClosed
+            (ChunkFailed ChunkedError.ChunkErrBoundsExceeded, fp, Faults.fail srcCur FaultKind.FaultProtocolViolation, dstCur)

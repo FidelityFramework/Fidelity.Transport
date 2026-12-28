@@ -44,6 +44,14 @@ signature
     /// Decompress an RFC 1950 zlib payload into a newly allocated octet array (`0..255`),
     /// enforcing `maxOutputBytes` fail-closed.
     val inflateZlib (input: int array) (maxOutputBytes: int) : Result<int array, HttpError>
+
+    /// Decompress an RFC 1952 gzip stream directly into a caller-owned `View<int>` + `Cursor`
+    /// with zero output-array allocation, enforcing `min(maxOutputBytes, cur.Limit - cur.Offset)`.
+    val gunzipViewInto (input: ReadOnlyView<int>) (maxOutputBytes: int) (dst: View<int>) (dstCur: Cursor) : Result<Cursor, HttpError>
+
+    /// Decompress an RFC 1950 zlib stream directly into a caller-owned `View<int>` + `Cursor`
+    /// with zero output-array allocation, enforcing `min(maxOutputBytes, cur.Limit - cur.Offset)`.
+    val inflateZlibViewInto (input: ReadOnlyView<int>) (maxOutputBytes: int) (dst: View<int>) (dstCur: Cursor) : Result<Cursor, HttpError>
 end
 module GzipInflate : gradeZero =
     let lenBase : int array =
@@ -81,11 +89,65 @@ module GzipInflate : gradeZero =
 
     type OutBuf = {
         mutable Data: int array
+        UseFixed: bool
+        FixedDst: View<int>
+        FixedBase: int
+        FixedCap: int
         mutable Len: int
         mutable MemberStart: int
         MaxWindow: int
         MaxLen: int
     }
+
+    let obRead (ob: OutBuf) (idx: int) : int =
+        if ob.UseFixed then ob.FixedDst.[ob.FixedBase + idx]
+        else ob.Data.[idx]
+
+    let obWrite (ob: OutBuf) (idx: int) (v: int) : unit =
+        if ob.UseFixed then ob.FixedDst.[ob.FixedBase + idx] <- v
+        else ob.Data.[idx] <- v
+
+    let ieeeCrc32View (data: ReadOnlyView<int>) (off: int) (len: int) : int =
+        let n = View.length data
+        if off < 0 || len < 0 || off > n || len > n - off then
+            0
+        else
+            let mutable crc = GZ_WORD_MASK
+            let mutable i = 0
+            while i < len do
+                let b = data.[off + i] &&& 255
+                crc <- (crc ^^^ b) &&& GZ_WORD_MASK
+                let mutable bit = 0
+                while bit < 8 do
+                    if (crc &&& 1) <> 0 then
+                        crc <- ((crc >>> 1) ^^^ 3988292384) &&& GZ_WORD_MASK
+                    else
+                        crc <- (crc >>> 1) &&& GZ_WORD_MASK
+                    bit <- bit + 1
+                i <- i + 1
+            (crc ^^^ GZ_WORD_MASK) &&& GZ_WORD_MASK
+
+    let adler32View (data: ReadOnlyView<int>) (off: int) (len: int) : int =
+        let n = View.length data
+        if off < 0 || len < 0 || off > n || len > n - off then
+            1
+        else
+            let mutable s1 = 1
+            let mutable s2 = 0
+            let mutable i = 0
+            while i < len do
+                s1 <- (s1 + (data.[off + i] &&& 255)) % 65521
+                s2 <- (s2 + s1) % 65521
+                i <- i + 1
+            ((s2 <<< 16) ||| s1) &&& GZ_WORD_MASK
+
+    let obCrc32 (ob: OutBuf) (off: int) (len: int) : int =
+        if ob.UseFixed then ieeeCrc32View (View.asReadOnly ob.FixedDst) (ob.FixedBase + off) len
+        else ieeeCrc32View (View.asReadOnly (View.ofArray ob.Data)) off len
+
+    let obAdler32 (ob: OutBuf) (off: int) (len: int) : int =
+        if ob.UseFixed then adler32View (View.asReadOnly ob.FixedDst) (ob.FixedBase + off) len
+        else adler32View (View.asReadOnly (View.ofArray ob.Data)) off len
 
     let ieeeCrc32 (data: int array) (off: int) (len: int) : int =
         if off < 0 || len < 0 || off > data.Length || len > data.Length - off then
@@ -246,7 +308,9 @@ module GzipInflate : gradeZero =
             false
         else
             let need = ob.Len + addLen
-            if need <= ob.Data.Length then
+            if ob.UseFixed then
+                need <= ob.FixedCap
+            elif need <= ob.Data.Length then
                 true
             else
                 let mutable nextCap = if ob.Data.Length > 0 then ob.Data.Length else 256
@@ -264,7 +328,7 @@ module GzipInflate : gradeZero =
 
     let appendByte (ob: OutBuf) (b: int) : bool =
         if ensureOutCap ob 1 then
-            ob.Data.[ob.Len] <- b &&& 255
+            obWrite ob ob.Len (b &&& 255)
             ob.Len <- ob.Len + 1
             true
         else
@@ -309,7 +373,7 @@ module GzipInflate : gradeZero =
                         else
                             let mutable k = 0
                             while k < matchLen do
-                                ob.Data.[ob.Len] <- ob.Data.[ob.Len - dist]
+                                obWrite ob ob.Len (obRead ob (ob.Len - dist))
                                 ob.Len <- ob.Len + 1
                                 k <- k + 1
             else
@@ -454,7 +518,7 @@ module GzipInflate : gradeZero =
                         while k < blen && not br.Failed do
                             let v = readAlignedByte src br
                             if not br.Failed then
-                                ob.Data.[ob.Len] <- v
+                                obWrite ob ob.Len v
                                 ob.Len <- ob.Len + 1
                             k <- k + 1
                         if br.Truncated then
@@ -479,6 +543,68 @@ module GzipInflate : gradeZero =
             i <- i + 1
         exact
 
+    let runGunzip (input: ReadOnlyView<int>) (ob: OutBuf) : Result<unit, HttpError> =
+        let inLen = View.length input
+        let mutable memberPos = 0
+        let mutable errOpt : Result<unit, HttpError> = Ok ()
+        while memberPos < inLen && (match errOpt with | Ok () -> true | Error _ -> false) do
+            if memberPos + 2 <= inLen && ((input.[memberPos] &&& 255) <> 31 || (input.[memberPos + 1] &&& 255) <> 139) then
+                errOpt <- Error (DecompressionFailed "invalid gzip magic")
+            elif memberPos + 3 <= inLen && (input.[memberPos + 2] &&& 255) <> 8 then
+                errOpt <- Error (DecompressionFailed "invalid gzip compression method")
+            elif memberPos + 18 > inLen then
+                errOpt <- Error TruncatedDecompression
+            else
+                let flg = input.[memberPos + 3] &&& 255
+                if (flg &&& 224) <> 0 then
+                    errOpt <- Error (DecompressionFailed "reserved gzip header flag bits set")
+                else
+                    let mutable pos = memberPos + 10
+                    let limit = inLen - 8
+                    let mutable hdrErr = false
+                    if (flg &&& 4) <> 0 then
+                        if pos + 2 > limit then hdrErr <- true
+                        else
+                            let xlen = readLe16 input pos
+                            pos <- pos + 2 + xlen
+                            if pos > limit then hdrErr <- true
+                    if not hdrErr && (flg &&& 8) <> 0 then
+                        while pos < limit && (input.[pos] &&& 255) <> 0 do
+                            pos <- pos + 1
+                        if pos >= limit then hdrErr <- true else pos <- pos + 1
+                    if not hdrErr && (flg &&& 16) <> 0 then
+                        while pos < limit && (input.[pos] &&& 255) <> 0 do
+                            pos <- pos + 1
+                        if pos >= limit then hdrErr <- true else pos <- pos + 1
+                    if not hdrErr && (flg &&& 2) <> 0 then
+                        if pos + 2 > limit then hdrErr <- true else pos <- pos + 2
+
+                    if hdrErr || pos > limit then
+                        errOpt <- Error TruncatedDecompression
+                    else
+                        ob.MemberStart <- ob.Len
+                        let br : BitReader = { EndPos = limit; BytePos = pos; BitBuf = 0; BitCount = 0; Failed = false; Truncated = false }
+                        match inflateDeflateBlocks input br ob with
+                        | Error e -> errOpt <- Error e
+                        | Ok () ->
+                            alignByte br
+                            let trailerPos = br.BytePos - (br.BitCount / 8)
+                            if trailerPos < pos || trailerPos + 8 > inLen then
+                                errOpt <- Error TruncatedDecompression
+                            else
+                                let expectedCrc = readLe32 input trailerPos
+                                let expectedIsize = readLe32 input (trailerPos + 4)
+                                let memberLen = ob.Len - ob.MemberStart
+                                let actualCrc = obCrc32 ob ob.MemberStart memberLen
+                                let actualIsize = memberLen &&& GZ_WORD_MASK
+                                if actualCrc <> expectedCrc then
+                                    errOpt <- Error (DecompressionFailed "gzip CRC-32 mismatch")
+                                elif actualIsize <> expectedIsize then
+                                    errOpt <- Error (DecompressionFailed "gzip ISIZE mismatch")
+                                else
+                                    memberPos <- trailerPos + 8
+        errOpt
+
     let gunzipView (input: ReadOnlyView<int>) (maxOutputBytes: int) : Result<int array, HttpError> =
         let inLen = View.length input
         if maxOutputBytes < 0 then
@@ -495,71 +621,59 @@ module GzipInflate : gradeZero =
             Error TruncatedDecompression
         else
             let initCap = if maxOutputBytes < 256 then maxOutputBytes else 256
-            let ob : OutBuf = { Data = Array.zeroCreate initCap; Len = 0; MemberStart = 0; MaxWindow = 32768; MaxLen = maxOutputBytes }
-            let mutable memberPos = 0
-            let mutable errOpt : Result<unit, HttpError> = Ok ()
-            while memberPos < inLen && (match errOpt with | Ok () -> true | Error _ -> false) do
-                if memberPos + 2 <= inLen && ((input.[memberPos] &&& 255) <> 31 || (input.[memberPos + 1] &&& 255) <> 139) then
-                    errOpt <- Error (DecompressionFailed "invalid gzip magic")
-                elif memberPos + 3 <= inLen && (input.[memberPos + 2] &&& 255) <> 8 then
-                    errOpt <- Error (DecompressionFailed "invalid gzip compression method")
-                elif memberPos + 18 > inLen then
-                    errOpt <- Error TruncatedDecompression
-                else
-                    let flg = input.[memberPos + 3] &&& 255
-                    if (flg &&& 224) <> 0 then
-                        errOpt <- Error (DecompressionFailed "reserved gzip header flag bits set")
-                    else
-                        let mutable pos = memberPos + 10
-                        let limit = inLen - 8
-                        let mutable hdrErr = false
-                        if (flg &&& 4) <> 0 then
-                            if pos + 2 > limit then hdrErr <- true
-                            else
-                                let xlen = readLe16 input pos
-                                pos <- pos + 2 + xlen
-                                if pos > limit then hdrErr <- true
-                        if not hdrErr && (flg &&& 8) <> 0 then
-                            while pos < limit && (input.[pos] &&& 255) <> 0 do
-                                pos <- pos + 1
-                            if pos >= limit then hdrErr <- true else pos <- pos + 1
-                        if not hdrErr && (flg &&& 16) <> 0 then
-                            while pos < limit && (input.[pos] &&& 255) <> 0 do
-                                pos <- pos + 1
-                            if pos >= limit then hdrErr <- true else pos <- pos + 1
-                        if not hdrErr && (flg &&& 2) <> 0 then
-                            if pos + 2 > limit then hdrErr <- true else pos <- pos + 2
-
-                        if hdrErr || pos > limit then
-                            errOpt <- Error TruncatedDecompression
-                        else
-                            ob.MemberStart <- ob.Len
-                            let br : BitReader = { EndPos = limit; BytePos = pos; BitBuf = 0; BitCount = 0; Failed = false; Truncated = false }
-                            match inflateDeflateBlocks input br ob with
-                            | Error e -> errOpt <- Error e
-                            | Ok () ->
-                                alignByte br
-                                let trailerPos = br.BytePos - (br.BitCount / 8)
-                                if trailerPos < pos || trailerPos + 8 > inLen then
-                                    errOpt <- Error TruncatedDecompression
-                                else
-                                    let expectedCrc = readLe32 input trailerPos
-                                    let expectedIsize = readLe32 input (trailerPos + 4)
-                                    let memberLen = ob.Len - ob.MemberStart
-                                    let actualCrc = ieeeCrc32 ob.Data ob.MemberStart memberLen
-                                    let actualIsize = memberLen &&& GZ_WORD_MASK
-                                    if actualCrc <> expectedCrc then
-                                        errOpt <- Error (DecompressionFailed "gzip CRC-32 mismatch")
-                                    elif actualIsize <> expectedIsize then
-                                        errOpt <- Error (DecompressionFailed "gzip ISIZE mismatch")
-                                    else
-                                        memberPos <- trailerPos + 8
-            match errOpt with
+            let arr : int array = Array.zeroCreate initCap
+            let ob : OutBuf = { Data = arr; UseFixed = false; FixedDst = View.ofArray arr; FixedBase = 0; FixedCap = 0; Len = 0; MemberStart = 0; MaxWindow = 32768; MaxLen = maxOutputBytes }
+            match runGunzip input ob with
             | Error e -> Error e
             | Ok () -> Ok (extractExact ob)
 
+    let gunzipViewInto (input: ReadOnlyView<int>) (maxOutputBytes: int) (dst: View<int>) (dstCur: Cursor) : Result<Cursor, HttpError> =
+        let inLen = View.length input
+        if Faults.isFaulted dstCur then
+            Error (HttpFault dstCur.Fault)
+        elif maxOutputBytes < 0 || dstCur.Limit > View.length dst then
+            Error (HttpFault FaultKind.FaultBoundsExceeded)
+        elif inLen = 0 then
+            Error TruncatedDecompression
+        elif Faults.findInvalidOctetInRange input 0 inLen <> -1 then
+            Error (HttpFault FaultKind.FaultInvalidOctet)
+        elif inLen >= 2 && ((input.[0] &&& 255) <> 31 || (input.[1] &&& 255) <> 139) then
+            Error (DecompressionFailed "invalid gzip magic")
+        elif inLen >= 3 && (input.[2] &&& 255) <> 8 then
+            Error (DecompressionFailed "invalid gzip compression method")
+        elif inLen < 18 then
+            Error TruncatedDecompression
+        else
+            let dstAvail = dstCur.Limit - dstCur.Offset
+            let effMax = if maxOutputBytes < dstAvail then maxOutputBytes else dstAvail
+            let emptyArr : int array = Array.zeroCreate 0
+            let ob : OutBuf = { Data = emptyArr; UseFixed = true; FixedDst = dst; FixedBase = dstCur.Offset; FixedCap = dstAvail; Len = 0; MemberStart = 0; MaxWindow = 32768; MaxLen = effMax }
+            match runGunzip input ob with
+            | Error e -> Error e
+            | Ok () ->
+                let nextC = Faults.advance dstCur ob.Len
+                if Faults.isFaulted nextC then Error (HttpFault nextC.Fault)
+                else Ok nextC
+
     let gunzip (input: int array) (maxOutputBytes: int) : Result<int array, HttpError> =
         gunzipView (View.asReadOnly (View.ofArray input)) maxOutputBytes
+
+    let runInflateZlib (input: ReadOnlyView<int>) (limit: int) (ob: OutBuf) : Result<unit, HttpError> =
+        let br : BitReader = { EndPos = limit; BytePos = 2; BitBuf = 0; BitCount = 0; Failed = false; Truncated = false }
+        match inflateDeflateBlocks input br ob with
+        | Error e -> Error e
+        | Ok () ->
+            alignByte br
+            let consumedBytes = br.BytePos - (br.BitCount / 8)
+            if consumedBytes <> limit then
+                Error (DecompressionFailed "unexpected trailing bytes before zlib Adler-32 trailer")
+            else
+                let expectedAdler = readBe32 input limit
+                let actualAdler = obAdler32 ob 0 ob.Len
+                if actualAdler <> expectedAdler then
+                    Error (DecompressionFailed "zlib Adler-32 checksum mismatch")
+                else
+                    Ok ()
 
     let inflateZlibView (input: ReadOnlyView<int>) (maxOutputBytes: int) : Result<int array, HttpError> =
         let inLen = View.length input
@@ -590,22 +704,52 @@ module GzipInflate : gradeZero =
                 let maxWin = 1 <<< (cinfo + 8)
                 let limit = inLen - 4
                 let initCap = if maxOutputBytes < 256 then maxOutputBytes else 256
-                let ob : OutBuf = { Data = Array.zeroCreate initCap; Len = 0; MemberStart = 0; MaxWindow = maxWin; MaxLen = maxOutputBytes }
-                let br : BitReader = { EndPos = limit; BytePos = 2; BitBuf = 0; BitCount = 0; Failed = false; Truncated = false }
-                match inflateDeflateBlocks input br ob with
+                let arr : int array = Array.zeroCreate initCap
+                let ob : OutBuf = { Data = arr; UseFixed = false; FixedDst = View.ofArray arr; FixedBase = 0; FixedCap = 0; Len = 0; MemberStart = 0; MaxWindow = maxWin; MaxLen = maxOutputBytes }
+                match runInflateZlib input limit ob with
+                | Error e -> Error e
+                | Ok () -> Ok (extractExact ob)
+
+    let inflateZlibViewInto (input: ReadOnlyView<int>) (maxOutputBytes: int) (dst: View<int>) (dstCur: Cursor) : Result<Cursor, HttpError> =
+        let inLen = View.length input
+        if Faults.isFaulted dstCur then
+            Error (HttpFault dstCur.Fault)
+        elif maxOutputBytes < 0 || dstCur.Limit > View.length dst then
+            Error (HttpFault FaultKind.FaultBoundsExceeded)
+        elif inLen = 0 then
+            Error TruncatedDecompression
+        elif Faults.findInvalidOctetInRange input 0 inLen <> -1 then
+            Error (HttpFault FaultKind.FaultInvalidOctet)
+        elif inLen < 2 then
+            Error TruncatedDecompression
+        else
+            let cmf = input.[0] &&& 255
+            let flg = input.[1] &&& 255
+            let cm = cmf &&& 15
+            let cinfo = (cmf >>> 4) &&& 15
+            if ((cmf * 256 + flg) % 31) <> 0 then
+                Error (DecompressionFailed "zlib header FCHECK mismatch")
+            elif cm <> 8 then
+                Error (DecompressionFailed "unsupported zlib compression method (expected CM=8)")
+            elif cinfo > 7 then
+                Error (DecompressionFailed "invalid zlib CINFO window size (> 7)")
+            elif (flg &&& 32) <> 0 then
+                Error (DecompressionFailed "zlib FDICT preset dictionary unsupported")
+            elif inLen < 6 then
+                Error TruncatedDecompression
+            else
+                let maxWin = 1 <<< (cinfo + 8)
+                let limit = inLen - 4
+                let dstAvail = dstCur.Limit - dstCur.Offset
+                let effMax = if maxOutputBytes < dstAvail then maxOutputBytes else dstAvail
+                let emptyArr : int array = Array.zeroCreate 0
+                let ob : OutBuf = { Data = emptyArr; UseFixed = true; FixedDst = dst; FixedBase = dstCur.Offset; FixedCap = dstAvail; Len = 0; MemberStart = 0; MaxWindow = maxWin; MaxLen = effMax }
+                match runInflateZlib input limit ob with
                 | Error e -> Error e
                 | Ok () ->
-                    alignByte br
-                    let consumedBytes = br.BytePos - (br.BitCount / 8)
-                    if consumedBytes <> limit then
-                        Error (DecompressionFailed "unexpected trailing bytes before zlib Adler-32 trailer")
-                    else
-                        let expectedAdler = readBe32 input limit
-                        let actualAdler = adler32 ob.Data 0 ob.Len
-                        if actualAdler <> expectedAdler then
-                            Error (DecompressionFailed "zlib Adler-32 checksum mismatch")
-                        else
-                            Ok (extractExact ob)
+                    let nextC = Faults.advance dstCur ob.Len
+                    if Faults.isFaulted nextC then Error (HttpFault nextC.Fault)
+                    else Ok nextC
 
     let inflateZlib (input: int array) (maxOutputBytes: int) : Result<int array, HttpError> =
         inflateZlibView (View.asReadOnly (View.ofArray input)) maxOutputBytes

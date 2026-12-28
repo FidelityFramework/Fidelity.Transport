@@ -1,0 +1,1369 @@
+///{ Stratum Http/Http1: RFC 7578 incremental multipart/form-data streaming encoder/decoder
+     and hardened zero-allocation HTTP/1.1 request head writer (Fidelity.Transport #18, #19,
+     TR-004, TR-006, TR-007, TR-019).
+     Zero heap allocation on all encode/decode hot paths, inline ProofKernel contracts on runtime
+     cursor and length transitions, mandatory RFC 7578 Section 4.2 Content-Disposition form-data
+     and non-empty name parameter extraction, RFC 2046 Section 5.1.1 full receiving boundary grammar,
+     delimiter collision rejection, and sticky Cursor.Fault + MustClose = true on all faults.
+}///
+module Fidelity.Transport.Http.Http1.MultipartCodec
+
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Http.Core.HttpTypes
+open Fidelity.Transport.Http.Core.RespSpan
+open Fidelity.Transport.Http.Core.Uri
+open Fidelity.Transport.Http.Http1.SimdScan
+
+let literal MULTIPART_MAX_BOUNDARY_LEN = 70
+let literal MULTIPART_MAX_TOTAL_LEN = 4611686018427387903
+
+/// Exact-reason error codes for RFC 7578 / RFC 2046 multipart encoding and decoding.
+type MultipartDecodeError =
+    | MpErrNone = 0
+    | MpErrInvalidBoundary = 1
+    | MpErrInvalidOctet = 2
+    | MpErrMalformedPreamble = 3
+    | MpErrMalformedHeader = 4
+    | MpErrBareLf = 5
+    | MpErrBareCr = 6
+    | MpErrNulByte = 7
+    | MpErrHeaderTooLarge = 8
+    | MpErrBodyTooLarge = 9
+    | MpErrUnexpectedEof = 10
+    | MpErrBoundsExceeded = 11
+    | MpErrMissingContentDisposition = 12
+    | MpErrInvalidContentDisposition = 13
+    | MpErrMissingPartName = 14
+    | MpErrDelimiterCollision = 15
+    | MpErrTooManyParts = 16
+
+/// Stateful zero-allocation cross-chunk boundary collision detector for streaming part writes.
+/// Tracks the longest matched prefix of `"\r\n--" + boundary` ending at the previous written byte.
+type MultipartWriteState : struct = {
+    MatchPrefixLen: int
+}
+    invariant (0 <= MatchPrefixLen && MatchPrefixLen <= 74)
+
+/// Incremental sans-IO RFC 7578 multipart decoder phase.
+type MultipartPhase =
+    | MpPreamble = 0
+    | MpAfterBoundary = 1
+    | MpPartHeaders = 2
+    | MpPartBody = 3
+    | MpComplete = 4
+    | MpFaulted = 5
+
+/// Bounded limits for incremental multipart decoding.
+type MultipartLimits : struct = {
+    MaxPartHeadersBytes: int
+    MaxPartBodyBytes: int
+    MaxParts: int
+}
+    invariant (0 < MaxPartHeadersBytes && 0 <= MaxPartBodyBytes && 0 < MaxParts)
+
+/// Zero-copy RFC 7578 Section 4.2 part descriptor emitted at `MpPartBegin`.
+/// Offsets refer to the header slice written into the caller's `dst` buffer at `MpPartBegin`.
+type MultipartPartDescriptor : struct = {
+    PartIndex: int
+    HeaderLen: int
+    NameStart: int
+    NameLen: int
+    HasFilename: bool
+    FilenameStart: int
+    FilenameLen: int
+}
+    invariant (0 <= PartIndex && 0 <= HeaderLen && 0 <= NameStart && 0 < NameLen && 0 <= FilenameStart && 0 <= FilenameLen)
+
+/// Register-friendly incremental RFC 7578 multipart decoder state.
+type MultipartDecoderState : struct = {
+    Phase: MultipartPhase
+    PartsSeen: int
+    CurrentPartBytes: int
+    TotalBodyBytes: int
+    Error: MultipartDecodeError
+    Fault: FaultKind
+    MustClose: bool
+}
+    invariant (0 <= PartsSeen && 0 <= CurrentPartBytes && 0 <= TotalBodyBytes)
+
+/// Event produced by one incremental multipart decode step.
+type MultipartEvent =
+    | MpNeedMore of int
+    | MpOutputFull of int
+    | MpPartBegin of MultipartPartDescriptor
+    | MpPartData of int
+    | MpPartEnd of int
+    | MpFinished
+    | MpFailed of MultipartDecodeError
+
+signature
+    /// Strict RFC 2046 + RFC 9110 unquoted-token boundary predicate for outbound encoding.
+    val isValidBoundaryEncode (boundary: string) : bool
+
+    /// Full RFC 2046 Section 5.1.1 `bchars` boundary predicate for inbound decoding (accepts quoted MIME boundaries).
+    val isValidBoundaryDecode (boundary: string) : bool
+
+    /// Zero-allocation boundary validation returning boundary byte length or `MpErrInvalidBoundary`.
+    val validateBoundary (boundary: string) : Result<int, MultipartDecodeError>
+
+    /// Verified closing boundary length computation (`--<boundary>--\r\n`, 7..76 bytes).
+    val closingBoundaryLen (bLen: int) : int
+
+    /// Verified overflow-safe multipart total length addition (`-1` if exceeding `maxTotal`).
+    val checkedAddMultipartTotal (curTotal: int) (addLen: int) (maxTotal: int) : int
+
+    /// Verified safe body emission length preserving split-delimiter tail guard and destination capacity.
+    val checkedSafeEmitLen (avail: int) (keepTail: int) (dAvail: int) : int
+
+    val hasMultipartDelimiterCollision (data: int array) (boundary: string) : bool
+    val hasMultipartDelimiterCollisionView (data: ReadOnlyView<int>) (off: int) (len: int) (boundary: string) : bool
+    val measurePartHeader (boundary: string) (part: MultipartPart) : Result<int, MultipartDecodeError>
+    val multipartContentLength (boundary: string) (parts: MultipartPart array) : Result<int, MultipartDecodeError>
+    val mapMpErrToFault (e: MultipartDecodeError) : FaultKind
+
+    /// Zero-allocation streaming multipart writers directly into caller-owned `View<int>` + sticky `Cursor`.
+    val createMultipartWriteState () : MultipartWriteState
+    val writeContentTypeHeaderInto (boundary: string) (dst: View<int>) (cur: Cursor) : Result<Cursor, MultipartDecodeError>
+    val writePartHeaderInto (boundary: string) (part: MultipartPart) (dst: View<int>) (cur: Cursor) : Result<Cursor, MultipartDecodeError>
+    val writePartDataChunkStatefulInto
+        (boundary: string)
+        (wState: MultipartWriteState)
+        (data: ReadOnlyView<int>)
+        (off: int)
+        (len: int)
+        (dst: View<int>)
+        (cur: Cursor) : Result<MultipartWriteState * Cursor, MultipartDecodeError>
+    val writePartDataChunkInto (boundary: string) (data: ReadOnlyView<int>) (off: int) (len: int) (dst: View<int>) (cur: Cursor) : Result<Cursor, MultipartDecodeError>
+    val writePartEndInto (dst: View<int>) (cur: Cursor) : Cursor
+    val writeClosingBoundaryInto (boundary: string) (dst: View<int>) (cur: Cursor) : Result<Cursor, MultipartDecodeError>
+
+    /// Incremental sans-IO RFC 7578 multipart decoder over bounded ReadOnlyView<int> + Cursor.
+    val defaultMultipartLimits () : MultipartLimits
+    val makeMultipartLimits (maxPartHeadersBytes: int) (maxPartBodyBytes: int) (maxParts: int) : Result<MultipartLimits, MultipartDecodeError>
+    val createMultipartDecoder () : MultipartDecoderState
+    val stepMultipartDecode
+        (boundary: string)
+        (limits: MultipartLimits)
+        (st: MultipartDecoderState)
+        (src: ReadOnlyView<int>)
+        (srcCur: Cursor)
+        (dst: View<int>)
+        (dstCur: Cursor) : MultipartEvent * MultipartDecoderState * Cursor * Cursor
+
+    /// Zero-allocation hardened HTTP/1.1 request head measurement and writer (rejects HTTP/2, HTTP/3, CRLF injection, TE, CL mismatch).
+    val measureRequestHead (req: HttpRequest) : Result<int, HttpError>
+    val writeRequestHeadInto (req: HttpRequest) (dst: View<int>) (cur: Cursor) : Result<Cursor, HttpError>
+end
+module MultipartCodec : gradeZero =
+    let toLowerAscii (b: int) : int =
+        if b >= 65 && b <= 90 then b + 32 else b
+
+    let headerEqualsIgnoreCase (a: string) (b: string) : bool =
+        if a.Length <> b.Length then false
+        else
+            let mutable eq = true
+            let mutable i = 0
+            while i < a.Length && eq do
+                if toLowerAscii (int a.[i]) <> toLowerAscii (int b.[i]) then
+                    eq <- false
+                i <- i + 1
+            eq
+
+    let hasControlOrCrLfStr (s: string) (allowTab: bool) : bool =
+        let mutable bad = false
+        let mutable i = 0
+        while i < s.Length && not bad do
+            let b = int s.[i]
+            if b < 0 || b > 255 then bad <- true
+            elif b = 0 || b = 10 || b = 13 || b = 127 then bad <- true
+            elif b < 32 && not (allowTab && b = 9) then bad <- true
+            i <- i + 1
+        bad
+
+    let isValidTokenStr (s: string) : bool =
+        if s.Length = 0 then false
+        else
+            let mutable ok = true
+            let mutable i = 0
+            while i < s.Length && ok do
+                if not (SimdScan.isValidTchar (int s.[i])) then ok <- false
+                i <- i + 1
+            ok
+
+    /// Strict MIME boundary character set for outbound encoding: intersection of RFC 2046 Section 5.1.1
+    /// (`bcharsnospace`) and RFC 9110 `tchar`, so unquoted `boundary=<val>` is always valid HTTP syntax.
+    let isValidBoundaryEncode (boundary: string) : bool =
+        if boundary.Length = 0 || boundary.Length > MULTIPART_MAX_BOUNDARY_LEN then
+            false
+        else
+            let mutable ok = true
+            let mutable i = 0
+            while i < boundary.Length && ok do
+                let b = int boundary.[i]
+                let isAlpha = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+                let isDigit = b >= 48 && b <= 57
+                let isSafeBchar = b = 39 || b = 43 || b = 45 || b = 46 || b = 95
+                if not (isAlpha || isDigit || isSafeBchar) then ok <- false
+                i <- i + 1
+            ok
+
+    /// Full RFC 2046 Section 5.1.1 `bchars` grammar for inbound decoding:
+    /// `bcharsnospace = DIGIT / ALPHA / "'" / "(" / ")" / "+" / "_" / "," / "-" / "." / "/" / ":" / "=" / "?"`
+    /// plus interior SP (0x20), never trailing SP, length 1..70.
+    let isValidBoundaryDecode (boundary: string) : bool =
+        if boundary.Length = 0 || boundary.Length > MULTIPART_MAX_BOUNDARY_LEN then
+            false
+        elif int boundary.[boundary.Length - 1] = 32 then
+            false
+        else
+            let mutable ok = true
+            let mutable i = 0
+            while i < boundary.Length && ok do
+                let b = int boundary.[i]
+                let isAlpha = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+                let isDigit = b >= 48 && b <= 57
+                let isBcharPunct =
+                    b = 32 || b = 39 || b = 40 || b = 41 || b = 43 || b = 44 || b = 45
+                    || b = 46 || b = 47 || b = 58 || b = 61 || b = 63 || b = 95
+                if not (isAlpha || isDigit || isBcharPunct) then ok <- false
+                i <- i + 1
+            ok
+
+    let validateBoundary (boundary: string) : Result<int, MultipartDecodeError> =
+        if not (isValidBoundaryEncode boundary) then
+            Error MultipartDecodeError.MpErrInvalidBoundary
+        else
+            Ok boundary.Length
+
+    let closingBoundaryLen (bLen: int) : int =
+        require (1 <= bLen && bLen <= MULTIPART_MAX_BOUNDARY_LEN)
+        ensure (fun r -> 7 <= r && r <= 76 && r = bLen + 6)
+        2 + bLen + 2 + 2
+
+    let checkedAddMultipartTotal (curTotal: int) (addLen: int) (maxTotal: int) : int =
+        require (0 <= curTotal && curTotal <= maxTotal && 0 <= addLen)
+        ensure (fun r -> r = -1 || (curTotal <= r && r <= maxTotal))
+        if addLen > maxTotal - curTotal then -1
+        else curTotal + addLen
+
+    let checkedSafeEmitLen (avail: int) (keepTail: int) (dAvail: int) : int =
+        require (0 <= keepTail && keepTail < avail && 0 < dAvail)
+        ensure (fun r -> 0 < r && r <= dAvail && r <= avail - keepTail)
+        if avail - keepTail <= dAvail then avail - keepTail else dAvail
+
+    let mapMpErrToFault (e: MultipartDecodeError) : FaultKind =
+        match e with
+        | MultipartDecodeError.MpErrNone -> FaultKind.FaultNone
+        | MultipartDecodeError.MpErrInvalidOctet -> FaultKind.FaultInvalidOctet
+        | MultipartDecodeError.MpErrHeaderTooLarge -> FaultKind.FaultLengthOverflow
+        | MultipartDecodeError.MpErrBodyTooLarge -> FaultKind.FaultLengthOverflow
+        | MultipartDecodeError.MpErrTooManyParts -> FaultKind.FaultLengthOverflow
+        | MultipartDecodeError.MpErrBoundsExceeded -> FaultKind.FaultBoundsExceeded
+        | MultipartDecodeError.MpErrDelimiterCollision -> FaultKind.FaultProtocolViolation
+        | MultipartDecodeError.MpErrMissingContentDisposition -> FaultKind.FaultProtocolViolation
+        | MultipartDecodeError.MpErrInvalidContentDisposition -> FaultKind.FaultProtocolViolation
+        | MultipartDecodeError.MpErrMissingPartName -> FaultKind.FaultProtocolViolation
+        | _ -> FaultKind.FaultInvalidSyntax
+
+    let matchesDelimAtView (data: ReadOnlyView<int>) (pos: int) (endPos: int) (boundary: string) : bool =
+        let delimLen = 2 + boundary.Length
+        if pos < 0 || pos > endPos || delimLen > endPos - pos then
+            false
+        elif data.[pos] <> 45 || data.[pos + 1] <> 45 then
+            false
+        else
+            let mutable eq = true
+            let mutable i = 0
+            while i < boundary.Length && eq do
+                if data.[pos + 2 + i] <> ((int boundary.[i]) &&& 255) then
+                    eq <- false
+                i <- i + 1
+            eq
+
+    /// Detect RFC 2046 Section 5.1.1 encapsulation-boundary collisions at delimiter positions:
+    /// at offset 0 (`--<boundary>`) or immediately following CRLF (`\r\n--<boundary>`).
+    let hasMultipartDelimiterCollisionView (data: ReadOnlyView<int>) (off: int) (len: int) (boundary: string) : bool =
+        let n = View.length data
+        if boundary.Length = 0 || off < 0 || len < 0 || off > n || len > n - off then
+            false
+        else
+            let endPos = off + len
+            if matchesDelimAtView data off endPos boundary then
+                true
+            else
+                let mutable cur = off
+                let mutable hit = false
+                while cur + 2 < endPos && not hit do
+                    let cr = SimdScan.findCrlfView data cur endPos
+                    if cr < 0 then
+                        cur <- endPos
+                    else
+                        let nextPos = SimdScan.nextLineAfterCrlf cr endPos
+                        if matchesDelimAtView data nextPos endPos boundary then
+                            hit <- true
+                        else
+                            cur <- nextPos
+                hit
+
+    let hasMultipartDelimiterCollision (data: int array) (boundary: string) : bool =
+        if boundary.Length = 0 || data.Length < 2 + boundary.Length then
+            false
+        else
+            let ro = View.asReadOnly (View.ofArray data)
+            if matchesDelimAtView ro 0 data.Length boundary then
+                true
+            else
+                let mutable cur = 0
+                let mutable hit = false
+                while cur + 2 < data.Length && not hit do
+                    let cr = SimdScan.findCrlf data cur data.Length
+                    if cr < 0 then
+                        cur <- data.Length
+                    else
+                        let nextPos = SimdScan.nextLineAfterCrlf cr data.Length
+                        if matchesDelimAtView ro nextPos data.Length boundary then
+                            hit <- true
+                        else
+                            cur <- nextPos
+                hit
+
+    let escapedParamLen (s: string) : int =
+        if hasControlOrCrLfStr s false then -1
+        else
+            let mutable extra = 0
+            let mutable i = 0
+            while i < s.Length do
+                let b = int s.[i]
+                if b = 34 || b = 92 then extra <- extra + 1
+                i <- i + 1
+            s.Length + extra
+
+    let writeEscapedParamInto (dst: View<int>) (cur: Cursor) (s: string) : Cursor =
+        let mutable c = cur
+        let mutable i = 0
+        while i < s.Length && Faults.isOk c do
+            let b = int s.[i]
+            if b = 34 || b = 92 then
+                c <- Faults.writeOctet dst c 92
+                c <- Faults.writeOctet dst c b
+            else
+                c <- Faults.writeOctet dst c b
+            i <- i + 1
+        c
+
+    let measurePartHeader (boundary: string) (part: MultipartPart) : Result<int, MultipartDecodeError> =
+        if not (isValidBoundaryEncode boundary) then
+            Error MultipartDecodeError.MpErrInvalidBoundary
+        elif part.FieldName.Length = 0 then
+            Error MultipartDecodeError.MpErrMissingPartName
+        else
+            let fnLen = escapedParamLen part.FieldName
+            if fnLen < 0 then
+                Error MultipartDecodeError.MpErrMalformedHeader
+            else
+                let fileExtraRes : Result<int, MultipartDecodeError> =
+                    match part.FileName with
+                    | None -> Ok 0
+                    | Some fn ->
+                        let el = escapedParamLen fn
+                        if el < 0 then Error MultipartDecodeError.MpErrMalformedHeader
+                        else Ok (13 + el)
+                match fileExtraRes with
+                | Error e -> Error e
+                | Ok fileExtra ->
+                    let ctExtraRes : Result<int, MultipartDecodeError> =
+                        match part.ContentType with
+                        | None -> Ok 0
+                        | Some ct ->
+                            if ct.Length = 0 || hasControlOrCrLfStr ct false then
+                                Error MultipartDecodeError.MpErrMalformedHeader
+                            else
+                                Ok (14 + ct.Length + 2)
+                    match ctExtraRes with
+                    | Error e -> Error e
+                    | Ok ctExtra ->
+                        Ok (2 + boundary.Length + 2 + 38 + fnLen + fileExtra + 3 + ctExtra + 2)
+
+    let writeContentTypeHeaderInto (boundary: string) (dst: View<int>) (cur: Cursor) : Result<Cursor, MultipartDecodeError> =
+        if not (isValidBoundaryEncode boundary) then
+            Error MultipartDecodeError.MpErrInvalidBoundary
+        elif Faults.isFaulted cur then
+            Error MultipartDecodeError.MpErrBoundsExceeded
+        else
+            // "multipart/form-data; boundary=" (30) + boundary
+            let need = 30 + boundary.Length
+            if cur.Limit > View.length dst || need > cur.Limit - cur.Offset then
+                Error MultipartDecodeError.MpErrBoundsExceeded
+            else
+                let c1 = RespSpan.writeAscii dst cur "multipart/form-data; boundary="
+                let c2 = RespSpan.writeAscii dst c1 boundary
+                if Faults.isFaulted c2 then Error MultipartDecodeError.MpErrBoundsExceeded
+                else Ok c2
+
+    let writePartHeaderInto (boundary: string) (part: MultipartPart) (dst: View<int>) (cur: Cursor) : Result<Cursor, MultipartDecodeError> =
+        match measurePartHeader boundary part with
+        | Error e -> Error e
+        | Ok totalLen ->
+            if Faults.isFaulted cur then
+                Error MultipartDecodeError.MpErrBoundsExceeded
+            elif cur.Limit > View.length dst || totalLen > cur.Limit - cur.Offset then
+                Error MultipartDecodeError.MpErrBoundsExceeded
+            else
+                let mutable c = RespSpan.writeAscii dst cur "--"
+                c <- RespSpan.writeAscii dst c boundary
+                c <- RespSpan.writeAscii dst c "\r\nContent-Disposition: form-data; name=\""
+                c <- writeEscapedParamInto dst c part.FieldName
+                match part.FileName with
+                | Some fn ->
+                    c <- RespSpan.writeAscii dst c "\"; filename=\""
+                    c <- writeEscapedParamInto dst c fn
+                | None -> ()
+                c <- RespSpan.writeAscii dst c "\"\r\n"
+                match part.ContentType with
+                | Some ct ->
+                    c <- RespSpan.writeAscii dst c "Content-Type: "
+                    c <- RespSpan.writeAscii dst c ct
+                    c <- RespSpan.writeAscii dst c "\r\n"
+                | None -> ()
+                c <- RespSpan.writeAscii dst c "\r\n"
+                if Faults.isFaulted c then Error MultipartDecodeError.MpErrBoundsExceeded
+                else Ok c
+
+    let createMultipartWriteState () : MultipartWriteState =
+        { MatchPrefixLen = 0 }
+
+    let delimPatternByte (boundary: string) (k: int) : int =
+        if k = 0 then 13
+        elif k = 1 then 10
+        elif k = 2 || k = 3 then 45
+        else int boundary.[k - 4]
+
+    /// Advances zero-allocation sliding-prefix match of `"\r\n--" + boundary` by one octet `b`.
+    let stepDelimMatch (boundary: string) (curMatch: int) (b: int) : int =
+        let patLen = 4 + boundary.Length
+        if curMatch < patLen && b = delimPatternByte boundary curMatch then
+            curMatch + 1
+        else
+            // Find longest prefix of pat.[0..cand-1] matching suffix of (pat.[0..curMatch-1] + [b])
+            let mutable best = 0
+            let mutable cand = curMatch
+            while cand > 0 && best = 0 do
+                if b = delimPatternByte boundary (cand - 1) then
+                    let mutable ok = true
+                    let mutable j = 0
+                    while j < cand - 1 && ok do
+                        if delimPatternByte boundary j <> delimPatternByte boundary (curMatch - cand + 1 + j) then
+                            ok <- false
+                        j <- j + 1
+                    if ok then best <- cand
+                cand <- cand - 1
+            best
+
+    let writePartDataChunkStatefulInto
+        (boundary: string)
+        (wState: MultipartWriteState)
+        (data: ReadOnlyView<int>)
+        (off: int)
+        (len: int)
+        (dst: View<int>)
+        (cur: Cursor) : Result<MultipartWriteState * Cursor, MultipartDecodeError> =
+        if not (isValidBoundaryEncode boundary) then
+            Error MultipartDecodeError.MpErrInvalidBoundary
+        elif Faults.isFaulted cur then
+            Error MultipartDecodeError.MpErrBoundsExceeded
+        elif off < 0 || len < 0 || off > View.length data || len > View.length data - off then
+            Error MultipartDecodeError.MpErrBoundsExceeded
+        elif Faults.findInvalidOctetInRange data off len <> -1 then
+            Error MultipartDecodeError.MpErrInvalidOctet
+        else
+            let patLen = 4 + boundary.Length
+            let mutable m = if wState.MatchPrefixLen <= patLen then wState.MatchPrefixLen else 0
+            let mutable collided = false
+            let mutable i = 0
+            while i < len && not collided do
+                m <- stepDelimMatch boundary m data.[off + i]
+                if m = patLen then
+                    collided <- true
+                i <- i + 1
+            if collided then
+                Error MultipartDecodeError.MpErrDelimiterCollision
+            else
+                let nextC = Faults.writeFrom dst cur data off len
+                if Faults.isFaulted nextC then
+                    Error MultipartDecodeError.MpErrBoundsExceeded
+                else
+                    let safeM = if m >= 0 && m <= 74 then m else 0
+                    Ok ({ MatchPrefixLen = safeM }, nextC)
+
+    let writePartDataChunkInto
+        (boundary: string)
+        (data: ReadOnlyView<int>)
+        (off: int)
+        (len: int)
+        (dst: View<int>)
+        (cur: Cursor) : Result<Cursor, MultipartDecodeError> =
+        match writePartDataChunkStatefulInto boundary (createMultipartWriteState ()) data off len dst cur with
+        | Error e -> Error e
+        | Ok (_, c) -> Ok c
+
+    let writePartEndInto (dst: View<int>) (cur: Cursor) : Cursor =
+        let c1 = Faults.writeOctet dst cur 13
+        Faults.writeOctet dst c1 10
+
+    let writeClosingBoundaryInto (boundary: string) (dst: View<int>) (cur: Cursor) : Result<Cursor, MultipartDecodeError> =
+        if not (isValidBoundaryEncode boundary) || boundary.Length < 1 || boundary.Length > MULTIPART_MAX_BOUNDARY_LEN then
+            Error MultipartDecodeError.MpErrInvalidBoundary
+        elif Faults.isFaulted cur then
+            Error MultipartDecodeError.MpErrBoundsExceeded
+        else
+            let need = closingBoundaryLen boundary.Length
+            if cur.Limit > View.length dst || need > cur.Limit - cur.Offset then
+                Error MultipartDecodeError.MpErrBoundsExceeded
+            else
+                let c1 = RespSpan.writeAscii dst cur "--"
+                let c2 = RespSpan.writeAscii dst c1 boundary
+                let c3 = RespSpan.writeAscii dst c2 "--\r\n"
+                if Faults.isFaulted c3 then Error MultipartDecodeError.MpErrBoundsExceeded
+                else Ok c3
+
+    let multipartContentLength (boundary: string) (parts: MultipartPart array) : Result<int, MultipartDecodeError> =
+        if not (isValidBoundaryEncode boundary) || boundary.Length < 1 || boundary.Length > MULTIPART_MAX_BOUNDARY_LEN then
+            Error MultipartDecodeError.MpErrInvalidBoundary
+        else
+            let mutable total = 0
+            let mutable errOpt : Result<unit, MultipartDecodeError> = Ok ()
+            let mutable i = 0
+            while i < parts.Length && (match errOpt with | Ok () -> true | Error _ -> false) do
+                let p = parts.[i]
+                let dataV = View.asReadOnly (View.ofArray p.Data)
+                if Faults.findInvalidOctetInRange dataV 0 p.Data.Length <> -1 then
+                    errOpt <- Error MultipartDecodeError.MpErrInvalidOctet
+                elif hasMultipartDelimiterCollision p.Data boundary then
+                    errOpt <- Error MultipartDecodeError.MpErrDelimiterCollision
+                else
+                    match measurePartHeader boundary p with
+                    | Error e -> errOpt <- Error e
+                    | Ok hdrLen ->
+                        if total < 0 || total > MULTIPART_MAX_TOTAL_LEN || hdrLen < 0 || p.Data.Length < 0 || p.Data.Length > MULTIPART_MAX_TOTAL_LEN - hdrLen - 2 then
+                            errOpt <- Error MultipartDecodeError.MpErrBodyTooLarge
+                        else
+                            let partAdd = hdrLen + p.Data.Length + 2
+                            if partAdd < 0 then
+                                errOpt <- Error MultipartDecodeError.MpErrBodyTooLarge
+                            else
+                                let nextTot = checkedAddMultipartTotal total partAdd MULTIPART_MAX_TOTAL_LEN
+                                if nextTot < 0 then
+                                    errOpt <- Error MultipartDecodeError.MpErrBodyTooLarge
+                                else
+                                    total <- nextTot
+                i <- i + 1
+            match errOpt with
+            | Error e -> Error e
+            | Ok () ->
+                let cLen = closingBoundaryLen boundary.Length
+                if total < 0 || total > MULTIPART_MAX_TOTAL_LEN then
+                    Error MultipartDecodeError.MpErrBodyTooLarge
+                else
+                    let finalTot = checkedAddMultipartTotal total cLen MULTIPART_MAX_TOTAL_LEN
+                    if finalTot < 0 then
+                        Error MultipartDecodeError.MpErrBodyTooLarge
+                    else
+                        Ok finalTot
+
+    // ---- Incremental Sans-IO RFC 7578 Multipart Decoder ----
+
+    let defaultMultipartLimits () : MultipartLimits =
+        {
+            MaxPartHeadersBytes = 4096
+            MaxPartBodyBytes = 1048576
+            MaxParts = 64
+        }
+
+    let makeMultipartLimits (maxPartHeadersBytes: int) (maxPartBodyBytes: int) (maxParts: int) : Result<MultipartLimits, MultipartDecodeError> =
+        if maxPartHeadersBytes <= 0 || maxPartBodyBytes < 0 || maxParts <= 0 then
+            Error MultipartDecodeError.MpErrBoundsExceeded
+        else
+            Ok {
+                MaxPartHeadersBytes = maxPartHeadersBytes
+                MaxPartBodyBytes = maxPartBodyBytes
+                MaxParts = maxParts
+            }
+
+    let createMultipartDecoder () : MultipartDecoderState =
+        {
+            Phase = MultipartPhase.MpPreamble
+            PartsSeen = 0
+            CurrentPartBytes = 0
+            TotalBodyBytes = 0
+            Error = MultipartDecodeError.MpErrNone
+            Fault = FaultKind.FaultNone
+            MustClose = false
+        }
+
+    let failMp (st: MultipartDecoderState) (e: MultipartDecodeError) : MultipartDecoderState =
+        if st.Phase = MultipartPhase.MpFaulted && st.Error <> MultipartDecodeError.MpErrNone then
+            st
+        else
+            let actual = if e = MultipartDecodeError.MpErrNone then MultipartDecodeError.MpErrMalformedPreamble else e
+            {
+                Phase = MultipartPhase.MpFaulted
+                PartsSeen = st.PartsSeen
+                CurrentPartBytes = st.CurrentPartBytes
+                TotalBodyBytes = st.TotalBodyBytes
+                Error = actual
+                Fault = mapMpErrToFault actual
+                MustClose = true
+            }
+
+    let isValidQdtextCd (b: int) : bool =
+        b = 9 || b = 32 || b = 33 || (b >= 35 && b <= 91) || (b >= 93 && b <= 126) || (b >= 128 && b <= 255)
+
+    /// Parse RFC 7578 Section 4.2 Content-Disposition value `[valStart .. valEnd)`.
+    /// Requires disposition type `form-data` (case-insensitive) and a non-empty `name` parameter
+    /// (`name="..."` or `name=token`). Also extracts optional `filename` parameter span.
+    /// Returns `(nameOff, nameLen, hasFilename, fnOff, fnLen, err)`.
+    let parseContentDispositionValue
+        (src: ReadOnlyView<int>)
+        (valStart: int)
+        (valEnd: int) : int * int * bool * int * int * MultipartDecodeError =
+        let vs = SimdScan.trimStartView src valStart valEnd
+        let ve = SimdScan.trimEndView src vs valEnd
+        if vs >= ve then
+            (0, 0, false, 0, 0, MultipartDecodeError.MpErrInvalidContentDisposition)
+        else
+            let semi0 = SimdScan.findByteView src vs ve 59
+            let typeEndRaw = if semi0 >= 0 then semi0 else ve
+            let typeEnd = SimdScan.trimEndView src vs typeEndRaw
+            if not (SimdScan.lowerEqualView src vs (typeEnd - vs) "form-data") then
+                (0, 0, false, 0, 0, MultipartDecodeError.MpErrInvalidContentDisposition)
+            elif semi0 < 0 then
+                (0, 0, false, 0, 0, MultipartDecodeError.MpErrMissingPartName)
+            else
+                let mutable cur = semi0 + 1
+                let mutable seenName = false
+                let mutable nameOff = 0
+                let mutable nameLen = 0
+                let mutable hasFilename = false
+                let mutable fnOff = 0
+                let mutable fnLen = 0
+                let mutable err = MultipartDecodeError.MpErrNone
+                while cur < ve && err = MultipartDecodeError.MpErrNone do
+                    cur <- SimdScan.trimStartView src cur ve
+                    if cur >= ve then
+                        // Trailing ';' with no parameter
+                        err <- MultipartDecodeError.MpErrInvalidContentDisposition
+                    else
+                        let pNameStart = cur
+                        while cur < ve && SimdScan.isValidTchar src.[cur] do
+                            cur <- cur + 1
+                        let pNameEnd = cur
+                        if pNameEnd <= pNameStart then
+                            err <- MultipartDecodeError.MpErrInvalidContentDisposition
+                        else
+                            cur <- SimdScan.trimStartView src cur ve
+                            if cur >= ve || src.[cur] <> 61 then
+                                err <- MultipartDecodeError.MpErrInvalidContentDisposition
+                            else
+                                cur <- SimdScan.trimStartView src (cur + 1) ve
+                                if cur >= ve then
+                                    err <- MultipartDecodeError.MpErrInvalidContentDisposition
+                                else
+                                    let mutable pValStart = 0
+                                    let mutable pValEnd = 0
+                                    if src.[cur] = 34 then
+                                        // Quoted-string parameter value
+                                        pValStart <- cur + 1
+                                        cur <- cur + 1
+                                        let mutable closed = false
+                                        while cur < ve && not closed && err = MultipartDecodeError.MpErrNone do
+                                            let b = src.[cur]
+                                            if b = 92 then
+                                                if cur + 1 >= ve || not (SimdScan.isValidFieldValueChar src.[cur + 1]) then
+                                                    err <- MultipartDecodeError.MpErrInvalidContentDisposition
+                                                else
+                                                    cur <- cur + 2
+                                            elif b = 34 then
+                                                pValEnd <- cur
+                                                cur <- cur + 1
+                                                closed <- true
+                                            elif isValidQdtextCd b then
+                                                cur <- cur + 1
+                                            else
+                                                err <- MultipartDecodeError.MpErrInvalidContentDisposition
+                                        if err = MultipartDecodeError.MpErrNone && not closed then
+                                            err <- MultipartDecodeError.MpErrInvalidContentDisposition
+                                    else
+                                        // Token parameter value
+                                        pValStart <- cur
+                                        while cur < ve && SimdScan.isValidTchar src.[cur] do
+                                            cur <- cur + 1
+                                        pValEnd <- cur
+                                        if pValEnd <= pValStart then
+                                            err <- MultipartDecodeError.MpErrInvalidContentDisposition
+
+                                    if err = MultipartDecodeError.MpErrNone then
+                                        cur <- SimdScan.trimStartView src cur ve
+                                        if cur < ve then
+                                            if src.[cur] = 59 then
+                                                cur <- cur + 1
+                                            else
+                                                err <- MultipartDecodeError.MpErrInvalidContentDisposition
+
+                                    if err = MultipartDecodeError.MpErrNone then
+                                        let pNameLen = pNameEnd - pNameStart
+                                        let pValLen = pValEnd - pValStart
+                                        if pNameLen = 4 && SimdScan.lowerEqualView src pNameStart 4 "name" then
+                                            if seenName then
+                                                err <- MultipartDecodeError.MpErrInvalidContentDisposition
+                                            elif pValLen <= 0 then
+                                                err <- MultipartDecodeError.MpErrMissingPartName
+                                            else
+                                                seenName <- true
+                                                nameOff <- pValStart
+                                                nameLen <- pValLen
+                                        elif pNameLen = 8 && SimdScan.lowerEqualView src pNameStart 8 "filename" then
+                                            if hasFilename then
+                                                err <- MultipartDecodeError.MpErrInvalidContentDisposition
+                                            else
+                                                hasFilename <- true
+                                                fnOff <- pValStart
+                                                fnLen <- pValLen
+
+                if err <> MultipartDecodeError.MpErrNone then
+                    (0, 0, false, 0, 0, err)
+                elif not seenName || nameLen <= 0 then
+                    (0, 0, false, 0, 0, MultipartDecodeError.MpErrMissingPartName)
+                else
+                    (nameOff, nameLen, hasFilename, fnOff, fnLen, MultipartDecodeError.MpErrNone)
+
+    let stepMultipartDecode
+        (boundary: string)
+        (limits: MultipartLimits)
+        (st: MultipartDecoderState)
+        (src: ReadOnlyView<int>)
+        (srcCur: Cursor)
+        (dst: View<int>)
+        (dstCur: Cursor) : MultipartEvent * MultipartDecoderState * Cursor * Cursor =
+        if st.MustClose || st.Phase = MultipartPhase.MpFaulted then
+            let err = if st.Error <> MultipartDecodeError.MpErrNone then st.Error else MultipartDecodeError.MpErrMalformedPreamble
+            (MpFailed err, failMp st err, Faults.fail srcCur (mapMpErrToFault err), dstCur)
+        elif not (isValidBoundaryDecode boundary) || boundary.Length < 1 || boundary.Length > MULTIPART_MAX_BOUNDARY_LEN then
+            let e = MultipartDecodeError.MpErrInvalidBoundary
+            (MpFailed e, failMp st e, Faults.fail srcCur FaultKind.FaultInvalidSyntax, dstCur)
+        elif Faults.isFaulted srcCur || Faults.isFaulted dstCur || srcCur.Limit > View.length src || dstCur.Limit > View.length dst then
+            let e = MultipartDecodeError.MpErrBoundsExceeded
+            (MpFailed e, failMp st e, Faults.fail srcCur FaultKind.FaultBoundsExceeded, dstCur)
+        elif st.Phase = MultipartPhase.MpComplete then
+            (MpFinished, st, srcCur, dstCur)
+        else
+            let delimLen = 2 + boundary.Length
+            let avail = srcCur.Limit - srcCur.Offset
+            if st.Phase = MultipartPhase.MpPreamble then
+                if avail < delimLen + 2 then
+                    (MpNeedMore 0, st, srcCur, dstCur)
+                elif Faults.findInvalidOctetInRange src srcCur.Offset (delimLen + 2) <> -1 then
+                    let e = MultipartDecodeError.MpErrInvalidOctet
+                    (MpFailed e, failMp st e, Faults.fail srcCur FaultKind.FaultInvalidOctet, dstCur)
+                elif not (matchesDelimAtView src srcCur.Offset srcCur.Limit boundary) then
+                    let e = MultipartDecodeError.MpErrMalformedPreamble
+                    (MpFailed e, failMp st e, Faults.fail srcCur FaultKind.FaultInvalidSyntax, dstCur)
+                else
+                    let afterPos = srcCur.Offset + delimLen
+                    let b0 = src.[afterPos]
+                    let b1 = src.[afterPos + 1]
+                    if b0 = 13 && b1 = 10 then
+                        let nextS = Faults.advance srcCur (delimLen + 2)
+                        let nst : MultipartDecoderState = {
+                            Phase = MultipartPhase.MpPartHeaders
+                            PartsSeen = st.PartsSeen
+                            CurrentPartBytes = 0
+                            TotalBodyBytes = st.TotalBodyBytes
+                            Error = MultipartDecodeError.MpErrNone
+                            Fault = FaultKind.FaultNone
+                            MustClose = false
+                        }
+                        (MpNeedMore 0, nst, nextS, dstCur)
+                    elif b0 = 45 && b1 = 45 then
+                        let closeTotal = closingBoundaryLen boundary.Length
+                        if avail < closeTotal then
+                            (MpNeedMore 0, st, srcCur, dstCur)
+                        elif src.[afterPos + 2] = 13 && src.[afterPos + 3] = 10 then
+                            let nextS = Faults.advance srcCur closeTotal
+                            let nst : MultipartDecoderState = {
+                                Phase = MultipartPhase.MpComplete
+                                PartsSeen = st.PartsSeen
+                                CurrentPartBytes = 0
+                                TotalBodyBytes = st.TotalBodyBytes
+                                Error = MultipartDecodeError.MpErrNone
+                                Fault = FaultKind.FaultNone
+                                MustClose = false
+                            }
+                            (MpFinished, nst, nextS, dstCur)
+                        else
+                            let e = MultipartDecodeError.MpErrMalformedPreamble
+                            (MpFailed e, failMp st e, Faults.fail srcCur FaultKind.FaultInvalidSyntax, dstCur)
+                    else
+                        let e = MultipartDecodeError.MpErrMalformedPreamble
+                        (MpFailed e, failMp st e, Faults.fail srcCur FaultKind.FaultInvalidSyntax, dstCur)
+            elif st.Phase = MultipartPhase.MpAfterBoundary then
+                if avail < 2 then
+                    (MpNeedMore 0, st, srcCur, dstCur)
+                elif Faults.findInvalidOctetInRange src srcCur.Offset 2 <> -1 then
+                    let e = MultipartDecodeError.MpErrInvalidOctet
+                    (MpFailed e, failMp st e, Faults.fail srcCur FaultKind.FaultInvalidOctet, dstCur)
+                else
+                    let b0 = src.[srcCur.Offset]
+                    let b1 = src.[srcCur.Offset + 1]
+                    if b0 = 13 && b1 = 10 then
+                        let nextS = Faults.advance srcCur 2
+                        let nst : MultipartDecoderState = {
+                            Phase = MultipartPhase.MpPartHeaders
+                            PartsSeen = st.PartsSeen
+                            CurrentPartBytes = 0
+                            TotalBodyBytes = st.TotalBodyBytes
+                            Error = MultipartDecodeError.MpErrNone
+                            Fault = FaultKind.FaultNone
+                            MustClose = false
+                        }
+                        (MpNeedMore 0, nst, nextS, dstCur)
+                    elif b0 = 45 && b1 = 45 then
+                        if avail < 4 then
+                            (MpNeedMore 0, st, srcCur, dstCur)
+                        elif src.[srcCur.Offset + 2] = 13 && src.[srcCur.Offset + 3] = 10 then
+                            let nextS = Faults.advance srcCur 4
+                            let nst : MultipartDecoderState = {
+                                Phase = MultipartPhase.MpComplete
+                                PartsSeen = st.PartsSeen
+                                CurrentPartBytes = 0
+                                TotalBodyBytes = st.TotalBodyBytes
+                                Error = MultipartDecodeError.MpErrNone
+                                Fault = FaultKind.FaultNone
+                                MustClose = false
+                            }
+                            (MpFinished, nst, nextS, dstCur)
+                        else
+                            let e = MultipartDecodeError.MpErrMalformedPreamble
+                            (MpFailed e, failMp st e, Faults.fail srcCur FaultKind.FaultInvalidSyntax, dstCur)
+                    else
+                        let e = MultipartDecodeError.MpErrMalformedPreamble
+                        (MpFailed e, failMp st e, Faults.fail srcCur FaultKind.FaultInvalidSyntax, dstCur)
+            elif st.Phase = MultipartPhase.MpPartHeaders then
+                if st.PartsSeen >= limits.MaxParts then
+                    let e = MultipartDecodeError.MpErrTooManyParts
+                    (MpFailed e, failMp st e, Faults.fail srcCur FaultKind.FaultLengthOverflow, dstCur)
+                else
+                    // Scan part headers line by line until empty line \r\n, enforcing RFC 7578 Section 4.2:
+                    // mandatory Content-Disposition: form-data with non-empty name parameter.
+                    let startPos = srcCur.Offset
+                    let endPos = srcCur.Limit
+                    let mutable pos = startPos
+                    let mutable doneHdrs = false
+                    let mutable needMore = false
+                    let mutable err = MultipartDecodeError.MpErrNone
+                    let mutable seenCd = false
+                    let mutable nameRelOff = 0
+                    let mutable nameLen = 0
+                    let mutable hasFn = false
+                    let mutable fnRelOff = 0
+                    let mutable fnLen = 0
+
+                    while (not doneHdrs) && (not needMore) && err = MultipartDecodeError.MpErrNone do
+                        if pos >= endPos then
+                            needMore <- true
+                        elif pos - startPos > limits.MaxPartHeadersBytes then
+                            err <- MultipartDecodeError.MpErrHeaderTooLarge
+                        else
+                            let mutable i = pos
+                            let mutable crFound = -1
+                            let mutable lineStop = false
+                            while i < endPos && not lineStop do
+                                let b = src.[i]
+                                if b < 0 || b > 255 then
+                                    err <- MultipartDecodeError.MpErrInvalidOctet
+                                    lineStop <- true
+                                elif b = 0 then
+                                    err <- MultipartDecodeError.MpErrNulByte
+                                    lineStop <- true
+                                elif b = 10 then
+                                    err <- MultipartDecodeError.MpErrBareLf
+                                    lineStop <- true
+                                elif b = 13 then
+                                    if i + 1 >= endPos then
+                                        needMore <- true
+                                        lineStop <- true
+                                    elif src.[i + 1] = 10 then
+                                        crFound <- i
+                                        lineStop <- true
+                                    else
+                                        err <- MultipartDecodeError.MpErrBareCr
+                                        lineStop <- true
+                                elif i - startPos >= limits.MaxPartHeadersBytes then
+                                    err <- MultipartDecodeError.MpErrHeaderTooLarge
+                                    lineStop <- true
+                                else
+                                    i <- i + 1
+                            if err = MultipartDecodeError.MpErrNone && not needMore then
+                                if crFound < 0 then
+                                    needMore <- true
+                                elif crFound < pos || crFound + 1 >= endPos then
+                                    err <- MultipartDecodeError.MpErrBoundsExceeded
+                                elif crFound = pos then
+                                    pos <- SimdScan.nextLineAfterCrlf crFound endPos
+                                    doneHdrs <- true
+                                else
+                                    let colon = SimdScan.findByteView src pos crFound 58
+                                    if colon <= pos || not (SimdScan.isValidTokenRangeView src pos colon) then
+                                        err <- MultipartDecodeError.MpErrMalformedHeader
+                                    else
+                                        let mutable valOk = true
+                                        let mutable vi = colon + 1
+                                        while vi < crFound && valOk do
+                                            if not (SimdScan.isValidFieldValueChar src.[vi]) then
+                                                valOk <- false
+                                            vi <- vi + 1
+                                        if not valOk then
+                                            err <- MultipartDecodeError.MpErrMalformedHeader
+                                        else
+                                            let hNameLen = colon - pos
+                                            if hNameLen = 19 && SimdScan.lowerEqualView src pos 19 "content-disposition" then
+                                                if seenCd then
+                                                    err <- MultipartDecodeError.MpErrInvalidContentDisposition
+                                                else
+                                                    seenCd <- true
+                                                    let (nOff, nLen, hFn, fOff, fLen, cdErr) =
+                                                        parseContentDispositionValue src (colon + 1) crFound
+                                                    if cdErr <> MultipartDecodeError.MpErrNone then
+                                                        err <- cdErr
+                                                    else
+                                                        nameRelOff <- nOff - startPos
+                                                        nameLen <- nLen
+                                                        hasFn <- hFn
+                                                        fnRelOff <- if hFn then fOff - startPos else 0
+                                                        fnLen <- fLen
+                                            if err = MultipartDecodeError.MpErrNone then
+                                                pos <- SimdScan.nextLineAfterCrlf crFound endPos
+
+                    if err <> MultipartDecodeError.MpErrNone then
+                        (MpFailed err, failMp st err, Faults.fail srcCur (mapMpErrToFault err), dstCur)
+                    elif needMore || not doneHdrs then
+                        (MpNeedMore 0, st, srcCur, dstCur)
+                    elif not seenCd then
+                        let e = MultipartDecodeError.MpErrMissingContentDisposition
+                        (MpFailed e, failMp st e, Faults.fail srcCur (mapMpErrToFault e), dstCur)
+                    elif nameLen <= 0 || nameRelOff < 0 || fnRelOff < 0 || fnLen < 0 then
+                        let e = MultipartDecodeError.MpErrMissingPartName
+                        (MpFailed e, failMp st e, Faults.fail srcCur (mapMpErrToFault e), dstCur)
+                    else
+                        let hdrBytes = (pos - 2) - startPos
+                        let dAvail = dstCur.Limit - dstCur.Offset
+                        if hdrBytes < 0 then
+                            let e = MultipartDecodeError.MpErrBoundsExceeded
+                            (MpFailed e, failMp st e, Faults.fail srcCur FaultKind.FaultBoundsExceeded, dstCur)
+                        elif hdrBytes > dAvail then
+                            if dstCur.Offset > 0 then
+                                (MpOutputFull 0, st, srcCur, dstCur)
+                            else
+                                let e = MultipartDecodeError.MpErrBoundsExceeded
+                                (MpFailed e, failMp st e, Faults.fail srcCur FaultKind.FaultBoundsExceeded, dstCur)
+                        else
+                            let dstBase = dstCur.Offset
+                            let nextD = Faults.writeFrom dst dstCur src startPos hdrBytes
+                            let nextS = Faults.advance srcCur (pos - startPos)
+                            let partIdx = st.PartsSeen
+                            let desc : MultipartPartDescriptor = {
+                                PartIndex = partIdx
+                                HeaderLen = hdrBytes
+                                NameStart = dstBase + nameRelOff
+                                NameLen = nameLen
+                                HasFilename = hasFn
+                                FilenameStart = if hasFn then dstBase + fnRelOff else 0
+                                FilenameLen = if hasFn then fnLen else 0
+                            }
+                            let nst : MultipartDecoderState = {
+                                Phase = MultipartPhase.MpPartBody
+                                PartsSeen = st.PartsSeen + 1
+                                CurrentPartBytes = 0
+                                TotalBodyBytes = st.TotalBodyBytes
+                                Error = MultipartDecodeError.MpErrNone
+                                Fault = FaultKind.FaultNone
+                                MustClose = false
+                            }
+                            (MpPartBegin desc, nst, nextS, nextD)
+            elif st.Phase = MultipartPhase.MpPartBody then
+                let fullDelimLen = 2 + delimLen
+                let startPos = srcCur.Offset
+                let endPos = srcCur.Limit
+                let mutable foundDelimAt = -1
+                let mutable scan = startPos
+                while scan + fullDelimLen <= endPos && foundDelimAt < 0 do
+                    let cr = SimdScan.findCrlfView src scan endPos
+                    if cr < 0 || cr + fullDelimLen > endPos then
+                        scan <- endPos
+                    else
+                        let afterCrLf = SimdScan.nextLineAfterCrlf cr endPos
+                        if matchesDelimAtView src afterCrLf endPos boundary then
+                            foundDelimAt <- cr
+                        else
+                            scan <- afterCrLf
+
+                if foundDelimAt >= 0 then
+                    let emitLen = foundDelimAt - startPos
+                    let dAvail = dstCur.Limit - dstCur.Offset
+                    if emitLen < 0 then
+                        let e = MultipartDecodeError.MpErrBoundsExceeded
+                        (MpFailed e, failMp st e, Faults.fail srcCur FaultKind.FaultBoundsExceeded, dstCur)
+                    elif emitLen = 0 then
+                        let nextS = Faults.advance srcCur fullDelimLen
+                        let nst : MultipartDecoderState = {
+                            Phase = MultipartPhase.MpAfterBoundary
+                            PartsSeen = st.PartsSeen
+                            CurrentPartBytes = st.CurrentPartBytes
+                            TotalBodyBytes = st.TotalBodyBytes
+                            Error = MultipartDecodeError.MpErrNone
+                            Fault = FaultKind.FaultNone
+                            MustClose = false
+                        }
+                        (MpPartEnd (st.PartsSeen - 1), nst, nextS, dstCur)
+                    elif dAvail <= 0 then
+                        (MpOutputFull 0, st, srcCur, dstCur)
+                    else
+                        let take = if emitLen <= dAvail then emitLen else dAvail
+                        if st.CurrentPartBytes > limits.MaxPartBodyBytes || st.TotalBodyBytes > MULTIPART_MAX_TOTAL_LEN || take < 0 then
+                            let e = MultipartDecodeError.MpErrBodyTooLarge
+                            (MpFailed e, failMp st e, Faults.fail srcCur FaultKind.FaultLengthOverflow, dstCur)
+                        else
+                        let nextPartBytes = checkedAddMultipartTotal st.CurrentPartBytes take limits.MaxPartBodyBytes
+                        let nextTotalBytes = checkedAddMultipartTotal st.TotalBodyBytes take MULTIPART_MAX_TOTAL_LEN
+                        if nextPartBytes < 0 || nextTotalBytes < 0 then
+                            let e = MultipartDecodeError.MpErrBodyTooLarge
+                            (MpFailed e, failMp st e, Faults.fail srcCur FaultKind.FaultLengthOverflow, dstCur)
+                        elif Faults.findInvalidOctetInRange src startPos take <> -1 then
+                            let e = MultipartDecodeError.MpErrInvalidOctet
+                            (MpFailed e, failMp st e, Faults.fail srcCur FaultKind.FaultInvalidOctet, dstCur)
+                        else
+                            let nextD = Faults.writeFrom dst dstCur src startPos take
+                            let nextS = Faults.advance srcCur take
+                            let nst : MultipartDecoderState = {
+                                Phase = MultipartPhase.MpPartBody
+                                PartsSeen = st.PartsSeen
+                                CurrentPartBytes = nextPartBytes
+                                TotalBodyBytes = nextTotalBytes
+                                Error = MultipartDecodeError.MpErrNone
+                                Fault = FaultKind.FaultNone
+                                MustClose = false
+                            }
+                            (MpPartData take, nst, nextS, nextD)
+                else
+                    let keepTail = fullDelimLen - 1
+                    let dAvail = dstCur.Limit - dstCur.Offset
+                    if avail <= keepTail then
+                        (MpNeedMore 0, st, srcCur, dstCur)
+                    elif dAvail <= 0 then
+                        (MpOutputFull 0, st, srcCur, dstCur)
+                    elif keepTail < 0 || st.CurrentPartBytes > limits.MaxPartBodyBytes || st.TotalBodyBytes > MULTIPART_MAX_TOTAL_LEN then
+                        let e = MultipartDecodeError.MpErrBodyTooLarge
+                        (MpFailed e, failMp st e, Faults.fail srcCur FaultKind.FaultLengthOverflow, dstCur)
+                    else
+                        let take = checkedSafeEmitLen avail keepTail dAvail
+                        let nextPartBytes = checkedAddMultipartTotal st.CurrentPartBytes take limits.MaxPartBodyBytes
+                        let nextTotalBytes = checkedAddMultipartTotal st.TotalBodyBytes take MULTIPART_MAX_TOTAL_LEN
+                        if nextPartBytes < 0 || nextTotalBytes < 0 then
+                            let e = MultipartDecodeError.MpErrBodyTooLarge
+                            (MpFailed e, failMp st e, Faults.fail srcCur FaultKind.FaultLengthOverflow, dstCur)
+                        elif Faults.findInvalidOctetInRange src startPos take <> -1 then
+                            let e = MultipartDecodeError.MpErrInvalidOctet
+                            (MpFailed e, failMp st e, Faults.fail srcCur FaultKind.FaultInvalidOctet, dstCur)
+                        else
+                            let nextD = Faults.writeFrom dst dstCur src startPos take
+                            let nextS = Faults.advance srcCur take
+                            let nst : MultipartDecoderState = {
+                                Phase = MultipartPhase.MpPartBody
+                                PartsSeen = st.PartsSeen
+                                CurrentPartBytes = nextPartBytes
+                                TotalBodyBytes = nextTotalBytes
+                                Error = MultipartDecodeError.MpErrNone
+                                Fault = FaultKind.FaultNone
+                                MustClose = false
+                            }
+                            (MpPartData take, nst, nextS, nextD)
+            else
+                let e = MultipartDecodeError.MpErrMalformedPreamble
+                (MpFailed e, failMp st e, Faults.fail srcCur FaultKind.FaultInvalidSyntax, dstCur)
+
+    // ---- Zero-Allocation Hardened HTTP/1.1 Request Head Writer ----
+
+    let isValidIpv6RangeStr (h: string) (lo: int) (hi: int) : bool =
+        if lo < 0 || hi <= lo + 2 || hi > h.Length || int h.[lo] <> 91 || int h.[hi - 1] <> 93 then
+            false
+        else
+            let innerLen = hi - lo - 2
+            let buf : int array = Array.zeroCreate innerLen
+            let mutable k = 0
+            while k < innerLen do
+                buf.[k] <- int h.[lo + 1 + k]
+                k <- k + 1
+            Uri.isValidIpv6Literal (View.asReadOnly (View.ofArray buf)) 0 innerLen
+
+    let isValidReqHostStr (host: string) : bool =
+        if host.Length = 0 then false
+        elif int host.[0] = 91 then
+            isValidIpv6RangeStr host 0 host.Length
+        else
+            let mutable ok = true
+            let mutable i = 0
+            while i < host.Length && ok do
+                let b = int host.[i]
+                let isAlpha = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+                let isDigit = b >= 48 && b <= 57
+                if not (isAlpha || isDigit || b = 45 || b = 46 || b = 95) then ok <- false
+                i <- i + 1
+            ok
+
+    let isValidHostHeaderStr (h: string) : bool =
+        if h.Length = 0 then false
+        else
+            let mutable colon = -1
+            let mutable ok = true
+            let mutable i = 0
+            if int h.[0] = 91 then
+                while i < h.Length && int h.[i] <> 93 do
+                    i <- i + 1
+                if i < 3 || i >= h.Length then ok <- false
+                elif not (isValidIpv6RangeStr h 0 (i + 1)) then ok <- false
+                elif i + 1 < h.Length then
+                    if int h.[i + 1] <> 58 then ok <- false
+                    else colon <- i + 1
+            else
+                while i < h.Length && ok do
+                    let b = int h.[i]
+                    let isAlpha = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+                    let isDigit = b >= 48 && b <= 57
+                    if b = 58 then
+                        if colon >= 0 then ok <- false
+                        else colon <- i
+                    elif not (isAlpha || isDigit || b = 45 || b = 46 || b = 95) then
+                        ok <- false
+                    i <- i + 1
+            if ok && colon >= 0 then
+                if colon = 0 || colon + 1 >= h.Length then ok <- false
+                else
+                    let mutable pVal = 0
+                    let mutable portIdx = colon + 1
+                    while portIdx < h.Length && ok do
+                        let d = (int h.[portIdx]) - 48
+                        if d < 0 || d > 9 || pVal > 65535 then ok <- false
+                        else pVal <- pVal * 10 + d
+                        portIdx <- portIdx + 1
+                    if pVal <= 0 || pVal > 65535 then ok <- false
+            ok
+
+    let isValidPathStr (path: string) : bool =
+        if path.Length = 0 || int path.[0] <> 47 then false
+        else
+            let mutable ok = true
+            let mutable i = 0
+            while i < path.Length && ok do
+                let b = int path.[i]
+                if b <= 32 || b >= 127 || b = 35 then ok <- false
+                i <- i + 1
+            ok
+
+    let parseDecimalNonNegStr (s: string) : option<int> =
+        let mutable lo = 0
+        let mutable hi = s.Length
+        while lo < hi && (int s.[lo] = 32 || int s.[lo] = 9) do lo <- lo + 1
+        while hi > lo && (int s.[hi - 1] = 32 || int s.[hi - 1] = 9) do hi <- hi - 1
+        if lo >= hi then None
+        else
+            let mutable acc = 0
+            let mutable ok = true
+            let mutable i = lo
+            while i < hi && ok do
+                let d = (int s.[i]) - 48
+                if d < 0 || d > 9 then
+                    ok <- false
+                elif acc >= 0 && (acc < 429496729 || (acc = 429496729 && d <= 5)) then
+                    acc <- SimdScan.checkedDecimalStep acc d
+                else
+                    ok <- false
+                i <- i + 1
+            if ok then Some acc else None
+
+    let decimalDigits (v: int) : int =
+        if v < 10 then 1
+        elif v < 100 then 2
+        elif v < 1000 then 3
+        elif v < 10000 then 4
+        elif v < 100000 then 5
+        elif v < 1000000 then 6
+        else
+            let mutable x = v
+            let mutable d = 0
+            while x > 0 do
+                d <- d + 1
+                x <- x / 10
+            if d < 1 then 1 else d
+
+    let mapMpErrToHttpError (e: MultipartDecodeError) : HttpError =
+        match e with
+        | MultipartDecodeError.MpErrInvalidOctet -> HttpFault FaultKind.FaultInvalidOctet
+        | MultipartDecodeError.MpErrBodyTooLarge -> ResponseTooLarge
+        | MultipartDecodeError.MpErrBoundsExceeded -> BufferOverflow
+        | MultipartDecodeError.MpErrDelimiterCollision -> InvalidRequest "multipart part data contains boundary delimiter"
+        | MultipartDecodeError.MpErrInvalidBoundary -> InvalidRequest "invalid RFC 2046 multipart boundary"
+        | _ -> InvalidRequest "invalid multipart request metadata"
+
+    let validateAndMeasureRequestHead (req: HttpRequest) : Result<int * int * option<string> * bool * bool * bool * bool, HttpError> =
+        let isHttp1 =
+            match req.Version with
+            | Http10 -> true
+            | Http11 -> true
+            | Http20 -> false
+            | Http30 -> false
+        if not isHttp1 then
+            Error (InvalidRequest "Http1RequestWriter only accepts HTTP/1.0 and HTTP/1.1")
+        elif req.Port <= 0 || req.Port > 65535 then
+            Error (InvalidRequest "port must be in 1..65535")
+        elif not (isValidReqHostStr req.Host) then
+            Error (InvalidRequest "invalid req.Host hostname")
+        elif not (isValidPathStr req.Path) then
+            Error (InvalidRequest "request path must start with '/' and contain no whitespace/CTL")
+        else
+            let bodyMetaRes : Result<int * option<string>, HttpError> =
+                match req.Body with
+                | BytesBody b ->
+                    let ro = View.asReadOnly (View.ofArray b)
+                    if Faults.findInvalidOctetInRange ro 0 b.Length <> -1 then
+                        Error (HttpFault FaultKind.FaultInvalidOctet)
+                    else
+                        Ok (b.Length, None)
+                | MultipartBody (boundary, parts) ->
+                    match multipartContentLength boundary parts with
+                    | Error e -> Error (mapMpErrToHttpError e)
+                    | Ok len -> Ok (len, Some boundary)
+            match bodyMetaRes with
+            | Error e -> Error e
+            | Ok (bodyLen, mpBoundaryOpt) ->
+                let mutable errOpt : Result<unit, HttpError> = Ok ()
+                let mutable hostCount = 0
+                let mutable connCount = 0
+                let mutable hasAcceptEnc = false
+                let mutable clCount = 0
+                let mutable customHdrBytes = 0
+                let mutable i = 0
+                while i < req.Headers.Length && (match errOpt with | Ok () -> true | Error _ -> false) do
+                    let hName = req.Headers.[i].Name
+                    let hVal = req.Headers.[i].Value
+                    if not (isValidTokenStr hName) then
+                        errOpt <- Error (InvalidRequest "invalid HTTP header name")
+                    elif hasControlOrCrLfStr hVal true then
+                        errOpt <- Error (InvalidRequest "invalid HTTP header value (CTL/CRLF)")
+                    elif headerEqualsIgnoreCase hName "Transfer-Encoding" then
+                        errOpt <- Error (InvalidRequest "caller Transfer-Encoding header is forbidden")
+                    else
+                        customHdrBytes <- customHdrBytes + hName.Length + 2 + hVal.Length + 2
+                        if headerEqualsIgnoreCase hName "Host" then
+                            hostCount <- hostCount + 1
+                            if hostCount > 1 then
+                                errOpt <- Error (InvalidRequest "duplicate Host header")
+                            elif not (isValidHostHeaderStr hVal) then
+                                errOpt <- Error (InvalidRequest "invalid caller Host header authority")
+                        elif headerEqualsIgnoreCase hName "Connection" then
+                            connCount <- connCount + 1
+                            if connCount > 1 then
+                                errOpt <- Error (InvalidRequest "duplicate Connection header")
+                        elif headerEqualsIgnoreCase hName "Accept-Encoding" then
+                            hasAcceptEnc <- true
+                        elif headerEqualsIgnoreCase hName "Content-Type" then
+                            match mpBoundaryOpt with
+                            | Some _ -> errOpt <- Error (InvalidRequest "caller Content-Type conflicts with MultipartBody")
+                            | None -> ()
+                        elif headerEqualsIgnoreCase hName "Content-Length" then
+                            clCount <- clCount + 1
+                            if clCount > 1 then
+                                errOpt <- Error (InvalidRequest "duplicate Content-Length header")
+                            else
+                                match parseDecimalNonNegStr hVal with
+                                | None -> errOpt <- Error (InvalidRequest "invalid caller Content-Length header")
+                                | Some declared ->
+                                    if declared <> bodyLen then
+                                        errOpt <- Error (InvalidRequest "caller Content-Length disagrees with body length")
+                    i <- i + 1
+                match errOpt with
+                | Error e -> Error e
+                | Ok () ->
+                    let emitHost = hostCount = 0
+                    let emitConn = connCount = 0
+                    let emitEnc = not hasAcceptEnc
+                    let emitCl =
+                        clCount = 0
+                        && (bodyLen > 0 || (match req.Method with | Post | Put | Patch -> true | _ -> false))
+                    let mStr = HttpTypes.methodToString req.Method
+                    let isDefaultPort = (req.UseTls && req.Port = 443) || (not req.UseTls && req.Port = 80)
+                    let hostLineLen =
+                        if not emitHost then 0
+                        elif isDefaultPort then 6 + req.Host.Length + 2
+                        else 6 + req.Host.Length + 1 + decimalDigits req.Port + 2
+                    let connLineLen = if emitConn then 19 else 0
+                    let encLineLen = if emitEnc then 32 else 0
+                    // "Content-Type: multipart/form-data; boundary=" (44) + boundary + "\r\n" (2)
+                    let ctLineLen =
+                        match mpBoundaryOpt with
+                        | Some bnd -> 44 + bnd.Length + 2
+                        | None -> 0
+                    let clLineLen = if emitCl then 16 + decimalDigits bodyLen + 2 else 0
+                    let totalHead =
+                        mStr.Length + 1 + req.Path.Length + 11
+                        + hostLineLen + connLineLen + encLineLen + ctLineLen + clLineLen
+                        + customHdrBytes + 2
+                    Ok (totalHead, bodyLen, mpBoundaryOpt, emitHost, emitConn, emitEnc, emitCl)
+
+    let measureRequestHead (req: HttpRequest) : Result<int, HttpError> =
+        match validateAndMeasureRequestHead req with
+        | Error e -> Error e
+        | Ok (totalHead, _, _, _, _, _, _) -> Ok totalHead
+
+    let writeRequestHeadInto (req: HttpRequest) (dst: View<int>) (cur: Cursor) : Result<Cursor, HttpError> =
+        match validateAndMeasureRequestHead req with
+        | Error e -> Error e
+        | Ok (totalHead, bodyLen, mpBoundaryOpt, emitHost, emitConn, emitEnc, emitCl) ->
+            if Faults.isFaulted cur then
+                Error (HttpFault cur.Fault)
+            elif cur.Limit > View.length dst || totalHead > cur.Limit - cur.Offset then
+                Error BufferOverflow
+            else
+                let verSuffix =
+                    match req.Version with
+                    | Http10 -> " HTTP/1.0\r\n"
+                    | _ -> " HTTP/1.1\r\n"
+                let mutable c = RespSpan.writeAscii dst cur (HttpTypes.methodToString req.Method)
+                c <- Faults.writeOctet dst c 32
+                c <- RespSpan.writeAscii dst c req.Path
+                c <- RespSpan.writeAscii dst c verSuffix
+                if emitHost then
+                    let isDefaultPort = (req.UseTls && req.Port = 443) || (not req.UseTls && req.Port = 80)
+                    c <- RespSpan.writeAscii dst c "Host: "
+                    c <- RespSpan.writeAscii dst c req.Host
+                    if not isDefaultPort then
+                        c <- Faults.writeOctet dst c 58
+                        c <- RespSpan.writeInt64 dst c req.Port
+                    c <- RespSpan.writeAscii dst c "\r\n"
+                if emitConn then
+                    c <- RespSpan.writeAscii dst c "Connection: close\r\n"
+                if emitEnc then
+                    c <- RespSpan.writeAscii dst c "Accept-Encoding: gzip, deflate\r\n"
+                match mpBoundaryOpt with
+                | Some bnd ->
+                    c <- RespSpan.writeAscii dst c "Content-Type: multipart/form-data; boundary="
+                    c <- RespSpan.writeAscii dst c bnd
+                    c <- RespSpan.writeAscii dst c "\r\n"
+                | None -> ()
+                if emitCl then
+                    c <- RespSpan.writeContentLengthHeader dst c bodyLen
+                let mutable i = 0
+                while i < req.Headers.Length && Faults.isOk c do
+                    c <- RespSpan.writeHeader dst c req.Headers.[i].Name req.Headers.[i].Value
+                    i <- i + 1
+                c <- RespSpan.writeHeaderEnd dst c
+                if Faults.isFaulted c then Error (HttpFault c.Fault)
+                else Ok c

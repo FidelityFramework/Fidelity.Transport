@@ -1,0 +1,1395 @@
+///{ Executable Pure-NTU test suite for Stratum 6 Http/WebSocket (Fidelity.Transport #20).
+     Covers all positive, exact-reason negative, and fault-injection controls across:
+       - RFC 6455 HTTP/1.1 Upgrade (golden vector, Fidelity.Cryptography HMAC_DRBG nonces,
+         coalesced >16 KiB frames, ambiguous CL/TE rejection, RFC 9110 tchar/duplicate header
+         checks, origin-form URI validation, unsolicited extensions, exact Upgrade value,
+         strict unique subprotocol negotiation with optional vs required server selection).
+       - RFC 8441 Extended CONNECT (sec-websocket-version = 13, strict :authority host[:port],
+         separate client vs server SETTINGS_ENABLE_CONNECT_PROTOCOL semantics, 2xx vs 101).
+       - RFC 6455 Framing (7/16/64-bit lengths, DRBG distinct mask keys, zero-copy unmasked
+         decode, directional Ping->Pong payload echo, fragmented UTF-8, IANA close codes
+         1012..1014, closing lifecycle & post-Close rejection, stateful outbound validation,
+         exact WsError + decoded close-frame verification on both server and masked-client roles).
+       - WsBareWireChannel (zero-copy direct encode, strict FIN & trailing/incomplete envelope
+         boundary checks, sticky fault propagation across fresh cursors, anti-replay).
+       - DoHibernationState (40-byte attachment round-trip, auto-response, SHA-256 digest via
+         Fidelity.Cryptography.Hash.Sha256, mandatory DoDurableCommitEvidence separation,
+         original-identity binding across reconnects).
+       - WrenHelloBridge (strictly layered over WsBareWireChannel + exact signed i64 decoding).
+}///
+module Fidelity.Transport.WebSocketTests
+
+open BAREWire.Framing
+open Fidelity.Cryptography.Core.RandomSource
+open Fidelity.Cryptography.Random.Drbg
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Framing.BareEnvelopeFramer
+open Fidelity.Transport.Http.Core.HttpTypes
+open Fidelity.Transport.Http.WebSocket.WsTypes
+open Fidelity.Transport.Http.WebSocket.WsHandshake
+open Fidelity.Transport.Http.WebSocket.WsFrameCodec
+open Fidelity.Transport.Http.WebSocket.WsChannels
+
+let strToOctets (s: string) : int array =
+    let a : int array = Array.zeroCreate s.Length
+    let mutable i = 0
+    while i < s.Length do
+        a.[i] <- (int s.[i]) &&& 255
+        i <- i + 1
+    a
+
+let roEqualsAscii (v: ReadOnlyView<int>) (off: int) (len: int) (expected: string) : bool =
+    if off < 0 || len < 0 || len <> expected.Length || off + len > View.length v then
+        false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while i < len && ok do
+            if v.[off + i] <> ((int expected.[i]) &&& 255) then
+                ok <- false
+            i <- i + 1
+        ok
+
+let roSlicesEqual (a: ReadOnlyView<int>) (aOff: int) (b: ReadOnlyView<int>) (bOff: int) (len: int) : bool =
+    if len < 0 || aOff < 0 || bOff < 0 || aOff + len > View.length a || bOff + len > View.length b then
+        false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while i < len && ok do
+            if a.[aOff + i] <> b.[bOff + i] then
+                ok <- false
+            i <- i + 1
+        ok
+
+let makeTestDrbg (seedByte: int) : Result<HmacDrbgState, RandomError> =
+    let ent : int array = Array.zeroCreate 32
+    let non : int array = Array.zeroCreate 16
+    let pers = strToOctets "Fidelity.Transport.WsTests.v1"
+    let mutable i = 0
+    while i < 32 do
+        ent.[i] <- (seedByte + i * 17 + 3) &&& 255
+        i <- i + 1
+    let mutable j = 0
+    while j < 16 do
+        non.[j] <- (seedByte + j * 29 + 11) &&& 255
+        j <- j + 1
+    Drbg.hmacDrbgInstantiate (View.asReadOnly (View.ofArray ent)) (View.asReadOnly (View.ofArray non)) (View.asReadOnly (View.ofArray pers)) 1024 1024
+
+// =========================================================================
+// 1. Positive Controls: Handshake Golden Vector, DRBG, >16 KiB Coalesced (B04, B09, B10)
+// =========================================================================
+
+let testHandshakeGoldenDrbgAndCoalesced () : int =
+    let mutable fails = 0
+
+    // 1. RFC 6455 section 1.3 official golden vector
+    let nonce16 = strToOctets "the sample nonce"
+    let nonceRo = View.asReadOnly (View.ofArray nonce16)
+    let keyBuf : int array = Array.zeroCreate 24
+    let keyV = View.ofArray keyBuf
+    let keyCur = WsHandshake.encodeClientKeyFromNonce16 nonceRo keyV (Faults.create 24)
+    if Faults.isFaulted keyCur || keyCur.Offset <> 24 then fails <- fails + 1
+    let keyRo = View.asReadOnly keyV
+    if not (roEqualsAscii keyRo 0 24 "dGhlIHNhbXBsZSBub25jZQ==") then fails <- fails + 1
+    if not (WsHandshake.isValidWebSocketKey keyRo 0 24) then fails <- fails + 1
+
+    let acceptBuf : int array = Array.zeroCreate 28
+    let acceptV = View.ofArray acceptBuf
+    let accCur = WsHandshake.computeAcceptKeyInto keyRo 0 24 acceptV (Faults.create 28)
+    if Faults.isFaulted accCur || accCur.Offset <> 28 then fails <- fails + 1
+    if not (roEqualsAscii (View.asReadOnly acceptV) 0 28 "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") then fails <- fails + 1
+
+    // 2. Full client <-> server HTTP/1.1 Upgrade with multi-protocol offer & optional/required policy (B04)
+    let reqCfg : WsUpgradeRequestConfig = {
+        Host = "edge.fidelity.dev:8443"
+        Path = "/ws/actor?epoch=7"
+        Subprotocol = "barewire.v1, chat.v2"
+        Origin = "https://app.fidelity.dev"
+    }
+    let reqWire : int array = Array.zeroCreate 512
+    let reqWireV = View.ofArray reqWire
+    let outKey : int array = Array.zeroCreate 24
+    let outKeyV = View.ofArray outKey
+    match WsHandshake.formatClientUpgradeRequest reqCfg nonceRo outKeyV reqWireV (Faults.create 512) with
+    | Error _ -> fails <- fails + 1
+    | Ok reqEndCur ->
+        let reqRo = View.asReadOnly reqWireV
+        match WsHandshake.validateClientUpgradeRequest reqRo reqEndCur.Offset with
+        | Error _ -> fails <- fails + 1
+        | Ok cliInfo ->
+            if cliInfo.SubprotocolCount <> 2 then fails <- fails + 1
+            if not (roEqualsAscii reqRo cliInfo.TargetOff cliInfo.TargetLen "/ws/actor?epoch=7") then fails <- fails + 1
+            if not (WsHandshake.clientRequestOffersSubprotocol reqRo cliInfo "barewire.v1") then fails <- fails + 1
+            if not (WsHandshake.clientRequestOffersSubprotocol reqRo cliInfo "chat.v2") then fails <- fails + 1
+            if WsHandshake.clientRequestOffersSubprotocol reqRo cliInfo "rogue.v3" then fails <- fails + 1
+
+            // Server chooses second offered protocol ("chat.v2")
+            let respWire : int array = Array.zeroCreate 512
+            let respWireV = View.ofArray respWire
+            match WsHandshake.formatServerUpgradeResponse reqRo cliInfo "chat.v2" respWireV (Faults.create 512) with
+            | Error _ -> fails <- fails + 1
+            | Ok respEndCur ->
+                let respRo = View.asReadOnly respWireV
+                let outKeyRo = View.asReadOnly outKeyV
+                match WsHandshake.validateServerUpgradeResponse respRo respEndCur.Offset outKeyRo "barewire.v1, chat.v2" true with
+                | Ok srvInfo ->
+                    if srvInfo.StatusCode <> 101 || srvInfo.HeaderEndOff <> respEndCur.Offset then fails <- fails + 1
+                    if not (roEqualsAscii respRo srvInfo.SubprotocolOff srvInfo.SubprotocolLen "chat.v2") then fails <- fails + 1
+                | Error _ -> fails <- fails + 1
+
+            // B04: Server omits Sec-WebSocket-Protocol -> allowed when requireSubprotocol=false, rejected when true
+            let respNoSub : int array = Array.zeroCreate 512
+            let respNoSubV = View.ofArray respNoSub
+            match WsHandshake.formatServerUpgradeResponse reqRo cliInfo "" respNoSubV (Faults.create 512) with
+            | Error _ -> fails <- fails + 1
+            | Ok noSubCur ->
+                let noSubRo = View.asReadOnly respNoSubV
+                let outKeyRo = View.asReadOnly outKeyV
+                match WsHandshake.validateServerUpgradeResponse noSubRo noSubCur.Offset outKeyRo "barewire.v1, chat.v2" false with
+                | Ok info -> if info.SubprotocolLen <> 0 then fails <- fails + 1
+                | Error _ -> fails <- fails + 1
+                match WsHandshake.validateServerUpgradeResponse noSubRo noSubCur.Offset outKeyRo "barewire.v1, chat.v2" true with
+                | Error WsSubprotocolMismatch -> ()
+                | _ -> fails <- fails + 1
+
+            // B04: Server formatter rejects choosing an unoffered subprotocol
+            match WsHandshake.formatServerUpgradeResponse reqRo cliInfo "unoffered.v9" respNoSubV (Faults.create 512) with
+            | Error WsSubprotocolMismatch -> ()
+            | _ -> fails <- fails + 1
+
+    // 3. B09: Valid 101 response followed by a >16 KiB (20,480-byte) coalesced WebSocket binary frame!
+    let bigPayLen = 20480
+    let bigPay : int array = Array.zeroCreate bigPayLen
+    let mutable k = 0
+    while k < bigPayLen do
+        bigPay.[k] <- (k * 13 + 7) &&& 255
+        k <- k + 1
+    let bigPayRo = View.asReadOnly (View.ofArray bigPay)
+    let coalescedBuf : int array = Array.zeroCreate 22000
+    let coalescedV = View.ofArray coalescedBuf
+    let hdr101 = strToOctets "HTTP/1.1 101 Switching Protocols\r\nuPgRaDe: WeBsOcKeT\r\ncOnNeCtIoN: keep-alive, UpGrAdE\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+    let cHdr = Faults.writeFrom coalescedV (Faults.create 22000) (View.asReadOnly (View.ofArray hdr101)) 0 hdr101.Length
+    let srvEnc0 = WsFrameCodec.createEncodeState WsRole.WsServer
+    match WsFrameCodec.encodeBinaryFrameInto srvEnc0 true 0 bigPayRo 0 bigPayLen coalescedV cHdr with
+    | Error _ -> fails <- fails + 1
+    | Ok (_, cTotal) ->
+        if cTotal.Offset <= 16384 then fails <- fails + 1
+        let coalescedRo = View.asReadOnly coalescedV
+        match WsHandshake.validateServerUpgradeResponse coalescedRo cTotal.Offset keyRo "" false with
+        | Error _ -> fails <- fails + 1
+        | Ok srvInfo ->
+            if srvInfo.HeaderEndOff <> hdr101.Length then fails <- fails + 1
+            match WsFrameCodec.createConfig WsRole.WsClient 32768 32768 with
+            | Error _ -> fails <- fails + 1
+            | Ok cliCfg ->
+                let dummyBuf : int array = Array.zeroCreate 16
+                let dummyV = View.ofArray dummyBuf
+                let fCur = Faults.createAt srvInfo.HeaderEndOff cTotal.Offset
+                let (fOut, _, fEndCur) = WsFrameCodec.stepDecodeZeroCopy cliCfg (WsFrameCodec.createDecodeState ()) coalescedRo fCur dummyV
+                match fOut with
+                | WsFrame fr ->
+                    if not fr.PayloadInSrc || fr.PayloadLen <> bigPayLen || Faults.isFaulted fEndCur then fails <- fails + 1
+                    if not (roSlicesEqual coalescedRo fr.PayloadOff bigPayRo 0 bigPayLen) then fails <- fails + 1
+                | _ -> fails <- fails + 1
+
+    // 4. B10: Fidelity.Cryptography HMAC_DRBG client Upgrade key generation & checked production path
+    match makeTestDrbg 41 with
+    | Error _ -> fails <- fails + 1
+    | Ok drbg ->
+        let k1 : int array = Array.zeroCreate 24
+        let k2 : int array = Array.zeroCreate 24
+        let w1 : int array = Array.zeroCreate 512
+        let w2 : int array = Array.zeroCreate 512
+        match WsHandshake.formatClientUpgradeRequestWithDrbg reqCfg drbg (View.ofArray k1) (View.ofArray w1) (Faults.create 512),
+              WsHandshake.formatClientUpgradeRequestWithDrbg reqCfg drbg (View.ofArray k2) (View.ofArray w2) (Faults.create 512) with
+        | Ok c1, Ok c2 ->
+            let k1Ro = View.asReadOnly (View.ofArray k1)
+            let k2Ro = View.asReadOnly (View.ofArray k2)
+            if not (WsHandshake.isValidWebSocketKey k1Ro 0 24) || not (WsHandshake.isValidWebSocketKey k2Ro 0 24) then
+                fails <- fails + 1
+            if roSlicesEqual k1Ro 0 k2Ro 0 24 then
+                fails <- fails + 1
+            match WsHandshake.validateClientUpgradeRequest (View.asReadOnly (View.ofArray w1)) c1.Offset with
+            | Ok _ -> ()
+            | Error _ -> fails <- fails + 1
+            let _ = c2
+            ()
+        | _ -> fails <- fails + 1
+
+        // Checked production CSPRNG-attested path
+        let srcDesc : RandomSourceDescriptor = {
+            Kind = Sp800_90aDrbg
+            MaxBytesPerRequest = 256
+            MaxRequestsBeforeReseed = 1024
+            SupportsPredictionResistance = false
+        }
+        let healthy : EntropySourceHealth = {
+            RawNoiseSourceHealthy = true
+            ContinuousHealthTestsPassed = true
+            PlatformAttestationEpoch = 1
+        }
+        let unhealthy : EntropySourceHealth = {
+            RawNoiseSourceHealthy = false
+            ContinuousHealthTestsPassed = true
+            PlatformAttestationEpoch = 1
+        }
+        match WsHandshake.formatClientUpgradeRequestChecked reqCfg drbg srcDesc 0 healthy (View.ofArray k1) (View.ofArray w1) (Faults.create 512) with
+        | Ok _ -> ()
+        | Error _ -> fails <- fails + 1
+        match WsHandshake.formatClientUpgradeRequestChecked reqCfg drbg srcDesc 0 unhealthy (View.ofArray k1) (View.ofArray w1) (Faults.create 512) with
+        | Error WsEntropyFault -> ()
+        | _ -> fails <- fails + 1
+        // Zeroized DRBG fails closed with WsEntropyFault
+        Drbg.hmacDrbgZeroize drbg
+        match WsHandshake.formatClientUpgradeRequestWithDrbg reqCfg drbg (View.ofArray k1) (View.ofArray w1) (Faults.create 512) with
+        | Error WsEntropyFault -> ()
+        | _ -> fails <- fails + 1
+
+    fails
+
+// =========================================================================
+// 2. Negative Controls: B01, B02, B03, B04, B05 (Upgrade & RFC 8441)
+// =========================================================================
+
+let testHandshakeNegativesAndRfc8441 () : int =
+    let mutable fails = 0
+    let keyArr = strToOctets "dGhlIHNhbXBsZSBub25jZQ=="
+    let keyRo = View.asReadOnly (View.ofArray keyArr)
+
+    // B01: Ambiguous HTTP/1.1 Upgrade framing (CL / TE) on BOTH client request and server response
+    let reqWithCl0 = strToOctets "GET /ws HTTP/1.1\r\nHost: edge.dev\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nContent-Length: 0\r\n\r\n"
+    let reqWithTe = strToOctets "GET /ws HTTP/1.1\r\nHost: edge.dev\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nTransfer-Encoding: chunked\r\n\r\n"
+    let respWithCl = strToOctets "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nContent-Length: 5\r\n\r\n"
+    let respWithTe = strToOctets "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nTransfer-Encoding: chunked\r\n\r\n"
+    match WsHandshake.validateClientUpgradeRequest (View.asReadOnly (View.ofArray reqWithCl0)) reqWithCl0.Length with
+    | Error WsAmbiguousUpgradeFraming -> ()
+    | _ -> fails <- fails + 1
+    match WsHandshake.validateClientUpgradeRequest (View.asReadOnly (View.ofArray reqWithTe)) reqWithTe.Length with
+    | Error WsAmbiguousUpgradeFraming -> ()
+    | _ -> fails <- fails + 1
+    match WsHandshake.validateServerUpgradeResponse (View.asReadOnly (View.ofArray respWithCl)) respWithCl.Length keyRo "" false with
+    | Error WsAmbiguousUpgradeFraming -> ()
+    | _ -> fails <- fails + 1
+    match WsHandshake.validateServerUpgradeResponse (View.asReadOnly (View.ofArray respWithTe)) respWithTe.Length keyRo "" false with
+    | Error WsAmbiguousUpgradeFraming -> ()
+    | _ -> fails <- fails + 1
+
+    // B02: Malformed field names (obs-fold, separator in name, space before colon), duplicate headers, bad target
+    let reqObsFold = strToOctets "GET /ws HTTP/1.1\r\nHost: edge.dev\r\n folded: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    let reqBadName = strToOctets "GET /ws HTTP/1.1\r\nHost: edge.dev\r\nBad(Name): x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    let reqDupHost = strToOctets "GET /ws HTTP/1.1\r\nHost: a.dev\r\nHost: b.dev\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    let reqDupVer = strToOctets "GET /ws HTTP/1.1\r\nHost: edge.dev\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Version: 8\r\n\r\n"
+    let reqDupUp = strToOctets "GET /ws HTTP/1.1\r\nHost: edge.dev\r\nUpgrade: websocket\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    let reqFragTarget = strToOctets "GET /ws#frag HTTP/1.1\r\nHost: edge.dev\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    let reqTravTarget = strToOctets "GET /ws/../etc HTTP/1.1\r\nHost: edge.dev\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    match WsHandshake.validateClientUpgradeRequest (View.asReadOnly (View.ofArray reqObsFold)) reqObsFold.Length with | Error (WsInvalidHandshake _) -> () | _ -> fails <- fails + 1
+    match WsHandshake.validateClientUpgradeRequest (View.asReadOnly (View.ofArray reqBadName)) reqBadName.Length with | Error (WsInvalidHandshake _) -> () | _ -> fails <- fails + 1
+    match WsHandshake.validateClientUpgradeRequest (View.asReadOnly (View.ofArray reqDupHost)) reqDupHost.Length with | Error (WsInvalidHandshake _) -> () | _ -> fails <- fails + 1
+    match WsHandshake.validateClientUpgradeRequest (View.asReadOnly (View.ofArray reqDupVer)) reqDupVer.Length with | Error (WsInvalidHandshake _) -> () | _ -> fails <- fails + 1
+    match WsHandshake.validateClientUpgradeRequest (View.asReadOnly (View.ofArray reqDupUp)) reqDupUp.Length with | Error (WsInvalidHandshake _) -> () | _ -> fails <- fails + 1
+    match WsHandshake.validateClientUpgradeRequest (View.asReadOnly (View.ofArray reqFragTarget)) reqFragTarget.Length with | Error (WsInvalidHandshake _) -> () | _ -> fails <- fails + 1
+    match WsHandshake.validateClientUpgradeRequest (View.asReadOnly (View.ofArray reqTravTarget)) reqTravTarget.Length with | Error (WsInvalidHandshake _) -> () | _ -> fails <- fails + 1
+
+    // B03: Unsolicited Sec-WebSocket-Extensions & multi-token response Upgrade header
+    let respExt = strToOctets "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n"
+    let respMultiUp = strToOctets "HTTP/1.1 101 Switching Protocols\r\nUpgrade: h2c, websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+    match WsHandshake.validateServerUpgradeResponse (View.asReadOnly (View.ofArray respExt)) respExt.Length keyRo "" false with
+    | Error WsUnsolicitedExtension -> ()
+    | _ -> fails <- fails + 1
+    match WsHandshake.validateServerUpgradeResponse (View.asReadOnly (View.ofArray respMultiUp)) respMultiUp.Length keyRo "" false with
+    | Error (WsInvalidHandshake _) -> ()
+    | _ -> fails <- fails + 1
+
+    // B04: Invalid separator in subprotocol token & duplicate subprotocols across headers
+    if WsHandshake.isValidTokenString "chat/v1" || WsHandshake.isValidTokenString "a(b)" || WsHandshake.isValidTokenString "a=b" then
+        fails <- fails + 1
+    let reqDupSub = strToOctets "GET /ws HTTP/1.1\r\nHost: edge.dev\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: a, b\r\nSec-WebSocket-Protocol: a\r\n\r\n"
+    let reqBadSub = strToOctets "GET /ws HTTP/1.1\r\nHost: edge.dev\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: bad/proto\r\n\r\n"
+    match WsHandshake.validateClientUpgradeRequest (View.asReadOnly (View.ofArray reqDupSub)) reqDupSub.Length with | Error (WsInvalidHandshake _) -> () | _ -> fails <- fails + 1
+    match WsHandshake.validateClientUpgradeRequest (View.asReadOnly (View.ofArray reqBadSub)) reqBadSub.Length with | Error (WsInvalidHandshake _) -> () | _ -> fails <- fails + 1
+
+    // Mismatched Sec-WebSocket-Accept & unrequested subprotocol
+    let badResp = strToOctets "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: AAAAAAAAAAAAAAAAAAAAAAAAAAA=\r\n\r\n"
+    match WsHandshake.validateServerUpgradeResponse (View.asReadOnly (View.ofArray badResp)) badResp.Length keyRo "" false with
+    | Error WsAcceptMismatch -> ()
+    | _ -> fails <- fails + 1
+    let unreqResp = strToOctets "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Protocol: rogue\r\n\r\n"
+    match WsHandshake.validateServerUpgradeResponse (View.asReadOnly (View.ofArray unreqResp)) unreqResp.Length keyRo "" false with
+    | Error WsSubprotocolMismatch -> ()
+    | _ -> fails <- fails + 1
+
+    // B05: RFC 8441 Extended CONNECT (version=13, strict :authority, separate client vs server role)
+    // Reject invalid bracketed IPv6 authorities ([:::], [1:2]) in BOTH Upgrade and RFC 8441!
+    let reqBadIpv6A = strToOctets "GET /ws HTTP/1.1\r\nHost: [:::]\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    let reqBadIpv6B = strToOctets "GET /ws HTTP/1.1\r\nHost: [1:2]:443\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    match WsHandshake.validateClientUpgradeRequest (View.asReadOnly (View.ofArray reqBadIpv6A)) reqBadIpv6A.Length with | Error (WsInvalidHandshake _) -> () | _ -> fails <- fails + 1
+    match WsHandshake.validateClientUpgradeRequest (View.asReadOnly (View.ofArray reqBadIpv6B)) reqBadIpv6B.Length with | Error (WsInvalidHandshake _) -> () | _ -> fails <- fails + 1
+    match WsHandshake.makeExtendedConnectClientRequest "https" "[:::]" "/ws/h2" "" true with | Error (WsInvalidExtendedConnect _) -> () | _ -> fails <- fails + 1
+    match WsHandshake.makeExtendedConnectClientRequest "https" "[1:2]:8443" "/ws/h2" "" true with | Error (WsInvalidExtendedConnect _) -> () | _ -> fails <- fails + 1
+    match WsHandshake.makeExtendedConnectClientRequest "https" "[::1]:8443" "/ws/h2" "barewire.v1, chat" true with
+    | Error _ -> fails <- fails + 1
+    | Ok ecReq ->
+        if ecReq.SecWebSocketVersion <> 13 then fails <- fails + 1
+        // Server validation succeeds based on server's own enabled setting (independent of client setting)
+        match WsHandshake.validateExtendedConnectServerRequest ecReq true with
+        | Ok _ -> ()
+        | Error _ -> fails <- fails + 1
+        match WsHandshake.validateExtendedConnectServerRequest ecReq false with
+        | Error (WsInvalidExtendedConnect _) -> ()
+        | _ -> fails <- fails + 1
+        // Response 200 with offered subprotocol -> Ok; omitted subprotocol allowed iff requireSubprotocol=false
+        match WsHandshake.validateExtendedConnectResponse ecReq { StatusCode = 200; SelectedSubprotocol = "barewire.v1" } true with
+        | Ok r -> if r.StatusCode <> 200 then fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+        match WsHandshake.validateExtendedConnectResponse ecReq { StatusCode = 200; SelectedSubprotocol = "" } false with
+        | Ok _ -> ()
+        | Error _ -> fails <- fails + 1
+        match WsHandshake.validateExtendedConnectResponse ecReq { StatusCode = 200; SelectedSubprotocol = "" } true with
+        | Error WsSubprotocolMismatch -> ()
+        | _ -> fails <- fails + 1
+        match WsHandshake.validateExtendedConnectResponse ecReq { StatusCode = 101; SelectedSubprotocol = "barewire.v1" } true with
+        | Error (WsInvalidExtendedConnect _) -> ()
+        | _ -> fails <- fails + 1
+        match WsHandshake.validateExtendedConnectResponse ecReq { StatusCode = 200; SelectedSubprotocol = "other" } true with
+        | Error WsSubprotocolMismatch -> ()
+        | _ -> fails <- fails + 1
+
+    // Client MUST NOT send Extended CONNECT when server did not advertise SETTINGS_ENABLE_CONNECT_PROTOCOL = 1
+    match WsHandshake.makeExtendedConnectClientRequest "https" "edge.fidelity.dev" "/ws/h2" "" false with
+    | Error (WsInvalidExtendedConnect _) -> ()
+    | _ -> fails <- fails + 1
+    // Bad SecWebSocketVersion (<> 13) rejected
+    let badVerReq : WsExtendedConnectRequest = {
+        Method = HttpMethod.Connect
+        Protocol = "websocket"
+        Scheme = "https"
+        Authority = "edge.fidelity.dev"
+        Path = "/ws/h2"
+        SecWebSocketVersion = 8
+        Subprotocol = ""
+    }
+    match WsHandshake.validateExtendedConnectClientRequest badVerReq true with
+    | Error (WsInvalidExtendedConnect _) -> ()
+    | _ -> fails <- fails + 1
+    // Bad :authority (space, userinfo @, bad port, empty port) rejected
+    if WsHandshake.isValidAuthorityString "bad host" || WsHandshake.isValidAuthorityString "user@edge.dev"
+       || WsHandshake.isValidAuthorityString "edge.dev:99999" || WsHandshake.isValidAuthorityString "edge.dev:" then
+        fails <- fails + 1
+
+    fails
+
+// =========================================================================
+// 3. Positive Controls: Framing, Zero-Copy Unmasked Decode, DRBG Masks, Directional Pong (B07, B10, B17, M01, M03)
+// =========================================================================
+
+let testFramingZeroCopyClosingAndDirectionalPong () : int =
+    let mutable fails = 0
+    match makeTestDrbg 99 with
+    | Error _ -> fails <- fails + 1
+    | Ok drbg ->
+        // 1. Masked client->server 16-bit length (300 bytes) via DRBG mask key, decoded 3 bytes at a time
+        match WsFrameCodec.createConfig WsRole.WsServer 70000 70000, WsFrameCodec.createConfig WsRole.WsClient 70000 70000 with
+        | Ok srvCfg, Ok cliCfg ->
+            let pay300 : int array = Array.zeroCreate 300
+            let mutable i = 0
+            while i < 300 do
+                pay300.[i] <- (i * 7 + 13) &&& 255
+                i <- i + 1
+            let pay300Ro = View.asReadOnly (View.ofArray pay300)
+            let wire : int array = Array.zeroCreate 320
+            let wireV = View.ofArray wire
+            let cliEnc0 = WsFrameCodec.createEncodeState WsRole.WsClient
+            match WsFrameCodec.encodeFrameWithDrbgInto cliEnc0 drbg true WsOpcode.Binary pay300Ro 0 300 wireV (Faults.create 320) with
+            | Error _ -> fails <- fails + 1
+            | Ok (_, endCur) ->
+                if endCur.Offset <> 308 then fails <- fails + 1
+                let wireRo = View.asReadOnly wireV
+                let outBuf : int array = Array.zeroCreate 320
+                let outV = View.ofArray outBuf
+                let mutable st = WsFrameCodec.createDecodeState ()
+                let mutable pos = 0
+                let mutable decoded = false
+                while pos < endCur.Offset do
+                    let chunkEnd = if pos + 3 <= endCur.Offset then pos + 3 else endCur.Offset
+                    let (outc, st1, c1) = WsFrameCodec.stepDecode srvCfg st wireRo (Faults.createAt pos chunkEnd) outV
+                    st <- st1
+                    if Faults.isFaulted c1 then fails <- fails + 1
+                    match outc with
+                    | WsNeedMore -> ()
+                    | WsFrame fr ->
+                        decoded <- true
+                        if not fr.Fin || fr.Opcode <> WsOpcode.Binary || fr.PayloadLen <> 300 then fails <- fails + 1
+                        if not (roSlicesEqual (View.asReadOnly outV) 0 pay300Ro 0 300) then fails <- fails + 1
+                    | WsErrorOut _ -> fails <- fails + 1
+                    pos <- chunkEnd
+                if not decoded then fails <- fails + 1
+
+            // 2. Unmasked server->client 64-bit length (66,000 bytes) zero-copy verification (B17)
+            let pay66k : int array = Array.zeroCreate 66000
+            i <- 0
+            while i < 66000 do
+                pay66k.[i] <- (i * 31 + 5) &&& 255
+                i <- i + 1
+            let pay66kRo = View.asReadOnly (View.ofArray pay66k)
+            let wire66k : int array = Array.zeroCreate 66020
+            let wire66kV = View.ofArray wire66k
+            let srvEnc0 = WsFrameCodec.createEncodeState WsRole.WsServer
+            match WsFrameCodec.encodeBinaryFrameInto srvEnc0 true 0 pay66kRo 0 66000 wire66kV (Faults.create 66020) with
+            | Error _ -> fails <- fails + 1
+            | Ok (_, endCur) ->
+                if endCur.Offset <> 66010 then fails <- fails + 1
+                // Sentinel payloadBuf proves stepDecodeZeroCopy writes ZERO bytes into payloadBuf!
+                let sentinelBuf : int array = Array.zeroCreate 4
+                sentinelBuf.[0] <- 0x5A
+                let sentinelV = View.ofArray sentinelBuf
+                let wire66kRo = View.asReadOnly wire66kV
+                let (outc, _, c1) = WsFrameCodec.stepDecodeZeroCopy cliCfg (WsFrameCodec.createDecodeState ()) wire66kRo (Faults.create endCur.Offset) sentinelV
+                match outc with
+                | WsFrame fr ->
+                    if not fr.Fin || not fr.PayloadInSrc || fr.PayloadOff <> 10 || fr.PayloadLen <> 66000 || Faults.isFaulted c1 then
+                        fails <- fails + 1
+                    if sentinelBuf.[0] <> 0x5A then fails <- fails + 1
+                    if not (roSlicesEqual wire66kRo fr.PayloadOff pay66kRo 0 66000) then fails <- fails + 1
+                | _ -> fails <- fails + 1
+
+            // 3. Fragmented UTF-8 with DISTINCT DRBG masking keys per fragment + directional Ping->Pong echo (M03) + IANA 1012 (M01)
+            match WsFrameCodec.generateMaskKey drbg, WsFrameCodec.generateMaskKey drbg, WsFrameCodec.generateMaskKey drbg, WsFrameCodec.generateMaskKey drbg with
+            | Ok mk1, Ok mk2, Ok mk3, Ok mk4 ->
+                if mk1 = mk2 || mk2 = mk3 || mk3 = mk4 then fails <- fails + 1
+                let frag1 : int array = [ 72; 105; 32; 240; 159 ] // "Hi " + first 2 bytes of U+1F680
+                let frag2 : int array = [ 154; 128; 33 ]          // last 2 bytes of U+1F680 + "!"
+                let ping125 : int array = Array.zeroCreate 125
+                i <- 0
+                while i < 125 do
+                    ping125.[i] <- (i * 3 + 33) &&& 127
+                    i <- i + 1
+                let ping125Ro = View.asReadOnly (View.ofArray ping125)
+                let closeReason = strToOctets "restart"
+                let cWire : int array = Array.zeroCreate 512
+                let cWireV = View.ofArray cWire
+                let ce0 = WsFrameCodec.createEncodeState WsRole.WsClient
+                let r1 = WsFrameCodec.encodeTextFrameInto ce0 false mk1 (View.asReadOnly (View.ofArray frag1)) 0 frag1.Length cWireV (Faults.create 512)
+                let r2 = match r1 with | Ok (ce1, c) -> WsFrameCodec.encodePingFrameInto ce1 mk2 ping125Ro 0 125 cWireV c | Error e -> Error e
+                let r3 = match r2 with | Ok (ce2, c) -> WsFrameCodec.encodeContinuationFrameInto ce2 true mk3 (View.asReadOnly (View.ofArray frag2)) 0 frag2.Length cWireV c | Error e -> Error e
+                let r4 = match r3 with | Ok (ce3, c) -> WsFrameCodec.encodeCloseFrameInto ce3 mk4 (WsTypes.closeServiceRestart ()) (View.asReadOnly (View.ofArray closeReason)) 0 closeReason.Length cWireV c | Error e -> Error e
+                match r4 with
+                | Error _ -> fails <- fails + 1
+                | Ok (ceClosed, endCur) ->
+                    // B07: sending any further data frame after outbound Close rejected with WsDataAfterClose
+                    match WsFrameCodec.encodeBinaryFrameInto ceClosed true mk1 ping125Ro 0 4 cWireV endCur with
+                    | Error WsDataAfterClose -> ()
+                    | _ -> fails <- fails + 1
+
+                    let cWireRo = View.asReadOnly cWireV
+                    let srvPay : int array = Array.zeroCreate 256
+                    let srvPayV = View.ofArray srvPay
+                    let srvPayRo = View.asReadOnly srvPayV
+                    let mutable st = WsFrameCodec.createDecodeState ()
+                    let mutable pos = 0
+                    let mutable frameCount = 0
+                    while pos < endCur.Offset do
+                        let (outc, st1, c1) = WsFrameCodec.stepDecode srvCfg st cWireRo (Faults.createAt pos (pos + 1)) srvPayV
+                        st <- st1
+                        if Faults.isFaulted c1 then fails <- fails + 1
+                        match outc with
+                        | WsNeedMore -> ()
+                        | WsFrame fr ->
+                            frameCount <- frameCount + 1
+                            if frameCount = 1 then
+                                if fr.Fin || fr.Opcode <> WsOpcode.Text || fr.PayloadLen <> 5 then fails <- fails + 1
+                            elif frameCount = 2 then
+                                // M03: Server echoes decoded Ping payload back in an unmasked Pong -> Client verifies byte-for-byte!
+                                if not fr.Fin || fr.Opcode <> WsOpcode.Ping || fr.PayloadLen <> 125 then fails <- fails + 1
+                                let pongWire : int array = Array.zeroCreate 256
+                                let pongWireV = View.ofArray pongWire
+                                let sEnc = WsFrameCodec.createEncodeState WsRole.WsServer
+                                match WsFrameCodec.encodePongFrameInto sEnc 0 srvPayRo 0 fr.PayloadLen pongWireV (Faults.create 256) with
+                                | Error _ -> fails <- fails + 1
+                                | Ok (_, pongCur) ->
+                                    let cliPongPay : int array = Array.zeroCreate 256
+                                    let cliPongPayV = View.ofArray cliPongPay
+                                    let (pOut, _, pCur) = WsFrameCodec.stepDecode cliCfg (WsFrameCodec.createDecodeState ()) (View.asReadOnly pongWireV) (Faults.create pongCur.Offset) cliPongPayV
+                                    match pOut with
+                                    | WsFrame pFr ->
+                                        if pFr.Opcode <> WsOpcode.Pong || pFr.PayloadLen <> 125 || Faults.isFaulted pCur then fails <- fails + 1
+                                        if not (roSlicesEqual (View.asReadOnly cliPongPayV) 0 ping125Ro 0 125) then fails <- fails + 1
+                                    | _ -> fails <- fails + 1
+                            elif frameCount = 3 then
+                                if not fr.Fin || fr.Opcode <> WsOpcode.Continuation || fr.MessageOpcode <> WsOpcode.Text || fr.PayloadLen <> 3 then fails <- fails + 1
+                            elif frameCount = 4 then
+                                // M01: IANA 1012 Service Restart decoded cleanly
+                                if not fr.Fin || fr.Opcode <> WsOpcode.Close || not fr.HasCloseCode || fr.CloseCode <> 1012 || fr.PayloadLen <> 9 then fails <- fails + 1
+                                if not (roEqualsAscii srvPayRo 2 7 "restart") then fails <- fails + 1
+                        | WsErrorOut _ -> fails <- fails + 1
+                        pos <- pos + 1
+                    if frameCount <> 4 || st.ConnPhase <> WsConnectionPhase.WsClosed then fails <- fails + 1
+                    // Clean EOF after Close
+                    let (eofRes, _, _) = WsFrameCodec.finishEof st (Faults.create 0)
+                    match eofRes with | Ok () -> () | Error _ -> fails <- fails + 1
+                    // B07: Data frame arriving after Close rejected with WsDataAfterClose
+                    let extraData : int array = [ 0x82; 0x81; 0x00; 0x00; 0x00; 0x00; 0x42 ]
+                    let (postOut, postSt, postCur) = WsFrameCodec.stepDecode srvCfg st (View.asReadOnly (View.ofArray extraData)) (Faults.create extraData.Length) srvPayV
+                    match postOut with
+                    | WsErrorOut WsDataAfterClose ->
+                        if not (Faults.isFaulted postCur) || not (WsFrameCodec.isFaulted postSt) then fails <- fails + 1
+                    | _ -> fails <- fails + 1
+            | _ -> fails <- fails + 1
+
+            // 4. B07: Close interrupting an active fragmented message clears fragmentation so EOF is clean closure!
+            let fragOpen : int array = [ 0x02; 0x82; 0x00; 0x00; 0x00; 0x00; 0xAA; 0xBB ] // FIN=0 Binary
+            let closeMid : int array = [ 0x88; 0x82; 0x00; 0x00; 0x00; 0x00; 0x03; 0xE8 ] // Close 1000
+            let tmpPay : int array = Array.zeroCreate 32
+            let tmpPayV = View.ofArray tmpPay
+            let (fo1, fst1, fc1) = WsFrameCodec.stepDecode srvCfg (WsFrameCodec.createDecodeState ()) (View.asReadOnly (View.ofArray fragOpen)) (Faults.create fragOpen.Length) tmpPayV
+            let (fo2, fst2, fc2) = WsFrameCodec.stepDecode srvCfg fst1 (View.asReadOnly (View.ofArray closeMid)) (Faults.create closeMid.Length) tmpPayV
+            match fo1, fo2 with
+            | WsFrame _, WsFrame cFr ->
+                if cFr.Opcode <> WsOpcode.Close || cFr.CloseCode <> 1000 || Faults.isFaulted fc1 || Faults.isFaulted fc2 || fst2.InFragment then
+                    fails <- fails + 1
+                let (eofMid, _, eofMidCur) = WsFrameCodec.finishEof fst2 (Faults.create 0)
+                match eofMid with
+                | Ok () -> if Faults.isFaulted eofMidCur then fails <- fails + 1
+                | Error _ -> fails <- fails + 1
+            | _ -> fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+    fails
+
+// =========================================================================
+// 4. Outbound Validity & Role Close-Code Negatives (B06, B07, M01)
+// =========================================================================
+
+let testOutboundValidationNegatives () : int =
+    let mutable fails = 0
+    let dst : int array = Array.zeroCreate 64
+    let dstV = View.ofArray dst
+    let emptyArr : int array = Array.zeroCreate 0
+    let emptyRo = View.asReadOnly (View.ofArray emptyArr)
+
+    let cliEnc = WsFrameCodec.createEncodeState WsRole.WsClient
+    let srvEnc = WsFrameCodec.createEncodeState WsRole.WsServer
+
+    // 1. Malformed UTF-8 in single Text frame & non-final Text fragment
+    let badUtf8 : int array = [ 0xED; 0xA0; 0x80 ] // UTF-16 surrogate
+    let badUtf8Ro = View.asReadOnly (View.ofArray badUtf8)
+    match WsFrameCodec.encodeFrameInto cliEnc true WsOpcode.Text 0x11223344 badUtf8Ro 0 3 dstV (Faults.create 64) with
+    | Error WsInvalidUtf8 -> ()
+    | _ -> fails <- fails + 1
+    match WsFrameCodec.encodeTextFrameInto cliEnc false 0x11223344 badUtf8Ro 0 3 dstV (Faults.create 64) with
+    | Error WsInvalidUtf8 -> ()
+    | _ -> fails <- fails + 1
+
+    // 2. Fragmented Text: valid lead in frag1, invalid continuation in frag2 -> rejected by outbound encoder!
+    let goodLead : int array = [ 0xF0; 0x9F ]
+    let badCont : int array = [ 0x41; 0x42 ] // ASCII where continuation byte expected
+    match WsFrameCodec.encodeTextFrameInto cliEnc false 0x11223344 (View.asReadOnly (View.ofArray goodLead)) 0 2 dstV (Faults.create 64) with
+    | Error _ -> fails <- fails + 1
+    | Ok (encMid, c1) ->
+        match WsFrameCodec.encodeContinuationFrameInto encMid true 0x22334455 (View.asReadOnly (View.ofArray badCont)) 0 2 dstV c1 with
+        | Error WsInvalidUtf8 -> ()
+        | _ -> fails <- fails + 1
+        // Truncated UTF-8 on final continuation
+        match WsFrameCodec.encodeContinuationFrameInto encMid true 0x22334455 emptyRo 0 0 dstV c1 with
+        | Error WsInvalidUtf8 -> ()
+        | _ -> fails <- fails + 1
+        // Interleaved outbound data frame while in fragment -> WsInterleavedDataFrame
+        match WsFrameCodec.encodeBinaryFrameInto encMid true 0x22334455 emptyRo 0 0 dstV c1 with
+        | Error WsInterleavedDataFrame -> ()
+        | _ -> fails <- fails + 1
+
+    // 3. Unexpected outbound Continuation when not in fragment -> WsUnexpectedContinuation
+    match WsFrameCodec.encodeContinuationFrameInto cliEnc true 0x11223344 emptyRo 0 0 dstV (Faults.create 64) with
+    | Error WsUnexpectedContinuation -> ()
+    | _ -> fails <- fails + 1
+
+    // 4. Malformed Close payloads through encodeFrameInto (1-byte, invalid code 1005, invalid UTF-8 reason)
+    let close1B : int array = [ 0x03 ]
+    let close1005 : int array = [ 0x03; 0xED ]
+    let closeBadUtf8 : int array = [ 0x03; 0xE8; 0xC0; 0xAF ]
+    match WsFrameCodec.encodeFrameInto srvEnc true WsOpcode.Close 0 (View.asReadOnly (View.ofArray close1B)) 0 1 dstV (Faults.create 64) with
+    | Error WsInvalidClosePayloadLen -> ()
+    | _ -> fails <- fails + 1
+    match WsFrameCodec.encodeFrameInto srvEnc true WsOpcode.Close 0 (View.asReadOnly (View.ofArray close1005)) 0 2 dstV (Faults.create 64) with
+    | Error (WsInvalidCloseCode 1005) -> ()
+    | _ -> fails <- fails + 1
+    match WsFrameCodec.encodeFrameInto srvEnc true WsOpcode.Close 0 (View.asReadOnly (View.ofArray closeBadUtf8)) 0 4 dstV (Faults.create 64) with
+    | Error WsInvalidUtf8 -> ()
+    | _ -> fails <- fails + 1
+
+    // 5. B07: Server MUST NOT emit client-only status 1010; Client MAY emit 1010
+    match WsFrameCodec.encodeCloseFrameInto srvEnc 0 (WsTypes.closeMandatoryExt ()) emptyRo 0 0 dstV (Faults.create 64) with
+    | Error (WsInvalidCloseCode 1010) -> ()
+    | _ -> fails <- fails + 1
+    match WsFrameCodec.encodeCloseFrameInto cliEnc 0x12345678 (WsTypes.closeMandatoryExt ()) emptyRo 0 0 dstV (Faults.create 64) with
+    | Ok (cliClosing, _) ->
+        // RFC 6455 section 5.5.2: Pong MUST remain permitted while in WsClosing (before peer Close arrives),
+        // while Text/Binary/Ping/Close remain rejected with WsDataAfterClose!
+        let pongPay = strToOctets "ok"
+        let pongRo = View.asReadOnly (View.ofArray pongPay)
+        match WsFrameCodec.encodePongFrameInto cliClosing 0x22334455 pongRo 0 2 dstV (Faults.create 64) with
+        | Ok (stillClosing, pc) ->
+            if stillClosing.ConnPhase <> WsConnectionPhase.WsClosing || pc.Offset <> 8 then fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+        match WsFrameCodec.encodeTextFrameInto cliClosing true 0x22334455 pongRo 0 2 dstV (Faults.create 64) with
+        | Error WsDataAfterClose -> ()
+        | _ -> fails <- fails + 1
+        match WsFrameCodec.encodePingFrameInto cliClosing 0x22334455 pongRo 0 2 dstV (Faults.create 64) with
+        | Error WsDataAfterClose -> ()
+        | _ -> fails <- fails + 1
+        match WsFrameCodec.encodeCloseFrameInto cliClosing 0x22334455 1000 emptyRo 0 0 dstV (Faults.create 64) with
+        | Error WsDataAfterClose -> ()
+        | _ -> fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    // Pre-faulted cursor passed to DRBG wrappers preserves original FaultKind without touching DRBG
+    match makeTestDrbg 99 with
+    | Error _ -> fails <- fails + 1
+    | Ok drbg ->
+        let preFaultCur = Faults.fail (Faults.create 64) FaultKind.FaultInvalidSyntax
+        match WsFrameCodec.encodeFrameWithDrbgInto cliEnc drbg true WsOpcode.Binary emptyRo 0 0 dstV preFaultCur with
+        | Error (WsCursorFault FaultKind.FaultInvalidSyntax) -> ()
+        | _ -> fails <- fails + 1
+        let keyTmp : int array = Array.zeroCreate 24
+        let reqCfg : WsUpgradeRequestConfig = { Host = "edge.dev"; Path = "/ws"; Subprotocol = ""; Origin = "" }
+        match WsHandshake.formatClientUpgradeRequestWithDrbg reqCfg drbg (View.ofArray keyTmp) dstV preFaultCur with
+        | Error (WsCursorFault FaultKind.FaultInvalidSyntax) -> ()
+        | _ -> fails <- fails + 1
+
+    // 6. M01: IANA registered codes 1012, 1013, 1014 valid; 1004/1005/1006/1015/1016/2999 invalid
+    if not (WsTypes.isValidWireCloseCode 1012 && WsTypes.isValidWireCloseCode 1013 && WsTypes.isValidWireCloseCode 1014) then
+        fails <- fails + 1
+    if WsTypes.isValidWireCloseCode 1004 || WsTypes.isValidWireCloseCode 1005 || WsTypes.isValidWireCloseCode 1006
+       || WsTypes.isValidWireCloseCode 1015 || WsTypes.isValidWireCloseCode 1016 || WsTypes.isValidWireCloseCode 2999 then
+        fails <- fails + 1
+
+    fails
+
+// =========================================================================
+// 5. Exact-Reason Negative & Fault-Injection Controls (B08, B19, B20, B21, M02)
+// =========================================================================
+
+/// Verifies emitted deterministic error Close frame by decoding it with the opposite role's decoder (B19).
+let verifyEmittedErrorCloseFrame (senderRole: WsRole) (err: WsError) (expectedCloseCode: int) : int =
+    let closeBuf : int array = Array.zeroCreate 16
+    let closeV = View.ofArray closeBuf
+    match WsFrameCodec.encodeErrorCloseFrameInto senderRole 0x11223344 err closeV (Faults.create 16) with
+    | Error _ -> 1
+    | Ok closeCur ->
+        let expectedLen = if senderRole = WsRole.WsClient then 8 else 4
+        let expectedMaskBit = if senderRole = WsRole.WsClient then 128 else 0
+        if closeCur.Offset <> expectedLen then 1
+        elif closeBuf.[0] <> 0x88 || (closeBuf.[1] &&& 128) <> expectedMaskBit || (closeBuf.[1] &&& 127) <> 2 then 1
+        else
+            let peerRole = if senderRole = WsRole.WsClient then WsRole.WsServer else WsRole.WsClient
+            match WsFrameCodec.createConfig peerRole 128 128 with
+            | Error _ -> 1
+            | Ok peerCfg ->
+                let payOut : int array = Array.zeroCreate 16
+                let payOutV = View.ofArray payOut
+                let (decOut, _, decCur) = WsFrameCodec.stepDecode peerCfg (WsFrameCodec.createDecodeState ()) (View.asReadOnly closeV) (Faults.create closeCur.Offset) payOutV
+                match decOut with
+                | WsFrame fr ->
+                    if fr.Fin && fr.Opcode = WsOpcode.Close && fr.HasCloseCode && fr.CloseCode = expectedCloseCode && fr.PayloadLen = 2 && Faults.isOk decCur then
+                        0
+                    else 1
+                | _ -> 1
+
+/// B19: Discriminating exact-reason check asserting exact WsError value, sticky failure, and decoded Close frame.
+let checkRejectsExact (cfg: WsCodecConfig) (raw: int array) (expectedErr: WsError) (expectedCloseCode: int) : int =
+    let rawRo = View.asReadOnly (View.ofArray raw)
+    let payBuf : int array = Array.zeroCreate 512
+    let payV = View.ofArray payBuf
+    let (outc, st1, c1) = WsFrameCodec.stepDecode cfg (WsFrameCodec.createDecodeState ()) rawRo (Faults.create raw.Length) payV
+    match outc with
+    | WsErrorOut err ->
+        if err <> expectedErr then 1
+        elif WsTypes.errorToCloseCode err <> expectedCloseCode then 1
+        elif not (Faults.isFaulted c1) || not (WsFrameCodec.isFaulted st1) then 1
+        else
+            // Sticky monotonicity on retry with a fresh cursor + finishEof
+            let (outc2, _, c2) = WsFrameCodec.stepDecode cfg st1 rawRo (Faults.create raw.Length) payV
+            let (eofRes, _, eofCur) = WsFrameCodec.finishEof st1 (Faults.create 0)
+            match outc2, eofRes with
+            | WsErrorOut _, Error _ ->
+                if not (Faults.isFaulted c2) || not (Faults.isFaulted eofCur) then 1
+                else verifyEmittedErrorCloseFrame cfg.LocalRole err expectedCloseCode
+            | _ -> 1
+    | _ -> 1
+
+let testExactNegativesAndFaultInjection () : int =
+    let mutable fails = 0
+    match WsFrameCodec.createConfig WsRole.WsServer 256 512, WsFrameCodec.createConfig WsRole.WsClient 256 512 with
+    | Ok srvCfg, Ok cliCfg ->
+        // Masking, control, RSV, opcode (exact WsError constructors + values)
+        fails <- fails + checkRejectsExact srvCfg [ 0x82; 0x02; 0xAA; 0xBB ] WsMaskRequired 1002
+        fails <- fails + checkRejectsExact cliCfg [ 0x82; 0x82; 0x11; 0x22; 0x33; 0x44; 0xAA; 0xBB ] WsUnexpectedMask 1002
+        fails <- fails + checkRejectsExact srvCfg [ 0x09; 0x80; 0x00; 0x00; 0x00; 0x00 ] WsFragmentedControl 1002
+        // M02: exact offending 16-bit control length reported (126 and 300)
+        fails <- fails + checkRejectsExact srvCfg [ 0x89; 0xFE; 0x00; 0x7E; 0x00; 0x00; 0x00; 0x00 ] (WsControlPayloadTooLarge 126) 1002
+        fails <- fails + checkRejectsExact srvCfg [ 0x89; 0xFE; 0x01; 0x2C; 0x00; 0x00; 0x00; 0x00 ] (WsControlPayloadTooLarge 300) 1002
+        fails <- fails + checkRejectsExact srvCfg [ 0xC2; 0x80; 0x00; 0x00; 0x00; 0x00 ] (WsReservedBitsSet 4) 1002
+        fails <- fails + checkRejectsExact srvCfg [ 0xA2; 0x80; 0x00; 0x00; 0x00; 0x00 ] (WsReservedBitsSet 2) 1002
+        fails <- fails + checkRejectsExact srvCfg [ 0x92; 0x80; 0x00; 0x00; 0x00; 0x00 ] (WsReservedBitsSet 1) 1002
+        fails <- fails + checkRejectsExact srvCfg [ 0x83; 0x80; 0x00; 0x00; 0x00; 0x00 ] (WsUnknownOpcode 3) 1002
+
+        // UTF-8, MSB 64-bit, non-minimal, continuation, oversized, close codes
+        fails <- fails + checkRejectsExact srvCfg [ 0x81; 0x82; 0x00; 0x00; 0x00; 0x00; 0xC0; 0xAF ] WsInvalidUtf8 1007
+        fails <- fails + checkRejectsExact srvCfg [ 0x81; 0x83; 0x00; 0x00; 0x00; 0x00; 0xED; 0xA0; 0x80 ] WsInvalidUtf8 1007
+        fails <- fails + checkRejectsExact srvCfg [ 0x81; 0x84; 0x00; 0x00; 0x00; 0x00; 0xF4; 0x90; 0x80; 0x80 ] WsInvalidUtf8 1007
+        fails <- fails + checkRejectsExact srvCfg [ 0x81; 0x82; 0x00; 0x00; 0x00; 0x00; 0xF0; 0x9F ] WsInvalidUtf8 1007
+        fails <- fails + checkRejectsExact srvCfg [ 0x88; 0x85; 0x00; 0x00; 0x00; 0x00; 0x03; 0xE8; 0xED; 0xA0; 0x80 ] WsInvalidUtf8 1007
+        // B20: exact WsLengthMsbSet assertion
+        fails <- fails + checkRejectsExact srvCfg [ 0x82; 0xFF; 0x80; 0x00; 0x00; 0x00; 0x00; 0x01; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00 ] WsLengthMsbSet 1002
+        fails <- fails + checkRejectsExact srvCfg [ 0x82; 0xFE; 0x00; 0x64; 0x00; 0x00; 0x00; 0x00 ] WsNonMinimalLength 1002
+        fails <- fails + checkRejectsExact srvCfg [ 0x82; 0xFF; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0xFF; 0xFF; 0x00; 0x00; 0x00; 0x00 ] WsNonMinimalLength 1002
+        fails <- fails + checkRejectsExact srvCfg [ 0x80; 0x81; 0x00; 0x00; 0x00; 0x00; 0x41 ] WsUnexpectedContinuation 1002
+        fails <- fails + checkRejectsExact srvCfg [ 0x82; 0xFE; 0x01; 0x2C; 0x00; 0x00; 0x00; 0x00 ] (WsPayloadTooLarge 300) 1009
+        // M02: exact 64-bit offending length (2^32 = 4294967296) reported
+        fails <- fails + checkRejectsExact srvCfg [ 0x82; 0xFF; 0x00; 0x00; 0x00; 0x01; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00 ] (WsPayloadTooLarge 4294967296) 1009
+        fails <- fails + checkRejectsExact srvCfg [ 0x88; 0x82; 0x00; 0x00; 0x00; 0x00; 0x03; 0xED ] (WsInvalidCloseCode 1005) 1002
+        fails <- fails + checkRejectsExact srvCfg [ 0x88; 0x82; 0x00; 0x00; 0x00; 0x00; 0x03; 0xEE ] (WsInvalidCloseCode 1006) 1002
+        fails <- fails + checkRejectsExact srvCfg [ 0x88; 0x82; 0x00; 0x00; 0x00; 0x00; 0x03; 0xF7 ] (WsInvalidCloseCode 1015) 1002
+        fails <- fails + checkRejectsExact srvCfg [ 0x88; 0x81; 0x00; 0x00; 0x00; 0x00; 0x03 ] WsInvalidClosePayloadLen 1002
+
+        // B21: Invalid fragmented UTF-8 across continuation frames -> WsInvalidUtf8 (1007)
+        let payBuf : int array = Array.zeroCreate 256
+        let payV = View.ofArray payBuf
+        let uFrag1 : int array = [ 0x01; 0x82; 0x00; 0x00; 0x00; 0x00; 0xF0; 0x9F ] // FIN=0 Text with 2 bytes of 4-byte emoji
+        let uFrag2Bad : int array = [ 0x80; 0x81; 0x00; 0x00; 0x00; 0x00; 0x41 ]    // FIN=1 Continuation with ASCII 'A'
+        let (uo1, ust1, _) = WsFrameCodec.stepDecode srvCfg (WsFrameCodec.createDecodeState ()) (View.asReadOnly (View.ofArray uFrag1)) (Faults.create uFrag1.Length) payV
+        match uo1 with
+        | WsFrame _ ->
+            let (uo2, ust2, uc2) = WsFrameCodec.stepDecode srvCfg ust1 (View.asReadOnly (View.ofArray uFrag2Bad)) (Faults.create uFrag2Bad.Length) payV
+            match uo2 with
+            | WsErrorOut WsInvalidUtf8 ->
+                if not (Faults.isFaulted uc2) || not (WsFrameCodec.isFaulted ust2) then fails <- fails + 1
+                fails <- fails + verifyEmittedErrorCloseFrame WsRole.WsServer WsInvalidUtf8 1007
+            | _ -> fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        // B21: Aggregate message-size overflow across fragments (MaxFrame=100, MaxMessage=150, 80+80 -> WsPayloadTooLarge 160 -> 1009)
+        match WsFrameCodec.createConfig WsRole.WsServer 100 150 with
+        | Error _ -> fails <- fails + 1
+        | Ok aggCfg ->
+            let p80 : int array = Array.zeroCreate 80
+            let wAgg : int array = Array.zeroCreate 256
+            let wAggV = View.ofArray wAgg
+            let ce0 = WsFrameCodec.createEncodeState WsRole.WsClient
+            match WsFrameCodec.encodeBinaryFrameInto ce0 false 0x12345678 (View.asReadOnly (View.ofArray p80)) 0 80 wAggV (Faults.create 256) with
+            | Error _ -> fails <- fails + 1
+            | Ok (ce1, c1) ->
+                match WsFrameCodec.encodeContinuationFrameInto ce1 true 0x87654321 (View.asReadOnly (View.ofArray p80)) 0 80 wAggV c1 with
+                | Error _ -> fails <- fails + 1
+                | Ok (_, c2) ->
+                    let wAggRo = View.asReadOnly wAggV
+                    let (a1, ast1, ac1) = WsFrameCodec.stepDecode aggCfg (WsFrameCodec.createDecodeState ()) wAggRo (Faults.create c2.Offset) payV
+                    match a1 with
+                    | WsFrame _ ->
+                        let (a2, ast2, ac2) = WsFrameCodec.stepDecode aggCfg ast1 wAggRo ac1 payV
+                        match a2 with
+                        | WsErrorOut (WsPayloadTooLarge 160) ->
+                            if not (Faults.isFaulted ac2) || not (WsFrameCodec.isFaulted ast2) then fails <- fails + 1
+                            fails <- fails + verifyEmittedErrorCloseFrame WsRole.WsServer (WsPayloadTooLarge 160) 1009
+                        | _ -> fails <- fails + 1
+                    | _ -> fails <- fails + 1
+
+        // B20: Fault-injection 1 - truncated 64-bit length header at EOF -> FaultTruncated + decoded 1002 + sticky retry
+        let trunc64 : int array = [ 0x82; 0xFF; 0x00; 0x00; 0x00; 0x00; 0x00 ]
+        let truncRo = View.asReadOnly (View.ofArray trunc64)
+        let (t1, tst1, tc1) = WsFrameCodec.stepDecode srvCfg (WsFrameCodec.createDecodeState ()) truncRo (Faults.create trunc64.Length) payV
+        match t1 with
+        | WsNeedMore ->
+            let (eofRes, tst2, tc2) = WsFrameCodec.finishEof tst1 tc1
+            match eofRes with
+            | Error (WsCursorFault FaultKind.FaultTruncated) ->
+                if tc2.Fault <> FaultKind.FaultTruncated || not (WsFrameCodec.isFaulted tst2) then fails <- fails + 1
+                fails <- fails + verifyEmittedErrorCloseFrame WsRole.WsServer (WsCursorFault FaultKind.FaultTruncated) 1002
+                // Sticky state check with fresh valid cursor
+                let validPing : int array = [ 0x89; 0x80; 0x00; 0x00; 0x00; 0x00 ]
+                let (retryOut, _, retryCur) = WsFrameCodec.stepDecode srvCfg tst2 (View.asReadOnly (View.ofArray validPing)) (Faults.create validPing.Length) payV
+                match retryOut with
+                | WsErrorOut (WsCursorFault FaultKind.FaultTruncated) ->
+                    if not (Faults.isFaulted retryCur) then fails <- fails + 1
+                | _ -> fails <- fails + 1
+            | _ -> fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        // B20: Fault-injection 2 - interleaved data frame -> WsInterleavedDataFrame + decoded 1002 + sticky retry
+        let fragStart : int array = [ 0x02; 0x82; 0x00; 0x00; 0x00; 0x00; 0x01; 0x02 ]
+        let badInterleave : int array = [ 0x81; 0x82; 0x00; 0x00; 0x00; 0x00; 0x41; 0x42 ]
+        let (f1, stF1, cF1) = WsFrameCodec.stepDecode srvCfg (WsFrameCodec.createDecodeState ()) (View.asReadOnly (View.ofArray fragStart)) (Faults.create fragStart.Length) payV
+        match f1 with
+        | WsFrame _ ->
+            if Faults.isFaulted cF1 then fails <- fails + 1
+            let (f2, stF2, cF2) = WsFrameCodec.stepDecode srvCfg stF1 (View.asReadOnly (View.ofArray badInterleave)) (Faults.create badInterleave.Length) payV
+            match f2 with
+            | WsErrorOut WsInterleavedDataFrame ->
+                if not (Faults.isFaulted cF2) || not (WsFrameCodec.isFaulted stF2) then fails <- fails + 1
+                fails <- fails + verifyEmittedErrorCloseFrame WsRole.WsServer WsInterleavedDataFrame 1002
+                // Sticky retry with fresh cursor
+                let (rOut, _, rCur) = WsFrameCodec.stepDecode srvCfg stF2 (View.asReadOnly (View.ofArray fragStart)) (Faults.create fragStart.Length) payV
+                match rOut with
+                | WsErrorOut (WsCursorFault _) -> if not (Faults.isFaulted rCur) then fails <- fails + 1
+                | _ -> fails <- fails + 1
+            | _ -> fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        // B08: finishEof with clean decoder state and already-faulted cursor fails closed & faults decoder state
+        let faultedCur = Faults.fail (Faults.create 10) FaultKind.FaultInvalidSyntax
+        let (eofBadCur, eofBadSt, _) = WsFrameCodec.finishEof (WsFrameCodec.createDecodeState ()) faultedCur
+        match eofBadCur with
+        | Error (WsCursorFault FaultKind.FaultInvalidSyntax) ->
+            if not (WsFrameCodec.isFaulted eofBadSt) then fails <- fails + 1
+        | _ -> fails <- fails + 1
+    | _ -> fails <- fails + 1
+
+    fails
+
+// =========================================================================
+// 6. WsBareWireChannel: Zero-Copy Encode/Decode & Strict Message Boundaries (B08, B11, B17)
+// =========================================================================
+
+let testWsBareWireChannel () : int =
+    let mutable fails = 0
+    match WsFrameCodec.createConfig WsRole.WsServer 4096 8192,
+          WsFrameCodec.createConfig WsRole.WsClient 4096 8192,
+          BareEnvelopeFramer.createConfig 2048 PqAuthAlgorithm.PqAuthNone true with
+    | Ok srvWsCfg, Ok cliWsCfg, Ok bareCfg ->
+        let wsWire : int array = Array.zeroCreate 4096
+        let wsWireV = View.ofArray wsWire
+        let msg1 = strToOctets "conclave-actor-ask-1"
+        let msg2 = strToOctets "conclave-actor-ask-2"
+        let msg1Ro = View.asReadOnly (View.ofArray msg1)
+        let msg2Ro = View.asReadOnly (View.ofArray msg2)
+        let pingBytes = strToOctets "hb"
+        let pingRo = View.asReadOnly (View.ofArray pingBytes)
+
+        // Zero-copy encodeBarePlainWsFrameInto (no envStaging buffer!)
+        let ce0 = WsFrameCodec.createEncodeState WsRole.WsClient
+        let r1 = WsChannels.encodeBarePlainWsFrameInto ce0 0x13579BDF bareCfg KindAsk 77 1 msg1Ro 0 msg1.Length wsWireV (Faults.create 4096)
+        let r2 = match r1 with | Ok (ce1, c) -> WsFrameCodec.encodePingFrameInto ce1 0x2468ACE0 pingRo 0 pingBytes.Length wsWireV c | Error e -> Error e
+        let r3 = match r2 with | Ok (ce2, c) -> WsChannels.encodeBarePlainWsFrameInto ce2 0x55AA33CC bareCfg KindReply 77 2 msg2Ro 0 msg2.Length wsWireV c | Error e -> Error e
+
+        let wsPayBuf : int array = Array.zeroCreate 2100
+        let wsPayV = View.ofArray wsPayBuf
+        let bareFrameBuf : int array = Array.zeroCreate 2100
+        let bareFrameV = View.ofArray bareFrameBuf
+        let bareFrameRo = View.asReadOnly bareFrameV
+        let emptyPk : int array = Array.zeroCreate 0
+        let emptyPkRo = View.asReadOnly (View.ofArray emptyPk)
+
+        match r3 with
+        | Error _ -> fails <- fails + 1
+        | Ok (_, endCur) ->
+            let wsWireRo = View.asReadOnly wsWireV
+            let mutable wsSt = WsFrameCodec.createDecodeState ()
+            let mutable chanSt = WsChannels.createBareChannelState ()
+            let mutable win = BareEnvelopeFramer.createReplayWindow ()
+            let mutable cur = Faults.create endCur.Offset
+            let mutable envCount = 0
+            let mutable pingCount = 0
+
+            while cur.Offset < cur.Limit && Faults.isOk cur do
+                let (outc, wsSt1, chanSt1, win1, cur1) =
+                    WsChannels.stepReceiveBareEnvelope srvWsCfg bareCfg wsSt chanSt win emptyPkRo wsWireRo cur wsPayV bareFrameV
+                wsSt <- wsSt1
+                chanSt <- chanSt1
+                win <- win1
+                cur <- cur1
+                match outc with
+                | WsBareNeedMore -> ()
+                | WsBareControl fr -> if fr.Opcode = WsOpcode.Ping then pingCount <- pingCount + 1 else fails <- fails + 1
+                | WsBareEnvelope hdr ->
+                    envCount <- envCount + 1
+                    if envCount = 1 then
+                        if hdr.Kind <> KindAsk || hdr.Correlation <> 77 || hdr.SeqNo <> 1 || not (roSlicesEqual bareFrameRo hdr.PayloadOffset msg1Ro 0 msg1.Length) then fails <- fails + 1
+                    elif envCount = 2 then
+                        if hdr.Kind <> KindReply || hdr.Correlation <> 77 || hdr.SeqNo <> 2 || not (roSlicesEqual bareFrameRo hdr.PayloadOffset msg2Ro 0 msg2.Length) then fails <- fails + 1
+                | WsBareFault _ -> fails <- fails + 1
+
+            if envCount <> 2 || pingCount <> 1 || win.HighestSeq <> 2 then fails <- fails + 1
+
+            // Anti-replay rejection
+            match r1 with
+            | Ok (_, r1Cur) ->
+                let (repOut, repWsSt, _, _, repCur) =
+                    WsChannels.stepReceiveBareEnvelope srvWsCfg bareCfg (WsFrameCodec.createDecodeState ()) (WsChannels.createBareChannelState ()) win emptyPkRo wsWireRo (Faults.create r1Cur.Offset) wsPayV bareFrameV
+                match repOut with
+                | WsBareFault (WsCursorFault FaultKind.FaultReplayRejected) ->
+                    if not (Faults.isFaulted repCur) || not (WsFrameCodec.isFaulted repWsSt) then fails <- fails + 1
+                | _ -> fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+
+        // Unmasked server->client zero-copy round-trip
+        let sWire : int array = Array.zeroCreate 512
+        let sWireV = View.ofArray sWire
+        match WsChannels.encodeBarePlainWsFrameInto (WsFrameCodec.createEncodeState WsRole.WsServer) 0 bareCfg KindEvent 5 1 msg1Ro 0 msg1.Length sWireV (Faults.create 512) with
+        | Error _ -> fails <- fails + 1
+        | Ok (_, sc) ->
+            let tinyWsPay : int array = Array.zeroCreate 2
+            tinyWsPay.[0] <- 0x5A
+            let (so, _, _, swin, scur) =
+                WsChannels.stepReceiveBareEnvelope cliWsCfg bareCfg (WsFrameCodec.createDecodeState ()) (WsChannels.createBareChannelState ()) (BareEnvelopeFramer.createReplayWindow ()) emptyPkRo (View.asReadOnly sWireV) (Faults.create sc.Offset) (View.ofArray tinyWsPay) bareFrameV
+            match so with
+            | WsBareEnvelope hdr ->
+                if hdr.SeqNo <> 1 || swin.HighestSeq <> 1 || Faults.isFaulted scur || tinyWsPay.[0] <> 0x5A then fails <- fails + 1
+            | _ -> fails <- fails + 1
+
+        // Fragmented BareEnvelope across 2 WebSocket frames (FIN=0 Binary + FIN=1 Continuation)
+        let envBuf : int array = Array.zeroCreate 256
+        let envV = View.ofArray envBuf
+        let pay = strToOctets "split-bare-envelope-over-ws-fragments"
+        let payRo = View.asReadOnly (View.ofArray pay)
+        let envCur = BareEnvelopeFramer.encodePlainInto bareCfg KindEvent 99 1 payRo 0 pay.Length envV (Faults.create 256)
+        let envRo = View.asReadOnly envV
+        let splitAt = envCur.Offset / 2
+        let fWire : int array = Array.zeroCreate 512
+        let fWireV = View.ofArray fWire
+        let fce0 = WsFrameCodec.createEncodeState WsRole.WsClient
+        match WsFrameCodec.encodeBinaryFrameInto fce0 false 0x11223344 envRo 0 splitAt fWireV (Faults.create 512) with
+        | Error _ -> fails <- fails + 1
+        | Ok (fce1, fc1) ->
+            match WsFrameCodec.encodeContinuationFrameInto fce1 true 0x55667788 envRo splitAt (envCur.Offset - splitAt) fWireV fc1 with
+            | Error _ -> fails <- fails + 1
+            | Ok (_, fEnd) ->
+                let (b1, ws1, cs1, win1, cur1) = WsChannels.stepReceiveBareEnvelope srvWsCfg bareCfg (WsFrameCodec.createDecodeState ()) (WsChannels.createBareChannelState ()) (BareEnvelopeFramer.createReplayWindow ()) emptyPkRo (View.asReadOnly fWireV) (Faults.create fEnd.Offset) wsPayV bareFrameV
+                let (b2, _, _, win2, cur2) = WsChannels.stepReceiveBareEnvelope srvWsCfg bareCfg ws1 cs1 win1 emptyPkRo (View.asReadOnly fWireV) cur1 wsPayV bareFrameV
+                match b1, b2 with
+                | WsBareNeedMore, WsBareEnvelope hdr ->
+                    if hdr.Kind <> KindEvent || hdr.SeqNo <> 1 || win2.HighestSeq <> 1 || Faults.isFaulted cur2 then fails <- fails + 1
+                    if not (roSlicesEqual bareFrameRo hdr.PayloadOffset payRo 0 pay.Length) then fails <- fails + 1
+                | _ -> fails <- fails + 1
+
+        // B08: Non-binary Text frame rejected with WsChannelNonBinaryFrame AND sticky-faults wsSt even on fresh cursor!
+        let txtWire : int array = Array.zeroCreate 64
+        let txtWireV = View.ofArray txtWire
+        match WsFrameCodec.encodeTextFrameInto (WsFrameCodec.createEncodeState WsRole.WsClient) true 0x11112222 msg1Ro 0 5 txtWireV (Faults.create 64) with
+        | Error _ -> fails <- fails + 1
+        | Ok (_, tc) ->
+            let (nbOut, nbWsSt, nbChanSt, nbWin, nbCur) =
+                WsChannels.stepReceiveBareEnvelope srvWsCfg bareCfg (WsFrameCodec.createDecodeState ()) (WsChannels.createBareChannelState ()) (BareEnvelopeFramer.createReplayWindow ()) emptyPkRo (View.asReadOnly txtWireV) (Faults.create tc.Offset) wsPayV bareFrameV
+            match nbOut with
+            | WsBareFault WsChannelNonBinaryFrame ->
+                if not (Faults.isFaulted nbCur) || not (WsFrameCodec.isFaulted nbWsSt) then fails <- fails + 1
+                // Retry with a FRESH healthy cursor MUST stay permanently faulted!
+                let (retryOut, _, _, _, retryCur) =
+                    WsChannels.stepReceiveBareEnvelope srvWsCfg bareCfg nbWsSt nbChanSt nbWin emptyPkRo (View.asReadOnly wsWireV) (Faults.create 64) wsPayV bareFrameV
+                match retryOut with
+                | WsBareFault (WsCursorFault FaultKind.FaultProtocolViolation) ->
+                    if not (Faults.isFaulted retryCur) then fails <- fails + 1
+                | _ -> fails <- fails + 1
+            | _ -> fails <- fails + 1
+
+        // B11: Incomplete BareEnvelope inside FIN=1 binary frame -> WsChannelIncompleteEnvelope + sticky fault
+        let incWire : int array = Array.zeroCreate 128
+        let incWireV = View.ofArray incWire
+        match WsFrameCodec.encodeBinaryFrameInto (WsFrameCodec.createEncodeState WsRole.WsClient) true 0x33445566 envRo 0 splitAt incWireV (Faults.create 128) with
+        | Error _ -> fails <- fails + 1
+        | Ok (_, ic) ->
+            let (iOut, iWsSt, _, _, iCur) =
+                WsChannels.stepReceiveBareEnvelope srvWsCfg bareCfg (WsFrameCodec.createDecodeState ()) (WsChannels.createBareChannelState ()) (BareEnvelopeFramer.createReplayWindow ()) emptyPkRo (View.asReadOnly incWireV) (Faults.create ic.Offset) wsPayV bareFrameV
+            match iOut with
+            | WsBareFault WsChannelIncompleteEnvelope ->
+                if not (Faults.isFaulted iCur) || not (WsFrameCodec.isFaulted iWsSt) then fails <- fails + 1
+            | _ -> fails <- fails + 1
+
+        // B11: Trailing bytes past decoded BareEnvelope inside FIN=1 binary frame -> WsChannelTrailingBytes + replay window unchanged
+        envBuf.[envCur.Offset] <- 0xFF
+        envBuf.[envCur.Offset + 1] <- 0xEE
+        let trWire : int array = Array.zeroCreate 256
+        let trWireV = View.ofArray trWire
+        match WsFrameCodec.encodeBinaryFrameInto (WsFrameCodec.createEncodeState WsRole.WsClient) true 0x44556677 (View.asReadOnly envV) 0 (envCur.Offset + 2) trWireV (Faults.create 256) with
+        | Error _ -> fails <- fails + 1
+        | Ok (_, trc) ->
+            let (tOut, tWsSt, _, tWin, tCur) =
+                WsChannels.stepReceiveBareEnvelope srvWsCfg bareCfg (WsFrameCodec.createDecodeState ()) (WsChannels.createBareChannelState ()) (BareEnvelopeFramer.createReplayWindow ()) emptyPkRo (View.asReadOnly trWireV) (Faults.create trc.Offset) wsPayV bareFrameV
+            match tOut with
+            | WsBareFault WsChannelTrailingBytes ->
+                if not (Faults.isFaulted tCur) || not (WsFrameCodec.isFaulted tWsSt) || tWin.HighestSeq <> 0 then fails <- fails + 1
+            | _ -> fails <- fails + 1
+
+        // RFC 6455 section 5.4: Complete BareEnvelope in FIN=0 followed by empty FIN=1 continuation succeeds cleanly!
+        let emptyContArr : int array = Array.zeroCreate 0
+        let emptyContRo = View.asReadOnly (View.ofArray emptyContArr)
+        let efWire : int array = Array.zeroCreate 256
+        let efWireV = View.ofArray efWire
+        match WsFrameCodec.encodeBinaryFrameInto (WsFrameCodec.createEncodeState WsRole.WsClient) false 0x55667788 envRo 0 envCur.Offset efWireV (Faults.create 256) with
+        | Error _ -> fails <- fails + 1
+        | Ok (efEnc1, efC1) ->
+            match WsFrameCodec.encodeContinuationFrameInto efEnc1 true 0x66778899 emptyContRo 0 0 efWireV efC1 with
+            | Error _ -> fails <- fails + 1
+            | Ok (_, efEnd) ->
+                let (efO1, efWs1, efCs1, efWin1, efCur1) =
+                    WsChannels.stepReceiveBareEnvelope srvWsCfg bareCfg (WsFrameCodec.createDecodeState ()) (WsChannels.createBareChannelState ()) (BareEnvelopeFramer.createReplayWindow ()) emptyPkRo (View.asReadOnly efWireV) (Faults.create efEnd.Offset) wsPayV bareFrameV
+                // Replay window MUST NOT advance until FIN=1 arrives!
+                if efWin1.HighestSeq <> 0 then fails <- fails + 1
+                let (efO2, _, _, efWin2, efCur2) =
+                    WsChannels.stepReceiveBareEnvelope srvWsCfg bareCfg efWs1 efCs1 efWin1 emptyPkRo (View.asReadOnly efWireV) efCur1 wsPayV bareFrameV
+                match efO1, efO2 with
+                | WsBareNeedMore, WsBareEnvelope hdr ->
+                    if hdr.SeqNo <> 1 || efWin2.HighestSeq <> 1 || Faults.isFaulted efCur2 then fails <- fails + 1
+                    if not (roSlicesEqual bareFrameRo hdr.PayloadOffset payRo 0 pay.Length) then fails <- fails + 1
+                | _ -> fails <- fails + 1
+
+        // Complete BareEnvelope in FIN=0 followed by NON-empty FIN=1 continuation -> WsChannelTrailingBytes + replay window unchanged!
+        let extraArr : int array = [ 0xAA ]
+        let extraRo = View.asReadOnly (View.ofArray extraArr)
+        let nefWire : int array = Array.zeroCreate 256
+        let nefWireV = View.ofArray nefWire
+        match WsFrameCodec.encodeBinaryFrameInto (WsFrameCodec.createEncodeState WsRole.WsClient) false 0x778899AA envRo 0 envCur.Offset nefWireV (Faults.create 256) with
+        | Error _ -> fails <- fails + 1
+        | Ok (nefEnc1, nefC1) ->
+            match WsFrameCodec.encodeContinuationFrameInto nefEnc1 true 0x8899AABB extraRo 0 1 nefWireV nefC1 with
+            | Error _ -> fails <- fails + 1
+            | Ok (_, nefEnd) ->
+                let (nO1, nWs1, nCs1, nWin1, nCur1) =
+                    WsChannels.stepReceiveBareEnvelope srvWsCfg bareCfg (WsFrameCodec.createDecodeState ()) (WsChannels.createBareChannelState ()) (BareEnvelopeFramer.createReplayWindow ()) emptyPkRo (View.asReadOnly nefWireV) (Faults.create nefEnd.Offset) wsPayV bareFrameV
+                let (nO2, nWs2, _, nWin2, nCur2) =
+                    WsChannels.stepReceiveBareEnvelope srvWsCfg bareCfg nWs1 nCs1 nWin1 emptyPkRo (View.asReadOnly nefWireV) nCur1 wsPayV bareFrameV
+                match nO1, nO2 with
+                | WsBareNeedMore, WsBareFault WsChannelTrailingBytes ->
+                    if not (Faults.isFaulted nCur2) || not (WsFrameCodec.isFaulted nWs2) || nWin2.HighestSeq <> 0 then fails <- fails + 1
+                | _ -> fails <- fails + 1
+    | _ -> fails <- fails + 1
+
+    fails
+
+// =========================================================================
+// 7. DoHibernationState: SHA-256 Digest, Durable Commit Evidence & Identity Binding (B12, B13, B14)
+// =========================================================================
+
+let testDoHibernationAndDurableAdmission () : int =
+    let mutable fails = 0
+
+    // B14: Verify SHA-256("abc") NIST FIPS 180-4 vector (BA7816BF ... F20015AD)
+    let abc = strToOctets "abc"
+    match WsChannels.computePayloadSha256 (View.asReadOnly (View.ofArray abc)) 0 3 with
+    | Ok d ->
+        if d.W0 <> 0xBA7816BF || d.W7 <> 0xF20015AD then fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    match WsChannels.createDoAttachment 9001 7 42 108 3 with
+    | Error _ -> fails <- fails + 1
+    | Ok att ->
+        // 1. Attachment 40-byte round-trip + corrupt magic rejection
+        let attBuf : int array = Array.zeroCreate 64
+        let attV = View.ofArray attBuf
+        let cSer = WsChannels.serializeDoAttachment att attV (Faults.create 64)
+        if Faults.isFaulted cSer || cSer.Offset <> 40 then fails <- fails + 1
+        let (desRes, cDes) = WsChannels.deserializeDoAttachment (View.asReadOnly attV) (Faults.create cSer.Offset)
+        match desRes with
+        | Ok restored ->
+            if Faults.isFaulted cDes || restored.SessionId <> 9001 || restored.IncarnationEpoch <> 7
+               || restored.LastAckedSeq <> 42 || restored.PendingReceiptId <> 108 || restored.SubprotocolTag <> 3 then
+                fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+        attBuf.[0] <- 0
+        let (badDes, badCur) = WsChannels.deserializeDoAttachment (View.asReadOnly attV) (Faults.create cSer.Offset)
+        match badDes with
+        | Error FaultKind.FaultInvalidSyntax -> if not (Faults.isFaulted badCur) then fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        // 2. Stateless DO auto-response matching
+        let reqPing = strToOctets "ping"
+        let reqOther = strToOctets "work"
+        let respPong = strToOctets "pong"
+        let autoDst : int array = Array.zeroCreate 16
+        let autoDstV = View.ofArray autoDst
+        let (m1, ac1) = WsChannels.matchAutoResponse (View.asReadOnly (View.ofArray reqPing)) 0 4 (View.asReadOnly (View.ofArray reqPing)) 0 4 (View.asReadOnly (View.ofArray respPong)) 0 4 autoDstV (Faults.create 16)
+        match m1 with
+        | DoAutoMatched -> if ac1.Offset <> 4 || not (roEqualsAscii (View.asReadOnly autoDstV) 0 4 "pong") then fails <- fails + 1
+        | DoAutoNoMatch -> fails <- fails + 1
+        let (m2, ac2) = WsChannels.matchAutoResponse (View.asReadOnly (View.ofArray reqOther)) 0 4 (View.asReadOnly (View.ofArray reqPing)) 0 4 (View.asReadOnly (View.ofArray respPong)) 0 4 autoDstV (Faults.create 16)
+        match m2 with
+        | DoAutoNoMatch -> if ac2.Offset <> 0 then fails <- fails + 1
+        | DoAutoMatched -> fails <- fails + 1
+
+        // 3. B12 & B13: Wire FrameReceived vs Authoritative Durable Commit Evidence & Prior Identity Binding
+        let payA = strToOctets "commit-order-A"
+        let payB = strToOctets "commit-order-B"
+        match WsChannels.observeFrameReceived att 43 (View.asReadOnly (View.ofArray payA)) 0 payA.Length,
+              WsChannels.observeFrameReceived att 44 (View.asReadOnly (View.ofArray payB)) 0 payB.Length with
+        | Ok frameA, Ok frameB ->
+            // Wire observation alone NEVER mutates LastAckedSeq or produces DoAccepted!
+            if att.LastAckedSeq <> 42 || frameA.FrameSeq <> 43 || WsChannels.digestsEqual frameA.PayloadDigest frameB.PayloadDigest then
+                fails <- fails + 1
+
+            // B12: Without durable storage commit evidence (Committed=false), MUST reject with DoNotCommitted and leave att unchanged!
+            let (outUncommitted, attStill42) = WsChannels.evaluateDurableAdmission att frameA 500 (WsChannels.noPriorCommit ()) (WsChannels.noCommitEvidence ()) false
+            match outUncommitted with
+            | DoRejected DoNotCommitted ->
+                if attStill42.LastAckedSeq <> 42 || attStill42.PendingReceiptId <> 108 then fails <- fails + 1
+            | _ -> fails <- fails + 1
+
+            // B12: Mismatched commit evidence (wrong digest, wrong session, wrong incarnation) rejected
+            let badEv : DoDurableCommitEvidence = {
+                SessionId = 9001
+                IncarnationEpoch = 7
+                MessageId = 500
+                PayloadDigest = frameB.PayloadDigest
+                CommitSeq = 43
+                ReceiptId = 777
+                Committed = true
+            }
+            let (outBadEv, attStill42b) = WsChannels.evaluateDurableAdmission att frameA 500 (WsChannels.noPriorCommit ()) badEv false
+            match outBadEv with
+            | DoRejected DoIdentityConflict -> if attStill42b.LastAckedSeq <> 42 then fails <- fails + 1
+            | _ -> fails <- fails + 1
+
+            let wrongSessEv : DoDurableCommitEvidence = {
+                SessionId = 9999
+                IncarnationEpoch = 7
+                MessageId = 500
+                PayloadDigest = frameA.PayloadDigest
+                CommitSeq = 43
+                ReceiptId = 777
+                Committed = true
+            }
+            let (outWrongSess, attStill42c) = WsChannels.evaluateDurableAdmission att frameA 500 (WsChannels.noPriorCommit ()) wrongSessEv false
+            match outWrongSess with
+            | DoRejected DoWrongIncarnation -> if attStill42c.LastAckedSeq <> 42 then fails <- fails + 1
+            | _ -> fails <- fails + 1
+
+            let wrongIncEv : DoDurableCommitEvidence = {
+                SessionId = 9001
+                IncarnationEpoch = 9
+                MessageId = 500
+                PayloadDigest = frameA.PayloadDigest
+                CommitSeq = 43
+                ReceiptId = 777
+                Committed = true
+            }
+            let (outWrongInc, attStill42d) = WsChannels.evaluateDurableAdmission att frameA 500 (WsChannels.noPriorCommit ()) wrongIncEv false
+            match outWrongInc with
+            | DoRejected DoWrongIncarnation -> if attStill42d.LastAckedSeq <> 42 then fails <- fails + 1
+            | _ -> fails <- fails + 1
+
+            // B12: Authoritative durable storage commit evidence -> DoAccepted + advances LastAckedSeq
+            let goodEv : DoDurableCommitEvidence = {
+                SessionId = 9001
+                IncarnationEpoch = 7
+                MessageId = 500
+                PayloadDigest = frameA.PayloadDigest
+                CommitSeq = 43
+                ReceiptId = 777
+                Committed = true
+            }
+            let (outAcc, att2) = WsChannels.evaluateDurableAdmission att frameA 500 (WsChannels.noPriorCommit ()) goodEv false
+            match outAcc with
+            | DoAccepted rec1 ->
+                if rec1.MessageId <> 500 || rec1.ReceiptId <> 777 || rec1.SessionId <> 9001 || rec1.IncarnationEpoch <> 7
+                   || att2.LastAckedSeq <> 43 || att2.PendingReceiptId <> 777 then
+                    fails <- fails + 1
+
+                let priorRec : DoPriorCommitRecord = {
+                    HasPriorCommit = true
+                    PriorSessionId = 9001
+                    PriorIncarnationEpoch = 7
+                    PriorMessageId = 500
+                    PriorPayloadDigest = rec1.PayloadDigest
+                    PriorReceiptId = 777
+                }
+
+                // B13: Reconnect after hibernation incarnation advance (epoch 7 -> 8):
+                // duplicate retry returns ORIGINAL receipt identity (Epoch=7, ReceiptId=777), NOT fabricated from epoch 8!
+                match WsChannels.advanceDoIncarnation att2 8 with
+                | Error _ -> fails <- fails + 1
+                | Ok attEpoch8 ->
+                    match WsChannels.observeFrameReceived attEpoch8 45 (View.asReadOnly (View.ofArray payA)) 0 payA.Length with
+                    | Error _ -> fails <- fails + 1
+                    | Ok frameAReconnect ->
+                        let (outDup, attAfterDup) = WsChannels.evaluateDurableAdmission attEpoch8 frameAReconnect 500 priorRec (WsChannels.noCommitEvidence ()) false
+                        match outDup with
+                        | DoAlreadyAccepted recDup ->
+                            if recDup.MessageId <> 500 || recDup.ReceiptId <> 777 || recDup.SessionId <> 9001
+                               || recDup.IncarnationEpoch <> 7 || attAfterDup.LastAckedSeq <> 43 then
+                                fails <- fails + 1
+                        | _ -> fails <- fails + 1
+
+                        // B13: Cross-session prior commit cannot be replayed into session 9001 -> DoIdentityConflict
+                        let crossSessionPrior : DoPriorCommitRecord = {
+                            HasPriorCommit = true
+                            PriorSessionId = 9999
+                            PriorIncarnationEpoch = 7
+                            PriorMessageId = 500
+                            PriorPayloadDigest = rec1.PayloadDigest
+                            PriorReceiptId = 777
+                        }
+                        let (outCross, _) = WsChannels.evaluateDurableAdmission attEpoch8 frameAReconnect 500 crossSessionPrior (WsChannels.noCommitEvidence ()) false
+                        match outCross with
+                        | DoRejected DoIdentityConflict -> ()
+                        | _ -> fails <- fails + 1
+
+                    // Stale wire frame from epoch 7 rejected by epoch 8 -> DoWrongIncarnation
+                    let (outStale, _) = WsChannels.evaluateDurableAdmission attEpoch8 frameA 501 (WsChannels.noPriorCommit ()) goodEv false
+                    match outStale with
+                    | DoRejected DoWrongIncarnation -> ()
+                    | _ -> fails <- fails + 1
+
+                // Same MessageId with different payload -> DoIdentityConflict
+                let (outConflict, _) = WsChannels.evaluateDurableAdmission att2 frameB 500 priorRec (WsChannels.noCommitEvidence ()) false
+                match outConflict with
+                | DoRejected DoIdentityConflict -> ()
+                | _ -> fails <- fails + 1
+
+                // Epoch downgrade rejected & closing actor rejected
+                match WsChannels.advanceDoIncarnation att2 6 with | Error WsInvalidState -> () | _ -> fails <- fails + 1
+                let (outClosing, _) = WsChannels.evaluateDurableAdmission att2 frameB 502 (WsChannels.noPriorCommit ()) (WsChannels.noCommitEvidence ()) true
+                match outClosing with | DoRejected DoClosing -> () | _ -> fails <- fails + 1
+            | _ -> fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+    fails
+
+// =========================================================================
+// 8. WrenHelloBridge over WsBareWireChannel + Exact Signed 64-bit Decoding (B15, B16)
+// =========================================================================
+
+let testWrenHelloOverBareWireAndSignedI64 () : int =
+    let mutable fails = 0
+
+    // B15: Direct signed 64-bit round-trip for -17, -1, and INT64_MIN (-9223372036854775808)
+    let minI64 = (-9223372036854775807) - 1
+    let i64Buf : int array = Array.zeroCreate 16
+    let i64V = View.ofArray i64Buf
+    let cNeg17 = WsChannels.encodeWrenCommandInto (WrenAdjust (-17)) i64V (Faults.create 16)
+    match WsChannels.decodeWrenCommand (View.asReadOnly i64V) 0 cNeg17.Offset with
+    | Ok (WrenAdjust v) -> if v <> -17 then fails <- fails + 1
+    | _ -> fails <- fails + 1
+    let cNeg1 = WsChannels.encodeWrenCommandInto (WrenAdjust (-1)) i64V (Faults.create 16)
+    match WsChannels.decodeWrenCommand (View.asReadOnly i64V) 0 cNeg1.Offset with
+    | Ok (WrenAdjust v) -> if v <> -1 then fails <- fails + 1
+    | _ -> fails <- fails + 1
+    let cMin = WsChannels.encodeWrenCommandInto (WrenAdjust minI64) i64V (Faults.create 16)
+    match WsChannels.decodeWrenCommand (View.asReadOnly i64V) 0 cMin.Offset with
+    | Ok (WrenAdjust v) -> if v <> minI64 then fails <- fails + 1
+    | _ -> fails <- fails + 1
+
+    // B16: Full WrenHello round-trip strictly over WsBareWireChannel (BareEnvelopeFramer + anti-replay)
+    match WsFrameCodec.createConfig WsRole.WsServer 512 512,
+          WsFrameCodec.createConfig WsRole.WsClient 512 512,
+          BareEnvelopeFramer.createConfig 256 PqAuthAlgorithm.PqAuthNone true with
+    | Ok srvCfg, Ok cliCfg, Ok bareCfg ->
+        let wire : int array = Array.zeroCreate 1024
+        let wireV = View.ofArray wire
+        let ce0 = WsFrameCodec.createEncodeState WsRole.WsClient
+        let r1 = WsChannels.encodeWrenCommandBareWsInto ce0 0x10203040 bareCfg 100 1 (WrenAdjust 42) wireV (Faults.create 1024)
+        let r2 = match r1 with | Ok (ce, c) -> WsChannels.encodeWrenCommandBareWsInto ce 0x50607080 bareCfg 100 2 (WrenAdjust (-17)) wireV c | Error e -> Error e
+        let r3 = match r2 with | Ok (ce, c) -> WsChannels.encodeWrenCommandBareWsInto ce 0x11112222 bareCfg 100 3 WrenMaximize wireV c | Error e -> Error e
+        let r4 = match r3 with | Ok (ce, c) -> WsChannels.encodeWrenCommandBareWsInto ce 0x33334444 bareCfg 100 4 WrenRestore wireV c | Error e -> Error e
+        let r5 = match r4 with | Ok (ce, c) -> WsChannels.encodeWrenCommandBareWsInto ce 0x44445555 bareCfg 100 5 WrenReset wireV c | Error e -> Error e
+        let r6 = match r5 with | Ok (ce, c) -> WsChannels.encodeWrenCommandBareWsInto ce 0x55556666 bareCfg 100 6 WrenClose wireV c | Error e -> Error e
+
+        let emptyPk : int array = Array.zeroCreate 0
+        let emptyPkRo = View.asReadOnly (View.ofArray emptyPk)
+        let srvPay : int array = Array.zeroCreate 256
+        let srvPayV = View.ofArray srvPay
+        let srvBare : int array = Array.zeroCreate 300
+        let srvBareV = View.ofArray srvBare
+        let cliWire : int array = Array.zeroCreate 256
+        let cliWireV = View.ofArray cliWire
+        let cliPay : int array = Array.zeroCreate 256
+        let cliPayV = View.ofArray cliPay
+        let cliBare : int array = Array.zeroCreate 300
+        let cliBareV = View.ofArray cliBare
+
+        match r6 with
+        | Error _ -> fails <- fails + 1
+        | Ok (_, endCur) ->
+            let wireRo = View.asReadOnly wireV
+            let mutable cur = Faults.create endCur.Offset
+            let mutable srvWsSt = WsFrameCodec.createDecodeState ()
+            let mutable srvChanSt = WsChannels.createBareChannelState ()
+            let mutable srvWin = BareEnvelopeFramer.createReplayWindow ()
+            let mutable cliWsSt = WsFrameCodec.createDecodeState ()
+            let mutable cliChanSt = WsChannels.createBareChannelState ()
+            let mutable cliWin = BareEnvelopeFramer.createReplayWindow ()
+            let mutable srvEnc = WsFrameCodec.createEncodeState WsRole.WsServer
+            let mutable counter = 0
+            let mutable closedFlag = false
+            let mutable stepIdx = 0
+
+            while cur.Offset < cur.Limit && Faults.isOk cur do
+                let (outc, sw1, sc1, swin1, cur1) =
+                    WsChannels.stepReceiveWrenCommand srvCfg bareCfg srvWsSt srvChanSt srvWin emptyPkRo wireRo cur srvPayV srvBareV
+                srvWsSt <- sw1
+                srvChanSt <- sc1
+                srvWin <- swin1
+                cur <- cur1
+                match outc with
+                | WrenCmdReceived (cmd, hdr) ->
+                    stepIdx <- stepIdx + 1
+                    // B15: Assert decoded command & intermediate counter directly!
+                    if stepIdx = 1 && cmd <> WrenAdjust 42 then fails <- fails + 1
+                    if stepIdx = 2 && cmd <> WrenAdjust (-17) then fails <- fails + 1
+                    if hdr.SeqNo <> stepIdx then fails <- fails + 1
+                    let (nextCounter, ev, shouldClose) = WsChannels.applyWrenCommand counter cmd
+                    counter <- nextCounter
+                    if stepIdx = 1 && counter <> 42 then fails <- fails + 1
+                    if stepIdx = 2 && counter <> 25 then fails <- fails + 1
+                    if shouldClose then closedFlag <- true
+                    match WsChannels.encodeWrenEventBareWsInto srvEnc 0 bareCfg 100 stepIdx ev cliWireV (Faults.create 256) with
+                    | Error _ -> fails <- fails + 1
+                    | Ok (se1, evCur) ->
+                        srvEnc <- se1
+                        let (cOut, cw1, cc1, cwin1, ccur1) =
+                            WsChannels.stepReceiveWrenEvent cliCfg bareCfg cliWsSt cliChanSt cliWin emptyPkRo (View.asReadOnly cliWireV) (Faults.create evCur.Offset) cliPayV cliBareV
+                        cliWsSt <- cw1
+                        cliChanSt <- cc1
+                        cliWin <- cwin1
+                        if Faults.isFaulted ccur1 then fails <- fails + 1
+                        match cOut with
+                        | WrenEvReceived (decEv, evHdr) ->
+                            if evHdr.SeqNo <> stepIdx then fails <- fails + 1
+                            if stepIdx = 1 && decEv <> WrenCounterChanged 42 then fails <- fails + 1
+                            if stepIdx = 2 && decEv <> WrenCounterChanged 25 then fails <- fails + 1
+                            if stepIdx = 3 && decEv <> WrenAcknowledged then fails <- fails + 1
+                            if stepIdx = 4 && decEv <> WrenAcknowledged then fails <- fails + 1
+                            if stepIdx = 5 && decEv <> WrenCounterChanged 0 then fails <- fails + 1
+                            if stepIdx = 6 && decEv <> WrenAcknowledged then fails <- fails + 1
+                        | _ -> fails <- fails + 1
+                | _ -> fails <- fails + 1
+
+            if stepIdx <> 6 || counter <> 0 || not closedFlag || srvWin.HighestSeq <> 6 || cliWin.HighestSeq <> 6 then
+                fails <- fails + 1
+
+        // B16 negative: non-binary Text frame rejected on WrenHello channel with WsChannelNonBinaryFrame
+        let txtBuf : int array = Array.zeroCreate 64
+        let txtV = View.ofArray txtBuf
+        let hi = strToOctets "hello"
+        match WsFrameCodec.encodeTextFrameInto (WsFrameCodec.createEncodeState WsRole.WsClient) true 0x11223344 (View.asReadOnly (View.ofArray hi)) 0 5 txtV (Faults.create 64) with
+        | Error _ -> fails <- fails + 1
+        | Ok (_, tc) ->
+            let (badOut, badWs, _, _, badCur) =
+                WsChannels.stepReceiveWrenCommand srvCfg bareCfg (WsFrameCodec.createDecodeState ()) (WsChannels.createBareChannelState ()) (BareEnvelopeFramer.createReplayWindow ()) emptyPkRo (View.asReadOnly txtV) (Faults.create tc.Offset) srvPayV srvBareV
+            match badOut with
+            | WrenCmdFault WsChannelNonBinaryFrame ->
+                if not (Faults.isFaulted badCur) || not (WsFrameCodec.isFaulted badWs) then fails <- fails + 1
+            | _ -> fails <- fails + 1
+
+        // Codec negative controls
+        match WsChannels.decodeWrenCommand (View.asReadOnly (View.ofArray [ 0; 1; 2; 3 ])) 0 4 with | Error FaultKind.FaultInvalidSyntax -> () | _ -> fails <- fails + 1
+        match WsChannels.decodeWrenCommand (View.asReadOnly (View.ofArray [ 1; 99 ])) 0 2 with | Error FaultKind.FaultInvalidSyntax -> () | _ -> fails <- fails + 1
+        match WsChannels.decodeWrenCommand (View.asReadOnly (View.ofArray [ 99 ])) 0 1 with | Error FaultKind.FaultProtocolViolation -> () | _ -> fails <- fails + 1
+    | _ -> fails <- fails + 1
+
+    fails
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let f1 = testHandshakeGoldenDrbgAndCoalesced ()
+    let f2 = testHandshakeNegativesAndRfc8441 ()
+    let f3 = testFramingZeroCopyClosingAndDirectionalPong ()
+    let f4 = testOutboundValidationNegatives ()
+    let f5 = testExactNegativesAndFaultInjection ()
+    let f6 = testWsBareWireChannel ()
+    let f7 = testDoHibernationAndDurableAdmission ()
+    let f8 = testWrenHelloOverBareWireAndSignedI64 ()
+    let total = f1 + f2 + f3 + f4 + f5 + f6 + f7 + f8
+    if total = 0 then
+        Console.writeln $"WebSocketTests: ALL PASSED (hsPosDrbgCoalesced={f1} hsNeg8441={f2} frameZeroCopyClosePong={f3} outboundNeg={f4} exactNegFault={f5} bareWs={f6} doHib={f7} wrenBareI64={f8})"
+        0
+    else
+        Console.ewriteln $"WebSocketTests: FAILED (hsPosDrbgCoalesced={f1} hsNeg8441={f2} frameZeroCopyClosePong={f3} outboundNeg={f4} exactNegFault={f5} bareWs={f6} doHib={f7} wrenBareI64={f8})"
+        1

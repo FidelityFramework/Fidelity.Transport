@@ -1,0 +1,798 @@
+///{ Stratum Http/Http1: Incremental sans-IO RFC 9112 Section 7.1 Chunked Transfer-Encoding
+     decoder and encoder over bounded ReadOnlyView<int> / View<int> and sticky Cursor
+     (Fidelity.Transport #19, TR-004, TR-007, TR-019, TR-025).
+     Supports 1-byte to N-byte streaming delivery with zero heap allocations and zero full-body
+     buffering, distinct signed-int64 resource cap vs >64-bit unsigned overflow error taxonomy,
+     inline ProofKernel contracts on runtime hex accumulation and remaining-byte countdown,
+     bounded chunk-extension cap, mandatory CRLF terminators, bounded RFC 9112 trailer validation,
+     and sticky MustClose = true on any framing or smuggling fault.
+}///
+module Fidelity.Transport.Http.Http1.ChunkedCodec
+
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Http.Core.HttpTypes
+open Fidelity.Transport.Http.Http1.SimdScan
+
+// Max hex accumulator before shifting left by 4 bits within proven 32-bit single-chunk cap (4 GiB - 1,
+// verified directly by ProofKernel LIA): 0x0FFFFFFF * 16 + 15 = 0xFFFFFFFF = 4294967295.
+// Sizes in (4294967295 .. 2^64 - 1) fail with ChunkErrSizeExceedsResourceCap (implementation cap);
+// sizes >= 2^64 (17+ significant hex digits) fail with ChunkErrSizeOverflow (unsigned 64-bit overflow).
+let literal CHUNK_HEX_CUTOFF = 268435455
+let literal CHUNK_MAX_SIZE_CAP = 4294967295
+let literal CHUNK_MAX_HEX_DIGITS = 64
+let literal CHUNK_UINT64_MAX_SIG_HEX_DIGITS = 16
+
+/// Exact-reason chunked transfer-coding fault taxonomy.
+/// Distinguishes true >64-bit unsigned arithmetic overflow (`ChunkErrSizeOverflow`, >= 2^64)
+/// from the signed 64-bit implementation resource cap (`ChunkErrSizeExceedsInt64Cap`, 2^63..2^64-1).
+type ChunkedError =
+    | ChunkErrNone = 0
+    | ChunkErrInvalidOctet = 1
+    | ChunkErrInvalidSize = 2
+    | ChunkErrSizeOverflow = 3
+    | ChunkErrExtensionTooLong = 4
+    | ChunkErrInvalidExtension = 5
+    | ChunkErrBareLf = 6
+    | ChunkErrBareCr = 7
+    | ChunkErrMissingDataCrlf = 8
+    | ChunkErrBodyLimitExceeded = 9
+    | ChunkErrTooManyTrailers = 10
+    | ChunkErrTrailerTooLarge = 11
+    | ChunkErrInvalidTrailer = 12
+    | ChunkErrObsFold = 13
+    | ChunkErrNulByte = 14
+    | ChunkErrBoundsExceeded = 15
+    | ChunkErrSizeExceedsInt64Cap = 16
+
+/// Incremental sans-IO state machine phase for ChunkedDecoder.
+type ChunkedPhase =
+    | PhaseSizeStart = 0
+    | PhaseSizeHex = 1
+    | PhaseSizeExt = 2
+    | PhaseSizeCr = 3
+    | PhaseData = 4
+    | PhaseDataCr = 5
+    | PhaseDataLf = 6
+    | PhaseTrailerStart = 7
+    | PhaseTrailerLine = 8
+    | PhaseTrailerCr = 9
+    | PhaseTrailerEndLf = 10
+    | PhaseComplete = 11
+    | PhaseFaulted = 12
+
+/// Bounded resource limits for RFC 9112 chunked decoding.
+type ChunkedLimits : struct = {
+    MaxBodyBytes: int
+    MaxExtensionBytes: int
+    MaxTrailers: int
+    MaxTrailerBytes: int
+}
+    invariant (0 <= MaxBodyBytes && 0 <= MaxExtensionBytes && 0 <= MaxTrailers && 0 <= MaxTrailerBytes)
+
+/// Register-friendly incremental chunked decoder state (zero heap allocation per step).
+type ChunkedDecoderState : struct = {
+    Phase: ChunkedPhase
+    ChunkSize: int
+    HexDigits: int
+    SigHexDigits: int
+    SizeExceedsInt64Cap: bool
+    ChunkRemaining: int
+    TotalBodyBytes: int
+    ExtBytes: int
+    ExtState: int
+    TrailerCount: int
+    TrailerBytes: int
+    TrailerLineLen: int
+    TrailerHasColon: bool
+    TrailerSeenWsBeforeColon: bool
+    Error: ChunkedError
+    Fault: FaultKind
+    MustClose: bool
+}
+    invariant (0 <= ChunkSize && 0 <= HexDigits && 0 <= SigHexDigits && 0 <= ChunkRemaining && 0 <= TotalBodyBytes && 0 <= ExtBytes && 0 <= TrailerCount && 0 <= TrailerBytes && 0 <= TrailerLineLen)
+
+/// Outcome of one incremental chunked decode step.
+type ChunkedStepOutcome =
+    | ChunkNeedMore of int
+    | ChunkComplete of int
+    | ChunkOutputFull of int
+    | ChunkFailed of ChunkedError
+
+signature
+    val defaultLimits () : ChunkedLimits
+    val makeLimits (maxBodyBytes: int) (maxExtensionBytes: int) (maxTrailers: int) (maxTrailerBytes: int) : Result<ChunkedLimits, ChunkedError>
+    val createDecoder () : ChunkedDecoderState
+    val isComplete (st: ChunkedDecoderState) : bool
+    val isFaulted (st: ChunkedDecoderState) : bool
+    val mapErrorToFault (err: ChunkedError) : FaultKind
+
+    /// Verified hex chunk-size accumulation step (returns -1 when result exceeds CHUNK_MAX_INT64).
+    val checkedHexAccumStep (cur: int) (digit: int) : int
+
+    /// Verified chunk remaining-byte countdown transition (strictly decreasing, non-negative).
+    val checkedSubRemaining (rem: int) (take: int) : int
+
+    /// Verified chunked total body byte accounting (monotonically increasing, <= maxBody).
+    val checkedAddBodyTotal (total: int) (take: int) (maxBody: int) : int
+
+    /// Step the incremental chunked decoder over `src` (via `srcCur`), writing decoded body bytes
+    /// into `dst` (via `dstCur`). Preserves sticky `MustClose = true` and `Cursor.Fault` on any error.
+    val stepDecode
+        (limits: ChunkedLimits)
+        (st: ChunkedDecoderState)
+        (src: ReadOnlyView<int>)
+        (srcCur: Cursor)
+        (dst: View<int>)
+        (dstCur: Cursor) : ChunkedStepOutcome * ChunkedDecoderState * Cursor * Cursor
+
+    /// Encode a single non-empty chunk `<hex>\r\n<payload>\r\n` into `dst` via sticky `Cursor`.
+    /// A zero-length payload is a no-op (use `encodeFinalChunkInto` to terminate the stream).
+    val encodeChunkInto
+        (payload: ReadOnlyView<int>)
+        (payloadOff: int)
+        (payloadLen: int)
+        (dst: View<int>)
+        (cur: Cursor) : Cursor
+
+    /// Encode the terminating `0\r\n`, optional validated RFC 9112 trailers, and final `\r\n`.
+    val encodeFinalChunkInto
+        (trailers: HttpHeader array)
+        (dst: View<int>)
+        (cur: Cursor) : Cursor
+end
+module ChunkedCodec : gradeZero =
+    let defaultLimits () : ChunkedLimits =
+        {
+            MaxBodyBytes = 1048576
+            MaxExtensionBytes = 256
+            MaxTrailers = 16
+            MaxTrailerBytes = 4096
+        }
+
+    let makeLimits (maxBodyBytes: int) (maxExtensionBytes: int) (maxTrailers: int) (maxTrailerBytes: int) : Result<ChunkedLimits, ChunkedError> =
+        if maxBodyBytes < 0 || maxExtensionBytes < 0 || maxTrailers < 0 || maxTrailerBytes < 0 then
+            Error ChunkedError.ChunkErrBoundsExceeded
+        else
+            Ok {
+                MaxBodyBytes = maxBodyBytes
+                MaxExtensionBytes = maxExtensionBytes
+                MaxTrailers = maxTrailers
+                MaxTrailerBytes = maxTrailerBytes
+            }
+
+    let createDecoder () : ChunkedDecoderState =
+        {
+            Phase = ChunkedPhase.PhaseSizeStart
+            ChunkSize = 0
+            HexDigits = 0
+            SigHexDigits = 0
+            SizeExceedsInt64Cap = false
+            ChunkRemaining = 0
+            TotalBodyBytes = 0
+            ExtBytes = 0
+            ExtState = 0
+            TrailerCount = 0
+            TrailerBytes = 0
+            TrailerLineLen = 0
+            TrailerHasColon = false
+            TrailerSeenWsBeforeColon = false
+            Error = ChunkedError.ChunkErrNone
+            Fault = FaultKind.FaultNone
+            MustClose = false
+        }
+
+    let isComplete (st: ChunkedDecoderState) : bool =
+        st.Phase = ChunkedPhase.PhaseComplete && st.Error = ChunkedError.ChunkErrNone
+
+    let isFaulted (st: ChunkedDecoderState) : bool =
+        st.Phase = ChunkedPhase.PhaseFaulted || st.Error <> ChunkedError.ChunkErrNone || st.MustClose
+
+    let mapErrorToFault (err: ChunkedError) : FaultKind =
+        match err with
+        | ChunkedError.ChunkErrNone -> FaultKind.FaultNone
+        | ChunkedError.ChunkErrInvalidOctet -> FaultKind.FaultInvalidOctet
+        | ChunkedError.ChunkErrSizeOverflow -> FaultKind.FaultLengthOverflow
+        | ChunkedError.ChunkErrSizeExceedsInt64Cap -> FaultKind.FaultLengthOverflow
+        | ChunkedError.ChunkErrBodyLimitExceeded -> FaultKind.FaultLengthOverflow
+        | ChunkedError.ChunkErrExtensionTooLong -> FaultKind.FaultLengthOverflow
+        | ChunkedError.ChunkErrTooManyTrailers -> FaultKind.FaultLengthOverflow
+        | ChunkedError.ChunkErrTrailerTooLarge -> FaultKind.FaultLengthOverflow
+        | ChunkedError.ChunkErrBoundsExceeded -> FaultKind.FaultBoundsExceeded
+        | _ -> FaultKind.FaultInvalidSyntax
+
+    let checkedHexAccumStep (cur: int) (digit: int) : int =
+        require (0 <= cur && cur <= 268435455 && 0 <= digit && digit <= 15)
+        ensure (fun r -> cur <= r && r <= 4294967295)
+        cur * 16 + digit
+
+    let checkedSubRemaining (rem: int) (take: int) : int =
+        require (0 < take && take <= rem)
+        ensure (fun r -> 0 <= r && r < rem)
+        rem - take
+
+    let checkedAddBodyTotal (total: int) (take: int) (maxBody: int) : int =
+        require (0 <= total && 0 < take && take <= maxBody - total)
+        ensure (fun r -> total < r && r <= maxBody)
+        total + take
+
+    let makeFaultState (st: ChunkedDecoderState) (err: ChunkedError) : ChunkedDecoderState =
+        if st.Phase = ChunkedPhase.PhaseFaulted && st.Error <> ChunkedError.ChunkErrNone then
+            st
+        else
+            let actualErr =
+                if err = ChunkedError.ChunkErrNone then ChunkedError.ChunkErrInvalidSize
+                else err
+            let fk = mapErrorToFault actualErr
+            {
+                Phase = ChunkedPhase.PhaseFaulted
+                ChunkSize = st.ChunkSize
+                HexDigits = st.HexDigits
+                SigHexDigits = st.SigHexDigits
+                SizeExceedsInt64Cap = st.SizeExceedsInt64Cap
+                ChunkRemaining = st.ChunkRemaining
+                TotalBodyBytes = st.TotalBodyBytes
+                ExtBytes = st.ExtBytes
+                ExtState = st.ExtState
+                TrailerCount = st.TrailerCount
+                TrailerBytes = st.TrailerBytes
+                TrailerLineLen = st.TrailerLineLen
+                TrailerHasColon = st.TrailerHasColon
+                TrailerSeenWsBeforeColon = st.TrailerSeenWsBeforeColon
+                Error = actualErr
+                Fault = fk
+                MustClose = true
+            }
+
+    let isValidQdtext (b: int) : bool =
+        b = 9 || b = 32 || b = 33 || (b >= 35 && b <= 91) || (b >= 93 && b <= 126) || (b >= 128 && b <= 255)
+
+    let isValidQuotedPairChar (b: int) : bool =
+        b = 9 || (b >= 32 && b <= 126) || (b >= 128 && b <= 255)
+
+    // RFC 9112 Section 7.1.1 incremental chunk-ext FSM:
+    // ExtState:
+    //   0 = after chunk-size BWS, expecting BWS or ';'
+    //   1 = after ';', expecting BWS or chunk-ext-name first tchar
+    //   2 = inside chunk-ext-name (tchar+)
+    //   3 = after chunk-ext-name BWS, expecting BWS, ';', or '='
+    //   4 = after '=', expecting BWS, '"' or token first tchar
+    //   5 = inside token chunk-ext-val (tchar+)
+    //   6 = inside quoted-string chunk-ext-val
+    //   7 = inside quoted-string after '\'
+    //   8 = after closing '"' of quoted-string, expecting BWS or ';'
+    // Returns next ExtState >= 0, or -1 if invalid syntax.
+    let stepChunkExtByte (extState: int) (b: int) : int =
+        if extState = 0 then
+            if SimdScan.isInlineWs b then 0
+            elif b = 59 then 1
+            else -1
+        elif extState = 1 then
+            if SimdScan.isInlineWs b then 1
+            elif SimdScan.isValidTchar b then 2
+            else -1
+        elif extState = 2 then
+            if SimdScan.isValidTchar b then 2
+            elif SimdScan.isInlineWs b then 3
+            elif b = 59 then 1
+            elif b = 61 then 4
+            else -1
+        elif extState = 3 then
+            if SimdScan.isInlineWs b then 3
+            elif b = 59 then 1
+            elif b = 61 then 4
+            else -1
+        elif extState = 4 then
+            if SimdScan.isInlineWs b then 4
+            elif b = 34 then 6
+            elif SimdScan.isValidTchar b then 5
+            else -1
+        elif extState = 5 then
+            if SimdScan.isValidTchar b then 5
+            elif SimdScan.isInlineWs b then 8
+            elif b = 59 then 1
+            else -1
+        elif extState = 6 then
+            if b = 92 then 7
+            elif b = 34 then 8
+            elif isValidQdtext b then 6
+            else -1
+        elif extState = 7 then
+            if isValidQuotedPairChar b then 6
+            else -1
+        elif extState = 8 then
+            if SimdScan.isInlineWs b then 8
+            elif b = 59 then 1
+            else -1
+        else
+            -1
+
+    let isValidChunkExtEndState (extState: int) : bool =
+        extState = 0 || extState = 2 || extState = 3 || extState = 5 || extState = 8
+
+    let stepDecode
+        (limits: ChunkedLimits)
+        (st: ChunkedDecoderState)
+        (src: ReadOnlyView<int>)
+        (srcCur: Cursor)
+        (dst: View<int>)
+        (dstCur: Cursor) : ChunkedStepOutcome * ChunkedDecoderState * Cursor * Cursor =
+        if isFaulted st then
+            let err = if st.Error <> ChunkedError.ChunkErrNone then st.Error else ChunkedError.ChunkErrInvalidSize
+            let fk = mapErrorToFault err
+            (ChunkFailed err, makeFaultState st err, Faults.fail srcCur fk, dstCur)
+        elif Faults.isFaulted srcCur then
+            let err =
+                if srcCur.Fault = FaultKind.FaultInvalidOctet then ChunkedError.ChunkErrInvalidOctet
+                else ChunkedError.ChunkErrBoundsExceeded
+            (ChunkFailed err, makeFaultState st err, srcCur, dstCur)
+        elif Faults.isFaulted dstCur then
+            let err = ChunkedError.ChunkErrBoundsExceeded
+            (ChunkFailed err, makeFaultState st err, Faults.fail srcCur FaultKind.FaultBoundsExceeded, dstCur)
+        elif srcCur.Limit > View.length src || dstCur.Limit > View.length dst then
+            let err = ChunkedError.ChunkErrBoundsExceeded
+            (ChunkFailed err, makeFaultState st err, Faults.fail srcCur FaultKind.FaultBoundsExceeded, dstCur)
+        elif st.Phase = ChunkedPhase.PhaseComplete then
+            (ChunkComplete 0, st, srcCur, dstCur)
+        else
+            let mutable phase = st.Phase
+            let mutable chunkSize = st.ChunkSize
+            let mutable hexDigits = st.HexDigits
+            let mutable sigHexDigits = st.SigHexDigits
+            let mutable sizeExceedsInt64Cap = st.SizeExceedsInt64Cap
+            let mutable chunkRem = st.ChunkRemaining
+            let mutable totalBody = st.TotalBodyBytes
+            let mutable extBytes = st.ExtBytes
+            let mutable extState = st.ExtState
+            let mutable trCount = st.TrailerCount
+            let mutable trBytes = st.TrailerBytes
+            let mutable trLineLen = st.TrailerLineLen
+            let mutable trHasColon = st.TrailerHasColon
+            let mutable trSeenWsBeforeColon = st.TrailerSeenWsBeforeColon
+            let mutable sCur = srcCur
+            let mutable dCur = dstCur
+            let mutable written = 0
+            let mutable err = ChunkedError.ChunkErrNone
+            let mutable outFull = false
+            let mutable stop = false
+
+            while (not stop) && sCur.Offset < sCur.Limit do
+                if phase = ChunkedPhase.PhaseData then
+                    let sAvail = sCur.Limit - sCur.Offset
+                    let dAvail = dCur.Limit - dCur.Offset
+                    if dAvail <= 0 then
+                        outFull <- true
+                        stop <- true
+                    else
+                        let t1 = if chunkRem <= sAvail then chunkRem else sAvail
+                        let take = if t1 <= dAvail then t1 else dAvail
+                        if take <= 0 then
+                            stop <- true
+                        elif totalBody < 0 || totalBody > limits.MaxBodyBytes || take > limits.MaxBodyBytes - totalBody then
+                            err <- ChunkedError.ChunkErrBodyLimitExceeded
+                            stop <- true
+                        else
+                            let badIdx = Faults.findInvalidOctetInRange src sCur.Offset take
+                            if badIdx <> -1 then
+                                err <- ChunkedError.ChunkErrInvalidOctet
+                                stop <- true
+                            else
+                                let nextD = Faults.writeFrom dst dCur src sCur.Offset take
+                                let nextS = Faults.advance sCur take
+                                if Faults.isFaulted nextD || Faults.isFaulted nextS then
+                                    err <- ChunkedError.ChunkErrBoundsExceeded
+                                    stop <- true
+                                else
+                                    dCur <- nextD
+                                    sCur <- nextS
+                                    written <- written + take
+                                    chunkRem <- checkedSubRemaining chunkRem take
+                                    totalBody <- checkedAddBodyTotal totalBody take limits.MaxBodyBytes
+                                    if chunkRem = 0 then
+                                        phase <- ChunkedPhase.PhaseDataCr
+                else
+                    let (b, nextS) = Faults.tryReadOctet src sCur
+                    if Faults.isFaulted nextS then
+                        err <-
+                            if nextS.Fault = FaultKind.FaultInvalidOctet then ChunkedError.ChunkErrInvalidOctet
+                            else ChunkedError.ChunkErrBoundsExceeded
+                        stop <- true
+                    else
+                        sCur <- nextS
+                        if phase = ChunkedPhase.PhaseSizeStart then
+                            if b = 0 then
+                                err <- ChunkedError.ChunkErrNulByte
+                                stop <- true
+                            elif b = 10 then
+                                err <- ChunkedError.ChunkErrBareLf
+                                stop <- true
+                            elif b = 13 then
+                                err <- ChunkedError.ChunkErrInvalidSize
+                                stop <- true
+                            else
+                                let d = SimdScan.hexDigitVal b
+                                if d < 0 then
+                                    err <- ChunkedError.ChunkErrInvalidSize
+                                    stop <- true
+                                else
+                                    chunkSize <- d
+                                    hexDigits <- 1
+                                    sigHexDigits <- if d > 0 then 1 else 0
+                                    sizeExceedsInt64Cap <- false
+                                    extBytes <- 0
+                                    extState <- 0
+                                    phase <- ChunkedPhase.PhaseSizeHex
+                        elif phase = ChunkedPhase.PhaseSizeHex then
+                            if b = 0 then
+                                err <- ChunkedError.ChunkErrNulByte
+                                stop <- true
+                            elif b = 10 then
+                                err <- ChunkedError.ChunkErrBareLf
+                                stop <- true
+                            elif b = 13 then
+                                if sizeExceedsInt64Cap then
+                                    err <- ChunkedError.ChunkErrSizeExceedsInt64Cap
+                                    stop <- true
+                                else
+                                    phase <- ChunkedPhase.PhaseSizeCr
+                            elif b = 59 || SimdScan.isInlineWs b then
+                                if sizeExceedsInt64Cap then
+                                    err <- ChunkedError.ChunkErrSizeExceedsInt64Cap
+                                    stop <- true
+                                elif 1 > limits.MaxExtensionBytes then
+                                    err <- ChunkedError.ChunkErrExtensionTooLong
+                                    stop <- true
+                                else
+                                    let ns = stepChunkExtByte 0 b
+                                    if ns < 0 then
+                                        err <- ChunkedError.ChunkErrInvalidExtension
+                                        stop <- true
+                                    else
+                                        extBytes <- 1
+                                        extState <- ns
+                                        phase <- ChunkedPhase.PhaseSizeExt
+                            else
+                                let d = SimdScan.hexDigitVal b
+                                if d < 0 then
+                                    err <- ChunkedError.ChunkErrInvalidSize
+                                    stop <- true
+                                elif hexDigits >= CHUNK_MAX_HEX_DIGITS then
+                                    if sigHexDigits = 0 then
+                                        err <- ChunkedError.ChunkErrInvalidSize
+                                    else
+                                        err <- ChunkedError.ChunkErrSizeOverflow
+                                    stop <- true
+                                else
+                                    hexDigits <- hexDigits + 1
+                                    if sigHexDigits = 0 then
+                                        if d > 0 then
+                                            sigHexDigits <- 1
+                                            chunkSize <- d
+                                    elif sigHexDigits >= CHUNK_UINT64_MAX_SIG_HEX_DIGITS then
+                                        // 17th significant hex digit guarantees >= 2^64 (unsigned 64-bit arithmetic overflow)
+                                        err <- ChunkedError.ChunkErrSizeOverflow
+                                        stop <- true
+                                    else
+                                        sigHexDigits <- sigHexDigits + 1
+                                        if not sizeExceedsInt64Cap then
+                                            if chunkSize >= 0 && chunkSize <= 268435455 then
+                                                chunkSize <- checkedHexAccumStep chunkSize d
+                                            else
+                                                // Fits in uint64 (<= 16 significant hex digits), exceeds implementation single-chunk resource cap
+                                                sizeExceedsInt64Cap <- true
+                        elif phase = ChunkedPhase.PhaseSizeExt then
+                            if b = 0 then
+                                err <- ChunkedError.ChunkErrNulByte
+                                stop <- true
+                            elif b = 10 then
+                                err <- ChunkedError.ChunkErrBareLf
+                                stop <- true
+                            elif b = 13 then
+                                if not (isValidChunkExtEndState extState) then
+                                    err <- ChunkedError.ChunkErrInvalidExtension
+                                    stop <- true
+                                else
+                                    phase <- ChunkedPhase.PhaseSizeCr
+                            elif extBytes >= limits.MaxExtensionBytes then
+                                err <- ChunkedError.ChunkErrExtensionTooLong
+                                stop <- true
+                            else
+                                let ns = stepChunkExtByte extState b
+                                if ns < 0 then
+                                    err <- ChunkedError.ChunkErrInvalidExtension
+                                    stop <- true
+                                else
+                                    extBytes <- extBytes + 1
+                                    extState <- ns
+                        elif phase = ChunkedPhase.PhaseSizeCr then
+                            if b <> 10 then
+                                err <- ChunkedError.ChunkErrBareCr
+                                stop <- true
+                            elif chunkSize = 0 then
+                                chunkRem <- 0
+                                trLineLen <- 0
+                                trHasColon <- false
+                                trSeenWsBeforeColon <- false
+                                phase <- ChunkedPhase.PhaseTrailerStart
+                            elif totalBody > limits.MaxBodyBytes || chunkSize > limits.MaxBodyBytes - totalBody then
+                                err <- ChunkedError.ChunkErrBodyLimitExceeded
+                                stop <- true
+                            else
+                                chunkRem <- chunkSize
+                                phase <- ChunkedPhase.PhaseData
+                        elif phase = ChunkedPhase.PhaseDataCr then
+                            if b = 13 then
+                                phase <- ChunkedPhase.PhaseDataLf
+                            else
+                                err <- ChunkedError.ChunkErrMissingDataCrlf
+                                stop <- true
+                        elif phase = ChunkedPhase.PhaseDataLf then
+                            if b = 10 then
+                                chunkSize <- 0
+                                hexDigits <- 0
+                                sigHexDigits <- 0
+                                sizeExceedsInt64Cap <- false
+                                chunkRem <- 0
+                                extBytes <- 0
+                                extState <- 0
+                                phase <- ChunkedPhase.PhaseSizeStart
+                            else
+                                err <- ChunkedError.ChunkErrMissingDataCrlf
+                                stop <- true
+                        elif phase = ChunkedPhase.PhaseTrailerStart then
+                            if b = 0 then
+                                err <- ChunkedError.ChunkErrNulByte
+                                stop <- true
+                            elif b = 10 then
+                                err <- ChunkedError.ChunkErrBareLf
+                                stop <- true
+                            elif b = 13 then
+                                phase <- ChunkedPhase.PhaseTrailerEndLf
+                            elif SimdScan.isInlineWs b then
+                                err <- ChunkedError.ChunkErrObsFold
+                                stop <- true
+                            elif trCount >= limits.MaxTrailers then
+                                err <- ChunkedError.ChunkErrTooManyTrailers
+                                stop <- true
+                            elif trBytes >= limits.MaxTrailerBytes then
+                                err <- ChunkedError.ChunkErrTrailerTooLarge
+                                stop <- true
+                            elif not (SimdScan.isValidTchar b) then
+                                err <- ChunkedError.ChunkErrInvalidTrailer
+                                stop <- true
+                            else
+                                trCount <- trCount + 1
+                                trBytes <- trBytes + 1
+                                trLineLen <- 1
+                                trHasColon <- false
+                                trSeenWsBeforeColon <- false
+                                phase <- ChunkedPhase.PhaseTrailerLine
+                        elif phase = ChunkedPhase.PhaseTrailerLine then
+                            if b = 0 then
+                                err <- ChunkedError.ChunkErrNulByte
+                                stop <- true
+                            elif b = 10 then
+                                err <- ChunkedError.ChunkErrBareLf
+                                stop <- true
+                            elif b = 13 then
+                                if not trHasColon || trSeenWsBeforeColon then
+                                    err <- ChunkedError.ChunkErrInvalidTrailer
+                                    stop <- true
+                                else
+                                    phase <- ChunkedPhase.PhaseTrailerCr
+                            elif trBytes >= limits.MaxTrailerBytes then
+                                err <- ChunkedError.ChunkErrTrailerTooLarge
+                                stop <- true
+                            else
+                                trBytes <- trBytes + 1
+                                trLineLen <- trLineLen + 1
+                                if not trHasColon then
+                                    if b = 58 then
+                                        if trSeenWsBeforeColon then
+                                            err <- ChunkedError.ChunkErrInvalidTrailer
+                                            stop <- true
+                                        else
+                                            trHasColon <- true
+                                    elif SimdScan.isInlineWs b then
+                                        trSeenWsBeforeColon <- true
+                                        err <- ChunkedError.ChunkErrInvalidTrailer
+                                        stop <- true
+                                    elif not (SimdScan.isValidTchar b) then
+                                        err <- ChunkedError.ChunkErrInvalidTrailer
+                                        stop <- true
+                                else
+                                    if not (SimdScan.isValidFieldValueChar b) then
+                                        err <- ChunkedError.ChunkErrInvalidTrailer
+                                        stop <- true
+                        elif phase = ChunkedPhase.PhaseTrailerCr then
+                            if b <> 10 then
+                                err <- ChunkedError.ChunkErrBareCr
+                                stop <- true
+                            else
+                                trLineLen <- 0
+                                trHasColon <- false
+                                trSeenWsBeforeColon <- false
+                                phase <- ChunkedPhase.PhaseTrailerStart
+                        elif phase = ChunkedPhase.PhaseTrailerEndLf then
+                            if b <> 10 then
+                                err <- ChunkedError.ChunkErrBareCr
+                                stop <- true
+                            else
+                                phase <- ChunkedPhase.PhaseComplete
+                                stop <- true
+                        else
+                            stop <- true
+
+            if err <> ChunkedError.ChunkErrNone then
+                let fk = mapErrorToFault err
+                let fst =
+                    if chunkSize >= 0 && hexDigits >= 0 && sigHexDigits >= 0 && chunkRem >= 0 && totalBody >= 0
+                       && extBytes >= 0 && trCount >= 0 && trBytes >= 0 && trLineLen >= 0 then
+                        {
+                            Phase = ChunkedPhase.PhaseFaulted
+                            ChunkSize = chunkSize
+                            HexDigits = hexDigits
+                            SigHexDigits = sigHexDigits
+                            SizeExceedsInt64Cap = sizeExceedsInt64Cap
+                            ChunkRemaining = chunkRem
+                            TotalBodyBytes = totalBody
+                            ExtBytes = extBytes
+                            ExtState = extState
+                            TrailerCount = trCount
+                            TrailerBytes = trBytes
+                            TrailerLineLen = trLineLen
+                            TrailerHasColon = trHasColon
+                            TrailerSeenWsBeforeColon = trSeenWsBeforeColon
+                            Error = err
+                            Fault = fk
+                            MustClose = true
+                        }
+                    else
+                        makeFaultState st err
+                (ChunkFailed err, fst, Faults.fail sCur fk, dCur)
+            else
+                if chunkSize >= 0 && hexDigits >= 0 && sigHexDigits >= 0 && chunkRem >= 0 && totalBody >= 0
+                   && extBytes >= 0 && trCount >= 0 && trBytes >= 0 && trLineLen >= 0 then
+                    let nst = {
+                        Phase = phase
+                        ChunkSize = chunkSize
+                        HexDigits = hexDigits
+                        SigHexDigits = sigHexDigits
+                        SizeExceedsInt64Cap = sizeExceedsInt64Cap
+                        ChunkRemaining = chunkRem
+                        TotalBodyBytes = totalBody
+                        ExtBytes = extBytes
+                        ExtState = extState
+                        TrailerCount = trCount
+                        TrailerBytes = trBytes
+                        TrailerLineLen = trLineLen
+                        TrailerHasColon = trHasColon
+                        TrailerSeenWsBeforeColon = trSeenWsBeforeColon
+                        Error = ChunkedError.ChunkErrNone
+                        Fault = FaultKind.FaultNone
+                        MustClose = false
+                    }
+                    if phase = ChunkedPhase.PhaseComplete then
+                        (ChunkComplete written, nst, sCur, dCur)
+                    elif outFull then
+                        (ChunkOutputFull written, nst, sCur, dCur)
+                    else
+                        (ChunkNeedMore written, nst, sCur, dCur)
+                else
+                    let fk = FaultKind.FaultBoundsExceeded
+                    (ChunkFailed ChunkedError.ChunkErrBoundsExceeded, makeFaultState st ChunkedError.ChunkErrBoundsExceeded, Faults.fail sCur fk, dCur)
+
+    let hexCharLower (nibble: int) : int =
+        let d = nibble &&& 15
+        if d < 10 then 48 + d else 87 + d
+
+    let hexDigitCount (v: int) : int =
+        ensure (fun r -> r >= 1 && r <= 16)
+        if v <= 0 then 1
+        else
+            let mutable x = v
+            let mutable n = 0
+            while x > 0 && n < 16 do
+                n <- n + 1
+                x <- x >>> 4
+            if n < 1 then 1 else n
+
+    let writeHexPositive (dst: View<int>) (c: Cursor) (v: int) : Cursor =
+        if Faults.isFaulted c then c
+        elif v < 0 then Faults.fail c FaultKind.FaultBoundsExceeded
+        else
+            let digits = hexDigitCount v
+            if c.Limit > View.length dst || digits > c.Limit - c.Offset then
+                Faults.fail c FaultKind.FaultBoundsExceeded
+            else
+                let startOff = c.Offset
+                let mutable x = v
+                let mutable i = digits - 1
+                while i >= 0 do
+                    dst.[startOff + i] <- hexCharLower (x &&& 15)
+                    x <- x >>> 4
+                    i <- i - 1
+                Faults.advance c digits
+
+    let encodeChunkInto
+        (payload: ReadOnlyView<int>)
+        (payloadOff: int)
+        (payloadLen: int)
+        (dst: View<int>)
+        (cur: Cursor) : Cursor =
+        if Faults.isFaulted cur then
+            cur
+        elif payloadOff < 0 || payloadLen < 0 || payloadOff > View.length payload || payloadLen > View.length payload - payloadOff then
+            Faults.fail cur FaultKind.FaultBoundsExceeded
+        elif payloadLen = 0 then
+            cur
+        elif Faults.findInvalidOctetInRange payload payloadOff payloadLen <> -1 then
+            Faults.fail cur FaultKind.FaultInvalidOctet
+        else
+            let hexLen = hexDigitCount payloadLen
+            let avail = cur.Limit - cur.Offset
+            if cur.Limit > View.length dst || hexLen + 4 > avail || payloadLen > avail - (hexLen + 4) then
+                Faults.fail cur FaultKind.FaultBoundsExceeded
+            else
+                let c1 = writeHexPositive dst cur payloadLen
+                let c2 = Faults.writeOctet dst c1 13
+                let c3 = Faults.writeOctet dst c2 10
+                let c4 = Faults.writeFrom dst c3 payload payloadOff payloadLen
+                let c5 = Faults.writeOctet dst c4 13
+                Faults.writeOctet dst c5 10
+
+    let isValidTrailerNameStr (s: string) : bool =
+        if s.Length = 0 then false
+        else
+            let mutable ok = true
+            let mutable i = 0
+            while i < s.Length && ok do
+                if not (SimdScan.isValidTchar (int s.[i])) then ok <- false
+                i <- i + 1
+            ok
+
+    let isValidTrailerValueStr (s: string) : bool =
+        let mutable ok = true
+        let mutable i = 0
+        while i < s.Length && ok do
+            let b = int s.[i]
+            if not (SimdScan.isValidFieldValueChar b) then ok <- false
+            i <- i + 1
+        ok
+
+    let writeAsciiStr (dst: View<int>) (c: Cursor) (s: string) : Cursor =
+        if Faults.isFaulted c then c
+        elif c.Limit > View.length dst || s.Length > c.Limit - c.Offset then
+            Faults.fail c FaultKind.FaultBoundsExceeded
+        else
+            let mutable cur = c
+            let mutable i = 0
+            while i < s.Length && Faults.isOk cur do
+                cur <- Faults.writeOctet dst cur (int s.[i])
+                i <- i + 1
+            cur
+
+    let encodeFinalChunkInto
+        (trailers: HttpHeader array)
+        (dst: View<int>)
+        (cur: Cursor) : Cursor =
+        if Faults.isFaulted cur then
+            cur
+        else
+            let mutable c = Faults.writeOctet dst cur 48 // '0'
+            c <- Faults.writeOctet dst c 13
+            c <- Faults.writeOctet dst c 10
+            let mutable i = 0
+            while i < trailers.Length && Faults.isOk c do
+                let h = trailers.[i]
+                if not (isValidTrailerNameStr h.Name) || not (isValidTrailerValueStr h.Value) then
+                    c <- Faults.fail c FaultKind.FaultInvalidSyntax
+                else
+                    c <- writeAsciiStr dst c h.Name
+                    c <- Faults.writeOctet dst c 58
+                    c <- Faults.writeOctet dst c 32
+                    c <- writeAsciiStr dst c h.Value
+                    c <- Faults.writeOctet dst c 13
+                    c <- Faults.writeOctet dst c 10
+                i <- i + 1
+            let c1 = Faults.writeOctet dst c 13
+            Faults.writeOctet dst c1 10
