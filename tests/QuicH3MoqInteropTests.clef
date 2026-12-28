@@ -1,0 +1,1852 @@
+///{ Executable Pure-NTU end-to-end live Quic/Native interop test suite for Fidelity.Transport Issue #47
+     (TR-002, TR-013, TR-017, TR-025).
+     Covers:
+       1. Live Quic/Native <-> Protocols/Moq (moq-00 ALPN) over PQ TLS 1.3 (X25519MLKEM768 + FN-DSA-512):
+          - Negotiated moq-00 ALPN and PQ KEM verification on both endpoints
+          - Bidirectional QUIC control stream (streamId = 0) carrying MoqWireCodec + MoqControlStateMachine
+            CLIENT_SETUP -> SERVER_SETUP -> ANNOUNCE/ANNOUNCE_OK -> SUBSCRIBE/SUBSCRIBE_OK -> FETCH/FETCH_OK -> GOAWAY
+          - Live unidirectional QUIC subgroup streams carrying SUBGROUP_HEADER + sequential objects byte-for-byte
+          - Live RFC 9221 QuicNativeEngine.sendDatagram carrying MoqDataMapper OBJECT_DATAGRAM payloads
+          - Live QUIC RESET_STREAM on subgroup stream A triggering MoqDataMapper.onSubgroupStreamResetChecked
+            while concurrent subgroup stream B delivers subsequent objects uninterrupted
+       2. Live Quic/Native <-> Http/Http3 (h3 ALPN) over PQ TLS 1.3 (X25519MLKEM768 + ML-DSA-65):
+          - Http/Server ServerAlpn & Http/Client h3 ALPN policy/selection/Alt-Svc wiring verification
+          - Negotiated h3 ALPN and PQ KEM verification on both endpoints
+          - Live unidirectional QUIC control (0x00), QPACK encoder (0x02), and QPACK decoder (0x03) streams
+            carrying real H3Connection SETTINGS frames over encrypted 1-RTT QUIC packets
+          - Concurrent bidirectional HTTP/3 request/response streams (streamId = 0 and streamId = 4) carrying
+            HEADERS + streaming DATA chunks + trailing HEADERS (trailers) + QPACK SectionAck
+          - Out-of-order live QUIC packet delivery: hold encrypted QPACK encoder packet while delivering
+            dynamic-table-referencing HTTP/3 request packet first -> H3EventHeadersBlocked -> deliver held
+            encrypted QPACK encoder packet -> H3EventStreamUnblocked with exact zero-copy headers
+       3. Exact-reason negative controls over live Quic/Native:
+          - Mismatched ALPN (client offers moq-00, server accepts only h3) -> TLS no_application_protocol
+            alert (120 / QuicCryptoAlertError 120) and neither endpoint enters ConnEstablished
+          - Malformed HTTP/3 frame (forbidden HTTP/2 PRIORITY 0x02) over live h3 QUIC stream -> exact
+            H3FrameUnexpected (0x0105) + clean QuicNativeEngine application close (0x0105)
+          - Malformed MoQ control frames over live moq-00 QUIC stream:
+            (a) ANNOUNCE before SETUP -> exact MoqControlBeforeSetup + clean application close
+            (b) Corrupt QuicVarInt length prefix -> exact MoqCursorFaulted FaultLengthOverflow + clean application close
+}///
+module Fidelity.Transport.QuicH3MoqInteropTests
+
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Contracts.Stream
+open Fidelity.Transport.Contracts.Lifecycle
+open Fidelity.Transport.Net.Tls.Contracts.TlsContracts
+open Fidelity.Transport.Net.Tls.Native.TlsHandshake
+open Fidelity.Transport.Quic.Contracts.QuicVarInt
+open Fidelity.Transport.Quic.Contracts.QuicTypes
+open Fidelity.Transport.Quic.Native.QuicLossRecovery
+open Fidelity.Transport.Quic.Native.QuicNativeEngine
+open Fidelity.Transport.Http.Core.HttpTypes
+open Fidelity.Transport.Http.Http3.H3Types
+open Fidelity.Transport.Http.Http3.H3FrameCodec
+open Fidelity.Transport.Http.Http3.QpackCodec
+open Fidelity.Transport.Http.Http3.H3Connection
+open Fidelity.Transport.Http.Server.ServerHandles
+open Fidelity.Transport.Http.Server.ServerAlpn
+open Fidelity.Transport.Http.Client.HttpClientTypes
+open Fidelity.Transport.Http.Client.HttpClient
+open Fidelity.Transport.Protocols.Moq.MoqTypes
+open Fidelity.Transport.Protocols.Moq.MoqWireCodec
+open Fidelity.Transport.Protocols.Moq.MoqControlStateMachine
+open Fidelity.Transport.Protocols.Moq.MoqDataMapper
+open Fidelity.Cryptography.Random.Drbg
+open Fidelity.Cryptography.Signature.VerifyContracts
+open Fidelity.Cryptography.Signature.MlDsa
+open Fidelity.Cryptography.Signature.FnDsaFixedPoint
+
+// =========================================================================
+// Shared Helpers & PQ TLS 1.3 Fixtures
+// =========================================================================
+
+let checkCond (cond: bool) (label: string) (fails: int) : int =
+    if cond then fails
+    else
+        Console.writeln ("FAIL: " + label)
+        fails + 1
+
+let fillPattern (arr: int array) (seed: int) : unit =
+    let mutable i = 0
+    while i < arr.Length do
+        arr.[i] <- (i * 37 + seed * 17 + 11) &&& 255
+        i <- i + 1
+
+let hexNibble (b: int) : int =
+    if b >= 48 && b <= 57 then b - 48
+    elif b >= 97 && b <= 102 then b - 87
+    elif b >= 65 && b <= 70 then b - 55
+    else 0
+
+let decodeSignedByteHex512 (hex: string) : int array =
+    let bs = String.toBytes hex
+    let out : int array = Array.zeroCreate 512
+    let mutable i = 0
+    while i < 512 && i * 2 + 1 < bs.Length do
+        let hi = hexNibble bs.[i * 2]
+        let lo = hexNibble bs.[i * 2 + 1]
+        out.[i] <- ((hi <<< 4) ||| lo) - 128
+        i <- i + 1
+    out
+
+let arraysEqualSlice (a: int array) (aOff: int) (b: int array) (bOff: int) (len: int) : bool =
+    if aOff < 0 || bOff < 0 || len < 0 || aOff + len > a.Length || bOff + len > b.Length then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while i < len && ok do
+            if a.[aOff + i] <> b.[bOff + i] then ok <- false
+            i <- i + 1
+        ok
+
+let viewEqualsBytes (v: ReadOnlyView<int>) (off: int) (expected: int array) : bool =
+    if off < 0 || expected.Length < 0 || off + expected.Length > View.length v then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while i < expected.Length && ok do
+            if v.[off + i] <> expected.[i] then ok <- false
+            i <- i + 1
+        ok
+
+let makeEndpoint (port: int) : EndpointAddr =
+    { Kind = EndpointKind.EndpointIpv4; PortOrChannel = port; CidOrNodeId = 0; AddrHi = 0; AddrLo = 0x7F000001 }
+
+let makeTestCid (seed: int) (len: int) : QuicConnectionId =
+    let raw : int array = Array.zeroCreate len
+    fillPattern raw seed
+    match QuicTypes.makeConnectionId (View.asReadOnly (View.ofArray raw)) 0 len with
+    | Ok c -> c
+    | Error _ -> QuicTypes.emptyConnectionId ()
+
+let makeConnectionCfgWithAlpn
+    (role: QuicRole)
+    (group: PqGroup)
+    (sigScheme: PqSigScheme)
+    (verifyMode: TlsVerifyMode)
+    (suite: TlsCipherSuite)
+    (alpn: TlsAlpn)
+    (localCid: QuicConnectionId)
+    (origDcid: QuicConnectionId) : QuicConnectionConfig =
+    let baseTp = QuicTypes.defaultTransportParams ()
+    let tp : QuicTransportParams = {
+        InitialMaxData = 131072
+        InitialMaxStreamDataBidiLocal = 32768
+        InitialMaxStreamDataBidiRemote = 32768
+        InitialMaxStreamDataUni = 32768
+        InitialMaxStreamsBidi = 32
+        InitialMaxStreamsUni = 32
+        MaxIdleTimeoutMs = 30000
+        MaxUdpPayloadSize = 1200
+        AckDelayExponent = 3
+        MaxAckDelayMs = 25
+        ActiveConnectionIdLimit = 4
+        MaxDatagramFrameSize = 1024
+        DisableActiveMigration = false
+        HasOriginalDestinationCid = (role = QuicRole.QuicRoleServer)
+        OriginalDestinationCid = if role = QuicRole.QuicRoleServer then origDcid else baseTp.OriginalDestinationCid
+        HasStatelessResetToken = false
+        StatelessResetToken = baseTp.StatelessResetToken
+        HasPreferredAddress = false
+        PreferredAddress = baseTp.PreferredAddress
+        HasInitialSourceCid = true
+        InitialSourceCid = localCid
+        HasRetrySourceCid = false
+        RetrySourceCid = baseTp.RetrySourceCid
+    }
+    let tlsPol : TlsPolicyConfig = {
+        GroupPolicy = TlsContracts.defaultPqGroupPolicy ()
+        SigPolicy = TlsContracts.defaultPqSigPolicy ()
+        PreferredGroup = group
+        PreferredSigScheme = sigScheme
+        CipherSuite = suite
+        VerifyMode = verifyMode
+        RequireClientAuth = false
+    }
+    {
+        Role = role
+        Version = QuicVersion.QuicV1
+        TransportParams = tp
+        Alpns = QuicTypes.singleAlpnList alpn
+        TlsPolicy = tlsPol
+    }
+
+let makeFnDsa512Fixture () : Option<FnDsaExpandedKey * int array * CtrDrbgState * FnDsaSignScratch> =
+    let f = decodeSignedByteHex512 "817d818481837f80867f82817e807e8282847f847b817e817c817d847a7e7f847f8a7f7d897c828581817d8585788a83828681888782867f817f87837e7c857f7f808380838d807f8785867b7f8083838081807c7c857d8384807e8386788082857d7e7d84808786857d7a7d877e7a8180807d88827e7c7e7f80897f87858580817d837d78817e877c837d7a80807e7b848180847e827e7d7f7d7f7b847e7a7c7e7f8180857d7e827f7f807e8086827b817a7f83827f7c8b7c8486817d827f7c82817c887a7f8382867f857d848187837d857e82868081827f807a7f80847682827c7c867b87808382887e837d807f827f7a77827e80867f817d817e7d7f808582847d7e858882827b7c867d8481827d817e80827f828381837f7f7d817d82867c7f7f837d8279777e7582837d7a87817d7d7d8581827f8083817f82858182817e857f807b7e807c8184847e837e807d7d80808188817c76807d787f817e7f7c7d847a818083837f7b89797e7d848081837c7f7b867779808881857b887d817d817e84797f8178838085817880817b80857f7b868379837a8085808081848681847783807a7c807f84847e7e7f7d87867a7c8a7d7e8384817d7c847f838a8d84897d83828788807e837b7a7f80827a8685837e7c7d847e81877a7c828280807d85817b7c7b7f7b808079838181767a767f7f797e7a82848079817d7a8280877f"
+    let g = decodeSignedByteHex512 "8185848281897a837c8485867b8087807f858981787b787f80857c7e7f847e828288847c8b8680827d807e7885797c7b7d7f7d85817f7f7e8977827c867d7b87847e847c7f77857f7e7e82797e8384818287817d7c7f827c817b858983818079837f867e7f847a7d7e7987877f82827d81847f847d7f867d807e7c7f828a86777d847b7d7683817f8082837f827e7e7783807f7f7d847c8384817a81847c7d8080807d8188867d7f807f758481807d7f7d7e7a7c80818582847c8088837e85757a7880807f7e8083877a85867f83847a7d827c8984827c827d7f807c837e7b82817a7c7f7e7f80787b7f80808182827a807f7580878380817e7c7b7c847d8283847e807d817b817b7e7f7a81827c867c7d7c82817e827c807d8280818182877f837b7e7a7f807d817d837f8282857e7b807d8281827e7c80807d81788181858185857a81807d85817b7e84817c867a7e7c838380857d81877f838177828380817d82877e7e868884827b8186828287817d827c7e8285837d7f828680807b7c7e7f85747d7d7e7e8180827a837c807d84777f797c827d87847b7f877d7d85857f8a7e8385808483817d7f807a8083817784857f7c8780877a7b7f7d84807b8481757d7d84848181837a7c82838289817f7e8285857f81837f8382848183847f82807f81807d83867d8282817e79817f7c82808283807e7e7c7d867e827c838082"
+    let bigF = decodeSignedByteHex512 "a58e8176827a925b838d6387a4597e98926489719b6c62a255627ab9835380a99a72748e9d90788f835a9345778376a389999f906c7a756484878c8f60926b67646385558ca8ac6d6d468492768ba15b877a82bf5c95b07b855c996b6b8e97987e8f76877a7e98818681b06884886b767a988a828d977e8354768b9dad7c91818880576a747e908b977e67748b759b8456b2798879ad7b549992827d7c9b768d9d79919069836ba4857e504f6c7d818b757a6fb26aa5678b54456b77a26f819c7960838d454376544e72658a5689598b4e5e856c8e8e975c50829b60656d8e789c93748e7f9867675c988276847072ac8f696755a971a8ae798f70bd8b875f848b4d73908680687f867b879f63809cc66c616d826a5773677a618b917d76736e4ba77564898245704c986a8aa8b07e6d728b8e64a39b8c909398b07d899f53697eac86ad97a198a48a6085756373909ea5782e8e8a7985d07d6d82828b668d8394798a7cad587b9073819169932d8882906b9c7a9399837989c38f7e93ab6f716c95697c48727672a2948b584f5f8da183527b7374928a5b948b5f80947e70637e346d527c678d6c738b77955677909c8780656575627885897887a28a9185808b726d6c987f7b36a097955e76826c76955e806ac48c7f7f7163679c6faa888e959750898e6f80aaac714f8f8d5a58997972799ca9678791887a7ea4757483ac"
+    let bigG = decodeSignedByteHex512 "64517b848b987d6a4e6694ac968e8c82556a5d9c72637aa496956a649784a57a8a50987a847388b17d94ac6d6d747b726db48297686373b0adaab0839e8648505d646d6691ab7c93687557aea07f878b554d8295627c908d8458768c8c71949a557c67906963907c52a08f9c88517d6f579d92846d8b7c59939a676090856d6146829096c99687786976698a6c9f66899f789094a6659a7e9e6b606da188bd75897f69717d8d868d595f57835d84a88da06b8fb9b74d4f7e4f687592959d82836b5c74a473877a6085697f8ca482725c7f8d967c6e8786787f91976ba067582c66705f7970a28c7ab176827a888d669c4f906b5cad69759c8d8c706680b68e969279626a85a4858f96668b79a9976e906f5e6f979ca99f98b7634676a9a35286b86a7b9f8f797a72636fa2a56e7759837a6e997a839583aa7f8f66624e677ca77680b5714da38a986f546e865d8389918477a34577848d80a065a452606b8f52aa91a77299afc065937b487bb8ac88866ba35b7aa0818c8b9091a12994ab6d84a37d5e5a85718e64628f93807b7a5aa088798f96896970adbf5b7ab48e877577857975b387707fb04b85647a8873a8996c857e616365925d79638b79626ea97e7695743d8c77916f8ac56c81957c8a5da690aa998968a45966b86996828c75619a806e9174ad8fbb5b5f6c858174894f5957537b967b937289657e6a6c584a95"
+    match FnDsaFixedPoint.expandAdmittedSecretKey
+            FnDsa512Param
+            (View.asReadOnly (View.ofArray f))
+            (View.asReadOnly (View.ofArray g))
+            (View.asReadOnly (View.ofArray bigF))
+            (View.asReadOnly (View.ofArray bigG)) with
+    | Error _ -> None
+    | Ok ek ->
+        let pk : int array = Array.zeroCreate 897
+        match FnDsaFixedPoint.exportPublicKeyInto ek FnDsaIpdV1 (View.ofArray pk) with
+        | Error _ -> None
+        | Ok () ->
+            let ent32 : int array = Array.zeroCreate 32
+            let nonce16 : int array = Array.zeroCreate 16
+            fillPattern ent32 31
+            fillPattern nonce16 47
+            let pers = String.toBytes "Fidelity.Transport.QuicH3MoqInteropTests.FnDsa512"
+            match Drbg.ctrDrbgInstantiate true (View.asReadOnly (View.ofArray ent32)) (View.asReadOnly (View.ofArray nonce16)) (View.asReadOnly (View.ofArray pers)) 1024 1024 with
+            | Error _ -> None
+            | Ok drbg ->
+                let sc = FnDsaFixedPoint.createSignScratch FnDsa512Param
+                Some (ek, pk, drbg, sc)
+
+let pumpDirectPair
+    (cli: QuicConnection)
+    (srv: QuicConnection)
+    (cliAddr: EndpointAddr)
+    (srvAddr: EndpointAddr)
+    (nowNs: int)
+    (maxRounds: int) : int * int * int * int =
+    let pkt : int array = Array.zeroCreate 2048
+    let mutable t = nowNs
+    let mutable cliSent = 0
+    let mutable srvSent = 0
+    let mutable errs = 0
+    let mutable round = 0
+    let mutable active = true
+    while round < maxRounds && active && errs = 0 do
+        let mutable progressed = false
+        let mutable cBurst = 0
+        let mutable cMore = true
+        while cMore && cBurst < 16 && errs = 0 do
+            match QuicNativeEngine.pollTransmit cli t (View.ofArray pkt) with
+            | Error _ -> errs <- errs + 1; cMore <- false
+            | Ok 0 -> cMore <- false
+            | Ok n ->
+                cliSent <- cliSent + 1
+                progressed <- true
+                t <- t + 2000000
+                let safeLen = if n >= 0 then n else 0
+                let safeT = if t >= 0 then t else 0
+                let dg : QuicRecvDatagram = { Peer = cliAddr; BufOffset = 0; Len = safeLen; ReceivedAtNs = safeT; Ecn = QuicEcnCodepoint.EcnNotEct }
+                match QuicNativeEngine.handleInput srv (RecvUdpDatagram dg) (View.asReadOnly (View.ofArray pkt)) with
+                | Ok () -> ()
+                | Error _ -> errs <- errs + 1
+                cBurst <- cBurst + 1
+        let mutable sBurst = 0
+        let mutable sMore = true
+        while sMore && sBurst < 16 && errs = 0 do
+            match QuicNativeEngine.pollTransmit srv t (View.ofArray pkt) with
+            | Error _ -> errs <- errs + 1; sMore <- false
+            | Ok 0 -> sMore <- false
+            | Ok n ->
+                srvSent <- srvSent + 1
+                progressed <- true
+                t <- t + 2000000
+                let safeLen = if n >= 0 then n else 0
+                let safeT = if t >= 0 then t else 0
+                let dg : QuicRecvDatagram = { Peer = srvAddr; BufOffset = 0; Len = safeLen; ReceivedAtNs = safeT; Ecn = QuicEcnCodepoint.EcnNotEct }
+                match QuicNativeEngine.handleInput cli (RecvUdpDatagram dg) (View.asReadOnly (View.ofArray pkt)) with
+                | Ok () -> ()
+                | Error _ -> errs <- errs + 1
+                sBurst <- sBurst + 1
+        if not progressed then active <- false
+        round <- round + 1
+    (cliSent, srvSent, errs, t)
+
+let gatherZeroCopyFrame (dst: View<int>) (cur: Cursor) (hdrSrc: ReadOnlyView<int>) (paySrc: ReadOnlyView<int>) (frame: MoqZeroCopyFrame) : Cursor =
+    let c1 = Faults.writeFrom dst cur hdrSrc frame.HeaderOff frame.HeaderLen
+    if frame.PayloadView.Len > 0 then
+        Faults.writeFrom dst c1 paySrc frame.PayloadView.Offset frame.PayloadView.Len
+    else
+        c1
+
+let writeTrackName (dst: View<int>) (off: int) (bytes: int array) : MoqByteSpan =
+    let safeOff = if off >= 0 then off else 0
+    let mutable i = 0
+    while i < bytes.Length && safeOff + i < View.length dst do
+        dst.[safeOff + i] <- bytes.[i]
+        i <- i + 1
+    { Offset = safeOff; Len = bytes.Length }
+
+let buildTwoPartNamespace (dst: View<int>) (p0: int array) (p1: int array) : Option<MoqNamespaceSpan * int> =
+    let src0 = View.asReadOnly (View.ofArray p0)
+    let src1 = View.asReadOnly (View.ofArray p1)
+    let c0 = Faults.create (View.length dst)
+    match MoqWireCodec.encodeNamespaceTuple dst c0 src0 { Offset = 0; Len = p0.Length } with
+    | (Ok c1, _) ->
+        match MoqWireCodec.encodeNamespaceTuple dst c1 src1 { Offset = 0; Len = p1.Length } with
+        | (Ok c2, _) ->
+            match MoqWireCodec.buildNamespaceSpan (View.asReadOnly dst) 2 0 c2.Offset with
+            | Ok ns -> Some (ns, c2.Offset)
+            | Error _ -> None
+        | _ -> None
+    | _ -> None
+
+let writeAndDeliverStream
+    (sender: QuicConnection)
+    (receiver: QuicConnection)
+    (cli: QuicConnection)
+    (srv: QuicConnection)
+    (cliAddr: EndpointAddr)
+    (srvAddr: EndpointAddr)
+    (sid: QuicStreamId)
+    (src: int array)
+    (len: int)
+    (fin: bool)
+    (tNow: int)
+    (rxBuf: int array) : Result<int * bool * int, QuicError> =
+    match QuicNativeEngine.writeStream sender sid (View.asReadOnly (View.ofArray src)) 0 len fin with
+    | Error e -> Error e
+    | Ok written ->
+        if written <> len then Error QuicInternalError
+        else
+            let (_, _, errs, tNext) = pumpDirectPair cli srv cliAddr srvAddr tNow 16
+            if errs <> 0 then Error QuicProtocolViolation
+            else
+                let (got, sawFin) = QuicNativeEngine.readStreamInto receiver sid (View.ofArray rxBuf) 0
+                Ok (got, sawFin, tNext)
+
+let writeStreamChecked
+    (conn: QuicConnection)
+    (sid: QuicStreamId)
+    (src: ReadOnlyView<int>)
+    (off: int)
+    (len: int)
+    (fin: bool)
+    (label: string)
+    (fails: int) : int =
+    match QuicNativeEngine.writeStream conn sid src off len fin with
+    | Ok n when n = len -> fails
+    | _ -> checkCond false ("writeStream exact length: " + label) fails
+
+/// Parses every RFC 9204 section 4.4 QPACK decoder instruction in `buf.[0 .. len-1]`.
+/// Counts Section Acknowledgments (`1xxxxxxx`, 7-bit prefix stream ID) separately from
+/// Stream Cancellations (`01xxxxxx`) and Insert Count Increments (`00xxxxxx`).
+let parseQpackDecoderInstructions
+    (buf: int array)
+    (len: int)
+    (outAckSids: int array) : int * int * bool =
+    let ro = View.asReadOnly (View.ofArray buf)
+    let mutable c = Faults.create len
+    let mutable ackCount = 0
+    let mutable otherCount = 0
+    let mutable ok = len > 0
+    while ok && Faults.remaining c > 0 do
+        let (firstByte, c1) = Faults.tryReadOctet ro c
+        if Faults.isFaulted c1 then
+            ok <- false
+        elif (firstByte &&& 0x80) = 0x80 then
+            // RFC 9204 section 4.4.1 Section Acknowledgment: top bit 0x80 set, 7-bit prefix Stream ID
+            match QpackCodec.decodePrefixInt firstByte 7 ro c1 with
+            | (Ok sid, c2) ->
+                if ackCount < outAckSids.Length then
+                    outAckSids.[ackCount] <- sid
+                ackCount <- ackCount + 1
+                c <- c2
+            | _ -> ok <- false
+        elif (firstByte &&& 0xC0) = 0x40 then
+            // RFC 9204 section 4.4.2 Stream Cancellation: 01xxxxxx, 6-bit prefix Stream ID
+            match QpackCodec.decodePrefixInt firstByte 6 ro c1 with
+            | (Ok _, c2) ->
+                otherCount <- otherCount + 1
+                c <- c2
+            | _ -> ok <- false
+        else
+            // RFC 9204 section 4.4.3 Insert Count Increment: 00xxxxxx, 6-bit prefix Increment
+            match QpackCodec.decodePrefixInt firstByte 6 ro c1 with
+            | (Ok _, c2) ->
+                otherCount <- otherCount + 1
+                c <- c2
+            | _ -> ok <- false
+    (ackCount, otherCount, ok && Faults.remaining c = 0)
+
+// =========================================================================
+// 1. Live Quic/Native <-> Protocols/Moq (moq-00 ALPN) End-to-End Suite
+//    (PQ TLS 1.3 X25519MLKEM768 + FN-DSA-512)
+// =========================================================================
+
+let testLiveQuicMoqEndToEnd () : int =
+    let mutable fails = 0
+    match makeFnDsa512Fixture () with
+    | None -> checkCond false "moq: makeFnDsa512Fixture" fails
+    | Some (ek, pk, drbg, sc) ->
+        let pkRo = View.asReadOnly (View.ofArray pk)
+        let emptyCtx : int array = Array.zeroCreate 0
+        let srvId = ServerFnDsaIdentity (PqSigScheme.SigFnDsa512, TlsCredentialFormat.CredentialRawPublicKeyOnly, pkRo, pkRo, ek, drbg, sc)
+        let cliVerify = PeerVerifyFnDsaAnchor (PqSigScheme.SigFnDsa512, true, pkRo, View.asReadOnly (View.ofArray emptyCtx), 1798000000)
+
+        let cliCid = makeTestCid 10 8
+        let origDcid = makeTestCid 11 8
+        let srvCid = makeTestCid 12 8
+        let cliCfg = makeConnectionCfgWithAlpn QuicRole.QuicRoleClient PqGroup.GroupX25519MlKem768 PqSigScheme.SigFnDsa512 TlsVerifyMode.VerifyFnDsaAnchor TlsCipherSuite.TlsAes256GcmSha384 TlsAlpn.AlpnMoq00 cliCid origDcid
+        let srvCfg = makeConnectionCfgWithAlpn QuicRole.QuicRoleServer PqGroup.GroupX25519MlKem768 PqSigScheme.SigFnDsa512 TlsVerifyMode.VerifyFnDsaAnchor TlsCipherSuite.TlsAes256GcmSha384 TlsAlpn.AlpnMoq00 srvCid origDcid
+        let cliAddr = makeEndpoint 54001
+        let srvAddr = makeEndpoint 4433
+        let sni = String.toBytes "moq.fidelity.dev"
+        let cliRand : int array = Array.zeroCreate 32
+        let srvRand : int array = Array.zeroCreate 32
+        let cliEnt : int array = Array.zeroCreate 96
+        let srvEnt : int array = Array.zeroCreate 64
+        fillPattern cliRand 13
+        fillPattern srvRand 14
+        fillPattern cliEnt 15
+        fillPattern srvEnt 16
+
+        match QuicNativeEngine.createClientConnection cliCfg cliCid origDcid srvAddr (View.asReadOnly (View.ofArray sni)) cliVerify (View.asReadOnly (View.ofArray cliRand)) (View.ofArray cliEnt) CongestionMode.CongestionNewReno 1000000,
+              QuicNativeEngine.createServerConnection srvCfg srvCid cliAddr srvId (View.asReadOnly (View.ofArray srvRand)) (View.asReadOnly (View.ofArray srvEnt)) CongestionMode.CongestionNewReno 1000000 with
+        | Ok cli, Ok srv ->
+            let (cHs, sHs, eHs, t1) = pumpDirectPair cli srv cliAddr srvAddr 2000000 32
+            let mutable tNow = t1
+            fails <- checkCond (eHs = 0 && cHs > 0 && sHs > 0) "moq: PQ QUIC handshake packet exchange" fails
+            fails <- checkCond (QuicNativeEngine.isHandshakeConfirmed cli && QuicNativeEngine.isHandshakeConfirmed srv) "moq: both endpoints handshake confirmed" fails
+            fails <- checkCond (QuicNativeEngine.negotiatedAlpn cli = TlsAlpn.AlpnMoq00 && QuicNativeEngine.negotiatedAlpn srv = TlsAlpn.AlpnMoq00) "moq: negotiated ALPN is moq-00" fails
+            fails <- checkCond (QuicNativeEngine.negotiatedGroup cli = PqGroup.GroupX25519MlKem768 && QuicNativeEngine.negotiatedGroup srv = PqGroup.GroupX25519MlKem768) "moq: negotiated KEM is X25519MLKEM768" fails
+
+            // Open live bidirectional QUIC control stream (streamId = 0)
+            match QuicNativeEngine.openLocalStream cli false,
+                  MoqControlStateMachine.createSession MoqEndpointRole.MoqEndpointClient MoqRole.MoqRolePubSub 64,
+                  MoqControlStateMachine.createSession MoqEndpointRole.MoqEndpointServer MoqRole.MoqRolePubSub 64 with
+            | Ok ctrlSid, Ok mCli0, Ok mSrv0 ->
+                fails <- checkCond (ctrlSid.Value = 0) "moq: control stream is bidi streamId 0" fails
+                let mutable mCli = mCli0
+                let mutable mSrv = mSrv0
+                let txWire : int array = Array.zeroCreate 1024
+                let rxWire : int array = Array.zeroCreate 1024
+                let auxArr : int array = Array.zeroCreate 256
+                let auxV = View.ofArray auxArr
+                let emptyAux = View.asReadOnly (View.ofArray (Array.zeroCreate 4))
+
+                // 1a. CLIENT_SETUP -> SERVER_SETUP over live encrypted 1-RTT QUIC stream 0
+                let cSetup : MoqClientSetupMsg = {
+                    VersionCount = 1; Version0 = MOQT_DRAFT_10; Version1 = 0; Version2 = 0; Version3 = 0
+                    HasPath = false; Path = MoqTypes.emptySpan (); HasMaxSubscribeId = true; MaxSubscribeId = 64
+                }
+                match MoqControlStateMachine.beginClientSetup mCli cSetup with
+                | Ok mc1 ->
+                    mCli <- mc1
+                    match MoqWireCodec.encodeControlMessage (View.ofArray txWire) (Faults.create 1024) emptyAux (MsgClientSetup cSetup) with
+                    | (Ok cEnd, _) ->
+                        match writeAndDeliverStream cli srv cli srv cliAddr srvAddr ctrlSid txWire cEnd.Offset false tNow rxWire with
+                        | Ok (gotLen, false, tNext) ->
+                            tNow <- tNext
+                            let (rCs, ms1, _) = MoqControlStateMachine.stepControlStreamFrame mSrv (View.asReadOnly (View.ofArray rxWire)) (Faults.create gotLen) false
+                            mSrv <- ms1
+                            fails <- checkCond (match rCs with | Ok (MsgClientSetup _) -> true | _ -> false) "moq: server decoded live CLIENT_SETUP" fails
+                            fails <- checkCond (mSrv.Phase = MoqSessionPhase.MoqSessionEstablished) "moq: server entered MoqSessionEstablished" fails
+                        | _ -> fails <- checkCond false "moq: deliver CLIENT_SETUP over QUIC" fails
+                    | _ -> fails <- checkCond false "moq: encode CLIENT_SETUP" fails
+                | Error _ -> fails <- checkCond false "moq: beginClientSetup" fails
+
+                let sSetup : MoqServerSetupMsg = { SelectedVersion = MOQT_DRAFT_10; HasMaxSubscribeId = true; MaxSubscribeId = 64 }
+                match MoqWireCodec.encodeControlMessage (View.ofArray txWire) (Faults.create 1024) emptyAux (MsgServerSetup sSetup) with
+                | (Ok cEnd, _) ->
+                    match writeAndDeliverStream srv cli cli srv cliAddr srvAddr ctrlSid txWire cEnd.Offset false tNow rxWire with
+                    | Ok (gotLen, false, tNext) ->
+                        tNow <- tNext
+                        let (rSs, mc2, _) = MoqControlStateMachine.stepControlStreamFrame mCli (View.asReadOnly (View.ofArray rxWire)) (Faults.create gotLen) false
+                        mCli <- mc2
+                        fails <- checkCond (match rSs with | Ok (MsgServerSetup s) -> s.SelectedVersion = MOQT_DRAFT_10 | _ -> false) "moq: client decoded live SERVER_SETUP" fails
+                        fails <- checkCond (mCli.Phase = MoqSessionPhase.MoqSessionEstablished) "moq: client entered MoqSessionEstablished" fails
+                    | _ -> fails <- checkCond false "moq: deliver SERVER_SETUP over QUIC" fails
+                | _ -> fails <- checkCond false "moq: encode SERVER_SETUP" fails
+
+                // Build namespace ("live", "cam01") and track names ("video", "audio", "telem")
+                match buildTwoPartNamespace auxV (String.toBytes "live") (String.toBytes "cam01") with
+                | None -> fails <- checkCond false "moq: buildTwoPartNamespace" fails
+                | Some (ns, nsEnd) ->
+                    let off0 = if nsEnd < 0 || nsEnd > 120 then 0 else nsEnd
+                    let vidSpan = writeTrackName auxV off0 (String.toBytes "video")
+                    let audSpan = writeTrackName auxV (off0 + 5) (String.toBytes "audio")
+                    let telSpan = writeTrackName auxV (off0 + 10) (String.toBytes "telem")
+                    let auxRo = View.asReadOnly auxV
+                    let vidHash = MoqTypes.computeSpanHash auxRo vidSpan.Offset vidSpan.Len
+                    let audHash = MoqTypes.computeSpanHash auxRo audSpan.Offset audSpan.Len
+                    let telHash = MoqTypes.computeSpanHash auxRo telSpan.Offset telSpan.Len
+
+                    // 1b. ANNOUNCE -> ANNOUNCE_OK over live QUIC stream 0
+                    let annMsg : MoqAnnounceMsg = { Namespace = ns }
+                    match MoqControlStateMachine.registerOutgoingAnnounce mSrv annMsg with
+                    | Ok ms2 ->
+                        mSrv <- ms2
+                        match MoqWireCodec.encodeControlMessage (View.ofArray txWire) (Faults.create 1024) auxRo (MsgAnnounce annMsg) with
+                        | (Ok cEnd, _) ->
+                            match writeAndDeliverStream srv cli cli srv cliAddr srvAddr ctrlSid txWire cEnd.Offset false tNow rxWire with
+                            | Ok (gotLen, false, tNext) ->
+                                tNow <- tNext
+                                let (rAnn, mc3, _) = MoqControlStateMachine.stepControlStreamFrame mCli (View.asReadOnly (View.ofArray rxWire)) (Faults.create gotLen) false
+                                mCli <- mc3
+                                fails <- checkCond (match rAnn with | Ok (MsgAnnounce _) -> true | _ -> false) "moq: client decoded live ANNOUNCE" fails
+                            | _ -> fails <- checkCond false "moq: deliver ANNOUNCE" fails
+                        | _ -> fails <- checkCond false "moq: encode ANNOUNCE" fails
+                    | Error _ -> fails <- checkCond false "moq: registerOutgoingAnnounce" fails
+
+                    match MoqControlStateMachine.onSendAnnounceOk mCli ns with
+                    | Ok mc4 ->
+                        mCli <- mc4
+                        match MoqWireCodec.encodeControlMessage (View.ofArray txWire) (Faults.create 1024) auxRo (MsgAnnounceOk { Namespace = ns }) with
+                        | (Ok cEnd, _) ->
+                            match writeAndDeliverStream cli srv cli srv cliAddr srvAddr ctrlSid txWire cEnd.Offset false tNow rxWire with
+                            | Ok (gotLen, false, tNext) ->
+                                tNow <- tNext
+                                let (rAnnOk, ms3, _) = MoqControlStateMachine.stepControlStreamFrame mSrv (View.asReadOnly (View.ofArray rxWire)) (Faults.create gotLen) false
+                                mSrv <- ms3
+                                fails <- checkCond (match rAnnOk with | Ok (MsgAnnounceOk _) -> true | _ -> false) "moq: server decoded live ANNOUNCE_OK" fails
+                            | _ -> fails <- checkCond false "moq: deliver ANNOUNCE_OK" fails
+                        | _ -> fails <- checkCond false "moq: encode ANNOUNCE_OK" fails
+                    | Error _ -> fails <- checkCond false "moq: onSendAnnounceOk" fails
+
+                    // 1c. SUBSCRIBE #1 (video, alias 42), #2 (audio, alias 43), #3 (telem, alias 44) -> SUBSCRIBE_OK
+                    let runSubscribe (subId: int) (alias: int) (tSpan: MoqByteSpan) (tHash: int) (prio: int) (label: string) : int =
+                        let mutable sf = 0
+                        let safeSubId = if subId >= 0 && subId <= 1000000 then subId else 1
+                        let safeAlias = if alias >= 0 && alias <= 1000000 then alias else 1
+                        let safeHash = if tHash >= 0 then tHash else 0
+                        let safePrio = if prio >= 0 && prio <= 255 then prio else 10
+                        let subMsg : MoqSubscribeMsg = {
+                            SubscribeId = safeSubId; TrackAlias = safeAlias; Namespace = ns; TrackName = tSpan; TrackNameHash = safeHash
+                            SubscriberPriority = safePrio; GroupOrder = GroupOrder.GroupOrderAscending
+                            FilterType = FilterType.FilterLatestObject; StartGroup = 0; StartObject = 0; EndGroup = 0
+                        }
+                        match MoqControlStateMachine.registerOutgoingSubscribe mCli subMsg with
+                        | Error _ -> sf <- checkCond false ("moq: registerOutgoingSubscribe " + label) sf
+                        | Ok mcNext ->
+                            mCli <- mcNext
+                            match MoqWireCodec.encodeControlMessage (View.ofArray txWire) (Faults.create 1024) auxRo (MsgSubscribe subMsg) with
+                            | (Ok cEnd, _) ->
+                                match writeAndDeliverStream cli srv cli srv cliAddr srvAddr ctrlSid txWire cEnd.Offset false tNow rxWire with
+                                | Ok (gotLen, false, tNext) ->
+                                    tNow <- tNext
+                                    let (rSub, msNext, _) = MoqControlStateMachine.stepControlStreamFrame mSrv (View.asReadOnly (View.ofArray rxWire)) (Faults.create gotLen) false
+                                    mSrv <- msNext
+                                    sf <- checkCond (match rSub with | Ok (MsgSubscribe s) -> s.TrackAlias = safeAlias | _ -> false) ("moq: server recv live SUBSCRIBE " + label) sf
+                                    let okSubId = if safeSubId >= 0 && safeSubId <= 1000000 then safeSubId else 1
+                                    let subOk : MoqSubscribeOkMsg = { SubscribeId = okSubId; ExpiresMs = 30000; GroupOrder = GroupOrder.GroupOrderAscending; ContentExists = false; LargestGroupId = 0; LargestObjectId = 0 }
+                                    match MoqControlStateMachine.onSendSubscribeOk mSrv subOk with
+                                    | Error _ -> sf <- checkCond false ("moq: onSendSubscribeOk " + label) sf
+                                    | Ok msOk ->
+                                        mSrv <- msOk
+                                        match MoqWireCodec.encodeControlMessage (View.ofArray txWire) (Faults.create 1024) auxRo (MsgSubscribeOk subOk) with
+                                        | (Ok cOkEnd, _) ->
+                                            match writeAndDeliverStream srv cli cli srv cliAddr srvAddr ctrlSid txWire cOkEnd.Offset false tNow rxWire with
+                                            | Ok (gotOk, false, tNext2) ->
+                                                tNow <- tNext2
+                                                let (rOk, mcOk, _) = MoqControlStateMachine.stepControlStreamFrame mCli (View.asReadOnly (View.ofArray rxWire)) (Faults.create gotOk) false
+                                                mCli <- mcOk
+                                                sf <- checkCond (match rOk with | Ok (MsgSubscribeOk o) -> o.SubscribeId = safeSubId | _ -> false) ("moq: client recv live SUBSCRIBE_OK " + label) sf
+                                            | _ -> sf <- checkCond false ("moq: deliver SUBSCRIBE_OK " + label) sf
+                                        | _ -> sf <- checkCond false ("moq: encode SUBSCRIBE_OK " + label) sf
+                                | _ -> sf <- checkCond false ("moq: deliver SUBSCRIBE " + label) sf
+                            | _ -> sf <- checkCond false ("moq: encode SUBSCRIBE " + label) sf
+                        sf
+
+                    fails <- fails + runSubscribe 1 42 vidSpan vidHash 20 "video"
+                    fails <- fails + runSubscribe 2 43 audSpan audHash 5 "audio"
+                    fails <- fails + runSubscribe 3 44 telSpan telHash 8 "telem"
+                    fails <- checkCond (MoqControlStateMachine.activeSubscriptionCount mCli = 3 && MoqControlStateMachine.activeSubscriptionCount mSrv = 3) "moq: 3 active subscriptions on both peers" fails
+
+                    // 1d. FETCH -> FETCH_OK over live QUIC stream 0
+                    let fMsg : MoqFetchMsg = {
+                        SubscribeId = 4; SubscriberPriority = 12; GroupOrder = GroupOrder.GroupOrderAscending
+                        FetchType = FetchType.FetchTypeStandalone; Namespace = ns; TrackName = vidSpan
+                        StartGroup = 0; StartObject = 0; EndGroup = 3; EndObject = 1
+                        JoiningSubscribeId = 0; PrecedingGroupOffset = 0
+                    }
+                    match MoqControlStateMachine.registerOutgoingFetch mCli fMsg with
+                    | Error _ -> fails <- checkCond false "moq: registerOutgoingFetch" fails
+                    | Ok mcF ->
+                        mCli <- mcF
+                        match MoqWireCodec.encodeControlMessage (View.ofArray txWire) (Faults.create 1024) auxRo (MsgFetch fMsg) with
+                        | (Ok cF, _) ->
+                            match writeAndDeliverStream cli srv cli srv cliAddr srvAddr ctrlSid txWire cF.Offset false tNow rxWire with
+                            | Ok (gotF, false, tNext) ->
+                                tNow <- tNext
+                                let (rF, msF, _) = MoqControlStateMachine.stepControlStreamFrame mSrv (View.asReadOnly (View.ofArray rxWire)) (Faults.create gotF) false
+                                mSrv <- msF
+                                fails <- checkCond (match rF with | Ok (MsgFetch fm) -> fm.SubscribeId = 4 | _ -> false) "moq: server recv live FETCH" fails
+                                let fOk : MoqFetchOkMsg = { SubscribeId = 4; GroupOrder = GroupOrder.GroupOrderAscending; EndOfTrack = false; LargestGroupId = 3; LargestObjectId = 1 }
+                                match MoqControlStateMachine.onSendFetchOk mSrv fOk with
+                                | Error _ -> fails <- checkCond false "moq: onSendFetchOk" fails
+                                | Ok msFOk ->
+                                    mSrv <- msFOk
+                                    match MoqWireCodec.encodeControlMessage (View.ofArray txWire) (Faults.create 1024) auxRo (MsgFetchOk fOk) with
+                                    | (Ok cFOk, _) ->
+                                        match writeAndDeliverStream srv cli cli srv cliAddr srvAddr ctrlSid txWire cFOk.Offset false tNow rxWire with
+                                        | Ok (gotFOk, false, tNext2) ->
+                                            tNow <- tNext2
+                                            let (rFOk, mcFOk, _) = MoqControlStateMachine.stepControlStreamFrame mCli (View.asReadOnly (View.ofArray rxWire)) (Faults.create gotFOk) false
+                                            mCli <- mcFOk
+                                            fails <- checkCond (match rFOk with | Ok (MsgFetchOk fo) -> fo.SubscribeId = 4 | _ -> false) "moq: client recv live FETCH_OK" fails
+                                        | _ -> fails <- checkCond false "moq: deliver FETCH_OK" fails
+                                    | _ -> fails <- checkCond false "moq: encode FETCH_OK" fails
+                            | _ -> fails <- checkCond false "moq: deliver FETCH" fails
+                        | _ -> fails <- checkCond false "moq: encode FETCH" fails
+
+                    // 1e. Live unidirectional QUIC subgroup streams (sgSidA for video alias 42, sgSidB for audio alias 43)
+                    let hdrTmp : int array = Array.zeroCreate 64
+                    let sgTxA : int array = Array.zeroCreate 512
+                    let sgTxB : int array = Array.zeroCreate 512
+                    let sgRxA : int array = Array.zeroCreate 512
+                    let sgRxB : int array = Array.zeroCreate 512
+                    let vidObj0 = String.toBytes "MOQ-LIVE-VIDEO-KEYFRAME-0"
+                    let audObj0 = String.toBytes "MOQ-LIVE-AUDIO-FRAME-0"
+                    let audObj1 = String.toBytes "MOQ-LIVE-AUDIO-FRAME-1-AFTER-RESET"
+
+                    match QuicNativeEngine.openLocalStream srv true,
+                          QuicNativeEngine.openLocalStream srv true with
+                    | Ok sgSidA, Ok sgSidB ->
+                        let cA1 = match MoqWireCodec.encodeSubgroupHeader (View.ofArray sgTxA) (Faults.create 512) { TrackAlias = 42; GroupId = 10; SubgroupId = 0; PublisherPriority = 20 } with | (Ok c, _) -> c | _ -> Faults.create 0
+                        let fA0 = match MoqWireCodec.encodeSubgroupObjectHeaderInto (View.ofArray hdrTmp) (Faults.create 64) emptyAux { ObjectId = 0; ExtensionHeaders = MoqTypes.emptySpan (); Status = ObjectStatus.ObjStatusNormal; Payload = { Offset = 0; Len = vidObj0.Length } } with | (Ok f, _) -> f | _ -> { HeaderOff = 0; HeaderLen = 0; PayloadView = MoqTypes.emptySpan () }
+                        let cA2 = gatherZeroCopyFrame (View.ofArray sgTxA) cA1 (View.asReadOnly (View.ofArray hdrTmp)) (View.asReadOnly (View.ofArray vidObj0)) fA0
+
+                        let cB1 = match MoqWireCodec.encodeSubgroupHeader (View.ofArray sgTxB) (Faults.create 512) { TrackAlias = 43; GroupId = 20; SubgroupId = 0; PublisherPriority = 5 } with | (Ok c, _) -> c | _ -> Faults.create 0
+                        let fB0 = match MoqWireCodec.encodeSubgroupObjectHeaderInto (View.ofArray hdrTmp) (Faults.create 64) emptyAux { ObjectId = 0; ExtensionHeaders = MoqTypes.emptySpan (); Status = ObjectStatus.ObjStatusNormal; Payload = { Offset = 0; Len = audObj0.Length } } with | (Ok f, _) -> f | _ -> { HeaderOff = 0; HeaderLen = 0; PayloadView = MoqTypes.emptySpan () }
+                        let cB2 = gatherZeroCopyFrame (View.ofArray sgTxB) cB1 (View.asReadOnly (View.ofArray hdrTmp)) (View.asReadOnly (View.ofArray audObj0)) fB0
+
+                        match QuicNativeEngine.writeStream srv sgSidA (View.asReadOnly (View.ofArray sgTxA)) 0 cA2.Offset false,
+                              QuicNativeEngine.writeStream srv sgSidB (View.asReadOnly (View.ofArray sgTxB)) 0 cB2.Offset false with
+                        | Ok wA, Ok wB when wA = cA2.Offset && wB = cB2.Offset ->
+                            let (_, _, eSg, tSg) = pumpDirectPair cli srv cliAddr srvAddr tNow 16
+                            tNow <- tSg
+                            fails <- checkCond (eSg = 0) "moq: live encrypted 1-RTT subgroup stream delivery" fails
+                            let (gotA, finA) = QuicNativeEngine.readStreamInto cli sgSidA (View.ofArray sgRxA) 0
+                            let (gotB, finB) = QuicNativeEngine.readStreamInto cli sgSidB (View.ofArray sgRxB) 0
+                            fails <- checkCond (gotA = cA2.Offset && not finA && gotB = cB2.Offset && not finB) "moq: client read exact subgroup bytes from QUIC" fails
+
+                            let mutable dm = MoqDataMapper.createDataMapper ()
+                            let rxARo = View.asReadOnly (View.ofArray sgRxA)
+                            let rxBRo = View.asReadOnly (View.ofArray sgRxB)
+                            let (rHdrA, dm1, dcA1) = MoqDataMapper.openIncomingSubgroupStream mCli dm sgSidA rxARo (Faults.create gotA)
+                            dm <- dm1
+                            fails <- checkCond (match rHdrA with | Ok h -> h.TrackAlias = 42 && h.GroupId = 10 | _ -> false) "moq: client decoded live SUBGROUP_HEADER A" fails
+                            let (rObjA0, dm2, _) = MoqDataMapper.decodeNextSubgroupObject mCli dm sgSidA rxARo dcA1
+                            dm <- dm2
+                            fails <- checkCond (match rObjA0 with | Ok o -> o.ObjectId = 0 && o.Payload.Len = vidObj0.Length && viewEqualsBytes rxARo o.Payload.Offset vidObj0 | _ -> false) "moq: client decoded live subgroup A obj0 byte-for-byte" fails
+
+                            let (rHdrB, dm3, dcB1) = MoqDataMapper.openIncomingSubgroupStream mCli dm sgSidB rxBRo (Faults.create gotB)
+                            dm <- dm3
+                            fails <- checkCond (match rHdrB with | Ok h -> h.TrackAlias = 43 && h.GroupId = 20 | _ -> false) "moq: client decoded live SUBGROUP_HEADER B" fails
+                            let (rObjB0, dm4, _) = MoqDataMapper.decodeNextSubgroupObject mCli dm sgSidB rxBRo dcB1
+                            dm <- dm4
+                            fails <- checkCond (match rObjB0 with | Ok o -> o.ObjectId = 0 && o.Payload.Len = audObj0.Length && viewEqualsBytes rxBRo o.Payload.Offset audObj0 | _ -> false) "moq: client decoded live subgroup B obj0 byte-for-byte" fails
+                            fails <- checkCond (MoqDataMapper.activeSubgroupCount dm = 2) "moq: 2 active live subgroup streams" fails
+
+                            // 1f. Live RFC 9221 OBJECT_DATAGRAM over QuicNativeEngine.sendDatagram on alias 44
+                            match QuicTypes.makeDatagramGuard srvCfg.TransportParams cliCfg.TransportParams QUIC_MAX_MTU 64 with
+                            | Error _ -> fails <- checkCond false "moq: makeDatagramGuard" fails
+                            | Ok dgGuard ->
+                                let dgPay = String.toBytes "MOQ-RFC9221-LIVE-TELEMETRY-DATAGRAM"
+                                let dgMsg : MoqObjectDatagram = {
+                                    TrackAlias = 44; GroupId = 7; ObjectId = 0; PublisherPriority = 8
+                                    ExtensionHeaders = MoqTypes.emptySpan (); IsStatusOnly = false
+                                    Status = ObjectStatus.ObjStatusNormal; Payload = { Offset = 0; Len = dgPay.Length }
+                                }
+                                let (encDg, _) = MoqDataMapper.encodeValidatedObjectDatagramHeader mSrv dgGuard true (View.ofArray hdrTmp) (Faults.create 64) emptyAux dgMsg
+                                match encDg with
+                                | Error _ -> fails <- checkCond false "moq: encodeValidatedObjectDatagramHeader" fails
+                                | Ok fDg ->
+                                    let dgTx : int array = Array.zeroCreate 256
+                                    let cDgEnd = gatherZeroCopyFrame (View.ofArray dgTx) (Faults.create 256) (View.asReadOnly (View.ofArray hdrTmp)) (View.asReadOnly (View.ofArray dgPay)) fDg
+                                    match QuicNativeEngine.sendDatagram srv (View.asReadOnly (View.ofArray dgTx)) 0 cDgEnd.Offset with
+                                    | Error _ -> fails <- checkCond false "moq: QuicNativeEngine.sendDatagram" fails
+                                    | Ok () ->
+                                        let (_, _, eDg, tDg) = pumpDirectPair cli srv cliAddr srvAddr tNow 12
+                                        tNow <- tDg
+                                        fails <- checkCond (eDg = 0) "moq: live RFC 9221 datagram exchange" fails
+                                        let dgRx : int array = Array.zeroCreate 256
+                                        match QuicNativeEngine.popReceivedDatagramInto cli (View.ofArray dgRx) 0 with
+                                        | Some gotDgLen ->
+                                            let dgRxRo = View.asReadOnly (View.ofArray dgRx)
+                                            let (rDgObj, _) = MoqDataMapper.receiveObjectDatagram mCli dgGuard true dgRxRo (Faults.create gotDgLen)
+                                            fails <- checkCond (match rDgObj with | Ok o -> o.TrackAlias = 44 && o.GroupId = 7 && o.Mode = DeliveryMode.DeliveryDatagram && o.Payload.Len = dgPay.Length && viewEqualsBytes dgRxRo o.Payload.Offset dgPay | _ -> false) "moq: live RFC 9221 OBJECT_DATAGRAM decoded byte-for-byte" fails
+                                        | None -> fails <- checkCond false "moq: client did not receive RFC 9221 datagram" fails
+
+                            // Drain pending outputs on cli before live RESET_STREAM so we cleanly observe StreamReset
+                            let mutable drainLim = 64
+                            while drainLim > 0 do
+                                drainLim <- drainLim - 1
+                                match QuicNativeEngine.pollOutput cli with
+                                | None -> drainLim <- 0
+                                | Some _ -> ()
+
+                            // 1g. Congestion-induced live QUIC RESET_STREAM on lower-priority sgSidA (priority 20)
+                            //     while higher-priority sgSidB (priority 5) delivers Object 1 + FIN cleanly!
+                            //     Step 1: Record pre-congestion loss recovery state on srv.
+                            let lrSrv0 = QuicNativeEngine.connLossRecovery srv
+                            let ccBefore = QuicLossRecovery.lrCongestion lrSrv0
+                            let lostBefore = QuicLossRecovery.lrTotalLost lrSrv0
+
+                            //     Step 2: Enqueue 5 RFC 9221 telemetry datagrams (4.5 KB) + a 15,500-byte video
+                            //             subgroup object on lower-priority sgSidA (20 KB total) to saturate
+                            //             srv's live QUIC congestion window (post-handshake cwnd ~15 KB).
+                            let dgBurstPay : int array = Array.zeroCreate 860
+                            fillPattern dgBurstPay 73
+                            let mutable dgBurstSent = 0
+                            let mutable dgBurstOk = true
+                            match QuicTypes.makeDatagramGuard srvCfg.TransportParams cliCfg.TransportParams QUIC_MAX_MTU 64 with
+                            | Error _ -> dgBurstOk <- false
+                            | Ok dgBurstGuard ->
+                                let dgBurstTx : int array = Array.zeroCreate 960
+                                while dgBurstSent < 5 && dgBurstOk do
+                                    let safeObjId = if dgBurstSent >= 0 && dgBurstSent < 5 then dgBurstSent else 0
+                                    let dgBurstMsg : MoqObjectDatagram = {
+                                        TrackAlias = 44; GroupId = 8; ObjectId = safeObjId; PublisherPriority = 8
+                                        ExtensionHeaders = MoqTypes.emptySpan (); IsStatusOnly = false
+                                        Status = ObjectStatus.ObjStatusNormal; Payload = { Offset = 0; Len = dgBurstPay.Length }
+                                    }
+                                    let (encB, _) = MoqDataMapper.encodeValidatedObjectDatagramHeader mSrv dgBurstGuard true (View.ofArray hdrTmp) (Faults.create 64) emptyAux dgBurstMsg
+                                    match encB with
+                                    | Error _ -> dgBurstOk <- false
+                                    | Ok fB ->
+                                        let cB = gatherZeroCopyFrame (View.ofArray dgBurstTx) (Faults.create 960) (View.asReadOnly (View.ofArray hdrTmp)) (View.asReadOnly (View.ofArray dgBurstPay)) fB
+                                        match QuicNativeEngine.sendDatagram srv (View.asReadOnly (View.ofArray dgBurstTx)) 0 cB.Offset with
+                                        | Ok () -> dgBurstSent <- dgBurstSent + 1
+                                        | Error _ -> dgBurstOk <- false
+                            fails <- checkCond (dgBurstOk && dgBurstSent = 5) "moq: enqueued 5 live RFC 9221 datagrams for congestion burst" fails
+
+                            let vidBurstPay : int array = Array.zeroCreate 15500
+                            fillPattern vidBurstPay 77
+                            let fABurst =
+                                match MoqWireCodec.encodeSubgroupObjectHeaderInto (View.ofArray hdrTmp) (Faults.create 64) emptyAux { ObjectId = 1; ExtensionHeaders = MoqTypes.emptySpan (); Status = ObjectStatus.ObjStatusNormal; Payload = { Offset = 0; Len = vidBurstPay.Length } } with
+                                | (Ok f, _) -> f
+                                | _ -> { HeaderOff = 0; HeaderLen = 0; PayloadView = MoqTypes.emptySpan () }
+                            let sgBurstTxA : int array = Array.zeroCreate 15700
+                            let cBurstEnd = gatherZeroCopyFrame (View.ofArray sgBurstTxA) (Faults.create 15700) (View.asReadOnly (View.ofArray hdrTmp)) (View.asReadOnly (View.ofArray vidBurstPay)) fABurst
+                            fails <- checkCond (cBurstEnd.Offset > 15500) "moq: encoded 15.5KB video burst object for congestion test" fails
+
+                            match QuicNativeEngine.writeStream srv sgSidA (View.asReadOnly (View.ofArray sgBurstTxA)) 0 cBurstEnd.Offset false with
+                            | Ok wBurst when wBurst = cBurstEnd.Offset ->
+                                //     Step 3: Pump srv's live transmit loop without returning ACKs until
+                                //             QuicNativeEngine stalls (pollTransmit = Ok 0) due to cwnd exhaustion.
+                                let burstFlat : int array = Array.zeroCreate 49152
+                                let burstLens : int array = Array.zeroCreate 24
+                                let tmpPkt : int array = Array.zeroCreate 2048
+                                let mutable burstCount = 0
+                                let mutable stalledOnCwnd = false
+                                let mutable pollErrs = 0
+                                let mutable stepIdx = 0
+                                while stepIdx < 24 && not stalledOnCwnd && pollErrs = 0 do
+                                    tNow <- tNow + 5000000
+                                    match QuicNativeEngine.pollTransmit srv tNow (View.ofArray tmpPkt) with
+                                    | Error _ -> pollErrs <- pollErrs + 1
+                                    | Ok 0 -> stalledOnCwnd <- true
+                                    | Ok n ->
+                                        let baseOff = burstCount * 2048
+                                        let mutable bi = 0
+                                        while bi < n do
+                                            burstFlat.[baseOff + bi] <- tmpPkt.[bi]
+                                            bi <- bi + 1
+                                        burstLens.[burstCount] <- n
+                                        burstCount <- burstCount + 1
+                                    stepIdx <- stepIdx + 1
+
+                                let ccSat = QuicLossRecovery.lrCongestion (QuicNativeEngine.connLossRecovery srv)
+                                fails <- checkCond (
+                                    pollErrs = 0
+                                    && burstCount >= 8
+                                    && stalledOnCwnd
+                                    && ccSat.BytesInFlight > 0
+                                    && not (QuicLossRecovery.canSendMore ccSat QUIC_MAX_MTU)
+                                    && QuicLossRecovery.availableSendAllowance ccSat < QUIC_MAX_MTU) "moq: srv saturated live QUIC cwnd and stalled pollTransmit under backpressure" fails
+
+                                //     Step 4: Simulate congested bottleneck drop of packets 0 and 1 on sgSidA,
+                                //             deliver packets 2 .. burstCount-1 to cli, and feed cli's ACKs back to srv
+                                //             so QuicLossRecovery detects real loss, enters InRecovery, and halves Cwnd!
+                                let mutable dropDeliverErrs = 0
+                                let mutable pi = 2
+                                while pi < burstCount && dropDeliverErrs = 0 do
+                                    tNow <- tNow + 2000000
+                                    let safeTCg = if tNow >= 0 then tNow else 0
+                                    let rawLen = burstLens.[pi]
+                                    let safePLen = if rawLen >= 0 then rawLen else 0
+                                    let rawOff = pi * 2048
+                                    let safePOff = if rawOff >= 0 then rawOff else 0
+                                    let dg : QuicRecvDatagram = { Peer = srvAddr; BufOffset = safePOff; Len = safePLen; ReceivedAtNs = safeTCg; Ecn = QuicEcnCodepoint.EcnNotEct }
+                                    match QuicNativeEngine.handleInput cli (RecvUdpDatagram dg) (View.asReadOnly (View.ofArray burstFlat)) with
+                                    | Ok () -> ()
+                                    | Error _ -> dropDeliverErrs <- dropDeliverErrs + 1
+                                    pi <- pi + 1
+
+                                let mutable ackPkts = 0
+                                let mutable ackLoop = 0
+                                while ackLoop < 8 && dropDeliverErrs = 0 do
+                                    tNow <- tNow + 2000000
+                                    match QuicNativeEngine.pollTransmit cli tNow (View.ofArray tmpPkt) with
+                                    | Error _ -> dropDeliverErrs <- dropDeliverErrs + 1
+                                    | Ok 0 -> ackLoop <- 8
+                                    | Ok nAckPkt when nAckPkt > 0 ->
+                                        ackPkts <- ackPkts + 1
+                                        let safeTAck = if tNow >= 0 then tNow else 0
+                                        let dgAck : QuicRecvDatagram = { Peer = cliAddr; BufOffset = 0; Len = nAckPkt; ReceivedAtNs = safeTAck; Ecn = QuicEcnCodepoint.EcnNotEct }
+                                        match QuicNativeEngine.handleInput srv (RecvUdpDatagram dgAck) (View.asReadOnly (View.ofArray tmpPkt)) with
+                                        | Ok () -> ()
+                                        | Error _ -> dropDeliverErrs <- dropDeliverErrs + 1
+                                    | Ok _ -> dropDeliverErrs <- dropDeliverErrs + 1
+                                    ackLoop <- ackLoop + 1
+
+                                let lrSrvAfter = QuicNativeEngine.connLossRecovery srv
+                                let ccAfterLoss = QuicLossRecovery.lrCongestion lrSrvAfter
+                                let lostAfter = QuicLossRecovery.lrTotalLost lrSrvAfter
+                                let congestionTriggered =
+                                    dropDeliverErrs = 0
+                                    && ackPkts > 0
+                                    && stalledOnCwnd
+                                    && (lostAfter >= lostBefore + 2)
+                                    && ccAfterLoss.InRecovery
+                                    && (ccAfterLoss.Cwnd < ccBefore.Cwnd)
+                                fails <- checkCond congestionTriggered "moq: live QUIC congestion predicate fired (cwnd stall + loss>=2 + InRecovery + cwnd halved)" fails
+
+                                //     Step 5: ONLY when the real congestion predicate fires, reset lower-priority
+                                //             sgSidA and deliver higher-priority sgSidB Object 1 + FIN!
+                                if congestionTriggered then
+                                    let mutable drainPreRst = 64
+                                    while drainPreRst > 0 do
+                                        drainPreRst <- drainPreRst - 1
+                                        match QuicNativeEngine.pollOutput cli with
+                                        | None -> drainPreRst <- 0
+                                        | Some _ -> ()
+
+                                    let sgTxB1 : int array = Array.zeroCreate 256
+                                    let fB1 = match MoqWireCodec.encodeSubgroupObjectHeaderInto (View.ofArray hdrTmp) (Faults.create 64) emptyAux { ObjectId = 1; ExtensionHeaders = MoqTypes.emptySpan (); Status = ObjectStatus.ObjStatusNormal; Payload = { Offset = 0; Len = audObj1.Length } } with | (Ok f, _) -> f | _ -> { HeaderOff = 0; HeaderLen = 0; PayloadView = MoqTypes.emptySpan () }
+                                    let cB1End = gatherZeroCopyFrame (View.ofArray sgTxB1) (Faults.create 256) (View.asReadOnly (View.ofArray hdrTmp)) (View.asReadOnly (View.ofArray audObj1)) fB1
+
+                                    match QuicNativeEngine.handleInput srv (ResetStream (sgSidA, 0x01, wA + wBurst)) emptyAux,
+                                          QuicNativeEngine.writeStream srv sgSidB (View.asReadOnly (View.ofArray sgTxB1)) 0 cB1End.Offset true with
+                                    | Ok (), Ok wB1 when wB1 = cB1End.Offset ->
+                                        let (_, _, eRst, tRst) = pumpDirectPair cli srv cliAddr srvAddr tNow 24
+                                        tNow <- tRst
+                                        fails <- checkCond (eRst = 0) "moq: congestion-triggered RESET_STREAM + concurrent sgSidB obj1 exchange" fails
+
+                                        // Observe live QUIC StreamReset output on client
+                                        let mutable sawResetSid = -1
+                                        let mutable sawResetCode = -1
+                                        let mutable pollLim = 64
+                                        while pollLim > 0 do
+                                            pollLim <- pollLim - 1
+                                            match QuicNativeEngine.pollOutput cli with
+                                            | None -> pollLim <- 0
+                                            | Some (StreamReset (rsid, rcode, _)) ->
+                                                sawResetSid <- rsid.Value
+                                                sawResetCode <- rcode
+                                            | Some _ -> ()
+                                        fails <- checkCond (sawResetSid = sgSidA.Value && sawResetCode = 0x01) "moq: client observed live QUIC StreamReset for congested sgSidA" fails
+
+                                        // Trigger MoqDataMapper.onSubgroupStreamResetChecked on the exact reset stream
+                                        if dm.SubgroupResetCount < 2147483647
+                                            && dm.SgActive.Length >= MOQ_MAX_SUBGROUP_STREAMS
+                                            && dm.SgStreamId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+                                            && dm.SgTrackAlias.Length >= MOQ_MAX_SUBGROUP_STREAMS
+                                            && dm.SgGroupId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+                                            && dm.SgSubgroupId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+                                            && dm.SgPubPriority.Length >= MOQ_MAX_SUBGROUP_STREAMS
+                                            && dm.SgHasLastObj.Length >= MOQ_MAX_SUBGROUP_STREAMS
+                                            && dm.SgLastObjId.Length >= MOQ_MAX_SUBGROUP_STREAMS
+                                            && dm.SgEnded.Length >= MOQ_MAX_SUBGROUP_STREAMS
+                                            && mCli.SubState.Length >= MOQ_MAX_SUBSCRIPTIONS
+                                            && mCli.SubId.Length >= MOQ_MAX_SUBSCRIPTIONS
+                                            && mCli.SubAlias.Length >= MOQ_MAX_SUBSCRIPTIONS
+                                            && mCli.SubTrackIdentityHash.Length >= MOQ_MAX_SUBSCRIPTIONS then
+                                            let resetRes = MoqDataMapper.onSubgroupStreamResetChecked mCli dm sgSidA 1 1
+                                            dm <- resetRes.Mapper
+                                            mCli <- resetRes.PreservedControl
+                                            fails <- checkCond (resetRes.WasActive && resetRes.RemainingSubgroups = 1 && resetRes.PreservedSubscriptions = 3) "moq: onSubgroupStreamResetChecked dropped only congested sgSidA and preserved 3 subscriptions" fails
+                                            fails <- checkCond (not (MoqDataMapper.isSubgroupStreamActive dm sgSidA) && MoqDataMapper.isSubgroupStreamActive dm sgSidB) "moq: sgSidA inactive, higher-priority sgSidB still active" fails
+                                        else
+                                            fails <- checkCond false "moq: resetChecked preconditions" fails
+
+                                        // Read and decode Object 1 from concurrent higher-priority sgSidB uninterrupted!
+                                        let sgRxB1 : int array = Array.zeroCreate 256
+                                        let (gotB1, finB1) = QuicNativeEngine.readStreamInto cli sgSidB (View.ofArray sgRxB1) 0
+                                        fails <- checkCond (gotB1 = cB1End.Offset && finB1) "moq: concurrent sgSidB delivered obj1 + FIN after congestion-induced sgSidA reset" fails
+                                        let rxB1Ro = View.asReadOnly (View.ofArray sgRxB1)
+                                        let (rObjB1, dmAfterB1, _) = MoqDataMapper.decodeNextSubgroupObject mCli dm sgSidB rxB1Ro (Faults.create gotB1)
+                                        dm <- dmAfterB1
+                                        fails <- checkCond (match rObjB1 with | Ok o -> o.TrackAlias = 43 && o.ObjectId = 1 && o.Payload.Len = audObj1.Length && viewEqualsBytes rxB1Ro o.Payload.Offset audObj1 | _ -> false) "moq: concurrent sgSidB obj1 decoded byte-for-byte after congestion-induced sgSidA reset" fails
+                                    | _ -> fails <- checkCond false "moq: live ResetStream / sgSidB obj1 write" fails
+                            | _ -> fails <- checkCond false "moq: write 14KB congestion burst to sgSidA" fails
+                        | _ -> fails <- checkCond false "moq: write initial subgroup streams" fails
+                    | _ -> fails <- checkCond false "moq: openLocalStream uni subgroup streams" fails
+
+                    // 1h. Live GOAWAY over control stream 0
+                    match MoqControlStateMachine.beginGoaway mSrv with
+                    | Error _ -> fails <- checkCond false "moq: server beginGoaway" fails
+                    | Ok msGo ->
+                        mSrv <- msGo
+                        let goMsg : MoqGoawayMsg = { NewSessionUri = MoqTypes.emptySpan () }
+                        match MoqWireCodec.encodeControlMessage (View.ofArray txWire) (Faults.create 1024) emptyAux (MsgGoaway goMsg) with
+                        | (Ok cGo, _) ->
+                            match writeAndDeliverStream srv cli cli srv cliAddr srvAddr ctrlSid txWire cGo.Offset true tNow rxWire with
+                            | Ok (gotGo, true, tNext) ->
+                                tNow <- tNext
+                                let (rGo, mcGo, _) = MoqControlStateMachine.stepControlStreamFrame mCli (View.asReadOnly (View.ofArray rxWire)) (Faults.create gotGo) true
+                                mCli <- mcGo
+                                fails <- checkCond (match rGo with | Ok (MsgGoaway _) -> true | _ -> false) "moq: client decoded live GOAWAY" fails
+                                fails <- checkCond (mCli.Phase = MoqSessionPhase.MoqSessionDraining && mSrv.Phase = MoqSessionPhase.MoqSessionDraining) "moq: both endpoints entered MoqSessionDraining after GOAWAY" fails
+                            | _ -> fails <- checkCond false "moq: deliver GOAWAY over QUIC" fails
+                        | _ -> fails <- checkCond false "moq: encode GOAWAY" fails
+            | _ -> fails <- checkCond false "moq: open control stream / createSession" fails
+
+            QuicNativeEngine.retireConnection cli
+            QuicNativeEngine.retireConnection srv
+        | _ -> fails <- checkCond false "moq: createClientConnection / createServerConnection" fails
+        FnDsaFixedPoint.zeroizeSignScratch sc
+        FnDsaFixedPoint.zeroizeExpandedKey ek
+    fails
+
+// =========================================================================
+// 2. Live Quic/Native <-> Http/Http3 (h3 ALPN) End-to-End Suite
+//    + Http/Server & Http/Client h3 ALPN Wiring
+//    + Out-of-Order Live QPACK Encoder/Request Packet Delivery
+// =========================================================================
+
+let testLiveQuicHttp3AndAlpnWiring () : int =
+    let mutable fails = 0
+
+    // 2a. Verify Http/Server ServerAlpn & Http/Client h3 ALPN wiring (positive + negative controls)
+    let srvDefPol = ServerAlpn.defaultAlpnPolicy ()
+    fails <- checkCond (ServerAlpn.advertisesH3 srvDefPol && ServerAlpn.isAlpnAdmitted srvDefPol TlsAlpn.AlpnH3) "http/server: defaultAlpnPolicy advertises and admits h3" fails
+    let altSvcBuf : int array = Array.zeroCreate 64
+    match ServerAlpn.formatAltSvcHeaderInto srvDefPol (View.ofArray altSvcBuf) (Faults.create 64) with
+    | (Ok cAlt, _) ->
+        let expAlt = String.toBytes "h3=\":443\"; ma=86400"
+        fails <- checkCond (cAlt.Offset = expAlt.Length && arraysEqualSlice altSvcBuf 0 expAlt 0 expAlt.Length) "http/server: Alt-Svc header formats exact h3=\":443\"; ma=86400" fails
+    | _ -> fails <- checkCond false "http/server: formatAltSvcHeaderInto" fails
+
+    let offers : TlsAlpn array = [ TlsAlpn.AlpnHttp11; TlsAlpn.AlpnH2; TlsAlpn.AlpnH3 ]
+    match ServerAlpn.selectPreferredAlpn srvDefPol offers with
+    | Ok (TlsAlpn.AlpnH3, HttpVersion.Http30) -> ()
+    | _ -> fails <- checkCond false "http/server: selectPreferredAlpn picks h3 -> Http30" fails
+    match ServerAlpn.selectAlpn srvDefPol TlsAlpn.AlpnMoq00 with
+    | Error ServerError.UnsupportedAlpn -> ()
+    | _ -> fails <- checkCond false "http/server: selectAlpn rejects moq-00 with UnsupportedAlpn" fails
+
+    match ServerAlpn.h3AlpnPolicy 8443 3600 with
+    | Ok h3OnlyPol ->
+        match ServerAlpn.selectAlpn h3OnlyPol TlsAlpn.AlpnH3,
+              ServerAlpn.selectAlpn h3OnlyPol TlsAlpn.AlpnHttp11 with
+        | Ok (TlsAlpn.AlpnH3, HttpVersion.Http30), Error ServerError.UnsupportedAlpn -> ()
+        | _ -> fails <- checkCond false "http/server: h3AlpnPolicy admits h3 and rejects http/1.1" fails
+    | Error _ -> fails <- checkCond false "http/server: h3AlpnPolicy" fails
+
+    // B6 discriminating negative control: inconsistent ServerAlpnPolicy (AllowH3=true, port=443, PreferredAlpn=moq-00)
+    // MUST be rejected by BOTH advertisesH3 (false) AND formatAltSvcHeaderInto (Error UnsupportedAlpn).
+    let invalidPrefPol : ServerAlpnPolicy = {
+        AllowHttp11 = false
+        AllowH2 = false
+        AllowH3 = true
+        PreferredAlpn = TlsAlpn.AlpnMoq00
+        AltSvcPort = 443
+        AltSvcMaxAgeSec = 3600
+    }
+    fails <- checkCond (not (ServerAlpn.isValidPolicy invalidPrefPol) && not (ServerAlpn.advertisesH3 invalidPrefPol)) "http/server: AllowH3=true with PreferredAlpn=moq-00 rejected by isValidPolicy & advertisesH3" fails
+    match ServerAlpn.formatAltSvcHeaderInto invalidPrefPol (View.ofArray altSvcBuf) (Faults.create 64) with
+    | (Error ServerError.UnsupportedAlpn, _) -> ()
+    | _ -> fails <- checkCond false "http/server: formatAltSvcHeaderInto rejects PreferredAlpn=moq-00 with UnsupportedAlpn" fails
+
+    let cliH3Pol = HttpClientTypes.defaultH3PqTlsPolicy ()
+    fails <- checkCond (HttpClientTypes.isHttpClientAlpn TlsAlpn.AlpnH3 && HttpClientTypes.isQuicHttp3Alpn TlsAlpn.AlpnH3 && not (HttpClientTypes.isSupportedFramingAlpn TlsAlpn.AlpnH3)) "http/client: h3 ALPN classification" fails
+    match HttpClientTypes.makePoolKey true "h3.fidelity.dev" 443 TlsAlpn.AlpnH3 with
+    | Ok pk -> fails <- checkCond (pk.Alpn = TlsAlpn.AlpnH3 && pk.UseTls && pk.Port = 443) "http/client: makePoolKey accepts h3" fails
+    | Error _ -> fails <- checkCond false "http/client: makePoolKey h3 failed" fails
+    match HttpClient.create { HttpClientTypes.defaultClientConfig () with TlsPolicy = cliH3Pol } with
+    | Ok _ -> ()
+    | Error _ -> fails <- checkCond false "http/client: HttpClient.create accepts h3 PQ TLS policy" fails
+    // Negative controls on Http/Client h3 PQ verifier: classical group (X25519 0x001D), classical signatures
+    // (RSA-PSS-RSAE-SHA256 0x0804 and ECDSA-secp256r1-SHA256 0x0403), and wrong ALPN rejected cleanly.
+    match HttpClientTypes.validateNegotiatedH3PqTls cliH3Pol 0x001D (TlsContracts.pqSigSchemeCode PqSigScheme.SigMlDsa65) TlsAlpn.AlpnH3,
+          HttpClientTypes.validateNegotiatedH3PqTls cliH3Pol (TlsContracts.pqGroupCode PqGroup.GroupX25519MlKem768) 0x0804 TlsAlpn.AlpnH3,
+          HttpClientTypes.validateNegotiatedH3PqTls cliH3Pol (TlsContracts.pqGroupCode PqGroup.GroupX25519MlKem768) 0x0403 TlsAlpn.AlpnH3,
+          HttpClient.verifyH3QuicAlpn cliH3Pol TlsAlpn.AlpnMoq00 PqGroup.GroupX25519MlKem768 PqSigScheme.SigMlDsa65 with
+    | Error (PqPolicyViolation TlsError.ClassicalGroupRejected),
+      Error (PqPolicyViolation TlsError.ClassicalSignatureRejected),
+      Error (PqPolicyViolation TlsError.ClassicalSignatureRejected),
+      Error (AlpnMismatch (TlsAlpn.AlpnH3, TlsAlpn.AlpnMoq00)) -> ()
+    | _ -> fails <- checkCond false "http/client: verifyH3QuicAlpn negative controls (classical group, classical sigs, ALPN mismatch)" fails
+
+    // 2b. Live PQ TLS 1.3 (X25519MLKEM768 + ML-DSA-65) Quic/Native handshake negotiating h3 ALPN
+    let seed : int array = Array.zeroCreate 32
+    let rndSign : int array = Array.zeroCreate 32
+    fillPattern seed 51
+    fillPattern rndSign 52
+    let pk : int array = Array.zeroCreate 1952
+    let sk : int array = Array.zeroCreate 4032
+    match MlDsa.keygenInternal MlDsa65Param (View.asReadOnly (View.ofArray seed)) (View.ofArray pk) (View.ofArray sk) with
+    | Error _ -> fails <- checkCond false "h3: MlDsa65 keygen" fails
+    | Ok () ->
+        let pkRo = View.asReadOnly (View.ofArray pk)
+        let srvId = ServerMlDsaIdentity (PqSigScheme.SigMlDsa65, TlsCredentialFormat.CredentialRawPublicKeyOnly, pkRo, pkRo, View.asReadOnly (View.ofArray sk), View.asReadOnly (View.ofArray rndSign))
+        let cliVerify = PeerVerifyPinnedRawPq (PqSigScheme.SigMlDsa65, pkRo, 1798000000)
+
+        let cliCid = makeTestCid 60 8
+        let origDcid = makeTestCid 61 8
+        let srvCid = makeTestCid 62 8
+        let cliCfg = makeConnectionCfgWithAlpn QuicRole.QuicRoleClient PqGroup.GroupX25519MlKem768 PqSigScheme.SigMlDsa65 TlsVerifyMode.VerifyPinnedPqRoot TlsCipherSuite.TlsAes256GcmSha384 TlsAlpn.AlpnH3 cliCid origDcid
+        let srvCfg = makeConnectionCfgWithAlpn QuicRole.QuicRoleServer PqGroup.GroupX25519MlKem768 PqSigScheme.SigMlDsa65 TlsVerifyMode.VerifyPinnedPqRoot TlsCipherSuite.TlsAes256GcmSha384 TlsAlpn.AlpnH3 srvCid origDcid
+        let cliAddr = makeEndpoint 55001
+        let srvAddr = makeEndpoint 443
+        let sni = String.toBytes "h3.fidelity.dev"
+        let cliRand : int array = Array.zeroCreate 32
+        let srvRand : int array = Array.zeroCreate 32
+        let cliEnt : int array = Array.zeroCreate 96
+        let srvEnt : int array = Array.zeroCreate 64
+        fillPattern cliRand 63
+        fillPattern srvRand 64
+        fillPattern cliEnt 65
+        fillPattern srvEnt 66
+
+        let h3Settings : H3Settings = {
+            QpackMaxTableCapacity = 4096
+            MaxFieldSectionSize = 65536
+            QpackBlockedStreams = 4
+            EnableConnectProtocol = true
+            EnableH3Datagram = true
+            EnableWebTransport = false
+            WebTransportMaxSessions = 0
+        }
+
+        match QuicNativeEngine.createClientConnection cliCfg cliCid origDcid srvAddr (View.asReadOnly (View.ofArray sni)) cliVerify (View.asReadOnly (View.ofArray cliRand)) (View.ofArray cliEnt) CongestionMode.CongestionNewReno 1000000,
+              QuicNativeEngine.createServerConnection srvCfg srvCid cliAddr srvId (View.asReadOnly (View.ofArray srvRand)) (View.asReadOnly (View.ofArray srvEnt)) CongestionMode.CongestionNewReno 1000000,
+              H3Connection.createWithConfig cliCfg h3Settings,
+              H3Connection.createWithConfig srvCfg h3Settings with
+        | Ok cli, Ok srv, Ok h3Cli0, Ok h3Srv0 ->
+            let (cHs, sHs, eHs, t1) = pumpDirectPair cli srv cliAddr srvAddr 2000000 32
+            let mutable tNow = t1
+            fails <- checkCond (eHs = 0 && cHs > 0 && sHs > 0) "h3: PQ QUIC handshake packet exchange" fails
+            fails <- checkCond (QuicNativeEngine.isHandshakeConfirmed cli && QuicNativeEngine.isHandshakeConfirmed srv) "h3: both endpoints handshake confirmed" fails
+            let negAlpnCli = QuicNativeEngine.negotiatedAlpn cli
+            let negAlpnSrv = QuicNativeEngine.negotiatedAlpn srv
+            let negGrpCli = QuicNativeEngine.negotiatedGroup cli
+            let negGrpSrv = QuicNativeEngine.negotiatedGroup srv
+            fails <- checkCond (negAlpnCli = TlsAlpn.AlpnH3 && negAlpnSrv = TlsAlpn.AlpnH3) "h3: negotiated ALPN is h3 on both peers" fails
+            fails <- checkCond (negGrpCli = PqGroup.GroupX25519MlKem768 && negGrpSrv = PqGroup.GroupX25519MlKem768) "h3: negotiated KEM is X25519MLKEM768" fails
+            // M1: Extract actual authenticated peer (ALPN, KEM group, signature scheme) from live
+            //     QuicNativeEngine HandshakeComplete output event rather than passing a literal signature scheme!
+            let mutable cliSawHandshakeComplete = false
+            let mutable cliEvAlpn = TlsAlpn.AlpnNone
+            let mutable cliEvGrp = PqGroup.GroupMlKem768
+            let mutable cliEvSig = PqSigScheme.SigFnDsa1024
+            let mutable hsEvLim = 64
+            while hsEvLim > 0 do
+                hsEvLim <- hsEvLim - 1
+                match QuicNativeEngine.pollOutput cli with
+                | None -> hsEvLim <- 0
+                | Some (HandshakeComplete (evAlpn, evGrp, evSig)) ->
+                    cliSawHandshakeComplete <- true
+                    cliEvAlpn <- evAlpn
+                    cliEvGrp <- evGrp
+                    cliEvSig <- evSig
+                | Some _ -> ()
+            fails <- checkCond (
+                cliSawHandshakeComplete
+                && cliEvAlpn = TlsAlpn.AlpnH3
+                && cliEvGrp = PqGroup.GroupX25519MlKem768
+                && cliEvSig = PqSigScheme.SigMlDsa65) "h3: client HandshakeComplete event reported authenticated peer (h3, X25519MLKEM768, ML-DSA-65)" fails
+            // Validate negotiated QUIC ALPN & PQ parameters from live HandshakeComplete evidence!
+            fails <- checkCond (
+                cliSawHandshakeComplete
+                && (match HttpClient.verifyH3QuicAlpn cliH3Pol cliEvAlpn cliEvGrp cliEvSig with
+                    | Ok (TlsAlpn.AlpnH3, HttpVersion.Http30) -> true
+                    | _ -> false)) "h3: HttpClient.verifyH3QuicAlpn accepted live QUIC HandshakeComplete evidence" fails
+            fails <- checkCond (match ServerAlpn.selectAlpn srvDefPol negAlpnSrv with | Ok (TlsAlpn.AlpnH3, HttpVersion.Http30) -> true | _ -> false) "h3: ServerAlpn.selectAlpn accepted live QUIC session" fails
+
+            let mutable h3Cli = h3Cli0
+            let mutable h3Srv = h3Srv0
+            let cCtrlBuf : int array = Array.zeroCreate 512
+            let sCtrlBuf : int array = Array.zeroCreate 512
+            let cEncInit : int array = Array.zeroCreate 64
+            let cDecInit : int array = Array.zeroCreate 64
+            let sEncInit : int array = Array.zeroCreate 64
+            let sDecInit : int array = Array.zeroCreate 64
+            let rxTmp : int array = Array.zeroCreate 4096
+            let arena : int array = Array.zeroCreate 16384
+            let arenaV = View.ofArray arena
+            let arenaRo = View.asReadOnly arenaV
+
+            // 2c. Open real QUIC uni streams (control 0x00, QPACK encoder 0x02, QPACK decoder 0x03) on both peers
+            match QuicNativeEngine.openLocalStream cli true,
+                  QuicNativeEngine.openLocalStream cli true,
+                  QuicNativeEngine.openLocalStream cli true,
+                  QuicNativeEngine.openLocalStream srv true,
+                  QuicNativeEngine.openLocalStream srv true,
+                  QuicNativeEngine.openLocalStream srv true,
+                  H3Connection.emitInitialControlStream h3Cli (View.ofArray cCtrlBuf) (Faults.create 512),
+                  H3Connection.emitInitialControlStream h3Srv (View.ofArray sCtrlBuf) (Faults.create 512) with
+            | Ok qCliCtrl, Ok qCliEnc, Ok qCliDec, Ok qSrvCtrl, Ok qSrvEnc, Ok qSrvDec,
+              Ok (hc1, cCtrlSid, cCtrlCur), Ok (hs1, sCtrlSid, sCtrlCur) ->
+                h3Cli <- hc1
+                h3Srv <- hs1
+                match H3Connection.emitInitialQpackStreams h3Cli (View.ofArray cEncInit) (Faults.create 64) (View.ofArray cDecInit) (Faults.create 64),
+                      H3Connection.emitInitialQpackStreams h3Srv (View.ofArray sEncInit) (Faults.create 64) (View.ofArray sDecInit) (Faults.create 64) with
+                | Ok (hc2, cEncSid, cEncCur, cDecSid, cDecCur), Ok (hs2, sEncSid, sEncCur, sDecSid, sDecCur) ->
+                    h3Cli <- hc2
+                    h3Srv <- hs2
+                    fails <- checkCond (qCliCtrl.Value = cCtrlSid.Value && qCliEnc.Value = cEncSid.Value && qCliDec.Value = cDecSid.Value) "h3: live QUIC client uni stream IDs match H3 control/QPACK" fails
+                    fails <- checkCond (qSrvCtrl.Value = sCtrlSid.Value && qSrvEnc.Value = sEncSid.Value && qSrvDec.Value = sDecSid.Value) "h3: live QUIC server uni stream IDs match H3 control/QPACK" fails
+
+                    // Transmit all 6 unidirectional critical streams over real encrypted 1-RTT QUIC packets (B5: checked writes)
+                    fails <- writeStreamChecked cli qCliCtrl (View.asReadOnly (View.ofArray cCtrlBuf)) 0 cCtrlCur.Offset false "h3 cli control" fails
+                    fails <- writeStreamChecked cli qCliEnc (View.asReadOnly (View.ofArray cEncInit)) 0 cEncCur.Offset false "h3 cli qpack enc init" fails
+                    fails <- writeStreamChecked cli qCliDec (View.asReadOnly (View.ofArray cDecInit)) 0 cDecCur.Offset false "h3 cli qpack dec init" fails
+                    fails <- writeStreamChecked srv qSrvCtrl (View.asReadOnly (View.ofArray sCtrlBuf)) 0 sCtrlCur.Offset false "h3 srv control" fails
+                    fails <- writeStreamChecked srv qSrvEnc (View.asReadOnly (View.ofArray sEncInit)) 0 sEncCur.Offset false "h3 srv qpack enc init" fails
+                    fails <- writeStreamChecked srv qSrvDec (View.asReadOnly (View.ofArray sDecInit)) 0 sDecCur.Offset false "h3 srv qpack dec init" fails
+                    let (_, _, eCtrl, tCtrl) = pumpDirectPair cli srv cliAddr srvAddr tNow 16
+                    tNow <- tCtrl
+                    fails <- checkCond (eCtrl = 0) "h3: encrypted 1-RTT critical stream SETTINGS exchange" fails
+
+                    // Server consumes client's control, QPACK encoder, QPACK decoder streams from live QUIC
+                    let (nCCtrl, _) = QuicNativeEngine.readStreamInto srv qCliCtrl (View.ofArray rxTmp) 0
+                    match H3Connection.onUniStreamOpen h3Srv qCliCtrl (View.asReadOnly (View.ofArray rxTmp)) (Faults.create nCCtrl) with
+                    | Ok (H3UniControl, hs3, cAfter) ->
+                        h3Srv <- hs3
+                        match H3Connection.onControlFrame h3Srv (View.asReadOnly (View.ofArray rxTmp)) cAfter with
+                        | Ok (H3EventSettingsReceived ps, hs4, _) ->
+                            h3Srv <- hs4
+                            fails <- checkCond (ps.QpackMaxTableCapacity = 4096 && ps.QpackBlockedStreams = 4 && ps.EnableH3Datagram) "h3: server decoded live SETTINGS over QUIC" fails
+                        | _ -> fails <- checkCond false "h3: server onControlFrame SETTINGS" fails
+                    | _ -> fails <- checkCond false "h3: server onUniStreamOpen control" fails
+
+                    let (nCEnc, _) = QuicNativeEngine.readStreamInto srv qCliEnc (View.ofArray rxTmp) 0
+                    match H3Connection.onUniStreamOpen h3Srv qCliEnc (View.asReadOnly (View.ofArray rxTmp)) (Faults.create nCEnc) with
+                    | Ok (H3UniQpackEncoder, hs5, _) -> h3Srv <- hs5
+                    | _ -> fails <- checkCond false "h3: server open client QPACK encoder" fails
+                    let (nCDec, _) = QuicNativeEngine.readStreamInto srv qCliDec (View.ofArray rxTmp) 0
+                    match H3Connection.onUniStreamOpen h3Srv qCliDec (View.asReadOnly (View.ofArray rxTmp)) (Faults.create nCDec) with
+                    | Ok (H3UniQpackDecoder, hs6, _) -> h3Srv <- hs6
+                    | _ -> fails <- checkCond false "h3: server open client QPACK decoder" fails
+
+                    // Client consumes server's control, QPACK encoder, QPACK decoder streams from live QUIC
+                    let (nSCtrl, _) = QuicNativeEngine.readStreamInto cli qSrvCtrl (View.ofArray rxTmp) 0
+                    match H3Connection.onUniStreamOpen h3Cli qSrvCtrl (View.asReadOnly (View.ofArray rxTmp)) (Faults.create nSCtrl) with
+                    | Ok (H3UniControl, hc3, cAfter) ->
+                        h3Cli <- hc3
+                        match H3Connection.onControlFrame h3Cli (View.asReadOnly (View.ofArray rxTmp)) cAfter with
+                        | Ok (H3EventSettingsReceived ps, hc4, _) ->
+                            h3Cli <- hc4
+                            fails <- checkCond (ps.QpackMaxTableCapacity = 4096 && ps.QpackBlockedStreams = 4) "h3: client decoded live SETTINGS over QUIC" fails
+                        | _ -> fails <- checkCond false "h3: client onControlFrame SETTINGS" fails
+                    | _ -> fails <- checkCond false "h3: client onUniStreamOpen control" fails
+
+                    let (nSEnc, _) = QuicNativeEngine.readStreamInto cli qSrvEnc (View.ofArray rxTmp) 0
+                    match H3Connection.onUniStreamOpen h3Cli qSrvEnc (View.asReadOnly (View.ofArray rxTmp)) (Faults.create nSEnc) with
+                    | Ok (H3UniQpackEncoder, hc5, _) -> h3Cli <- hc5
+                    | _ -> fails <- checkCond false "h3: client open server QPACK encoder" fails
+                    let (nSDec, _) = QuicNativeEngine.readStreamInto cli qSrvDec (View.ofArray rxTmp) 0
+                    match H3Connection.onUniStreamOpen h3Cli qSrvDec (View.asReadOnly (View.ofArray rxTmp)) (Faults.create nSDec) with
+                    | Ok (H3UniQpackDecoder, hc6, _) -> h3Cli <- hc6
+                    | _ -> fails <- checkCond false "h3: client open server QPACK decoder" fails
+
+                    // 2d. Concurrent bidirectional HTTP/3 request/response streams (streamId = 0 and streamId = 4)
+                    //     with TRUE multi-chunk progressive streaming BEFORE FIN (B2), exact RFC 9204 section 4.4.1
+                    //     Section Acknowledgment verification (B4), checked stream writes (B5), and threaded H3 state (M2).
+                    let dynEncBuf : int array = Array.zeroCreate 2048
+                    let dynEncV = View.ofArray dynEncBuf
+                    let mutable encCur = Faults.create 2048
+                    match QpackCodec.encodeSetCapacity h3Cli.Encoder 2048 dynEncV encCur with
+                    | (Ok (nextEnc, cCap), _) ->
+                        h3Cli <- { h3Cli with Encoder = nextEnc }
+                        encCur <- cCap
+                    | _ -> fails <- checkCond false "h3: encodeSetCapacity 2048" fails
+
+                    match QuicNativeEngine.openLocalStream cli false,
+                          QuicNativeEngine.openLocalStream cli false,
+                          H3Connection.openRequestStream h3Cli with
+                    | Ok qSid0, Ok qSid4, Ok (hSid0, hc7) ->
+                        h3Cli <- hc7
+                        match H3Connection.openRequestStream h3Cli with
+                        | Ok (hSid4, hc8) ->
+                            h3Cli <- hc8
+                            fails <- checkCond (qSid0.Value = 0 && hSid0.Value = 0 && qSid4.Value = 4 && hSid4.Value = 4) "h3: concurrent bidi request stream IDs 0 and 4" fails
+
+                            let req0Hdrs : HttpHeader array =
+                                [ { Name = ":method"; Value = "POST" }
+                                  { Name = ":scheme"; Value = "https" }
+                                  { Name = ":authority"; Value = "h3.fidelity.dev" }
+                                  { Name = ":path"; Value = "/v1/stream-upload" }
+                                  { Name = "content-type"; Value = "application/octet-stream" }
+                                  { Name = "x-pq-session"; Value = "mlkem768-live-0" } ]
+                            let req4Hdrs : HttpHeader array =
+                                [ { Name = ":method"; Value = "POST" }
+                                  { Name = ":scheme"; Value = "https" }
+                                  { Name = ":authority"; Value = "h3.fidelity.dev" }
+                                  { Name = ":path"; Value = "/v1/status" }
+                                  { Name = "x-pq-session"; Value = "mlkem768-live-0" } ]
+
+                            let req0StepBuf : int array = Array.zeroCreate 1024
+                            let req4StepBuf : int array = Array.zeroCreate 1024
+                            let rx0Buf : int array = Array.zeroCreate 2048
+                            let rx4Buf : int array = Array.zeroCreate 2048
+                            let srvDecOut : int array = Array.zeroCreate 256
+                            let srvDecOutV = View.ofArray srvDecOut
+                            let mutable srvDecCur = Faults.create 256
+
+                            // ---- Request Streaming Step 1: sid0 HEADERS ONLY (fin = false) ----
+                            //      Assert server receives H3EventHeadersReceived BEFORE any DATA chunk is sent!
+                            match H3Connection.encodeRequestHeaders h3Cli hSid0 req0Hdrs true true dynEncV encCur (View.ofArray req0StepBuf) (Faults.create 1024) with
+                            | Ok (hc9, nextEC0, r0HdrCur) ->
+                                h3Cli <- hc9; encCur <- nextEC0
+                                fails <- writeStreamChecked cli qCliEnc (View.asReadOnly dynEncV) 0 encCur.Offset false "h3 req step1 qCliEnc" fails
+                                fails <- writeStreamChecked cli qSid0 (View.asReadOnly (View.ofArray req0StepBuf)) 0 r0HdrCur.Offset false "h3 req step1 sid0 HEADERS (fin=false)" fails
+                                let (_, _, eReq1, tReq1) = pumpDirectPair cli srv cliAddr srvAddr tNow 16
+                                tNow <- tReq1
+                                fails <- checkCond (eReq1 = 0) "h3: step1 encrypted 1-RTT sid0 HEADERS transfer" fails
+
+                                let (nEncRx1, _) = QuicNativeEngine.readStreamInto srv qCliEnc (View.ofArray rxTmp) 0
+                                fails <- checkCond (nEncRx1 = encCur.Offset && nEncRx1 > 0) "h3: step1 server read exact QPACK encoder bytes" fails
+                                match H3Connection.onQpackEncoderData h3Srv (View.asReadOnly (View.ofArray rxTmp)) (Faults.create nEncRx1) arenaV srvDecOutV srvDecCur with
+                                | Ok (_, _, hs7, _, nextDC) -> h3Srv <- hs7; srvDecCur <- nextDC
+                                | Error _ -> fails <- checkCond false "h3: step1 server onQpackEncoderData" fails
+
+                                let (nR0Hdr, finR0Hdr) = QuicNativeEngine.readStreamInto srv qSid0 (View.ofArray rx0Buf) 0
+                                fails <- checkCond (nR0Hdr = r0HdrCur.Offset && not finR0Hdr) "h3: step1 server read sid0 HEADERS BEFORE FIN / BEFORE DATA" fails
+                                match H3Connection.onRequestStreamFrame h3Srv qSid0 (View.asReadOnly (View.ofArray rx0Buf)) (Faults.create nR0Hdr) false arenaV srvDecOutV srvDecCur with
+                                | Ok (H3EventHeadersReceived (rsid, ph, false), hs8, _, dNext) ->
+                                    h3Srv <- hs8; srvDecCur <- dNext
+                                    let h1 = H3Connection.getRegularHeaderSpan h3Srv 1
+                                    fails <- checkCond (
+                                        rsid.Value = 0
+                                        && ph.Method = Post
+                                        && H3Connection.sliceEqualsString arenaRo ph.AuthorityOff ph.AuthorityLen "h3.fidelity.dev"
+                                        && H3Connection.sliceEqualsString arenaRo ph.PathOff ph.PathLen "/v1/stream-upload"
+                                        && H3Connection.sliceEqualsString arenaRo h1.ValOff h1.ValLen "mlkem768-live-0"
+                                        && H3Connection.getStreamState h3Srv qSid0 = H3StreamState.H3StreamHeadersReceived) "h3: step1 server decoded live sid0 HEADERS before any DATA sent" fails
+                                | _ -> fails <- checkCond false "h3: step1 server sid0 HEADERS" fails
+                            | Error _ -> fails <- checkCond false "h3: encodeRequestHeaders sid0" fails
+
+                            // ---- Request Streaming Step 2: sid0 DATA chunk A (fin = false) + concurrent sid4 HEADERS (fin = false) ----
+                            //      Assert server receives sid0 chunk A BEFORE chunk B is sent while sid4 progresses concurrently!
+                            let chunk0A = String.toBytes "CHUNK-0-ALPHA-"
+                            let dynEncBuf4 : int array = Array.zeroCreate 512
+                            let dynEncV4 = View.ofArray dynEncBuf4
+                            match H3Connection.encodeData hSid0 (View.asReadOnly (View.ofArray chunk0A)) 0 chunk0A.Length (View.ofArray req0StepBuf) (Faults.create 1024),
+                                  H3Connection.encodeRequestHeaders h3Cli hSid4 req4Hdrs true true dynEncV4 (Faults.create 512) (View.ofArray req4StepBuf) (Faults.create 1024) with
+                            | (Ok r0D1Cur, _), Ok (hc11, encCur4, r4HdrCur) ->
+                                h3Cli <- hc11
+                                if encCur4.Offset > 0 then
+                                    fails <- writeStreamChecked cli qCliEnc (View.asReadOnly dynEncV4) 0 encCur4.Offset false "h3 req step2 qCliEnc" fails
+                                fails <- writeStreamChecked cli qSid0 (View.asReadOnly (View.ofArray req0StepBuf)) 0 r0D1Cur.Offset false "h3 req step2 sid0 DATA A (fin=false)" fails
+                                fails <- writeStreamChecked cli qSid4 (View.asReadOnly (View.ofArray req4StepBuf)) 0 r4HdrCur.Offset false "h3 req step2 sid4 HEADERS (fin=false)" fails
+                                let (_, _, eReq2, tReq2) = pumpDirectPair cli srv cliAddr srvAddr tNow 16
+                                tNow <- tReq2
+                                fails <- checkCond (eReq2 = 0) "h3: step2 encrypted 1-RTT sid0 DATA A + concurrent sid4 HEADERS" fails
+
+                                if encCur4.Offset > 0 then
+                                    let (nEncRx4, _) = QuicNativeEngine.readStreamInto srv qCliEnc (View.ofArray rxTmp) 0
+                                    fails <- checkCond (nEncRx4 = encCur4.Offset) "h3: step2 server read QPACK encoder bytes for sid4" fails
+                                    match H3Connection.onQpackEncoderData h3Srv (View.asReadOnly (View.ofArray rxTmp)) (Faults.create nEncRx4) arenaV srvDecOutV srvDecCur with
+                                    | Ok (_, _, hs7b, _, nextDC) -> h3Srv <- hs7b; srvDecCur <- nextDC
+                                    | Error _ -> fails <- checkCond false "h3: step2 server onQpackEncoderData" fails
+
+                                let (nR0D1, finR0D1) = QuicNativeEngine.readStreamInto srv qSid0 (View.ofArray rx0Buf) 0
+                                fails <- checkCond (nR0D1 = r0D1Cur.Offset && not finR0D1) "h3: step2 server read sid0 DATA chunk A BEFORE FIN / BEFORE chunk B" fails
+                                match H3Connection.onRequestStreamFrame h3Srv qSid0 (View.asReadOnly (View.ofArray rx0Buf)) (Faults.create nR0D1) false arenaV srvDecOutV srvDecCur with
+                                | Ok (H3EventDataReceived (dsid, pOff, pLen, false), hs9, _, _) ->
+                                    h3Srv <- hs9
+                                    fails <- checkCond (dsid.Value = 0 && pLen = chunk0A.Length && arraysEqualSlice rx0Buf pOff chunk0A 0 chunk0A.Length) "h3: step2 server decoded live sid0 DATA chunk A before chunk B sent" fails
+                                | _ -> fails <- checkCond false "h3: step2 server sid0 DATA chunk A" fails
+
+                                let (nR4Hdr, finR4Hdr) = QuicNativeEngine.readStreamInto srv qSid4 (View.ofArray rx4Buf) 0
+                                fails <- checkCond (nR4Hdr = r4HdrCur.Offset && not finR4Hdr) "h3: step2 server read concurrent sid4 HEADERS before FIN" fails
+                                match H3Connection.onRequestStreamFrame h3Srv qSid4 (View.asReadOnly (View.ofArray rx4Buf)) (Faults.create nR4Hdr) false arenaV srvDecOutV srvDecCur with
+                                | Ok (H3EventHeadersReceived (rsid4, ph4, false), hs10, _, dNext4) ->
+                                    h3Srv <- hs10; srvDecCur <- dNext4
+                                    fails <- checkCond (
+                                        rsid4.Value = 4
+                                        && ph4.Method = Post
+                                        && H3Connection.sliceEqualsString arenaRo ph4.PathOff ph4.PathLen "/v1/status") "h3: step2 server decoded concurrent live sid4 HEADERS" fails
+                                | _ -> fails <- checkCond false "h3: step2 server sid4 HEADERS" fails
+                            | _ -> fails <- checkCond false "h3: encodeData sid0 chunk A / encodeRequestHeaders sid4" fails
+
+                            // ---- Request Streaming Step 3: sid0 DATA chunk B (fin = false) + concurrent sid4 DATA (fin = true) ----
+                            //      Assert sid0 receives chunk B BEFORE trailers/FIN while concurrent sid4 completes independently!
+                            let chunk0B = String.toBytes "CHUNK-1-BRAVO"
+                            let req4Body = String.toBytes "STATUS-PROBE-BODY"
+                            match H3Connection.encodeData hSid0 (View.asReadOnly (View.ofArray chunk0B)) 0 chunk0B.Length (View.ofArray req0StepBuf) (Faults.create 1024),
+                                  H3Connection.encodeData hSid4 (View.asReadOnly (View.ofArray req4Body)) 0 req4Body.Length (View.ofArray req4StepBuf) (Faults.create 1024) with
+                            | (Ok r0D2Cur, _), (Ok r4DataCur, _) ->
+                                fails <- writeStreamChecked cli qSid0 (View.asReadOnly (View.ofArray req0StepBuf)) 0 r0D2Cur.Offset false "h3 req step3 sid0 DATA B (fin=false)" fails
+                                fails <- writeStreamChecked cli qSid4 (View.asReadOnly (View.ofArray req4StepBuf)) 0 r4DataCur.Offset true "h3 req step3 sid4 DATA (fin=true)" fails
+                                let (_, _, eReq3, tReq3) = pumpDirectPair cli srv cliAddr srvAddr tNow 16
+                                tNow <- tReq3
+                                fails <- checkCond (eReq3 = 0) "h3: step3 encrypted 1-RTT sid0 DATA B + sid4 DATA+FIN" fails
+
+                                let (nR0D2, finR0D2) = QuicNativeEngine.readStreamInto srv qSid0 (View.ofArray rx0Buf) 0
+                                fails <- checkCond (nR0D2 = r0D2Cur.Offset && not finR0D2) "h3: step3 server read sid0 DATA chunk B BEFORE trailers/FIN" fails
+                                match H3Connection.onRequestStreamFrame h3Srv qSid0 (View.asReadOnly (View.ofArray rx0Buf)) (Faults.create nR0D2) false arenaV srvDecOutV srvDecCur with
+                                | Ok (H3EventDataReceived (dsid2, pOff2, pLen2, false), hs11, _, _) ->
+                                    h3Srv <- hs11
+                                    fails <- checkCond (dsid2.Value = 0 && pLen2 = chunk0B.Length && arraysEqualSlice rx0Buf pOff2 chunk0B 0 chunk0B.Length) "h3: step3 server decoded live sid0 DATA chunk B before FIN" fails
+                                | _ -> fails <- checkCond false "h3: step3 server sid0 DATA chunk B" fails
+
+                                let (nR4Data, finR4Data) = QuicNativeEngine.readStreamInto srv qSid4 (View.ofArray rx4Buf) 0
+                                fails <- checkCond (nR4Data = r4DataCur.Offset && finR4Data) "h3: step3 server read concurrent sid4 DATA + FIN" fails
+                                match H3Connection.onRequestStreamFrame h3Srv qSid4 (View.asReadOnly (View.ofArray rx4Buf)) (Faults.create nR4Data) true arenaV srvDecOutV srvDecCur with
+                                | Ok (H3EventDataReceived (dsid4, pOff4, pLen4, true), hs12, _, _) ->
+                                    h3Srv <- hs12
+                                    fails <- checkCond (
+                                        dsid4.Value = 4
+                                        && pLen4 = req4Body.Length
+                                        && arraysEqualSlice rx4Buf pOff4 req4Body 0 req4Body.Length
+                                        && H3Connection.getStreamState h3Srv qSid4 = H3StreamState.H3StreamClosed
+                                        && H3Connection.getStreamState h3Srv qSid0 = H3StreamState.H3StreamReceivingData) "h3: step3 concurrent sid4 completed independently while sid0 remained open" fails
+                                | _ -> fails <- checkCond false "h3: step3 server sid4 DATA + FIN" fails
+                            | _ -> fails <- checkCond false "h3: encodeData sid0 chunk B / sid4 body" fails
+
+                            // ---- Request Streaming Step 4: sid0 trailing HEADERS (fin = true) ----
+                            let trailers0 : HttpHeader array = [ { Name = "x-checksum"; Value = "sha384-live-ok" } ]
+                            match H3Connection.encodeTrailers h3Cli hSid0 trailers0 true (View.ofArray req0StepBuf) (Faults.create 1024) with
+                            | Ok (hc12, r0TrCur) ->
+                                h3Cli <- hc12
+                                fails <- writeStreamChecked cli qSid0 (View.asReadOnly (View.ofArray req0StepBuf)) 0 r0TrCur.Offset true "h3 req step4 sid0 TRAILERS (fin=true)" fails
+                                let (_, _, eReq4, tReq4) = pumpDirectPair cli srv cliAddr srvAddr tNow 16
+                                tNow <- tReq4
+                                fails <- checkCond (eReq4 = 0) "h3: step4 encrypted 1-RTT sid0 trailers+FIN transfer" fails
+
+                                let (nR0Tr, finR0Tr) = QuicNativeEngine.readStreamInto srv qSid0 (View.ofArray rx0Buf) 0
+                                fails <- checkCond (nR0Tr = r0TrCur.Offset && finR0Tr) "h3: step4 server read sid0 trailers + FIN" fails
+                                match H3Connection.onRequestStreamFrame h3Srv qSid0 (View.asReadOnly (View.ofArray rx0Buf)) (Faults.create nR0Tr) true arenaV srvDecOutV srvDecCur with
+                                | Ok (H3EventTrailersReceived (_, tr, true), hs12b, _, _) ->
+                                    h3Srv <- hs12b
+                                    let tr0 = H3Connection.getRegularHeaderSpan h3Srv 0
+                                    fails <- checkCond (
+                                        tr.IsTrailers
+                                        && H3Connection.sliceEqualsString arenaRo tr0.NameOff tr0.NameLen "x-checksum"
+                                        && H3Connection.sliceEqualsString arenaRo tr0.ValOff tr0.ValLen "sha384-live-ok"
+                                        && H3Connection.getStreamState h3Srv qSid0 = H3StreamState.H3StreamClosed) "h3: step4 server decoded live sid0 trailers + FIN" fails
+                                | _ -> fails <- checkCond false "h3: step4 server sid0 trailers" fails
+                            | Error _ -> fails <- checkCond false "h3: encodeTrailers sid0" fails
+
+                            // ---- Progressive Streaming Responses on sid0 (HEADERS -> DATA1 -> DATA2 -> TRAILERS+FIN)
+                            //      & concurrent sid4 (HEADERS -> DATA+FIN) + exact RFC 9204 §4.4.1 SectionAck verification ----
+                            let resp0Hdrs : HttpHeader array = [ { Name = ":status"; Value = "200" }; { Name = "content-type"; Value = "text/plain" } ]
+                            let resp0BodyA = String.toBytes "UPLOAD-"
+                            let resp0BodyB = String.toBytes "ACCEPTED"
+                            let resp0Tr : HttpHeader array = [ { Name = "x-etag"; Value = "etag-0" } ]
+                            let resp4Hdrs : HttpHeader array = [ { Name = ":status"; Value = "200" }; { Name = "content-type"; Value = "application/json" } ]
+                            let resp4Body = String.toBytes "{\"ready\":true}"
+                            let srvResp0 : int array = Array.zeroCreate 1024
+                            let srvResp4 : int array = Array.zeroCreate 1024
+                            let srvEncScratch : int array = Array.zeroCreate 256
+                            let cliDecTmp : int array = Array.zeroCreate 128
+
+                            // Resp Step 1: Send QPACK SectionAcks (qSrvDec) + sid0 HEADERS (fin=false) + sid4 HEADERS (fin=false)
+                            match H3Connection.encodeResponseHeaders h3Srv qSid0 resp0Hdrs true false (View.ofArray srvEncScratch) (Faults.create 256) (View.ofArray srvResp0) (Faults.create 1024) with
+                            | Ok (hs13, _, cSr0Hdr) ->
+                                h3Srv <- hs13
+                                match H3Connection.encodeResponseHeaders h3Srv qSid4 resp4Hdrs true false (View.ofArray srvEncScratch) (Faults.create 256) (View.ofArray srvResp4) (Faults.create 1024) with
+                                | Ok (hs14, _, cSr4Hdr) ->
+                                    h3Srv <- hs14
+                                    fails <- writeStreamChecked srv qSrvDec (View.asReadOnly srvDecOutV) 0 srvDecCur.Offset false "h3 resp step1 qSrvDec SectionAcks" fails
+                                    fails <- writeStreamChecked srv qSid0 (View.asReadOnly (View.ofArray srvResp0)) 0 cSr0Hdr.Offset false "h3 resp step1 sid0 HEADERS (fin=false)" fails
+                                    fails <- writeStreamChecked srv qSid4 (View.asReadOnly (View.ofArray srvResp4)) 0 cSr4Hdr.Offset false "h3 resp step1 sid4 HEADERS (fin=false)" fails
+                                    let (_, _, eResp1, tResp1) = pumpDirectPair cli srv cliAddr srvAddr tNow 16
+                                    tNow <- tResp1
+                                    fails <- checkCond (eResp1 = 0) "h3: resp step1 encrypted 1-RTT SectionAck + HEADERS delivery" fails
+
+                                    // B4: Client reads QPACK decoder stream from live qSrvDec and verifies EXACT RFC 9204 §4.4.1
+                                    //     Section Acknowledgment instructions (top bit 0x80 set, NOT Insert Count Increment 0x00)
+                                    //     for BOTH stream 0 AND stream 4!
+                                    let (nAck, _) = QuicNativeEngine.readStreamInto cli qSrvDec (View.ofArray rxTmp) 0
+                                    fails <- checkCond (nAck = srvDecCur.Offset && nAck > 0) "h3: client received live QPACK decoder bytes over QUIC" fails
+                                    let ackSids04 : int array = Array.zeroCreate 8
+                                    let (ackCnt04, otherCnt04, ackParseOk04) = parseQpackDecoderInstructions rxTmp nAck ackSids04
+                                    fails <- checkCond (
+                                        ackParseOk04
+                                        && ackCnt04 = 2
+                                        && otherCnt04 = 0
+                                        && ackSids04.[0] = 0
+                                        && ackSids04.[1] = 4) "h3: exact RFC 9204 §4.4.1 Section Acknowledgment (0x80) verified for stream 0 and stream 4 (zero InsertCountIncrement)" fails
+                                    match H3Connection.onQpackDecoderData h3Cli (View.asReadOnly (View.ofArray rxTmp)) (Faults.create nAck) with
+                                    | Ok (hcAck, _) ->
+                                        h3Cli <- hcAck
+                                        fails <- checkCond (h3Cli.Encoder.Table.Metrics.KnownReceivedCount = h3Cli.Encoder.Table.Metrics.InsertCount) "h3: client KnownReceivedCount synced via live QUIC QPACK SectionAcks" fails
+                                    | Error _ -> fails <- checkCond false "h3: client onQpackDecoderData" fails
+
+                                    // Client decodes sid0 HEADERS (fin=false) BEFORE any response DATA is sent!
+                                    let (nResp0H, finResp0H) = QuicNativeEngine.readStreamInto cli qSid0 (View.ofArray rx0Buf) 0
+                                    fails <- checkCond (nResp0H = cSr0Hdr.Offset && not finResp0H) "h3: resp step1 client read sid0 HEADERS before FIN/DATA" fails
+                                    match H3Connection.onRequestStreamFrame h3Cli qSid0 (View.asReadOnly (View.ofArray rx0Buf)) (Faults.create nResp0H) false arenaV (View.ofArray cliDecTmp) (Faults.create 128) with
+                                    | Ok (H3EventHeadersReceived (_, phR0, false), hcR0H, _, _) ->
+                                        h3Cli <- hcR0H
+                                        fails <- checkCond (phR0.IsResponse && phR0.StatusCode = 200) "h3: resp step1 client decoded sid0 200 OK before DATA sent" fails
+                                    | _ -> fails <- checkCond false "h3: resp step1 client sid0 HEADERS" fails
+
+                                    let (nResp4H, finResp4H) = QuicNativeEngine.readStreamInto cli qSid4 (View.ofArray rx4Buf) 0
+                                    fails <- checkCond (nResp4H = cSr4Hdr.Offset && not finResp4H) "h3: resp step1 client read concurrent sid4 HEADERS before FIN" fails
+                                    match H3Connection.onRequestStreamFrame h3Cli qSid4 (View.asReadOnly (View.ofArray rx4Buf)) (Faults.create nResp4H) false arenaV (View.ofArray cliDecTmp) (Faults.create 128) with
+                                    | Ok (H3EventHeadersReceived (_, phR4, false), hcR4H, _, _) ->
+                                        h3Cli <- hcR4H
+                                        fails <- checkCond (phR4.IsResponse && phR4.StatusCode = 200) "h3: resp step1 client decoded concurrent sid4 200 OK" fails
+                                    | _ -> fails <- checkCond false "h3: resp step1 client sid4 HEADERS" fails
+
+                                    // Resp Step 2: sid0 DATA chunk 1 (fin=false) + concurrent sid4 DATA (fin=true)
+                                    match H3Connection.encodeData qSid0 (View.asReadOnly (View.ofArray resp0BodyA)) 0 resp0BodyA.Length (View.ofArray srvResp0) (Faults.create 1024),
+                                          H3Connection.encodeData qSid4 (View.asReadOnly (View.ofArray resp4Body)) 0 resp4Body.Length (View.ofArray srvResp4) (Faults.create 1024) with
+                                    | (Ok cSr0D1, _), (Ok cSr4D, _) ->
+                                        fails <- writeStreamChecked srv qSid0 (View.asReadOnly (View.ofArray srvResp0)) 0 cSr0D1.Offset false "h3 resp step2 sid0 DATA1 (fin=false)" fails
+                                        fails <- writeStreamChecked srv qSid4 (View.asReadOnly (View.ofArray srvResp4)) 0 cSr4D.Offset true "h3 resp step2 sid4 DATA (fin=true)" fails
+                                        let (_, _, eResp2, tResp2) = pumpDirectPair cli srv cliAddr srvAddr tNow 16
+                                        tNow <- tResp2
+                                        fails <- checkCond (eResp2 = 0) "h3: resp step2 encrypted 1-RTT sid0 DATA1 + sid4 DATA+FIN" fails
+
+                                        let (nResp0D1, finResp0D1) = QuicNativeEngine.readStreamInto cli qSid0 (View.ofArray rx0Buf) 0
+                                        fails <- checkCond (nResp0D1 = cSr0D1.Offset && not finResp0D1) "h3: resp step2 client read sid0 DATA1 before DATA2/FIN" fails
+                                        match H3Connection.onRequestStreamFrame h3Cli qSid0 (View.asReadOnly (View.ofArray rx0Buf)) (Faults.create nResp0D1) false arenaV (View.ofArray cliDecTmp) (Faults.create 128) with
+                                        | Ok (H3EventDataReceived (_, pOffA, pLenA, false), hcR0D1, _, _) ->
+                                            h3Cli <- hcR0D1
+                                            fails <- checkCond (pLenA = resp0BodyA.Length && arraysEqualSlice rx0Buf pOffA resp0BodyA 0 resp0BodyA.Length) "h3: resp step2 client decoded sid0 DATA chunk 1 before chunk 2 sent" fails
+                                        | _ -> fails <- checkCond false "h3: resp step2 client sid0 DATA1" fails
+
+                                        let (nResp4D, finResp4D) = QuicNativeEngine.readStreamInto cli qSid4 (View.ofArray rx4Buf) 0
+                                        fails <- checkCond (nResp4D = cSr4D.Offset && finResp4D) "h3: resp step2 client read concurrent sid4 DATA + FIN" fails
+                                        match H3Connection.onRequestStreamFrame h3Cli qSid4 (View.asReadOnly (View.ofArray rx4Buf)) (Faults.create nResp4D) true arenaV (View.ofArray cliDecTmp) (Faults.create 128) with
+                                        | Ok (H3EventDataReceived (_, pOff4, pLen4, true), hcR4D, _, _) ->
+                                            h3Cli <- hcR4D
+                                            fails <- checkCond (pLen4 = resp4Body.Length && arraysEqualSlice rx4Buf pOff4 resp4Body 0 resp4Body.Length) "h3: resp step2 concurrent sid4 response completed while sid0 still streaming" fails
+                                        | _ -> fails <- checkCond false "h3: resp step2 client sid4 DATA" fails
+                                    | _ -> fails <- checkCond false "h3: encodeData resp0BodyA / resp4Body" fails
+
+                                    // Resp Step 3: sid0 DATA chunk 2 (fin=false)
+                                    match H3Connection.encodeData qSid0 (View.asReadOnly (View.ofArray resp0BodyB)) 0 resp0BodyB.Length (View.ofArray srvResp0) (Faults.create 1024) with
+                                    | (Ok cSr0D2, _) ->
+                                        fails <- writeStreamChecked srv qSid0 (View.asReadOnly (View.ofArray srvResp0)) 0 cSr0D2.Offset false "h3 resp step3 sid0 DATA2 (fin=false)" fails
+                                        let (_, _, eResp3, tResp3) = pumpDirectPair cli srv cliAddr srvAddr tNow 16
+                                        tNow <- tResp3
+                                        fails <- checkCond (eResp3 = 0) "h3: resp step3 encrypted 1-RTT sid0 DATA2" fails
+
+                                        let (nResp0D2, finResp0D2) = QuicNativeEngine.readStreamInto cli qSid0 (View.ofArray rx0Buf) 0
+                                        fails <- checkCond (nResp0D2 = cSr0D2.Offset && not finResp0D2) "h3: resp step3 client read sid0 DATA2 before trailers/FIN" fails
+                                        match H3Connection.onRequestStreamFrame h3Cli qSid0 (View.asReadOnly (View.ofArray rx0Buf)) (Faults.create nResp0D2) false arenaV (View.ofArray cliDecTmp) (Faults.create 128) with
+                                        | Ok (H3EventDataReceived (_, pOffB, pLenB, false), hcR0D2, _, _) ->
+                                            h3Cli <- hcR0D2
+                                            fails <- checkCond (pLenB = resp0BodyB.Length && arraysEqualSlice rx0Buf pOffB resp0BodyB 0 resp0BodyB.Length) "h3: resp step3 client decoded sid0 DATA chunk 2 before trailers/FIN" fails
+                                        | _ -> fails <- checkCond false "h3: resp step3 client sid0 DATA2" fails
+                                    | _ -> fails <- checkCond false "h3: encodeData resp0BodyB" fails
+
+                                    // Resp Step 4 (M2): Encode sid0 trailers threading `h3Srv` (hs14 -> hs15) into subsequent H3 operations!
+                                    match H3Connection.encodeTrailers h3Srv qSid0 resp0Tr true (View.ofArray srvResp0) (Faults.create 1024) with
+                                    | Ok (hs15, cSr0Tr) ->
+                                        h3Srv <- hs15
+                                        fails <- writeStreamChecked srv qSid0 (View.asReadOnly (View.ofArray srvResp0)) 0 cSr0Tr.Offset true "h3 resp step4 sid0 TRAILERS (fin=true)" fails
+                                        let (_, _, eResp4, tResp4) = pumpDirectPair cli srv cliAddr srvAddr tNow 16
+                                        tNow <- tResp4
+                                        fails <- checkCond (eResp4 = 0) "h3: resp step4 encrypted 1-RTT sid0 trailers+FIN" fails
+
+                                        let (nResp0Tr, finResp0Tr) = QuicNativeEngine.readStreamInto cli qSid0 (View.ofArray rx0Buf) 0
+                                        fails <- checkCond (nResp0Tr = cSr0Tr.Offset && finResp0Tr) "h3: resp step4 client read sid0 trailers + FIN" fails
+                                        match H3Connection.onRequestStreamFrame h3Cli qSid0 (View.asReadOnly (View.ofArray rx0Buf)) (Faults.create nResp0Tr) true arenaV (View.ofArray cliDecTmp) (Faults.create 128) with
+                                        | Ok (H3EventTrailersReceived (_, trR0, true), hcR0Tr, _, _) ->
+                                            h3Cli <- hcR0Tr
+                                            let et = H3Connection.getRegularHeaderSpan h3Cli 0
+                                            fails <- checkCond (trR0.IsTrailers && H3Connection.sliceEqualsString arenaRo et.ValOff et.ValLen "etag-0") "h3: resp step4 client decoded sid0 response trailers + FIN" fails
+                                        | _ -> fails <- checkCond false "h3: resp step4 client sid0 trailers" fails
+                                    | Error _ -> fails <- checkCond false "h3: encodeTrailers resp0" fails
+                                | Error _ -> fails <- checkCond false "h3: encodeResponseHeaders resp4" fails
+                            | Error _ -> fails <- checkCond false "h3: encodeResponseHeaders resp0" fails
+
+                            // 2e. Out-of-order live QUIC arrival control (B3 + B4 + B5):
+                            //     Hold encrypted 1-RTT QPACK encoder QUIC packet while delivering dynamic-table-referencing
+                            //     HTTP/3 request stream 8 FIRST -> assert ZERO readable QPACK encoder bytes on srv ->
+                            //     H3EventHeadersBlocked -> deliver held QPACK encoder QUIC packet -> H3EventStreamUnblocked
+                            //     with exact decoded headers AND exact RFC 9204 §4.4.1 Section Acknowledgment for stream 8!
+                            match QuicNativeEngine.openLocalStream cli false, H3Connection.openRequestStream h3Cli with
+                            | Ok qSid8, Ok (hSid8, hcOoo0) ->
+                                h3Cli <- hcOoo0
+                                fails <- checkCond (qSid8.Value = 8 && hSid8.Value = 8) "h3 ooo: opened streamId 8" fails
+                                let oooHdrs : HttpHeader array =
+                                    [ { Name = ":method"; Value = "GET" }
+                                      { Name = ":scheme"; Value = "https" }
+                                      { Name = ":authority"; Value = "ooo.fidelity.dev" }
+                                      { Name = ":path"; Value = "/v1/blocked-then-unblocked" }
+                                      { Name = "x-ooo-dynamic"; Value = "held-qpack-packet-99" } ]
+                                let oooEncBuf : int array = Array.zeroCreate 512
+                                let oooReqBuf : int array = Array.zeroCreate 512
+                                match H3Connection.encodeRequestHeaders h3Cli hSid8 oooHdrs true true (View.ofArray oooEncBuf) (Faults.create 512) (View.ofArray oooReqBuf) (Faults.create 512) with
+                                | Ok (hcOoo1, cOooEnc, cOooReq) ->
+                                    h3Cli <- hcOoo1
+                                    fails <- checkCond (cOooEnc.Offset > 0 && cOooReq.Offset > 0) "h3 ooo: produced both dynamic QPACK encoder bytes and request HEADERS" fails
+
+                                    // Step 1: Write QPACK encoder instructions onto live QUIC stream qCliEnc, poll the encrypted
+                                    //         1-RTT QUIC packet into `heldEncPkt`, and HOLD it (do NOT deliver to srv yet!).
+                                    let heldEncPkt : int array = Array.zeroCreate 2048
+                                    fails <- writeStreamChecked cli qCliEnc (View.asReadOnly (View.ofArray oooEncBuf)) 0 cOooEnc.Offset false "h3 ooo qCliEnc" fails
+                                    tNow <- tNow + 5000000
+                                    match QuicNativeEngine.pollTransmit cli tNow (View.ofArray heldEncPkt) with
+                                    | Ok heldEncLen when heldEncLen > 0 ->
+                                        // Step 2: Write HTTP/3 request HEADERS onto live QUIC stream qSid8 and deliver THAT
+                                        //         encrypted 1-RTT QUIC packet to srv FIRST!
+                                        let reqPkt : int array = Array.zeroCreate 2048
+                                        fails <- writeStreamChecked cli qSid8 (View.asReadOnly (View.ofArray oooReqBuf)) 0 cOooReq.Offset true "h3 ooo qSid8" fails
+                                        tNow <- tNow + 5000000
+                                        match QuicNativeEngine.pollTransmit cli tNow (View.ofArray reqPkt) with
+                                        | Ok reqPktLen when reqPktLen > 0 ->
+                                            let safeTOoo1 = if tNow >= 0 then tNow else 0
+                                            let dgReqFirst : QuicRecvDatagram = { Peer = cliAddr; BufOffset = 0; Len = reqPktLen; ReceivedAtNs = safeTOoo1; Ecn = QuicEcnCodepoint.EcnNotEct }
+                                            match QuicNativeEngine.handleInput srv (RecvUdpDatagram dgReqFirst) (View.asReadOnly (View.ofArray reqPkt)) with
+                                            | Ok () ->
+                                                let rxOooReq : int array = Array.zeroCreate 512
+                                                let (nOooReq, finOooReq) = QuicNativeEngine.readStreamInto srv qSid8 (View.ofArray rxOooReq) 0
+                                                fails <- checkCond (nOooReq = cOooReq.Offset && finOooReq) "h3 ooo: srv received sid8 request packet ahead of QPACK encoder packet" fails
+                                                let oooDecOut : int array = Array.zeroCreate 128
+                                                match H3Connection.onRequestStreamFrame h3Srv qSid8 (View.asReadOnly (View.ofArray rxOooReq)) (Faults.create nOooReq) true arenaV (View.ofArray oooDecOut) (Faults.create 128) with
+                                                | Ok (H3EventHeadersBlocked (bsid, ric), hsBlocked, _, _) ->
+                                                    h3Srv <- hsBlocked
+                                                    fails <- checkCond (bsid.Value = 8 && ric > h3Srv.Decoder.Table.Metrics.InsertCount && h3Srv.Decoder.Blocked.BlockedStreamCount = 1) "h3 ooo: sid8 cleanly blocked on RequiredInsertCount" fails
+
+                                                    // B3 discriminating control: IMMEDIATELY BEFORE releasing heldEncPkt, assert srv's
+                                                    // QPACK encoder QUIC stream has ZERO readable bytes!
+                                                    let rxPreEncCheck : int array = Array.zeroCreate 64
+                                                    let (nPreEnc, finPreEnc) = QuicNativeEngine.readStreamInto srv qCliEnc (View.ofArray rxPreEncCheck) 0
+                                                    fails <- checkCond (nPreEnc = 0 && not finPreEnc) "h3 ooo: server QPACK encoder QUIC stream has zero readable bytes immediately before releasing held packet" fails
+
+                                                    // Step 3: NOW deliver the held encrypted 1-RTT QPACK encoder packet to srv!
+                                                    tNow <- tNow + 5000000
+                                                    let safeTOoo2 = if tNow >= 0 then tNow else 0
+                                                    let dgEncLate : QuicRecvDatagram = { Peer = cliAddr; BufOffset = 0; Len = heldEncLen; ReceivedAtNs = safeTOoo2; Ecn = QuicEcnCodepoint.EcnNotEct }
+                                                    match QuicNativeEngine.handleInput srv (RecvUdpDatagram dgEncLate) (View.asReadOnly (View.ofArray heldEncPkt)) with
+                                                    | Ok () ->
+                                                        let rxOooEnc : int array = Array.zeroCreate 512
+                                                        let (nOooEnc, _) = QuicNativeEngine.readStreamInto srv qCliEnc (View.ofArray rxOooEnc) 0
+                                                        fails <- checkCond (nOooEnc = cOooEnc.Offset && nOooEnc > 0) "h3 ooo: srv read delayed QPACK encoder bytes from held QUIC packet" fails
+                                                        match H3Connection.onQpackEncoderData h3Srv (View.asReadOnly (View.ofArray rxOooEnc)) (Faults.create nOooEnc) arenaV (View.ofArray oooDecOut) (Faults.create 128) with
+                                                        | Ok (evs, evCnt, hsUnblk, _, nextOooDC) ->
+                                                            h3Srv <- hsUnblk
+                                                            fails <- checkCond (evCnt = 1 && h3Srv.Decoder.Blocked.BlockedStreamCount = 0 && nextOooDC.Offset > 0) "h3 ooo: delayed QPACK encoder packet unblocked sid8 and emitted SectionAck" fails
+                                                            // B4: Verify EXACT RFC 9204 §4.4.1 Section Acknowledgment (0x80 | 8) on emitted decoder bytes
+                                                            //     AND deliver over live qSrvDec to cli to sync KnownReceivedCount!
+                                                            let ackSids8 : int array = Array.zeroCreate 4
+                                                            let (ackCnt8, otherCnt8, ackParseOk8) = parseQpackDecoderInstructions oooDecOut nextOooDC.Offset ackSids8
+                                                            fails <- checkCond (
+                                                                ackParseOk8
+                                                                && ackCnt8 = 1
+                                                                && otherCnt8 = 0
+                                                                && ackSids8.[0] = 8) "h3 ooo: exact RFC 9204 §4.4.1 Section Acknowledgment (0x80) verified for unblocked stream 8" fails
+                                                            fails <- writeStreamChecked srv qSrvDec (View.asReadOnly (View.ofArray oooDecOut)) 0 nextOooDC.Offset false "h3 ooo qSrvDec SectionAck(8)" fails
+                                                            let (_, _, eAck8, tAck8) = pumpDirectPair cli srv cliAddr srvAddr tNow 16
+                                                            tNow <- tAck8
+                                                            fails <- checkCond (eAck8 = 0) "h3 ooo: live QUIC delivery of SectionAck(8)" fails
+                                                            let (nAck8, _) = QuicNativeEngine.readStreamInto cli qSrvDec (View.ofArray rxTmp) 0
+                                                            let ackSids8Rx : int array = Array.zeroCreate 4
+                                                            let (ackCnt8Rx, otherCnt8Rx, ackParseOk8Rx) = parseQpackDecoderInstructions rxTmp nAck8 ackSids8Rx
+                                                            fails <- checkCond (
+                                                                nAck8 = nextOooDC.Offset
+                                                                && ackParseOk8Rx
+                                                                && ackCnt8Rx = 1
+                                                                && otherCnt8Rx = 0
+                                                                && ackSids8Rx.[0] = 8) "h3 ooo: client received exact RFC 9204 §4.4.1 SectionAck for stream 8 over live QUIC" fails
+                                                            match H3Connection.onQpackDecoderData h3Cli (View.asReadOnly (View.ofArray rxTmp)) (Faults.create nAck8) with
+                                                            | Ok (hcAck8, _) ->
+                                                                h3Cli <- hcAck8
+                                                                fails <- checkCond (h3Cli.Encoder.Table.Metrics.KnownReceivedCount = h3Cli.Encoder.Table.Metrics.InsertCount) "h3 ooo: client KnownReceivedCount synced after stream 8 SectionAck" fails
+                                                            | Error _ -> fails <- checkCond false "h3 ooo: client onQpackDecoderData for stream 8" fails
+
+                                                            match evs.[0] with
+                                                            | H3EventStreamUnblocked (usid, phU) ->
+                                                                let regU = H3Connection.getRegularHeaderSpanAt h3Srv phU 0
+                                                                fails <- checkCond (
+                                                                    usid.Value = 8
+                                                                    && phU.Method = Get
+                                                                    && H3Connection.sliceEqualsString arenaRo phU.AuthorityOff phU.AuthorityLen "ooo.fidelity.dev"
+                                                                    && H3Connection.sliceEqualsString arenaRo phU.PathOff phU.PathLen "/v1/blocked-then-unblocked"
+                                                                    && H3Connection.sliceEqualsString arenaRo regU.NameOff regU.NameLen "x-ooo-dynamic"
+                                                                    && H3Connection.sliceEqualsString arenaRo regU.ValOff regU.ValLen "held-qpack-packet-99") "h3 ooo: unblocked sid8 decoded exact dynamic headers" fails
+                                                            | _ -> fails <- checkCond false "h3 ooo: expected H3EventStreamUnblocked" fails
+                                                        | Error _ -> fails <- checkCond false "h3 ooo: onQpackEncoderData failed" fails
+                                                    | Error _ -> fails <- checkCond false "h3 ooo: handleInput delayed QPACK encoder packet" fails
+                                                | _ -> fails <- checkCond false "h3 ooo: expected H3EventHeadersBlocked on sid8" fails
+                                            | Error _ -> fails <- checkCond false "h3 ooo: handleInput sid8 request packet" fails
+                                        | _ -> fails <- checkCond false "h3 ooo: pollTransmit sid8 request packet" fails
+                                    | _ -> fails <- checkCond false "h3 ooo: pollTransmit QPACK encoder packet" fails
+                                | Error _ -> fails <- checkCond false "h3 ooo: encodeRequestHeaders sid8" fails
+                            | _ -> fails <- checkCond false "h3 ooo: open stream 8" fails
+                        | Error _ -> fails <- checkCond false "h3: openRequestStream sid4" fails
+                    | _ -> fails <- checkCond false "h3: open concurrent bidi streams" fails
+                | _ -> fails <- checkCond false "h3: emitInitialQpackStreams" fails
+            | _ -> fails <- checkCond false "h3: open uni critical streams / emitInitialControlStream" fails
+
+            QuicNativeEngine.retireConnection cli
+            QuicNativeEngine.retireConnection srv
+        | _ -> fails <- checkCond false "h3: create connections" fails
+    fails
+
+// =========================================================================
+// 3. Exact-Reason Negative Controls over Live Quic/Native
+// =========================================================================
+
+let testNegativeControlsOverLiveQuic () : int =
+    let mutable fails = 0
+    let seed : int array = Array.zeroCreate 32
+    let rndSign : int array = Array.zeroCreate 32
+    fillPattern seed 91
+    fillPattern rndSign 92
+    let pk : int array = Array.zeroCreate 1952
+    let sk : int array = Array.zeroCreate 4032
+    match MlDsa.keygenInternal MlDsa65Param (View.asReadOnly (View.ofArray seed)) (View.ofArray pk) (View.ofArray sk) with
+    | Error _ -> fails <- checkCond false "neg: MlDsa65 keygen" fails
+    | Ok () ->
+        let pkRo = View.asReadOnly (View.ofArray pk)
+        let srvId = ServerMlDsaIdentity (PqSigScheme.SigMlDsa65, TlsCredentialFormat.CredentialRawPublicKeyOnly, pkRo, pkRo, View.asReadOnly (View.ofArray sk), View.asReadOnly (View.ofArray rndSign))
+        let cliVerify = PeerVerifyPinnedRawPq (PqSigScheme.SigMlDsa65, pkRo, 1798000000)
+
+        // 3a. Mismatched ALPN: client offers moq-00, server only accepts h3 -> QuicCryptoAlertError 120 (no_application_protocol)
+        let cliCid1 = makeTestCid 101 8
+        let origDcid1 = makeTestCid 102 8
+        let srvCid1 = makeTestCid 103 8
+        let cliCfgMoq = makeConnectionCfgWithAlpn QuicRole.QuicRoleClient PqGroup.GroupX25519MlKem768 PqSigScheme.SigMlDsa65 TlsVerifyMode.VerifyPinnedPqRoot TlsCipherSuite.TlsAes256GcmSha384 TlsAlpn.AlpnMoq00 cliCid1 origDcid1
+        let srvCfgH3 = makeConnectionCfgWithAlpn QuicRole.QuicRoleServer PqGroup.GroupX25519MlKem768 PqSigScheme.SigMlDsa65 TlsVerifyMode.VerifyPinnedPqRoot TlsCipherSuite.TlsAes256GcmSha384 TlsAlpn.AlpnH3 srvCid1 origDcid1
+        let cliAddr1 = makeEndpoint 56001
+        let srvAddr1 = makeEndpoint 443
+        let sni1 = String.toBytes "mismatch.fidelity.dev"
+        let cRand1 : int array = Array.zeroCreate 32
+        let sRand1 : int array = Array.zeroCreate 32
+        let cEnt1 : int array = Array.zeroCreate 96
+        let sEnt1 : int array = Array.zeroCreate 64
+        fillPattern cRand1 104
+        fillPattern sRand1 105
+        fillPattern cEnt1 106
+        fillPattern sEnt1 107
+
+        match QuicNativeEngine.createClientConnection cliCfgMoq cliCid1 origDcid1 srvAddr1 (View.asReadOnly (View.ofArray sni1)) cliVerify (View.asReadOnly (View.ofArray cRand1)) (View.ofArray cEnt1) CongestionMode.CongestionNewReno 1000000,
+              QuicNativeEngine.createServerConnection srvCfgH3 srvCid1 cliAddr1 srvId (View.asReadOnly (View.ofArray sRand1)) (View.asReadOnly (View.ofArray sEnt1)) CongestionMode.CongestionNewReno 1000000 with
+        | Ok cliMis, Ok srvMis ->
+            let pktBuf : int array = Array.zeroCreate 2048
+            let mutable sawAlert120 = false
+            let mutable t = 2000000
+            let mutable step = 0
+            while step < 8 && not sawAlert120 do
+                match QuicNativeEngine.pollTransmit cliMis t (View.ofArray pktBuf) with
+                | Ok n when n > 0 ->
+                    t <- t + 1000000
+                    let safeTMis = if t >= 0 then t else 0
+                    let dg : QuicRecvDatagram = { Peer = cliAddr1; BufOffset = 0; Len = n; ReceivedAtNs = safeTMis; Ecn = QuicEcnCodepoint.EcnNotEct }
+                    match QuicNativeEngine.handleInput srvMis (RecvUdpDatagram dg) (View.asReadOnly (View.ofArray pktBuf)) with
+                    | Ok () -> ()
+                    | Error (QuicCryptoAlertError 120) -> sawAlert120 <- true
+                    | Error _ -> fails <- checkCond false "neg alpn: unexpected non-120 error" fails
+                | _ -> step <- 8
+                step <- step + 1
+            fails <- checkCond sawAlert120 "neg alpn: server rejected moq-00 vs h3 with exact TLS alert 120 (no_application_protocol)" fails
+            fails <- checkCond (QuicNativeEngine.connState srvMis <> QuicConnState.ConnEstablished && QuicNativeEngine.connState cliMis <> QuicConnState.ConnEstablished) "neg alpn: neither peer entered ConnEstablished" fails
+            // Server sends Initial CONNECTION_CLOSE with CRYPTO_ERROR(120) -> client receives ConnectionClosed(QuicCryptoAlertError 120, 0x0178)
+            QuicNativeEngine.closeConnection srvMis (QuicCryptoAlertError 120) 0
+            t <- t + 1000000
+            match QuicNativeEngine.pollTransmit srvMis t (View.ofArray pktBuf) with
+            | Ok nClose when nClose > 0 ->
+                let safeTClose = if t + 1000000 >= 0 then t + 1000000 else 0
+                let dgClose : QuicRecvDatagram = { Peer = srvAddr1; BufOffset = 0; Len = nClose; ReceivedAtNs = safeTClose; Ecn = QuicEcnCodepoint.EcnNotEct }
+                match QuicNativeEngine.handleInput cliMis (RecvUdpDatagram dgClose) (View.asReadOnly (View.ofArray pktBuf)) with
+                | Ok () ->
+                    let mutable cliSawAlert120 = false
+                    let mutable pLim = 32
+                    while pLim > 0 do
+                        pLim <- pLim - 1
+                        match QuicNativeEngine.pollOutput cliMis with
+                        | None -> pLim <- 0
+                        | Some (ConnectionClosed (QuicCryptoAlertError 120, code)) when code = QuicTypes.quicCryptoErrorCode 120 ->
+                            cliSawAlert120 <- true
+                        | Some _ -> ()
+                    fails <- checkCond (cliSawAlert120 && QuicNativeEngine.connState cliMis = QuicConnState.ConnDraining) "neg alpn: client received CRYPTO_ERROR(120) CONNECTION_CLOSE and entered ConnDraining" fails
+                | Error _ -> fails <- checkCond false "neg alpn: client handleInput CONNECTION_CLOSE" fails
+            | _ -> fails <- checkCond false "neg alpn: server pollTransmit CONNECTION_CLOSE(120)" fails
+            QuicNativeEngine.retireConnection cliMis
+            QuicNativeEngine.retireConnection srvMis
+        | _ -> fails <- checkCond false "neg alpn: create connections" fails
+
+        // 3b. Malformed HTTP/3 frame (forbidden HTTP/2 PRIORITY 0x02) over live h3 QUIC stream
+        //     -> exact H3FrameUnexpected (0x0105) + clean QuicNativeEngine application close (0x0105)
+        let cliCid2 = makeTestCid 111 8
+        let origDcid2 = makeTestCid 112 8
+        let srvCid2 = makeTestCid 113 8
+        let cliCfgH3 = makeConnectionCfgWithAlpn QuicRole.QuicRoleClient PqGroup.GroupX25519MlKem768 PqSigScheme.SigMlDsa65 TlsVerifyMode.VerifyPinnedPqRoot TlsCipherSuite.TlsAes256GcmSha384 TlsAlpn.AlpnH3 cliCid2 origDcid2
+        let srvCfgH3b = makeConnectionCfgWithAlpn QuicRole.QuicRoleServer PqGroup.GroupX25519MlKem768 PqSigScheme.SigMlDsa65 TlsVerifyMode.VerifyPinnedPqRoot TlsCipherSuite.TlsAes256GcmSha384 TlsAlpn.AlpnH3 srvCid2 origDcid2
+        let cliAddr2 = makeEndpoint 56002
+        let srvAddr2 = makeEndpoint 443
+        let cRand2 : int array = Array.zeroCreate 32
+        let sRand2 : int array = Array.zeroCreate 32
+        let cEnt2 : int array = Array.zeroCreate 96
+        let sEnt2 : int array = Array.zeroCreate 64
+        fillPattern cRand2 114
+        fillPattern sRand2 115
+        fillPattern cEnt2 116
+        fillPattern sEnt2 117
+
+        match QuicNativeEngine.createClientConnection cliCfgH3 cliCid2 origDcid2 srvAddr2 (View.asReadOnly (View.ofArray sni1)) cliVerify (View.asReadOnly (View.ofArray cRand2)) (View.ofArray cEnt2) CongestionMode.CongestionNewReno 1000000,
+              QuicNativeEngine.createServerConnection srvCfgH3b srvCid2 cliAddr2 srvId (View.asReadOnly (View.ofArray sRand2)) (View.asReadOnly (View.ofArray sEnt2)) CongestionMode.CongestionNewReno 1000000,
+              H3Connection.createWithConfig srvCfgH3b (H3Types.defaultSettings ()) with
+        | Ok cliH3Bad, Ok srvH3Bad, Ok h3SrvBad ->
+            let (_, _, eH3Hs, tH3) = pumpDirectPair cliH3Bad srvH3Bad cliAddr2 srvAddr2 2000000 32
+            fails <- checkCond (eH3Hs = 0 && QuicNativeEngine.isHandshakeConfirmed cliH3Bad) "neg h3: live QUIC h3 handshake" fails
+            match QuicNativeEngine.openLocalStream cliH3Bad false with
+            | Ok badSid ->
+                let forbiddenPriority : int array = [ H3_FORBIDDEN_FRAME_PRIORITY; 0x00 ]
+                let rxBad : int array = Array.zeroCreate 64
+                match writeAndDeliverStream cliH3Bad srvH3Bad cliH3Bad srvH3Bad cliAddr2 srvAddr2 badSid forbiddenPriority 2 true tH3 rxBad with
+                | Ok (2, true, tAfterBad) ->
+                    let arenaBad : int array = Array.zeroCreate 1024
+                    let decBad : int array = Array.zeroCreate 64
+                    match H3Connection.onRequestStreamFrame h3SrvBad badSid (View.asReadOnly (View.ofArray rxBad)) (Faults.create 2) true (View.ofArray arenaBad) (View.ofArray decBad) (Faults.create 64) with
+                    | Error H3ErrorCode.H3FrameUnexpected ->
+                        let appErrCode = H3Types.h3ErrorWireCode H3ErrorCode.H3FrameUnexpected
+                        fails <- checkCond (appErrCode = H3_FRAME_UNEXPECTED) "neg h3: exact H3_FRAME_UNEXPECTED (0x0105)" fails
+                        QuicNativeEngine.closeConnection srvH3Bad QuicApplicationError appErrCode
+                        let (_, _, eCl, _) = pumpDirectPair cliH3Bad srvH3Bad cliAddr2 srvAddr2 (tAfterBad + 2000000) 8
+                        fails <- checkCond (eCl = 0 && QuicNativeEngine.connState cliH3Bad = QuicConnState.ConnDraining) "neg h3: client transitioned to ConnDraining after application close" fails
+                        let mutable sawH3Close = false
+                        let mutable pLim = 64
+                        while pLim > 0 do
+                            pLim <- pLim - 1
+                            match QuicNativeEngine.pollOutput cliH3Bad with
+                            | None -> pLim <- 0
+                            | Some (ConnectionClosed (QuicApplicationError, code)) when code = H3_FRAME_UNEXPECTED ->
+                                sawH3Close <- true
+                            | Some _ -> ()
+                        fails <- checkCond sawH3Close "neg h3: client observed ConnectionClosed(QuicApplicationError, H3_FRAME_UNEXPECTED)" fails
+                    | _ -> fails <- checkCond false "neg h3: expected Error H3FrameUnexpected" fails
+                | _ -> fails <- checkCond false "neg h3: deliver forbidden PRIORITY frame" fails
+            | Error _ -> fails <- checkCond false "neg h3: openLocalStream" fails
+            QuicNativeEngine.retireConnection cliH3Bad
+            QuicNativeEngine.retireConnection srvH3Bad
+        | _ -> fails <- checkCond false "neg h3: create connections" fails
+
+        // 3c. Malformed MoQ control frames over live moq-00 QUIC stream:
+        //     (i) ANNOUNCE before SETUP -> MoqControlBeforeSetup + clean QUIC application close (0x01)
+        //     (ii) Corrupt QuicVarInt length prefix -> MoqCursorFaulted FaultLengthOverflow + clean QUIC application close (0x02)
+        let cliCid3 = makeTestCid 121 8
+        let origDcid3 = makeTestCid 122 8
+        let srvCid3 = makeTestCid 123 8
+        let cliCfgMoq2 = makeConnectionCfgWithAlpn QuicRole.QuicRoleClient PqGroup.GroupX25519MlKem768 PqSigScheme.SigMlDsa65 TlsVerifyMode.VerifyPinnedPqRoot TlsCipherSuite.TlsAes256GcmSha384 TlsAlpn.AlpnMoq00 cliCid3 origDcid3
+        let srvCfgMoq2 = makeConnectionCfgWithAlpn QuicRole.QuicRoleServer PqGroup.GroupX25519MlKem768 PqSigScheme.SigMlDsa65 TlsVerifyMode.VerifyPinnedPqRoot TlsCipherSuite.TlsAes256GcmSha384 TlsAlpn.AlpnMoq00 srvCid3 origDcid3
+        let cliAddr3 = makeEndpoint 56003
+        let srvAddr3 = makeEndpoint 443
+        let cRand3 : int array = Array.zeroCreate 32
+        let sRand3 : int array = Array.zeroCreate 32
+        let cEnt3 : int array = Array.zeroCreate 96
+        let sEnt3 : int array = Array.zeroCreate 64
+        fillPattern cRand3 124
+        fillPattern sRand3 125
+        fillPattern cEnt3 126
+        fillPattern sEnt3 127
+
+        match QuicNativeEngine.createClientConnection cliCfgMoq2 cliCid3 origDcid3 srvAddr3 (View.asReadOnly (View.ofArray sni1)) cliVerify (View.asReadOnly (View.ofArray cRand3)) (View.ofArray cEnt3) CongestionMode.CongestionNewReno 1000000,
+              QuicNativeEngine.createServerConnection srvCfgMoq2 srvCid3 cliAddr3 srvId (View.asReadOnly (View.ofArray sRand3)) (View.asReadOnly (View.ofArray sEnt3)) CongestionMode.CongestionNewReno 1000000,
+              MoqControlStateMachine.createSession MoqEndpointRole.MoqEndpointServer MoqRole.MoqRolePubSub 64 with
+        | Ok cliMoqPre, Ok srvMoqPre, Ok mSrvPre ->
+            let (_, _, eM1, tM1) = pumpDirectPair cliMoqPre srvMoqPre cliAddr3 srvAddr3 2000000 32
+            fails <- checkCond (eM1 = 0 && QuicNativeEngine.negotiatedAlpn srvMoqPre = TlsAlpn.AlpnMoq00) "neg moq pre-setup: live QUIC moq-00 handshake" fails
+            let auxPre : int array = Array.zeroCreate 64
+            match QuicNativeEngine.openLocalStream cliMoqPre false,
+                  buildTwoPartNamespace (View.ofArray auxPre) (String.toBytes "bad") (String.toBytes "pre") with
+            | Ok preSid, Some (nsPre, _) ->
+                let preWire : int array = Array.zeroCreate 128
+                let rxPre : int array = Array.zeroCreate 128
+                match MoqWireCodec.encodeControlMessage (View.ofArray preWire) (Faults.create 128) (View.asReadOnly (View.ofArray auxPre)) (MsgAnnounce { Namespace = nsPre }) with
+                | (Ok cPre, _) ->
+                    match writeAndDeliverStream cliMoqPre srvMoqPre cliMoqPre srvMoqPre cliAddr3 srvAddr3 preSid preWire cPre.Offset false tM1 rxPre with
+                    | Ok (gotPre, false, tAfterPre) ->
+                        let (rPre, msFaultPre, _) = MoqControlStateMachine.stepControlStreamFrame mSrvPre (View.asReadOnly (View.ofArray rxPre)) (Faults.create gotPre) false
+                        fails <- checkCond ((match rPre with | Error MoqControlBeforeSetup -> true | _ -> false) && msFaultPre.Phase = MoqSessionPhase.MoqSessionFaulted) "neg moq pre-setup: exact MoqControlBeforeSetup + MoqSessionFaulted" fails
+                        QuicNativeEngine.closeConnection srvMoqPre QuicApplicationError 0x01
+                        let (_, _, eClPre, _) = pumpDirectPair cliMoqPre srvMoqPre cliAddr3 srvAddr3 (tAfterPre + 2000000) 8
+                        fails <- checkCond (eClPre = 0 && QuicNativeEngine.connState cliMoqPre = QuicConnState.ConnDraining) "neg moq pre-setup: client entered ConnDraining" fails
+                        let mutable sawMoqClose1 = false
+                        let mutable pLim = 64
+                        while pLim > 0 do
+                            pLim <- pLim - 1
+                            match QuicNativeEngine.pollOutput cliMoqPre with
+                            | None -> pLim <- 0
+                            | Some (ConnectionClosed (QuicApplicationError, 0x01)) -> sawMoqClose1 <- true
+                            | Some _ -> ()
+                        fails <- checkCond sawMoqClose1 "neg moq pre-setup: client observed ConnectionClosed(QuicApplicationError, 0x01)" fails
+                    | _ -> fails <- checkCond false "neg moq pre-setup: deliver ANNOUNCE before SETUP" fails
+                | _ -> fails <- checkCond false "neg moq pre-setup: encode ANNOUNCE" fails
+            | _ -> fails <- checkCond false "neg moq pre-setup: setup stream / namespace" fails
+            QuicNativeEngine.retireConnection cliMoqPre
+            QuicNativeEngine.retireConnection srvMoqPre
+        | _ -> fails <- checkCond false "neg moq pre-setup: create connections" fails
+
+        // (ii) Corrupt QuicVarInt length prefix over established live moq-00 QUIC stream
+        let cliCid4 = makeTestCid 131 8
+        let origDcid4 = makeTestCid 132 8
+        let srvCid4 = makeTestCid 133 8
+        let cliCfgMoq3 = makeConnectionCfgWithAlpn QuicRole.QuicRoleClient PqGroup.GroupX25519MlKem768 PqSigScheme.SigMlDsa65 TlsVerifyMode.VerifyPinnedPqRoot TlsCipherSuite.TlsAes256GcmSha384 TlsAlpn.AlpnMoq00 cliCid4 origDcid4
+        let srvCfgMoq3 = makeConnectionCfgWithAlpn QuicRole.QuicRoleServer PqGroup.GroupX25519MlKem768 PqSigScheme.SigMlDsa65 TlsVerifyMode.VerifyPinnedPqRoot TlsCipherSuite.TlsAes256GcmSha384 TlsAlpn.AlpnMoq00 srvCid4 origDcid4
+        let cliAddr4 = makeEndpoint 56004
+        let srvAddr4 = makeEndpoint 443
+        let cRand4 : int array = Array.zeroCreate 32
+        let sRand4 : int array = Array.zeroCreate 32
+        let cEnt4 : int array = Array.zeroCreate 96
+        let sEnt4 : int array = Array.zeroCreate 64
+        fillPattern cRand4 134
+        fillPattern sRand4 135
+        fillPattern cEnt4 136
+        fillPattern sEnt4 137
+
+        match QuicNativeEngine.createClientConnection cliCfgMoq3 cliCid4 origDcid4 srvAddr4 (View.asReadOnly (View.ofArray sni1)) cliVerify (View.asReadOnly (View.ofArray cRand4)) (View.ofArray cEnt4) CongestionMode.CongestionNewReno 1000000,
+              QuicNativeEngine.createServerConnection srvCfgMoq3 srvCid4 cliAddr4 srvId (View.asReadOnly (View.ofArray sRand4)) (View.asReadOnly (View.ofArray sEnt4)) CongestionMode.CongestionNewReno 1000000,
+              MoqControlStateMachine.createSession MoqEndpointRole.MoqEndpointServer MoqRole.MoqRolePubSub 64 with
+        | Ok cliMoqCor, Ok srvMoqCor, Ok mSrvCor0 ->
+            let (_, _, eM2, tM2) = pumpDirectPair cliMoqCor srvMoqCor cliAddr4 srvAddr4 2000000 32
+            fails <- checkCond (eM2 = 0 && QuicNativeEngine.isHandshakeConfirmed srvMoqCor) "neg moq varint: live QUIC moq-00 handshake" fails
+            match QuicNativeEngine.openLocalStream cliMoqCor false with
+            | Ok corSid ->
+                let setupWire : int array = Array.zeroCreate 128
+                let rxCor : int array = Array.zeroCreate 128
+                let emptyAux4 = View.asReadOnly (View.ofArray (Array.zeroCreate 4))
+                let cSetupCor : MoqClientSetupMsg = {
+                    VersionCount = 1; Version0 = MOQT_DRAFT_10; Version1 = 0; Version2 = 0; Version3 = 0
+                    HasPath = false; Path = MoqTypes.emptySpan (); HasMaxSubscribeId = true; MaxSubscribeId = 16
+                }
+                match MoqWireCodec.encodeControlMessage (View.ofArray setupWire) (Faults.create 128) emptyAux4 (MsgClientSetup cSetupCor) with
+                | (Ok cSet, _) ->
+                    match writeAndDeliverStream cliMoqCor srvMoqCor cliMoqCor srvMoqCor cliAddr4 srvAddr4 corSid setupWire cSet.Offset false tM2 rxCor with
+                    | Ok (gotSet, false, tAfterSet) ->
+                        let (rSetCor, mSrvEst, _) = MoqControlStateMachine.stepControlStreamFrame mSrvCor0 (View.asReadOnly (View.ofArray rxCor)) (Faults.create gotSet) false
+                        let setupEstablished =
+                            (match rSetCor with | Ok (MsgClientSetup _) -> true | _ -> false)
+                            && mSrvEst.Phase = MoqSessionPhase.MoqSessionEstablished
+                        fails <- checkCond setupEstablished "neg moq varint: server confirmed CLIENT_SETUP and MoqSessionEstablished before corrupt varint injection" fails
+                        if setupEstablished then
+                            let corruptVarInt : int array = [ 0x0A; 0x80; 0x02; 0x00; 0x00; 0x01 ]
+                            match writeAndDeliverStream cliMoqCor srvMoqCor cliMoqCor srvMoqCor cliAddr4 srvAddr4 corSid corruptVarInt 6 false tAfterSet rxCor with
+                            | Ok (6, false, tAfterCor) ->
+                                let (rCor, msFaultCor, cFaultCor) = MoqControlStateMachine.stepControlStreamFrame mSrvEst (View.asReadOnly (View.ofArray rxCor)) (Faults.create 6) false
+                                fails <- checkCond (
+                                    (match rCor with | Error (MoqCursorFaulted FaultKind.FaultLengthOverflow) -> true | _ -> false)
+                                    && cFaultCor.Fault = FaultKind.FaultLengthOverflow
+                                    && msFaultCor.Phase = MoqSessionPhase.MoqSessionFaulted) "neg moq varint: exact MoqCursorFaulted FaultLengthOverflow + MoqSessionFaulted" fails
+                                QuicNativeEngine.closeConnection srvMoqCor QuicApplicationError 0x02
+                                let (_, _, eClCor, _) = pumpDirectPair cliMoqCor srvMoqCor cliAddr4 srvAddr4 (tAfterCor + 2000000) 8
+                                fails <- checkCond (eClCor = 0 && QuicNativeEngine.connState cliMoqCor = QuicConnState.ConnDraining) "neg moq varint: client entered ConnDraining" fails
+                                let mutable sawMoqClose2 = false
+                                let mutable pLim = 64
+                                while pLim > 0 do
+                                    pLim <- pLim - 1
+                                    match QuicNativeEngine.pollOutput cliMoqCor with
+                                    | None -> pLim <- 0
+                                    | Some (ConnectionClosed (QuicApplicationError, 0x02)) -> sawMoqClose2 <- true
+                                    | Some _ -> ()
+                                fails <- checkCond sawMoqClose2 "neg moq varint: client observed ConnectionClosed(QuicApplicationError, 0x02)" fails
+                            | _ -> fails <- checkCond false "neg moq varint: deliver corrupt QuicVarInt frame" fails
+                    | _ -> fails <- checkCond false "neg moq varint: deliver CLIENT_SETUP" fails
+                | _ -> fails <- checkCond false "neg moq varint: encode CLIENT_SETUP" fails
+            | Error _ -> fails <- checkCond false "neg moq varint: openLocalStream" fails
+            QuicNativeEngine.retireConnection cliMoqCor
+            QuicNativeEngine.retireConnection srvMoqCor
+        | _ -> fails <- checkCond false "neg moq varint: create connections" fails
+    fails
+
+[<EntryPoint>]
+let main (_args: string array) : int =
+    let f1 = testLiveQuicMoqEndToEnd ()
+    let f2 = testLiveQuicHttp3AndAlpnWiring ()
+    let f3 = testNegativeControlsOverLiveQuic ()
+    let total = f1 + f2 + f3
+    if total = 0 then
+        Console.writeln "QuicH3MoqInteropTests: ALL PASSED"
+        0
+    else
+        Console.writeln "QuicH3MoqInteropTests: FAILED"
+        if f1 <> 0 then Console.writeln "  FAIL: testLiveQuicMoqEndToEnd"
+        if f2 <> 0 then Console.writeln "  FAIL: testLiveQuicHttp3AndAlpnWiring"
+        if f3 <> 0 then Console.writeln "  FAIL: testNegativeControlsOverLiveQuic"
+        1
