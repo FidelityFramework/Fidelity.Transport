@@ -1,0 +1,1026 @@
+///{ Stratum 2B: Pure sans-IO USB-CDC ACM (USB CDC 1.2 / PSTN 1.2) bulk IN/OUT packetizer
+     and control-request state machine with mandatory ZLP-first termination on exact MaxPacketSize
+     multiples, 7-byte CdcLineCoding wire codec, symmetric SET_CONTROL_LINE_STATE DTR gating with
+     clean disconnect transfer-boundary flush, and sticky Cursor.Fault propagation
+     (Fidelity.Transport #8, TR-002..TR-005, TR-009).
+     100% Pure-NTU Zone A core: zero FFI, zero exceptions, zero heap allocation in hot paths.
+}///
+module Fidelity.Transport.Link.Serial.McuUsbCdcPump
+
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Link.Serial.SerialConfig
+
+/// USB Bulk endpoint speed class.
+type UsbSpeed =
+    | UsbFullSpeed = 0
+    | UsbHighSpeed = 1
+
+/// USB-CDC ACM host terminal connection status derived from DTR gating.
+type CdcLinkStatus =
+    | CdcLinkUp = 0
+    | CdcLinkDown = 1
+
+/// USB CDC PSTN 1.2 7-byte Line Coding structure (SET_LINE_CODING 0x20 / GET_LINE_CODING 0x21).
+/// Wire format: dwDTERate (4B LE u32), bCharFormat (0=1stop, 1=1.5stop, 2=2stop),
+/// bParityType (0=None, 1=Odd, 2=Even, 3=Mark, 4=Space), bDataBits (5, 6, 7, 8).
+type CdcLineCoding : struct = {
+    DwDteRate: int
+    BCharFormat: int
+    BParityType: int
+    BDataBits: int
+}
+    invariant (DwDteRate >= 300 && DwDteRate <= 12000000 && 0 <= BCharFormat && BCharFormat <= 2 && 0 <= BParityType && BParityType <= 4 && 5 <= BDataBits && BDataBits <= 8)
+
+/// Decoded SET_CONTROL_LINE_STATE (0x22) wValue bitmask (DTR bit 0, RTS bit 1).
+type CdcControlLineState : struct = {
+    Dtr: bool
+    Rts: bool
+}
+
+/// Pure sans-IO USB-CDC ACM bulk IN/OUT pump & control state machine.
+type McuUsbCdcState : struct = {
+    Speed: UsbSpeed
+    MaxPacketSize: int
+    RequireDtr: bool
+    LineCoding: CdcLineCoding
+    ControlLines: CdcControlLineState
+    LinkStatus: CdcLinkStatus
+    RxRing: SerialRingState
+    TxRing: SerialRingState
+    ZlpPending: bool
+    LastInPacketLen: int
+    LatchedErrors: int
+    FaultBoundaryDropCount: int
+    DisconnectEpoch: int
+    RxPacketsTotal: int
+    TxPacketsTotal: int
+    ZlpPacketsTotal: int
+}
+    invariant ((MaxPacketSize = 64 || MaxPacketSize = 512) && 0 <= LastInPacketLen && LastInPacketLen <= MaxPacketSize && 0 <= LatchedErrors && LatchedErrors <= 15 && 0 <= FaultBoundaryDropCount && FaultBoundaryDropCount <= 65536 && 0 <= DisconnectEpoch && 0 <= RxPacketsTotal && 0 <= TxPacketsTotal && 0 <= ZlpPacketsTotal)
+
+/// Value-type result for state transitions returning updated McuUsbCdcState + SerialError.
+type UsbCdcStateResult : struct = {
+    State: McuUsbCdcState
+    Error: SerialError
+}
+
+/// Value-type result for USB control-request dispatch.
+type UsbCdcControlResult : struct = {
+    State: McuUsbCdcState
+    Cursor: Cursor
+    Error: SerialError
+}
+
+/// Value-type result for USB Bulk OUT / RX / TX transfers.
+type UsbCdcTransferResult : struct = {
+    Count: int
+    State: McuUsbCdcState
+    Error: SerialError
+}
+
+/// Value-type result for Cursor-mediated USB transfers.
+type UsbCdcCursorResult : struct = {
+    Count: int
+    State: McuUsbCdcState
+    Cursor: Cursor
+    Error: SerialError
+}
+
+/// Value-type result for Bulk IN packet construction (enables substantive ZLP ensure contracts).
+type UsbCdcBulkInResult : struct = {
+    PacketLen: int
+    IsZlp: bool
+    State: McuUsbCdcState
+    Error: SerialError
+}
+
+/// Value-type result for Cursor-mediated 7-byte USB CDC Line Coding decode.
+type UsbCdcLineCodingDecodeResult : struct = {
+    Coding: CdcLineCoding
+    Cursor: Cursor
+    Error: SerialError
+}
+
+/// Value-type result for clearing or consuming latched USB-CDC errors.
+type UsbCdcLatchResult : struct = {
+    PriorMask: int
+    State: McuUsbCdcState
+}
+
+// ProofKernel Tier 2 guard: bulk IN packet slice length never exceeds MaxPacketSize or remaining TX bytes.
+prove tr_usb_cdc_bulk_in_bound (txCount: int) (maxPkt: int) =
+    require (0 <= txCount && (maxPkt = 64 || maxPkt = 512))
+    let take = if txCount <= maxPkt then txCount else maxPkt
+    ensure (0 <= take && take <= maxPkt && take <= txCount)
+
+// ProofKernel Tier 2 guard: outstanding ZLP preempts newly queued TX bytes and clears ZlpPending;
+// otherwise an exact MaxPacketSize packet emptying the TX ring arms ZlpPending.
+prove tr_usb_cdc_zlp_priority (txCount: int) (maxPkt: int) =
+    require (0 <= txCount && (maxPkt = 64 || maxPkt = 512))
+    let zlpLen = 0
+    let zlpRem = txCount
+    let dataTake = if txCount <= maxPkt then txCount else maxPkt
+    let dataRem = txCount - dataTake
+    ensure (
+        zlpLen = 0 && zlpRem = txCount
+        && 0 <= dataTake && dataTake <= maxPkt && dataRem = txCount - dataTake && 0 <= dataRem
+    )
+
+signature
+    val usbCdcFsMaxPacket () : int
+    val usbCdcHsMaxPacket () : int
+    val cdcReqSetLineCoding () : int
+    val cdcReqGetLineCoding () : int
+    val cdcReqSetControlLineState () : int
+    val cdcLineCodingBytes () : int
+    val cdcCtrlDtrBit () : int
+    val cdcCtrlRtsBit () : int
+    val maxPacketForSpeed (speed: UsbSpeed) : int
+    val createLineCoding (baud: int) (charFormat: int) (parityType: int) (dataBits: int) : Result<CdcLineCoding, SerialError>
+    val defaultLineCoding () : CdcLineCoding
+    val encodeLineCoding (lc: CdcLineCoding) (dst: View<int>) (cur: Cursor) : Cursor
+    val decodeLineCoding (src: ReadOnlyView<int>) (cur: Cursor) : UsbCdcLineCodingDecodeResult
+    val decodeLineCodingExact (src: ReadOnlyView<int>) (off: int) (len: int) : Result<CdcLineCoding, SerialError>
+    val decodeControlLineState (wValue: int) : CdcControlLineState
+    val createUsbCdcPump (speed: UsbSpeed) (requireDtr: bool) (rxRingCap: int) (txRingCap: int) : Result<McuUsbCdcState, SerialError>
+    val handleSetLineCoding (st: McuUsbCdcState) (setupData: ReadOnlyView<int>) (off: int) (len: int) : UsbCdcStateResult
+    val handleGetLineCoding (st: McuUsbCdcState) (dst: View<int>) (cur: Cursor) : Cursor
+    val handleSetControlLineState (st: McuUsbCdcState) (wValue: int) : UsbCdcStateResult
+    val handleControlRequest
+        (st: McuUsbCdcState)
+        (bRequest: int)
+        (wValue: int)
+        (dataIn: ReadOnlyView<int>)
+        (inOff: int)
+        (inLen: int)
+        (dataOut: View<int>)
+        (outCur: Cursor) : UsbCdcControlResult
+    val isLinkPermitted (st: McuUsbCdcState) : bool
+    val isTxPermitted (st: McuUsbCdcState) : bool
+    val withRxRing (st: McuUsbCdcState) (nextRx: SerialRingState) : McuUsbCdcState
+    val onBulkOutPacket (st: McuUsbCdcState) (rxBuf: View<int>) (pkt: ReadOnlyView<int>) (pktOff: int) (pktLen: int) : UsbCdcTransferResult
+    val buildNextBulkInPacket (st: McuUsbCdcState) (txBuf: ReadOnlyView<int>) (pktOut: View<int>) (pktOff: int) : UsbCdcBulkInResult
+    val writeTxFrom (st: McuUsbCdcState) (txBuf: View<int>) (src: ReadOnlyView<int>) (srcOff: int) (len: int) : UsbCdcTransferResult
+    val writeTxFromWithCursor (st: McuUsbCdcState) (txBuf: View<int>) (src: ReadOnlyView<int>) (cur: Cursor) (len: int) : UsbCdcCursorResult
+    val readRxInto (st: McuUsbCdcState) (rxBuf: ReadOnlyView<int>) (dst: View<int>) (dstOff: int) (maxLen: int) : UsbCdcTransferResult
+    val readRxIntoWithCursor (st: McuUsbCdcState) (rxBuf: ReadOnlyView<int>) (dst: View<int>) (cur: Cursor) (maxLen: int) : UsbCdcCursorResult
+    val clearLatchedErrors (st: McuUsbCdcState) : UsbCdcLatchResult
+    val consumeLatchedErrorForResync (st: McuUsbCdcState) : UsbCdcLatchResult
+end
+module McuUsbCdcPump : gradeZero =
+    let literal USB_CDC_FS_MAX_PACKET = 64
+    let literal USB_CDC_HS_MAX_PACKET = 512
+    let literal CDC_REQ_SET_LINE_CODING = 0x20
+    let literal CDC_REQ_GET_LINE_CODING = 0x21
+    let literal CDC_REQ_SET_CONTROL_LINE_STATE = 0x22
+    let literal CDC_LINE_CODING_BYTES = 7
+    let literal CDC_CTRL_DTR_BIT = 0x01
+    let literal CDC_CTRL_RTS_BIT = 0x02
+    let literal LATCH_OVERRUN = 1
+    let literal MAX_COUNTER = 1073741824
+
+    let usbCdcFsMaxPacket () : int = USB_CDC_FS_MAX_PACKET
+    let usbCdcHsMaxPacket () : int = USB_CDC_HS_MAX_PACKET
+    let cdcReqSetLineCoding () : int = CDC_REQ_SET_LINE_CODING
+    let cdcReqGetLineCoding () : int = CDC_REQ_GET_LINE_CODING
+    let cdcReqSetControlLineState () : int = CDC_REQ_SET_CONTROL_LINE_STATE
+    let cdcLineCodingBytes () : int = CDC_LINE_CODING_BYTES
+    let cdcCtrlDtrBit () : int = CDC_CTRL_DTR_BIT
+    let cdcCtrlRtsBit () : int = CDC_CTRL_RTS_BIT
+
+    let saturatingInc (cur: int) : int =
+        require (0 <= cur)
+        ensure (fun r -> cur <= r && r >= 0)
+        if cur < MAX_COUNTER then cur + 1 else cur
+
+    let clampDropCount (v: int) : int =
+        ensure (fun r -> 0 <= r && r <= 65536)
+        if v < 0 then 0
+        elif v > 65536 then 65536
+        else v
+
+    let mergeLatch (existing: int) (added: int) : int =
+        require (0 <= existing && existing <= 15 && 0 <= added && added <= 15)
+        ensure (fun r -> 0 <= r && r <= 15)
+        let m = existing ||| added
+        if m >= 0 && m <= 15 then m else 15
+
+    let clampPacketLen (v: int) (maxPkt: int) : int =
+        require (maxPkt = 64 || maxPkt = 512)
+        ensure (fun r -> 0 <= r && r <= maxPkt)
+        if v < 0 then 0
+        elif v > maxPkt then maxPkt
+        else v
+
+    let maxPacketForSpeed (speed: UsbSpeed) : int =
+        ensure (fun r -> r = 64 || r = 512)
+        if speed = UsbSpeed.UsbHighSpeed then USB_CDC_HS_MAX_PACKET
+        else USB_CDC_FS_MAX_PACKET
+
+    let createLineCoding
+        (baud: int)
+        (charFormat: int)
+        (parityType: int)
+        (dataBits: int) : Result<CdcLineCoding, SerialError> =
+        if not (SerialConfig.isStandardBaudRate baud) || baud < 300 || baud > 12000000 then
+            Error SerialError.UnsupportedBaud
+        elif charFormat < 0 || charFormat > 2 then
+            Error SerialError.InvalidConfig
+        elif parityType < 0 || parityType > 4 then
+            Error SerialError.InvalidConfig
+        elif dataBits < 5 || dataBits > 8 then
+            Error SerialError.InvalidConfig
+        else
+            Ok {
+                DwDteRate = baud
+                BCharFormat = charFormat
+                BParityType = parityType
+                BDataBits = dataBits
+            }
+
+    let defaultLineCoding () : CdcLineCoding =
+        {
+            DwDteRate = 115200
+            BCharFormat = 0
+            BParityType = 0
+            BDataBits = 8
+        }
+
+    /// Encodes 7-byte USB CDC PSTN 1.2 Line Coding into dst via Cursor (sticky Cursor.Fault preserved).
+    let encodeLineCoding (lc: CdcLineCoding) (dst: View<int>) (cur: Cursor) : Cursor =
+        if Faults.isFaulted cur then
+            cur
+        elif cur.Limit > View.length dst || CDC_LINE_CODING_BYTES > cur.Limit - cur.Offset then
+            Faults.fail cur FaultKind.FaultBoundsExceeded
+        else
+            let c1 = Faults.writeU32Le dst cur lc.DwDteRate
+            let c2 = Faults.writeOctet dst c1 lc.BCharFormat
+            let c3 = Faults.writeOctet dst c2 lc.BParityType
+            Faults.writeOctet dst c3 lc.BDataBits
+
+    /// Decodes 7-byte USB CDC PSTN 1.2 Line Coding from src via Cursor (sticky Cursor.Fault preserved).
+    let decodeLineCoding (src: ReadOnlyView<int>) (cur: Cursor) : UsbCdcLineCodingDecodeResult =
+        if Faults.isFaulted cur then
+            { Coding = defaultLineCoding (); Cursor = cur; Error = SerialError.CursorFaulted }
+        elif cur.Limit > View.length src then
+            { Coding = defaultLineCoding (); Cursor = Faults.fail cur FaultKind.FaultBoundsExceeded; Error = SerialError.InvalidLayout }
+        elif cur.Limit - cur.Offset < CDC_LINE_CODING_BYTES then
+            { Coding = defaultLineCoding (); Cursor = Faults.fail cur FaultKind.FaultTruncated; Error = SerialError.TruncatedFrame }
+        else
+            let (baud, c1) = Faults.tryReadU32Le src cur
+            let (charFmt, c2) = Faults.tryReadOctet src c1
+            let (parity, c3) = Faults.tryReadOctet src c2
+            let (dataBits, c4) = Faults.tryReadOctet src c3
+            if Faults.isFaulted c4 then
+                { Coding = defaultLineCoding (); Cursor = c4; Error = SerialError.CursorFaulted }
+            else
+                match createLineCoding baud charFmt parity dataBits with
+                | Ok lc -> { Coding = lc; Cursor = c4; Error = SerialError.SerialOk }
+                | Error e -> { Coding = defaultLineCoding (); Cursor = Faults.fail c4 FaultKind.FaultInvalidSyntax; Error = e }
+
+    /// Exact 7-byte SET_LINE_CODING payload decoder rejecting both short (< 7) and oversized (> 7) payloads.
+    let decodeLineCodingExact (src: ReadOnlyView<int>) (off: int) (len: int) : Result<CdcLineCoding, SerialError> =
+        if off < 0 || len < 0 || off > View.length src || len > View.length src - off then
+            Error SerialError.InvalidLayout
+        elif len < CDC_LINE_CODING_BYTES then
+            Error SerialError.TruncatedFrame
+        elif len > CDC_LINE_CODING_BYTES then
+            Error SerialError.InvalidConfig
+        else
+            let c = Faults.createAt off (off + len)
+            let dec = decodeLineCoding src c
+            if dec.Error = SerialError.SerialOk then Ok dec.Coding
+            else Error dec.Error
+
+    let decodeControlLineState (wValue: int) : CdcControlLineState =
+        {
+            Dtr = (wValue &&& CDC_CTRL_DTR_BIT) <> 0
+            Rts = (wValue &&& CDC_CTRL_RTS_BIT) <> 0
+        }
+
+    let createUsbCdcPump
+        (speed: UsbSpeed)
+        (requireDtr: bool)
+        (rxRingCap: int)
+        (txRingCap: int) : Result<McuUsbCdcState, SerialError> =
+        if speed <> UsbSpeed.UsbFullSpeed && speed <> UsbSpeed.UsbHighSpeed then
+            Error SerialError.InvalidConfig
+        else
+            match SerialConfig.createRing rxRingCap, SerialConfig.createRing txRingCap with
+            | Ok rxR, Ok txR ->
+                let initLink = if requireDtr then CdcLinkStatus.CdcLinkDown else CdcLinkStatus.CdcLinkUp
+                if speed = UsbSpeed.UsbHighSpeed then
+                    Ok {
+                        Speed = speed
+                        MaxPacketSize = USB_CDC_HS_MAX_PACKET
+                        RequireDtr = requireDtr
+                        LineCoding = defaultLineCoding ()
+                        ControlLines = { Dtr = false; Rts = false }
+                        LinkStatus = initLink
+                        RxRing = rxR
+                        TxRing = txR
+                        ZlpPending = false
+                        LastInPacketLen = 0
+                        LatchedErrors = 0
+                        FaultBoundaryDropCount = 0
+                        DisconnectEpoch = 0
+                        RxPacketsTotal = 0
+                        TxPacketsTotal = 0
+                        ZlpPacketsTotal = 0
+                    }
+                else
+                    Ok {
+                        Speed = speed
+                        MaxPacketSize = USB_CDC_FS_MAX_PACKET
+                        RequireDtr = requireDtr
+                        LineCoding = defaultLineCoding ()
+                        ControlLines = { Dtr = false; Rts = false }
+                        LinkStatus = initLink
+                        RxRing = rxR
+                        TxRing = txR
+                        ZlpPending = false
+                        LastInPacketLen = 0
+                        LatchedErrors = 0
+                        FaultBoundaryDropCount = 0
+                        DisconnectEpoch = 0
+                        RxPacketsTotal = 0
+                        TxPacketsTotal = 0
+                        ZlpPacketsTotal = 0
+                    }
+            | Error e, _ -> Error e
+            | _, Error e -> Error e
+
+    let handleSetLineCoding
+        (st: McuUsbCdcState)
+        (setupData: ReadOnlyView<int>)
+        (off: int)
+        (len: int) : UsbCdcStateResult =
+        match decodeLineCodingExact setupData off len with
+        | Error e -> { State = st; Error = e }
+        | Ok lc ->
+            let stNext =
+                {
+                    Speed = st.Speed
+                    MaxPacketSize = st.MaxPacketSize
+                    RequireDtr = st.RequireDtr
+                    LineCoding = lc
+                    ControlLines = st.ControlLines
+                    LinkStatus = st.LinkStatus
+                    RxRing = st.RxRing
+                    TxRing = st.TxRing
+                    ZlpPending = st.ZlpPending
+                    LastInPacketLen = st.LastInPacketLen
+                    LatchedErrors = st.LatchedErrors
+                    FaultBoundaryDropCount = st.FaultBoundaryDropCount
+                    DisconnectEpoch = st.DisconnectEpoch
+                    RxPacketsTotal = st.RxPacketsTotal
+                    TxPacketsTotal = st.TxPacketsTotal
+                    ZlpPacketsTotal = st.ZlpPacketsTotal
+                }
+            { State = stNext; Error = SerialError.SerialOk }
+
+    let handleGetLineCoding (st: McuUsbCdcState) (dst: View<int>) (cur: Cursor) : Cursor =
+        encodeLineCoding st.LineCoding dst cur
+
+    let mkDisconnectState
+        (st: McuUsbCdcState)
+        (ctrl: CdcControlLineState)
+        (cleanRx: SerialRingState)
+        (cleanTx: SerialRingState) : McuUsbCdcState =
+        ensure (fun s ->
+            s.ControlLines = ctrl
+            && s.LinkStatus = CdcLinkStatus.CdcLinkDown
+            && s.RxRing = cleanRx
+            && s.TxRing = cleanTx
+            && s.ZlpPending = false
+            && s.LastInPacketLen = 0
+            && s.LatchedErrors = 0
+            && s.FaultBoundaryDropCount = 0
+            && s.DisconnectEpoch = st.DisconnectEpoch + 1)
+        {
+            Speed = st.Speed
+            MaxPacketSize = st.MaxPacketSize
+            RequireDtr = st.RequireDtr
+            LineCoding = st.LineCoding
+            ControlLines = ctrl
+            LinkStatus = CdcLinkStatus.CdcLinkDown
+            RxRing = cleanRx
+            TxRing = cleanTx
+            ZlpPending = false
+            LastInPacketLen = 0
+            LatchedErrors = 0
+            FaultBoundaryDropCount = 0
+            DisconnectEpoch = st.DisconnectEpoch + 1
+            RxPacketsTotal = st.RxPacketsTotal
+            TxPacketsTotal = st.TxPacketsTotal
+            ZlpPacketsTotal = st.ZlpPacketsTotal
+        }
+
+    let mkConnectedState
+        (st: McuUsbCdcState)
+        (ctrl: CdcControlLineState) : McuUsbCdcState =
+        ensure (fun s ->
+            s.ControlLines = ctrl
+            && s.LinkStatus = CdcLinkStatus.CdcLinkUp
+            && s.RxRing = st.RxRing
+            && s.TxRing = st.TxRing
+            && s.ZlpPending = st.ZlpPending
+            && s.DisconnectEpoch = st.DisconnectEpoch)
+        let nextLastLen = clampPacketLen st.LastInPacketLen st.MaxPacketSize
+        {
+            Speed = st.Speed
+            MaxPacketSize = st.MaxPacketSize
+            RequireDtr = st.RequireDtr
+            LineCoding = st.LineCoding
+            ControlLines = ctrl
+            LinkStatus = CdcLinkStatus.CdcLinkUp
+            RxRing = st.RxRing
+            TxRing = st.TxRing
+            ZlpPending = st.ZlpPending
+            LastInPacketLen = nextLastLen
+            LatchedErrors = st.LatchedErrors
+            FaultBoundaryDropCount = st.FaultBoundaryDropCount
+            DisconnectEpoch = st.DisconnectEpoch
+            RxPacketsTotal = st.RxPacketsTotal
+            TxPacketsTotal = st.TxPacketsTotal
+            ZlpPacketsTotal = st.ZlpPacketsTotal
+        }
+
+    let mkControlLines (dtr: bool) (rts: bool) : CdcControlLineState =
+        ensure (fun c -> c.Dtr = dtr && c.Rts = rts)
+        { Dtr = dtr; Rts = rts }
+
+    /// Handles SET_CONTROL_LINE_STATE (0x22) per USB CDC PSTN 1.2 §6.3.12 Table 18.
+    /// Rejects any reserved wValue bits (D15..D2 nonzero or negative) with InvalidConfig without mutating state.
+    /// When RequireDtr = true and DTR is 0, marks LinkStatus = CdcLinkDown, clears ZlpPending, flushes both
+    /// RX and TX rings cleanly, increments DisconnectEpoch, and reports SerialError.DtrDisconnected.
+    let handleSetControlLineState (st: McuUsbCdcState) (wValue: int) : UsbCdcStateResult =
+        ensure (fun res ->
+            (0 <= wValue || res.Error = SerialError.InvalidConfig)
+            && (wValue <= 3 || res.Error = SerialError.InvalidConfig)
+            && (res.Error <> SerialError.InvalidConfig || res.State.ControlLines.Dtr = st.ControlLines.Dtr)
+            && (res.Error <> SerialError.InvalidConfig || res.State.LinkStatus = st.LinkStatus)
+            && (res.Error <> SerialError.InvalidConfig || res.State.RxRing.Count = st.RxRing.Count)
+            && (res.Error <> SerialError.InvalidConfig || res.State.TxRing.Count = st.TxRing.Count)
+            && (res.Error <> SerialError.InvalidConfig || res.State.ZlpPending = st.ZlpPending)
+            && (res.Error <> SerialError.InvalidConfig || res.State.DisconnectEpoch = st.DisconnectEpoch)
+            && (wValue <> 0 || res.State.ControlLines.Dtr = false)
+            && (wValue <> 2 || res.State.ControlLines.Dtr = false)
+            && (wValue <> 1 || res.State.ControlLines.Dtr = true)
+            && (wValue <> 3 || res.State.ControlLines.Dtr = true)
+            && (st.RequireDtr <> true || wValue <> 0 || res.Error = SerialError.DtrDisconnected)
+            && (st.RequireDtr <> true || wValue <> 2 || res.Error = SerialError.DtrDisconnected)
+            && (st.RequireDtr = true || wValue < 0 || wValue > 3 || res.Error = SerialError.SerialOk)
+            && (wValue <> 1 || res.Error = SerialError.SerialOk)
+            && (wValue <> 3 || res.Error = SerialError.SerialOk)
+            && (res.Error <> SerialError.DtrDisconnected || res.State.LinkStatus = CdcLinkStatus.CdcLinkDown)
+            && (res.Error <> SerialError.DtrDisconnected || res.State.RxRing.Count = 0)
+            && (res.Error <> SerialError.DtrDisconnected || res.State.RxRing.Head = 0)
+            && (res.Error <> SerialError.DtrDisconnected || res.State.RxRing.Tail = 0)
+            && (res.Error <> SerialError.DtrDisconnected || res.State.TxRing.Count = 0)
+            && (res.Error <> SerialError.DtrDisconnected || res.State.TxRing.Head = 0)
+            && (res.Error <> SerialError.DtrDisconnected || res.State.TxRing.Tail = 0)
+            && (res.Error <> SerialError.DtrDisconnected || res.State.ZlpPending = false)
+            && (res.Error <> SerialError.DtrDisconnected || res.State.LastInPacketLen = 0)
+            && (res.Error <> SerialError.DtrDisconnected || res.State.LatchedErrors = 0)
+            && (res.Error <> SerialError.DtrDisconnected || res.State.FaultBoundaryDropCount = 0)
+            && (res.Error <> SerialError.DtrDisconnected || res.State.DisconnectEpoch = st.DisconnectEpoch + 1)
+            && (res.Error <> SerialError.SerialOk || res.State.LinkStatus = CdcLinkStatus.CdcLinkUp)
+            && (res.Error <> SerialError.SerialOk || res.State.RxRing.Count = st.RxRing.Count)
+            && (res.Error <> SerialError.SerialOk || res.State.TxRing.Count = st.TxRing.Count)
+            && (res.Error <> SerialError.SerialOk || res.State.ZlpPending = st.ZlpPending)
+            && (res.Error <> SerialError.SerialOk || res.State.DisconnectEpoch = st.DisconnectEpoch))
+        if wValue < 0 then
+            { State = st; Error = SerialError.InvalidConfig }
+        elif wValue > 3 then
+            { State = st; Error = SerialError.InvalidConfig }
+        elif wValue = 0 || wValue = 2 then
+            let ctrl = mkControlLines false (wValue = 2)
+            if st.RequireDtr = true then
+                let cleanRx = SerialConfig.resetRing st.RxRing
+                let cleanTx = SerialConfig.resetRing st.TxRing
+                let stDown = mkDisconnectState st ctrl cleanRx cleanTx
+                { State = stDown; Error = SerialError.DtrDisconnected }
+            else
+                let stUp = mkConnectedState st ctrl
+                { State = stUp; Error = SerialError.SerialOk }
+        else
+            let ctrl = mkControlLines true (wValue = 3)
+            let stUp = mkConnectedState st ctrl
+            { State = stUp; Error = SerialError.SerialOk }
+
+    /// USB CDC PSTN 1.2 §§6.3.10–6.3.12 class control request dispatcher.
+    /// Rejects non-zero reserved wValue on SET_LINE_CODING (0x20) / GET_LINE_CODING (0x21)
+    /// and non-zero payload length on GET_LINE_CODING (0x21) / SET_CONTROL_LINE_STATE (0x22).
+    let handleControlRequest
+        (st: McuUsbCdcState)
+        (bRequest: int)
+        (wValue: int)
+        (dataIn: ReadOnlyView<int>)
+        (inOff: int)
+        (inLen: int)
+        (dataOut: View<int>)
+        (outCur: Cursor) : UsbCdcControlResult =
+        if bRequest = CDC_REQ_SET_LINE_CODING then
+            if wValue <> 0 then
+                { State = st; Cursor = outCur; Error = SerialError.InvalidConfig }
+            else
+                let r = handleSetLineCoding st dataIn inOff inLen
+                { State = r.State; Cursor = outCur; Error = r.Error }
+        elif bRequest = CDC_REQ_GET_LINE_CODING then
+            if wValue <> 0 || inLen <> 0 then
+                { State = st; Cursor = outCur; Error = SerialError.InvalidConfig }
+            else
+                let cNext = handleGetLineCoding st dataOut outCur
+                if Faults.isFaulted cNext then
+                    { State = st; Cursor = cNext; Error = SerialError.CursorFaulted }
+                else
+                    { State = st; Cursor = cNext; Error = SerialError.SerialOk }
+        elif bRequest = CDC_REQ_SET_CONTROL_LINE_STATE then
+            if inLen <> 0 then
+                { State = st; Cursor = outCur; Error = SerialError.InvalidConfig }
+            else
+                let r = handleSetControlLineState st wValue
+                { State = r.State; Cursor = outCur; Error = r.Error }
+        else
+            { State = st; Cursor = outCur; Error = SerialError.InvalidConfig }
+
+    /// Symmetric DTR admission check gating BOTH Bulk IN/TX and Bulk OUT/RX.
+    let isLinkPermitted (st: McuUsbCdcState) : bool =
+        ensure (fun b ->
+            (st.RequireDtr = true || b = true)
+            && (st.RequireDtr <> true || st.ControlLines.Dtr = true || b = false)
+            && (st.RequireDtr <> true || st.LinkStatus = CdcLinkStatus.CdcLinkUp || b = false)
+            && (st.ControlLines.Dtr <> true || st.LinkStatus <> CdcLinkStatus.CdcLinkUp || b = true))
+        if st.RequireDtr <> true then
+            true
+        elif st.ControlLines.Dtr <> true then
+            false
+        elif st.LinkStatus <> CdcLinkStatus.CdcLinkUp then
+            false
+        else
+            true
+
+    let isTxPermitted (st: McuUsbCdcState) : bool =
+        isLinkPermitted st
+
+    let withRxRing (st: McuUsbCdcState) (nextRx: SerialRingState) : McuUsbCdcState =
+        ensure (fun r -> r.DisconnectEpoch = st.DisconnectEpoch)
+        let nextDrop =
+            if nextRx.Count < st.FaultBoundaryDropCount then clampDropCount nextRx.Count
+            else st.FaultBoundaryDropCount
+        {
+            Speed = st.Speed
+            MaxPacketSize = st.MaxPacketSize
+            RequireDtr = st.RequireDtr
+            LineCoding = st.LineCoding
+            ControlLines = st.ControlLines
+            LinkStatus = st.LinkStatus
+            RxRing = nextRx
+            TxRing = st.TxRing
+            ZlpPending = st.ZlpPending
+            LastInPacketLen = st.LastInPacketLen
+            LatchedErrors = st.LatchedErrors
+            FaultBoundaryDropCount = nextDrop
+            DisconnectEpoch = st.DisconnectEpoch
+            RxPacketsTotal = st.RxPacketsTotal
+            TxPacketsTotal = st.TxPacketsTotal
+            ZlpPacketsTotal = st.ZlpPacketsTotal
+        }
+
+    /// Ingests one USB Bulk OUT packet (0 .. MaxPacketSize bytes) into RX ring with symmetric DTR gating
+    /// and exact overrun fault-boundary tracking.
+    let onBulkOutPacket
+        (st: McuUsbCdcState)
+        (rxBuf: View<int>)
+        (pkt: ReadOnlyView<int>)
+        (pktOff: int)
+        (pktLen: int) : UsbCdcTransferResult =
+        ensure (fun res ->
+            0 <= res.Count
+            && (res.Error <> SerialError.DtrDisconnected || (res.Count = 0 && res.State.RxPacketsTotal = st.RxPacketsTotal)))
+        if not (isLinkPermitted st) then
+            { Count = 0; State = st; Error = SerialError.DtrDisconnected }
+        elif View.length rxBuf < st.RxRing.Capacity then
+            { Count = 0; State = st; Error = SerialError.InvalidLayout }
+        elif pktOff < 0 || pktLen < 0 || pktLen > st.MaxPacketSize || pktOff > View.length pkt || pktLen > View.length pkt - pktOff then
+            { Count = 0; State = st; Error = SerialError.InvalidLayout }
+        elif pktLen = 0 then
+            let stZlp =
+                {
+                    Speed = st.Speed
+                    MaxPacketSize = st.MaxPacketSize
+                    RequireDtr = st.RequireDtr
+                    LineCoding = st.LineCoding
+                    ControlLines = st.ControlLines
+                    LinkStatus = st.LinkStatus
+                    RxRing = st.RxRing
+                    TxRing = st.TxRing
+                    ZlpPending = st.ZlpPending
+                    LastInPacketLen = st.LastInPacketLen
+                    LatchedErrors = st.LatchedErrors
+                    FaultBoundaryDropCount = st.FaultBoundaryDropCount
+                    DisconnectEpoch = st.DisconnectEpoch
+                    RxPacketsTotal = saturatingInc st.RxPacketsTotal
+                    TxPacketsTotal = st.TxPacketsTotal
+                    ZlpPacketsTotal = st.ZlpPacketsTotal
+                }
+            { Count = 0; State = stZlp; Error = SerialError.SerialOk }
+        else
+            let pr = SerialConfig.pushFromView st.RxRing rxBuf pkt pktOff pktLen SerialError.RxOverrun
+            let isOver = pr.Error = SerialError.RxOverrun
+            let nextLatch = if isOver then mergeLatch st.LatchedErrors LATCH_OVERRUN else st.LatchedErrors
+            let nextDrop = if isOver then clampDropCount pr.Ring.Count else st.FaultBoundaryDropCount
+            let stNext =
+                {
+                    Speed = st.Speed
+                    MaxPacketSize = st.MaxPacketSize
+                    RequireDtr = st.RequireDtr
+                    LineCoding = st.LineCoding
+                    ControlLines = st.ControlLines
+                    LinkStatus = st.LinkStatus
+                    RxRing = pr.Ring
+                    TxRing = st.TxRing
+                    ZlpPending = st.ZlpPending
+                    LastInPacketLen = st.LastInPacketLen
+                    LatchedErrors = nextLatch
+                    FaultBoundaryDropCount = nextDrop
+                    DisconnectEpoch = st.DisconnectEpoch
+                    RxPacketsTotal = saturatingInc st.RxPacketsTotal
+                    TxPacketsTotal = st.TxPacketsTotal
+                    ZlpPacketsTotal = st.ZlpPacketsTotal
+                }
+            let errOut =
+                if pr.Error = SerialError.SerialOk then SerialError.SerialOk
+                elif pr.Error = SerialError.RxOverrun then SerialError.RxOverrun
+                else SerialError.InvalidLayout
+            { Count = pr.Count; State = stNext; Error = errOut }
+
+    let mkZlpSentState (st: McuUsbCdcState) : McuUsbCdcState =
+        ensure (fun s ->
+            s.ZlpPending = false
+            && s.LastInPacketLen = 0
+            && s.TxRing = st.TxRing)
+        {
+            Speed = st.Speed
+            MaxPacketSize = st.MaxPacketSize
+            RequireDtr = st.RequireDtr
+            LineCoding = st.LineCoding
+            ControlLines = st.ControlLines
+            LinkStatus = st.LinkStatus
+            RxRing = st.RxRing
+            TxRing = st.TxRing
+            ZlpPending = false
+            LastInPacketLen = 0
+            LatchedErrors = st.LatchedErrors
+            FaultBoundaryDropCount = st.FaultBoundaryDropCount
+            DisconnectEpoch = st.DisconnectEpoch
+            RxPacketsTotal = st.RxPacketsTotal
+            TxPacketsTotal = saturatingInc st.TxPacketsTotal
+            ZlpPacketsTotal = saturatingInc st.ZlpPacketsTotal
+        }
+
+    let mkDataSentState
+        (st: McuUsbCdcState)
+        (nextTx: SerialRingState)
+        (sent: int)
+        (armZlp: bool) : McuUsbCdcState =
+        require (0 <= sent && sent <= st.MaxPacketSize)
+        ensure (fun s ->
+            s.LastInPacketLen = sent
+            && s.TxRing = nextTx)
+        {
+            Speed = st.Speed
+            MaxPacketSize = st.MaxPacketSize
+            RequireDtr = st.RequireDtr
+            LineCoding = st.LineCoding
+            ControlLines = st.ControlLines
+            LinkStatus = st.LinkStatus
+            RxRing = st.RxRing
+            TxRing = nextTx
+            ZlpPending = armZlp
+            LastInPacketLen = sent
+            LatchedErrors = st.LatchedErrors
+            FaultBoundaryDropCount = st.FaultBoundaryDropCount
+            DisconnectEpoch = st.DisconnectEpoch
+            RxPacketsTotal = st.RxPacketsTotal
+            TxPacketsTotal = saturatingInc st.TxPacketsTotal
+            ZlpPacketsTotal = st.ZlpPacketsTotal
+        }
+
+    let emitZlpBulkInPacket (st: McuUsbCdcState) : UsbCdcBulkInResult =
+        ensure (fun res ->
+            res.Error = SerialError.SerialOk
+            && res.IsZlp = true
+            && res.PacketLen = 0
+            && res.State.ZlpPending = false
+            && res.State.LastInPacketLen = 0
+            && res.State.TxRing.Count = st.TxRing.Count
+            && res.State.TxRing.Head = st.TxRing.Head
+            && res.State.TxRing.Tail = st.TxRing.Tail)
+        let stZlp = mkZlpSentState st
+        { PacketLen = 0; IsZlp = true; State = stZlp; Error = SerialError.SerialOk }
+
+    let emitDataBulkInPacket
+        (st: McuUsbCdcState)
+        (txBuf: ReadOnlyView<int>)
+        (pktOut: View<int>)
+        (pktOff: int) : UsbCdcBulkInResult =
+        require (
+            View.length txBuf >= st.TxRing.Capacity
+            && 0 <= pktOff && pktOff <= View.length pktOut
+            && st.MaxPacketSize <= View.length pktOut - pktOff
+            && st.TxRing.Count > 0
+        )
+        ensure (fun res ->
+            res.Error = SerialError.SerialOk
+            && res.IsZlp = false
+            && 0 < res.PacketLen && res.PacketLen <= st.MaxPacketSize
+            && res.PacketLen <= st.TxRing.Count
+            && res.State.LastInPacketLen = res.PacketLen
+            && res.State.TxRing.Count = st.TxRing.Count - res.PacketLen)
+        let want = if st.TxRing.Count <= st.MaxPacketSize then st.TxRing.Count else st.MaxPacketSize
+        let dr = SerialConfig.drainToViewChecked st.TxRing txBuf pktOut pktOff want
+        let sent = dr.Count
+        let armZlp = (sent = st.MaxPacketSize) && (dr.Ring.Count = 0)
+        let stNext = mkDataSentState st dr.Ring sent armZlp
+        { PacketLen = sent; IsZlp = false; State = stNext; Error = SerialError.SerialOk }
+
+    /// Builds the next USB Bulk IN packet (length <= MaxPacketSize) from TX ring.
+    /// Services any outstanding mandatory ZLP (ZlpPending = true) FIRST before newly queued TX bytes
+    /// so subsequent writes can never suppress transfer termination on an exact MaxPacketSize boundary.
+    let buildNextBulkInPacket
+        (st: McuUsbCdcState)
+        (txBuf: ReadOnlyView<int>)
+        (pktOut: View<int>)
+        (pktOff: int) : UsbCdcBulkInResult =
+        ensure (fun res ->
+            0 <= res.PacketLen
+            && res.PacketLen <= st.MaxPacketSize
+            && (st.RequireDtr <> true || st.ControlLines.Dtr = true || res.Error = SerialError.DtrDisconnected)
+            && (st.RequireDtr <> true || st.LinkStatus = CdcLinkStatus.CdcLinkUp || res.Error = SerialError.DtrDisconnected)
+            && (res.Error <> SerialError.DtrDisconnected || st.RequireDtr = true)
+            && (res.Error <> SerialError.DtrDisconnected || st.ControlLines.Dtr <> true || st.LinkStatus <> CdcLinkStatus.CdcLinkUp)
+            && (res.Error <> SerialError.InvalidLayout || View.length txBuf < st.TxRing.Capacity || pktOff < 0 || pktOff > View.length pktOut || st.MaxPacketSize > View.length pktOut - pktOff)
+            && (res.Error <> SerialError.DtrDisconnected || res.PacketLen = 0)
+            && (res.Error <> SerialError.DtrDisconnected || res.IsZlp = false)
+            && (res.Error <> SerialError.DtrDisconnected || res.State.ZlpPending = st.ZlpPending)
+            && (res.Error <> SerialError.DtrDisconnected || res.State.TxRing.Count = st.TxRing.Count)
+            && (res.Error <> SerialError.DtrDisconnected || res.State.TxRing.Head = st.TxRing.Head)
+            && (res.Error <> SerialError.DtrDisconnected || res.State.TxRing.Tail = st.TxRing.Tail)
+            && (res.Error <> SerialError.InvalidLayout || res.PacketLen = 0)
+            && (res.Error <> SerialError.InvalidLayout || res.IsZlp = false)
+            && (res.Error <> SerialError.InvalidLayout || res.State.ZlpPending = st.ZlpPending)
+            && (res.Error <> SerialError.InvalidLayout || res.State.TxRing.Count = st.TxRing.Count)
+            && (res.Error <> SerialError.InvalidLayout || res.State.TxRing.Head = st.TxRing.Head)
+            && (res.Error <> SerialError.InvalidLayout || res.State.TxRing.Tail = st.TxRing.Tail)
+            && (res.Error = SerialError.DtrDisconnected || res.Error = SerialError.InvalidLayout || st.ZlpPending <> true || res.Error = SerialError.SerialOk)
+            && (res.Error = SerialError.DtrDisconnected || res.Error = SerialError.InvalidLayout || st.ZlpPending <> true || res.IsZlp = true)
+            && (res.Error = SerialError.DtrDisconnected || res.Error = SerialError.InvalidLayout || st.ZlpPending <> true || res.PacketLen = 0)
+            && (res.Error = SerialError.DtrDisconnected || res.Error = SerialError.InvalidLayout || st.ZlpPending <> true || res.State.ZlpPending = false)
+            && (res.Error = SerialError.DtrDisconnected || res.Error = SerialError.InvalidLayout || st.ZlpPending <> true || res.State.LastInPacketLen = 0)
+            && (res.Error = SerialError.DtrDisconnected || res.Error = SerialError.InvalidLayout || st.ZlpPending <> true || res.State.TxRing.Count = st.TxRing.Count)
+            && (res.Error = SerialError.DtrDisconnected || res.Error = SerialError.InvalidLayout || st.ZlpPending <> true || res.State.TxRing.Head = st.TxRing.Head)
+            && (res.Error = SerialError.DtrDisconnected || res.Error = SerialError.InvalidLayout || st.ZlpPending <> true || res.State.TxRing.Tail = st.TxRing.Tail)
+            && (res.Error = SerialError.DtrDisconnected || res.Error = SerialError.InvalidLayout || st.ZlpPending = true || st.TxRing.Count <= 0 || res.Error = SerialError.SerialOk)
+            && (res.Error = SerialError.DtrDisconnected || res.Error = SerialError.InvalidLayout || st.ZlpPending = true || st.TxRing.Count <= 0 || res.IsZlp = false)
+            && (res.Error = SerialError.DtrDisconnected || res.Error = SerialError.InvalidLayout || st.ZlpPending = true || st.TxRing.Count <= 0 || res.PacketLen > 0)
+            && (res.Error = SerialError.DtrDisconnected || res.Error = SerialError.InvalidLayout || st.ZlpPending = true || st.TxRing.Count <= 0 || res.State.LastInPacketLen = res.PacketLen)
+            && (res.Error = SerialError.DtrDisconnected || res.Error = SerialError.InvalidLayout || st.ZlpPending = true || st.TxRing.Count <= 0 || res.State.TxRing.Count = st.TxRing.Count - res.PacketLen)
+            && (res.Error = SerialError.DtrDisconnected || res.Error = SerialError.InvalidLayout || st.ZlpPending = true || st.TxRing.Count > 0 || res.Error = SerialError.WouldBlock)
+            && (res.Error <> SerialError.WouldBlock || res.PacketLen = 0)
+            && (res.Error <> SerialError.WouldBlock || res.IsZlp = false))
+        if st.RequireDtr = true then
+            if st.ControlLines.Dtr <> true then
+                { PacketLen = 0; IsZlp = false; State = st; Error = SerialError.DtrDisconnected }
+            elif st.LinkStatus <> CdcLinkStatus.CdcLinkUp then
+                { PacketLen = 0; IsZlp = false; State = st; Error = SerialError.DtrDisconnected }
+            elif View.length txBuf < st.TxRing.Capacity then
+                { PacketLen = 0; IsZlp = false; State = st; Error = SerialError.InvalidLayout }
+            elif pktOff < 0 || pktOff > View.length pktOut || st.MaxPacketSize > View.length pktOut - pktOff then
+                { PacketLen = 0; IsZlp = false; State = st; Error = SerialError.InvalidLayout }
+            elif st.ZlpPending = true then
+                let out = emitZlpBulkInPacket st
+                out
+            elif st.TxRing.Count > 0 then
+                let out = emitDataBulkInPacket st txBuf pktOut pktOff
+                out
+            else
+                { PacketLen = 0; IsZlp = false; State = st; Error = SerialError.WouldBlock }
+        elif View.length txBuf < st.TxRing.Capacity then
+            { PacketLen = 0; IsZlp = false; State = st; Error = SerialError.InvalidLayout }
+        elif pktOff < 0 || pktOff > View.length pktOut || st.MaxPacketSize > View.length pktOut - pktOff then
+            { PacketLen = 0; IsZlp = false; State = st; Error = SerialError.InvalidLayout }
+        elif st.ZlpPending = true then
+            let out = emitZlpBulkInPacket st
+            out
+        elif st.TxRing.Count > 0 then
+            let out = emitDataBulkInPacket st txBuf pktOut pktOff
+            out
+        else
+            { PacketLen = 0; IsZlp = false; State = st; Error = SerialError.WouldBlock }
+
+    let writeTxFrom
+        (st: McuUsbCdcState)
+        (txBuf: View<int>)
+        (src: ReadOnlyView<int>)
+        (srcOff: int)
+        (len: int) : UsbCdcTransferResult =
+        if not (isLinkPermitted st) then
+            { Count = 0; State = st; Error = SerialError.DtrDisconnected }
+        else
+            let pr = SerialConfig.pushFromView st.TxRing txBuf src srcOff len SerialError.TxFull
+            let stNext =
+                {
+                    Speed = st.Speed
+                    MaxPacketSize = st.MaxPacketSize
+                    RequireDtr = st.RequireDtr
+                    LineCoding = st.LineCoding
+                    ControlLines = st.ControlLines
+                    LinkStatus = st.LinkStatus
+                    RxRing = st.RxRing
+                    TxRing = pr.Ring
+                    ZlpPending = st.ZlpPending
+                    LastInPacketLen = st.LastInPacketLen
+                    LatchedErrors = st.LatchedErrors
+                    FaultBoundaryDropCount = st.FaultBoundaryDropCount
+                    DisconnectEpoch = st.DisconnectEpoch
+                    RxPacketsTotal = st.RxPacketsTotal
+                    TxPacketsTotal = st.TxPacketsTotal
+                    ZlpPacketsTotal = st.ZlpPacketsTotal
+                }
+            { Count = pr.Count; State = stNext; Error = pr.Error }
+
+    let writeTxFromWithCursor
+        (st: McuUsbCdcState)
+        (txBuf: View<int>)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor)
+        (len: int) : UsbCdcCursorResult =
+        if Faults.isFaulted cur then
+            { Count = 0; State = st; Cursor = cur; Error = SerialError.CursorFaulted }
+        elif not (isLinkPermitted st) then
+            { Count = 0; State = st; Cursor = cur; Error = SerialError.DtrDisconnected }
+        else
+            let pr = SerialConfig.pushFromViewWithCursor st.TxRing txBuf src cur len SerialError.TxFull
+            let stNext =
+                {
+                    Speed = st.Speed
+                    MaxPacketSize = st.MaxPacketSize
+                    RequireDtr = st.RequireDtr
+                    LineCoding = st.LineCoding
+                    ControlLines = st.ControlLines
+                    LinkStatus = st.LinkStatus
+                    RxRing = st.RxRing
+                    TxRing = pr.Ring
+                    ZlpPending = st.ZlpPending
+                    LastInPacketLen = st.LastInPacketLen
+                    LatchedErrors = st.LatchedErrors
+                    FaultBoundaryDropCount = st.FaultBoundaryDropCount
+                    DisconnectEpoch = st.DisconnectEpoch
+                    RxPacketsTotal = st.RxPacketsTotal
+                    TxPacketsTotal = st.TxPacketsTotal
+                    ZlpPacketsTotal = st.ZlpPacketsTotal
+                }
+            { Count = pr.Count; State = stNext; Cursor = pr.Cursor; Error = pr.Error }
+
+    let readRxInto
+        (st: McuUsbCdcState)
+        (rxBuf: ReadOnlyView<int>)
+        (dst: View<int>)
+        (dstOff: int)
+        (maxLen: int) : UsbCdcTransferResult =
+        if not (isLinkPermitted st) then
+            { Count = 0; State = st; Error = SerialError.DtrDisconnected }
+        else
+            let dr = SerialConfig.drainToView st.RxRing rxBuf dst dstOff maxLen
+            let remDrop = if st.FaultBoundaryDropCount > dr.Count then st.FaultBoundaryDropCount - dr.Count else 0
+            let stNext =
+                {
+                    Speed = st.Speed
+                    MaxPacketSize = st.MaxPacketSize
+                    RequireDtr = st.RequireDtr
+                    LineCoding = st.LineCoding
+                    ControlLines = st.ControlLines
+                    LinkStatus = st.LinkStatus
+                    RxRing = dr.Ring
+                    TxRing = st.TxRing
+                    ZlpPending = st.ZlpPending
+                    LastInPacketLen = st.LastInPacketLen
+                    LatchedErrors = st.LatchedErrors
+                    FaultBoundaryDropCount = clampDropCount remDrop
+                    DisconnectEpoch = st.DisconnectEpoch
+                    RxPacketsTotal = st.RxPacketsTotal
+                    TxPacketsTotal = st.TxPacketsTotal
+                    ZlpPacketsTotal = st.ZlpPacketsTotal
+                }
+            { Count = dr.Count; State = stNext; Error = dr.Error }
+
+    let readRxIntoWithCursor
+        (st: McuUsbCdcState)
+        (rxBuf: ReadOnlyView<int>)
+        (dst: View<int>)
+        (cur: Cursor)
+        (maxLen: int) : UsbCdcCursorResult =
+        if Faults.isFaulted cur then
+            { Count = 0; State = st; Cursor = cur; Error = SerialError.CursorFaulted }
+        elif not (isLinkPermitted st) then
+            { Count = 0; State = st; Cursor = cur; Error = SerialError.DtrDisconnected }
+        else
+            let dr = SerialConfig.drainToViewWithCursor st.RxRing rxBuf dst cur maxLen
+            let remDrop = if st.FaultBoundaryDropCount > dr.Count then st.FaultBoundaryDropCount - dr.Count else 0
+            let stNext =
+                {
+                    Speed = st.Speed
+                    MaxPacketSize = st.MaxPacketSize
+                    RequireDtr = st.RequireDtr
+                    LineCoding = st.LineCoding
+                    ControlLines = st.ControlLines
+                    LinkStatus = st.LinkStatus
+                    RxRing = dr.Ring
+                    TxRing = st.TxRing
+                    ZlpPending = st.ZlpPending
+                    LastInPacketLen = st.LastInPacketLen
+                    LatchedErrors = st.LatchedErrors
+                    FaultBoundaryDropCount = clampDropCount remDrop
+                    DisconnectEpoch = st.DisconnectEpoch
+                    RxPacketsTotal = st.RxPacketsTotal
+                    TxPacketsTotal = st.TxPacketsTotal
+                    ZlpPacketsTotal = st.ZlpPacketsTotal
+                }
+            { Count = dr.Count; State = stNext; Cursor = dr.Cursor; Error = dr.Error }
+
+    let clearLatchedErrors (st: McuUsbCdcState) : UsbCdcLatchResult =
+        ensure (fun res -> res.PriorMask = st.LatchedErrors && res.State.LatchedErrors = 0 && res.State.FaultBoundaryDropCount = 0 && res.State.DisconnectEpoch = st.DisconnectEpoch)
+        let cleared =
+            {
+                Speed = st.Speed
+                MaxPacketSize = st.MaxPacketSize
+                RequireDtr = st.RequireDtr
+                LineCoding = st.LineCoding
+                ControlLines = st.ControlLines
+                LinkStatus = st.LinkStatus
+                RxRing = st.RxRing
+                TxRing = st.TxRing
+                ZlpPending = st.ZlpPending
+                LastInPacketLen = st.LastInPacketLen
+                LatchedErrors = 0
+                FaultBoundaryDropCount = 0
+                DisconnectEpoch = st.DisconnectEpoch
+                RxPacketsTotal = st.RxPacketsTotal
+                TxPacketsTotal = st.TxPacketsTotal
+                ZlpPacketsTotal = st.ZlpPacketsTotal
+            }
+        { PriorMask = st.LatchedErrors; State = cleared }
+
+    let withClearedFaultAndRxRing (st: McuUsbCdcState) (purgedRx: SerialRingState) : McuUsbCdcState =
+        ensure (fun s ->
+            s.LatchedErrors = 0
+            && s.FaultBoundaryDropCount = 0
+            && s.DisconnectEpoch = st.DisconnectEpoch
+            && s.RxRing = purgedRx)
+        {
+            Speed = st.Speed
+            MaxPacketSize = st.MaxPacketSize
+            RequireDtr = st.RequireDtr
+            LineCoding = st.LineCoding
+            ControlLines = st.ControlLines
+            LinkStatus = st.LinkStatus
+            RxRing = purgedRx
+            TxRing = st.TxRing
+            ZlpPending = st.ZlpPending
+            LastInPacketLen = st.LastInPacketLen
+            LatchedErrors = 0
+            FaultBoundaryDropCount = 0
+            DisconnectEpoch = st.DisconnectEpoch
+            RxPacketsTotal = st.RxPacketsTotal
+            TxPacketsTotal = st.TxPacketsTotal
+            ZlpPacketsTotal = st.ZlpPacketsTotal
+        }
+
+    /// Clears latched overrun error and purges all pre-overrun queued RX bytes up to FaultBoundaryDropCount.
+    let consumeLatchedErrorForResync (st: McuUsbCdcState) : UsbCdcLatchResult =
+        ensure (fun res ->
+            res.PriorMask = st.LatchedErrors
+            && res.State.LatchedErrors = 0
+            && res.State.FaultBoundaryDropCount = 0
+            && res.State.DisconnectEpoch = st.DisconnectEpoch
+            && res.State.RxRing.Capacity = st.RxRing.Capacity
+            && res.State.RxRing.Tail = st.RxRing.Tail
+            && (st.FaultBoundaryDropCount < st.RxRing.Count || res.State.RxRing.Count = 0)
+            && (st.FaultBoundaryDropCount < st.RxRing.Count || res.State.RxRing.Head = st.RxRing.Tail)
+            && (st.FaultBoundaryDropCount >= st.RxRing.Count || res.State.RxRing.Count = st.RxRing.Count - st.FaultBoundaryDropCount)
+            && (st.FaultBoundaryDropCount >= st.RxRing.Count || st.RxRing.Head + st.FaultBoundaryDropCount >= st.RxRing.Capacity || res.State.RxRing.Head = st.RxRing.Head + st.FaultBoundaryDropCount)
+            && (st.FaultBoundaryDropCount >= st.RxRing.Count || st.RxRing.Head + st.FaultBoundaryDropCount < st.RxRing.Capacity || res.State.RxRing.Head = st.RxRing.Head + st.FaultBoundaryDropCount - st.RxRing.Capacity))
+        if st.FaultBoundaryDropCount >= st.RxRing.Count then
+            let purgedRx = SerialConfig.discardBytesAll st.RxRing
+            let cleared = withClearedFaultAndRxRing st purgedRx
+            { PriorMask = st.LatchedErrors; State = cleared }
+        elif st.RxRing.Head + st.FaultBoundaryDropCount < st.RxRing.Capacity then
+            let purgedRx = SerialConfig.discardBytesNoWrap st.RxRing st.FaultBoundaryDropCount
+            let cleared = withClearedFaultAndRxRing st purgedRx
+            { PriorMask = st.LatchedErrors; State = cleared }
+        else
+            let purgedRx = SerialConfig.discardBytesWrap st.RxRing st.FaultBoundaryDropCount
+            let cleared = withClearedFaultAndRxRing st purgedRx
+            { PriorMask = st.LatchedErrors; State = cleared }

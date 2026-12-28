@@ -1,0 +1,1444 @@
+///{ Executable Pure-NTU test suite for Stratum 2B Link/Serial (Fidelity.Transport #8).
+     Covers SerialConfig + exact board baud calculators (EK-RA6M5 SCI <=100MHz floor/ceil,
+     Arty A7 AXI UARTLite PG142 whitelist + Stop1), McuUartPump literal register decoders +
+     hardware TX readiness + RTS recomputation on drain + exact fault-boundary tracking across
+     all 4 hardware faults (RxOverrun, FramingError, ParityError, BreakDetected), McuUsbCdcPump
+     7-byte LineCoding + PSTN 1.2 control validation + ZLP-first priority + symmetric DTR gating
+     with clean disconnect flush, SerialCobsLink 1,000-frame round-trips + atomic partial-ring
+     preservation + MalformedCobs + CRC/noise/overrun resync + BareEnvelopeFramer compatibility,
+     and Linux/Darwin Termios (literal hex + CMSPAR clear), Win32, and libftdi-aligned FTDI descriptors.
+}///
+module Fidelity.Transport.LinkSerialTests
+
+open BAREWire.Framing
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Framing.CobsCrcFramer
+open Fidelity.Transport.Framing.BareEnvelopeFramer
+open Fidelity.Transport.Link.Serial.SerialConfig
+open Fidelity.Transport.Link.Serial.McuUartPump
+open Fidelity.Transport.Link.Serial.McuUsbCdcPump
+open Fidelity.Transport.Link.Serial.SerialCobsLink
+
+let checkSentinelRange (buf: int array) (startIdx: int) (endExclusive: int) (sentinel: int) : bool =
+    let mutable i = startIdx
+    let mutable ok = true
+    while i < endExclusive && ok do
+        if buf.[i] <> sentinel then
+            ok <- false
+        i <- i + 1
+    ok
+
+let nextPrng (state: int) : int =
+    ((state * 1103515245) + 12345) &&& 0x7FFFFFFF
+
+let testSerialConfigAndRing () : int =
+    let mutable fails = 0
+
+    // Positive (M1): all 22 standard + UARTLite + high-speed baud rates accepted (including 600, 1800, 128000)
+    let bauds : int array = [
+        300; 600; 1200; 1800; 2400; 4800; 9600; 19200; 38400; 57600; 115200;
+        128000; 230400; 460800; 921600; 1000000; 1500000; 2000000; 3000000;
+        4000000; 6000000; 12000000
+    ]
+    let mutable bi = 0
+    while bi < Array.length bauds do
+        match SerialConfig.createConfig bauds.[bi] SerialDataBits.Bits8 SerialParity.ParityNone SerialStopBits.Stop1 SerialFlowControl.FlowNone 64 128 with
+        | Ok cfg ->
+            if cfg.BaudRate <> bauds.[bi] || cfg.RxRingMask <> 63 || cfg.TxRingMask <> 127 then
+                fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+        bi <- bi + 1
+
+    // Exact-reason negative: unsupported baud rates rejected with UnsupportedBaud
+    let badBauds : int array = [ 0; 299; 115201; 250000; 5000000; 15000000 ]
+    let mutable bbi = 0
+    while bbi < Array.length badBauds do
+        match SerialConfig.createConfig badBauds.[bbi] SerialDataBits.Bits8 SerialParity.ParityNone SerialStopBits.Stop1 SerialFlowControl.FlowNone 64 64 with
+        | Error SerialError.UnsupportedBaud -> ()
+        | _ -> fails <- fails + 1
+        bbi <- bbi + 1
+
+    // Exact-reason negative: non-power-of-two or undersized ring capacities rejected with InvalidLayout
+    let badCaps : int array = [ 0; 8; 15; 24; 100; 1000; 131072 ]
+    let mutable bci = 0
+    while bci < Array.length badCaps do
+        match SerialConfig.createConfig 115200 SerialDataBits.Bits8 SerialParity.ParityNone SerialStopBits.Stop1 SerialFlowControl.FlowNone badCaps.[bci] 64 with
+        | Error SerialError.InvalidLayout -> ()
+        | _ -> fails <- fails + 1
+        match SerialConfig.createRing badCaps.[bci] with
+        | Error SerialError.InvalidLayout -> ()
+        | _ -> fails <- fails + 1
+        bci <- bci + 1
+
+    // Positive (B8): Renesas EK-RA6M5 SCI baud divisor math (<= 100 MHz PCLKA)
+    match SerialConfig.computeEkRa6m5SciBaud 100000000 115200 20 with
+    | Ok b ->
+        if b.Brr <> 26 || b.Cks <> 0 || b.ActualBaud <> 115740 || b.ErrorPermille > 5 then
+            fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    match SerialConfig.computeEkRa6m5SciBaud 100000000 9600 20 with
+    | Ok b ->
+        if b.Brr <> 80 || b.Cks <> 1 || b.ErrorPermille > 5 then
+            fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    match SerialConfig.computeEkRa6m5SciBaud 100000000 300 20 with
+    | Ok b ->
+        if b.Brr <> 162 || b.Cks <> 3 || b.ErrorPermille > 3 then
+            fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    // Exact 0-permille match at 96 MHz PCLKA / 3 Mbps
+    match SerialConfig.computeEkRa6m5SciBaud 96000000 3000000 5 with
+    | Ok b ->
+        if b.Brr <> 0 || b.Cks <> 0 || b.ActualBaud <> 3000000 || b.ErrorPermille <> 0 then
+            fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    // B8 exact counterexample #1: RA6M5 PCLKA > 100 MHz (192 MHz, 3 Mbps) MUST be rejected with InvalidConfig!
+    match SerialConfig.computeEkRa6m5SciBaud 192000000 3000000 20 with
+    | Error SerialError.InvalidConfig -> ()
+    | _ -> fails <- fails + 1
+
+    // B8 exact counterexample #2: RA6M5 60.8 MHz, 115200 baud, 30 permille MUST select ceil BRR=16 (divisor 17, 29.820 permille <= 30)!
+    match SerialConfig.computeEkRa6m5SciBaud 60800000 115200 30 with
+    | Ok b ->
+        if b.Brr <> 16 || b.Cks <> 0 || b.ErrorPermille > 30 then
+            fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    // Exact rational tolerance boundary: 29.820 permille > 29 permille MUST be rejected!
+    match SerialConfig.computeEkRa6m5SciBaud 60800000 115200 29 with
+    | Error SerialError.UnsupportedBaud -> ()
+    | _ -> fails <- fails + 1
+
+    // Exact-reason negative: EK-RA6M5 SCI impossible 12 Mbps on 100 MHz PCLKA or tight tolerance
+    match SerialConfig.computeEkRa6m5SciBaud 100000000 12000000 25 with
+    | Error SerialError.UnsupportedBaud -> ()
+    | _ -> fails <- fails + 1
+
+    match SerialConfig.computeEkRa6m5SciBaud 100000000 115200 1 with
+    | Error SerialError.UnsupportedBaud -> ()
+    | _ -> fails <- fails + 1
+
+    // Positive (B8 + M1): Digilent Arty A7 AXI UARTLite baud divisor math (100 MHz AXI_CLK, including 128000)
+    match SerialConfig.computeArtyA7UartLiteBaud 100000000 115200 20 with
+    | Ok b ->
+        if b.DividerRatio <> 54 || b.ActualBaud <> 115740 || b.ErrorPermille > 5 then
+            fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    match SerialConfig.computeArtyA7UartLiteBaud 100000000 128000 20 with
+    | Ok b ->
+        if b.DividerRatio <> 49 || b.ErrorPermille > 10 then
+            fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    match SerialConfig.computeArtyA7UartLiteBaud 100000000 9600 20 with
+    | Ok b ->
+        if b.DividerRatio <> 651 || b.ErrorPermille <> 0 then
+            fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    // B8 exact counterexample #3: UARTLite 96 MHz, 3 Mbps, 600, and 1800 MUST be rejected (AMD PG142 page 15)!
+    match SerialConfig.computeArtyA7UartLiteBaud 96000000 3000000 25 with
+    | Error SerialError.UnsupportedBaud -> ()
+    | _ -> fails <- fails + 1
+
+    match SerialConfig.computeArtyA7UartLiteBaud 96000000 600 25 with
+    | Error SerialError.UnsupportedBaud -> ()
+    | _ -> fails <- fails + 1
+
+    match SerialConfig.computeArtyA7UartLiteBaud 96000000 1800 25 with
+    | Error SerialError.UnsupportedBaud -> ()
+    | _ -> fails <- fails + 1
+
+    match SerialConfig.computeArtyA7UartLiteBaud 100000000 12000000 25 with
+    | Error SerialError.UnsupportedBaud -> ()
+    | _ -> fails <- fails + 1
+
+    // Positive + Fault injection: SerialRingState wraparound, overflow OOB sentinel, sticky Cursor.Fault
+    match SerialConfig.createRing 16 with
+    | Error _ -> fails <- fails + 1
+    | Ok r0 ->
+        let slab : int array = Array.zeroCreate 20
+        slab.[16] <- 0xA5
+        slab.[17] <- 0xA5
+        slab.[18] <- 0xA5
+        slab.[19] <- 0xA5
+        let slabV = View.ofArray slab
+        let slabRo = View.asReadOnly slabV
+
+        // Push 10, pop 6, push 12 -> fills ring (count=16) wrapping cleanly across index 0
+        let mutable r = r0
+        let mutable k = 0
+        while k < 10 do
+            let pr = SerialConfig.pushByte r slabV (k + 1) SerialError.RxOverrun
+            if pr.Error <> SerialError.SerialOk then fails <- fails + 1
+            r <- pr.Ring
+            k <- k + 1
+        let mutable p = 0
+        while p < 6 do
+            let popR = SerialConfig.popByte r slabRo
+            if popR.Error <> SerialError.SerialOk || popR.Octet <> (p + 1) then fails <- fails + 1
+            r <- popR.Ring
+            p <- p + 1
+        let mutable m = 0
+        while m < 12 do
+            let pr = SerialConfig.pushByte r slabV (100 + m) SerialError.RxOverrun
+            if pr.Error <> SerialError.SerialOk then fails <- fails + 1
+            r <- pr.Ring
+            m <- m + 1
+        if SerialConfig.ringCount r <> 16 || SerialConfig.ringFreeSpace r <> 0 || not (SerialConfig.ringIsFull r) then
+            fails <- fails + 1
+
+        // 17th push triggers RxOverrun without OOB write
+        let overRes = SerialConfig.pushByte r slabV 0xFF SerialError.RxOverrun
+        if overRes.Error <> SerialError.RxOverrun || overRes.Ring.OverrunCount <> 1 || not (checkSentinelRange slab 16 20 0xA5) then
+            fails <- fails + 1
+
+        // Sticky Cursor.Fault propagation on drainToViewWithCursor and pushFromViewWithCursor
+        let outArr : int array = Array.zeroCreate 16
+        outArr.[0] <- 0x5A
+        let outV = View.ofArray outArr
+        let faultedCur = Faults.fail (Faults.create 16) FaultKind.FaultChecksumMismatch
+        let drBad = SerialConfig.drainToViewWithCursor overRes.Ring slabRo outV faultedCur 4
+        if drBad.Count <> 0 || drBad.Error <> SerialError.CursorFaulted || drBad.Cursor.Fault <> FaultKind.FaultChecksumMismatch || drBad.Ring.Count <> 16 || outArr.[0] <> 0x5A then
+            fails <- fails + 1
+
+        let srcArr : int array = [ 1; 2; 3; 4 ]
+        let srcRo = View.asReadOnly (View.ofArray srcArr)
+        let prBad = SerialConfig.pushFromViewWithCursor r0 slabV srcRo faultedCur 4 SerialError.TxFull
+        if prBad.Count <> 0 || prBad.Error <> SerialError.CursorFaulted || prBad.Cursor.Fault <> FaultKind.FaultChecksumMismatch || prBad.Ring.Count <> 0 then
+            fails <- fails + 1
+
+    fails
+
+let testMcuUartPump () : int =
+    let mutable fails = 0
+
+    // B8 negative: Arty A7 AXI UARTLite rejects Stop2 (InvalidConfig) and 3 Mbps / 600 / 1800 (UnsupportedBaud)
+    match SerialConfig.createConfig 115200 SerialDataBits.Bits8 SerialParity.ParityNone SerialStopBits.Stop2 SerialFlowControl.FlowNone 16 16 with
+    | Ok cfgStop2 ->
+        match McuUartPump.createUartPump UartProfile.ProfileArtyA7UartLite cfgStop2 with
+        | Error SerialError.InvalidConfig -> ()
+        | _ -> fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    match SerialConfig.createConfig 3000000 SerialDataBits.Bits8 SerialParity.ParityNone SerialStopBits.Stop1 SerialFlowControl.FlowNone 16 16 with
+    | Ok cfg3m ->
+        match McuUartPump.createUartPump UartProfile.ProfileArtyA7UartLite cfg3m with
+        | Error SerialError.UnsupportedBaud -> ()
+        | _ -> fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    match SerialConfig.createConfig 600 SerialDataBits.Bits8 SerialParity.ParityNone SerialStopBits.Stop1 SerialFlowControl.FlowNone 16 16 with
+    | Ok cfg600 ->
+        match McuUartPump.createUartPump UartProfile.ProfileArtyA7UartLite cfg600 with
+        | Error SerialError.UnsupportedBaud -> ()
+        | _ -> fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    match SerialConfig.createConfig 1800 SerialDataBits.Bits8 SerialParity.ParityNone SerialStopBits.Stop1 SerialFlowControl.FlowNone 16 16 with
+    | Ok cfg1800 ->
+        match McuUartPump.createUartPump UartProfile.ProfileArtyA7UartLite cfg1800 with
+        | Error SerialError.UnsupportedBaud -> ()
+        | _ -> fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    match SerialConfig.createConfig 115200 SerialDataBits.Bits8 SerialParity.ParityNone SerialStopBits.Stop1 SerialFlowControl.FlowRtsCts 16 32 with
+    | Error _ -> fails <- fails + 1
+    | Ok cfg ->
+        match McuUartPump.createUartPump UartProfile.ProfileEkRa6m5Sci cfg with
+        | Error _ -> fails <- fails + 1
+        | Ok u0 ->
+            let rxArr : int array = Array.zeroCreate 20
+            rxArr.[16] <- 0xA5
+            rxArr.[17] <- 0xA5
+            rxArr.[18] <- 0xA5
+            rxArr.[19] <- 0xA5
+            let txArr : int array = Array.zeroCreate 32
+            let rxV = View.ofArray rxArr
+            let rxRo = View.asReadOnly rxV
+            let txV = View.ofArray txArr
+            let txRo = View.asReadOnly txV
+
+            // B11: Independent literal hex RA6M5 SSR decoding (TDRE=0x80, RDRF=0x40, ORER=0x20, FER=0x10, PER=0x08, TEND=0x04)
+            let ssrCleanLit = 0x80 ||| 0x40 ||| 0x04
+            let flagsClean = McuUartPump.decodeEkRa6m5SciSsr ssrCleanLit true true false
+            if not flagsClean.HwRxReady || not flagsClean.HwTxReady || not flagsClean.HwTxEmpty || flagsClean.HwOverrun || not (McuUartPump.ekRa6m5TxComplete ssrCleanLit) then
+                fails <- fails + 1
+
+            // Bidirectional streaming + B4 hardware TX readiness + RTS/CTS pause & resume
+            let txPayload : int array = [ 0x10; 0x20; 0x30; 0x40; 0x50; 0x60 ]
+            let txPayRo = View.asReadOnly (View.ofArray txPayload)
+            let wr1 = McuUartPump.writeTxFrom u0 txV txPayRo 0 6
+            if wr1.Count <> 6 || wr1.Error <> SerialError.SerialOk || wr1.State.TxRing.Count <> 6 then
+                fails <- fails + 1
+
+            // B4 literal SCI test: SSR = 0x40 (RDRF=1, TDRE=0 -> HwTxReady=false) MUST reject both single-byte and burst dequeue!
+            let flagsSciTxBusy = McuUartPump.decodeEkRa6m5SciSsr 0x40 true true false
+            if flagsSciTxBusy.HwTxReady || flagsSciTxBusy.HwTxEmpty then fails <- fails + 1
+            let uSciBusy = McuUartPump.updateHwFlags wr1.State flagsSciTxBusy
+            let txSciBlocked = McuUartPump.nextTxIrqByte uSciBusy txRo
+            if txSciBlocked.Octet <> -1 || txSciBlocked.Error <> SerialError.WouldBlock || txSciBlocked.State.TxRing.Count <> 6 then
+                fails <- fails + 1
+            let sciWireOut : int array = Array.zeroCreate 8
+            let sciWireOutV = View.ofArray sciWireOut
+            let sciBurstBlocked = McuUartPump.drainTxIrqBurst uSciBusy txRo sciWireOutV 0 6
+            if sciBurstBlocked.Count <> 0 || sciBurstBlocked.Error <> SerialError.WouldBlock || sciBurstBlocked.State.TxRing.Count <> 6 then
+                fails <- fails + 1
+
+            // B4 literal SCI test: SSR = 0x80 (TDRE=1, TEND=0 -> HwTxReady=true, HwTxEmpty=false) permits dequeue!
+            let flagsSciTdre = McuUartPump.decodeEkRa6m5SciSsr 0x80 true true false
+            if (not flagsSciTdre.HwTxReady) || flagsSciTdre.HwTxEmpty then fails <- fails + 1
+            let uSciReady = McuUartPump.updateHwFlags uSciBusy flagsSciTdre
+
+            // Deassert CTS -> nextTxIrqByte & drainTxIrqBurst MUST pause with WouldBlock without dropping queued bytes!
+            let uCtsLow = McuUartPump.setCtsAsserted uSciReady false
+            let txBlocked = McuUartPump.nextTxIrqByte uCtsLow txRo
+            if txBlocked.Octet <> -1 || txBlocked.Error <> SerialError.WouldBlock || txBlocked.State.TxRing.Count <> 6 then
+                fails <- fails + 1
+
+            let wireOut : int array = Array.zeroCreate 8
+            let wireOutV = View.ofArray wireOut
+            let drBlocked = McuUartPump.drainTxIrqBurst txBlocked.State txRo wireOutV 0 6
+            if drBlocked.Count <> 0 || drBlocked.Error <> SerialError.WouldBlock || drBlocked.State.TxRing.Count <> 6 then
+                fails <- fails + 1
+
+            // Re-assert CTS -> drains all 6 queued bytes intact in exact FIFO order
+            let uCtsHigh = McuUartPump.setCtsAsserted drBlocked.State true
+            let drOk = McuUartPump.drainTxIrqBurst uCtsHigh txRo wireOutV 0 6
+            if drOk.Count <> 6 || drOk.Error <> SerialError.SerialOk || drOk.State.TxRing.Count <> 0 || drOk.State.TxBytesTotal <> 6 then
+                fails <- fails + 1
+            let mutable ti = 0
+            while ti < 6 do
+                if wireOut.[ti] <> txPayload.[ti] then fails <- fails + 1
+                ti <- ti + 1
+
+            // B4 + B11 literal Arty A7 AXI UARTLite STAT_REG tests:
+            // 0x01=RX_VALID, 0x02=RX_FULL, 0x04=TX_EMPTY, 0x08=TX_FULL, 0x20=OVERRUN, 0x40=FRAME_ERR, 0x80=PARITY_ERR
+            match McuUartPump.createUartPump UartProfile.ProfileArtyA7UartLite cfg with
+            | Error _ -> fails <- fails + 1
+            | Ok ul0 ->
+                let ulRxArr : int array = Array.zeroCreate 16
+                let ulRxV = View.ofArray ulRxArr
+                let ulTxArr : int array = Array.zeroCreate 32
+                let ulTxV = View.ofArray ulTxArr
+                let ulTxRo = View.asReadOnly ulTxV
+                let ulWireOut : int array = Array.zeroCreate 8
+                let ulWireOutV = View.ofArray ulWireOut
+                let ulWr = McuUartPump.writeTxFrom ul0 ulTxV txPayRo 0 3
+                // STAT_REG = 0x08 (TX_FULL=1): BOTH nextTxIrqByte AND drainTxIrqBurst MUST return WouldBlock without popping!
+                let ulFlagsFull = McuUartPump.decodeArtyA7StatReg 0x08 true true false
+                if ulFlagsFull.HwTxReady || ulFlagsFull.HwTxEmpty || McuUartPump.artyA7TxCanAccept 0x08 then
+                    fails <- fails + 1
+                let ulFull = McuUartPump.updateHwFlags ulWr.State ulFlagsFull
+                let ulPopFull = McuUartPump.nextTxIrqByte ulFull ulTxRo
+                if ulPopFull.Octet <> -1 || ulPopFull.Error <> SerialError.WouldBlock || ulPopFull.State.TxRing.Count <> 3 then
+                    fails <- fails + 1
+                let ulBurstFull = McuUartPump.drainTxIrqBurst ulFull ulTxRo ulWireOutV 0 3
+                if ulBurstFull.Count <> 0 || ulBurstFull.Error <> SerialError.WouldBlock || ulBurstFull.State.TxRing.Count <> 3 then
+                    fails <- fails + 1
+
+                // STAT_REG = 0x00 (TX FIFO partially occupied: TX_FULL=0, TX_EMPTY=0): MUST succeed popping and draining all 3 intact bytes!
+                let ulFlagsPartial = McuUartPump.decodeArtyA7StatReg 0x00 true true false
+                if (not ulFlagsPartial.HwTxReady) || ulFlagsPartial.HwTxEmpty || not (McuUartPump.artyA7TxCanAccept 0x00) then
+                    fails <- fails + 1
+                let ulPartial = McuUartPump.updateHwFlags ulBurstFull.State ulFlagsPartial
+                let ulPopOk = McuUartPump.nextTxIrqByte ulPartial ulTxRo
+                if ulPopOk.Octet <> 0x10 || ulPopOk.Error <> SerialError.SerialOk || ulPopOk.State.TxRing.Count <> 2 then
+                    fails <- fails + 1
+                let ulBurstOk = McuUartPump.drainTxIrqBurst ulPopOk.State ulTxRo ulWireOutV 0 2
+                if ulBurstOk.Count <> 2 || ulBurstOk.Error <> SerialError.SerialOk || ulBurstOk.State.TxRing.Count <> 0 || ulWireOut.[0] <> 0x20 || ulWireOut.[1] <> 0x30 then
+                    fails <- fails + 1
+
+                // B11 isolated literal UARTLite error bits: 0x20 (OVERRUN only), 0x40 (FRAME_ERR only), 0x80 (PARITY_ERR only)
+                let ulFlagsOverOnly = McuUartPump.decodeArtyA7StatReg 0x20 true true false
+                if (not ulFlagsOverOnly.HwOverrun) || ulFlagsOverOnly.HwFramingErr || ulFlagsOverOnly.HwParityErr || ulFlagsOverOnly.HwBreak then
+                    fails <- fails + 1
+                let ulRxOver = McuUartPump.onRxIrqByte ul0 ulRxV 0xAA ulFlagsOverOnly
+                if ulRxOver.Error <> SerialError.RxOverrun || ulRxOver.State.LatchedErrors <> 0x01 || ulRxOver.State.RxRing.Count <> 0 then
+                    fails <- fails + 1
+
+                let ulFlagsFrameOnly = McuUartPump.decodeArtyA7StatReg 0x40 true true false
+                if ulFlagsFrameOnly.HwOverrun || (not ulFlagsFrameOnly.HwFramingErr) || ulFlagsFrameOnly.HwParityErr || ulFlagsFrameOnly.HwBreak then
+                    fails <- fails + 1
+                let ulRxFrame = McuUartPump.onRxIrqByte ul0 ulRxV 0xBB ulFlagsFrameOnly
+                if ulRxFrame.Error <> SerialError.FramingError || ulRxFrame.State.LatchedErrors <> 0x02 || ulRxFrame.State.RxRing.Count <> 0 then
+                    fails <- fails + 1
+
+                let ulFlagsParityOnly = McuUartPump.decodeArtyA7StatReg 0x80 true true false
+                if ulFlagsParityOnly.HwOverrun || ulFlagsParityOnly.HwFramingErr || (not ulFlagsParityOnly.HwParityErr) || ulFlagsParityOnly.HwBreak then
+                    fails <- fails + 1
+                let ulRxParity = McuUartPump.onRxIrqByte ul0 ulRxV 0xCC ulFlagsParityOnly
+                if ulRxParity.Error <> SerialError.ParityError || ulRxParity.State.LatchedErrors <> 0x04 || ulRxParity.State.RxRing.Count <> 0 then
+                    fails <- fails + 1
+
+                // Combined literal error bits (0x01 | 0x08 | 0x20 | 0x40 | 0x80 = 0xE9)
+                let ulFlagsErr = McuUartPump.decodeArtyA7StatReg 0xE9 true true false
+                if (not ulFlagsErr.HwRxReady) || ulFlagsErr.HwTxReady || ulFlagsErr.HwTxEmpty || (not ulFlagsErr.HwOverrun) || (not ulFlagsErr.HwFramingErr) || (not ulFlagsErr.HwParityErr) then
+                    fails <- fails + 1
+
+            // B11 literal RA6M5 SSR error latching (ORER=0x20, FER=0x10, PER=0x08, Break=true)
+            let flagsOrer = McuUartPump.decodeEkRa6m5SciSsr (0x20 ||| 0x40) true true false
+            let rOrer = McuUartPump.onRxIrqByte drOk.State rxV 0x99 flagsOrer
+            if rOrer.Error <> SerialError.RxOverrun || rOrer.State.RxRing.Count <> 0 || (rOrer.State.LatchedErrors &&& 0x01) = 0 then
+                fails <- fails + 1
+
+            let flagsFer = McuUartPump.decodeEkRa6m5SciSsr (0x10 ||| 0x40) true true false
+            let rFer = McuUartPump.onRxIrqByte rOrer.State rxV 0x88 flagsFer
+            if rFer.Error <> SerialError.FramingError || rFer.State.RxRing.Count <> 0 || (rFer.State.LatchedErrors &&& 0x02) = 0 then
+                fails <- fails + 1
+
+            let flagsPer = McuUartPump.decodeEkRa6m5SciSsr (0x08 ||| 0x40) true true false
+            let rPer = McuUartPump.onRxIrqByte rFer.State rxV 0x77 flagsPer
+            if rPer.Error <> SerialError.ParityError || rPer.State.RxRing.Count <> 0 || (rPer.State.LatchedErrors &&& 0x04) = 0 then
+                fails <- fails + 1
+
+            let flagsBrk = McuUartPump.decodeEkRa6m5SciSsr 0x40 true true true
+            let rBrk = McuUartPump.onRxIrqByte rPer.State rxV 0x00 flagsBrk
+            if rBrk.Error <> SerialError.BreakDetected || rBrk.State.RxRing.Count <> 0 || (rBrk.State.LatchedErrors &&& 0x08) = 0 then
+                fails <- fails + 1
+
+            let cleared = McuUartPump.clearLatchedErrors rBrk.State
+            if cleared.PriorMask <> 0x0F || cleared.State.LatchedErrors <> 0 || McuUartPump.hasLatchedError cleared.State then
+                fails <- fails + 1
+
+            // Fault injection: RX ring saturation (24-byte burst into 16-byte RX ring) -> RxOverrun, zero OOB writes!
+            let burst : int array = Array.zeroCreate 24
+            let mutable bi = 0
+            while bi < 24 do
+                burst.[bi] <- 0x40 + bi
+                bi <- bi + 1
+            let burstRo = View.asReadOnly (View.ofArray burst)
+            let satRes = McuUartPump.onRxIrqBurst cleared.State rxV burstRo 0 24 flagsClean
+            if satRes.Count <> 16 || satRes.Error <> SerialError.RxOverrun || satRes.State.RxRing.Count <> 16 || (satRes.State.LatchedErrors &&& 0x01) = 0 then
+                fails <- fails + 1
+            if satRes.State.HwFlags.HwRtsAsserted then
+                fails <- fails + 1
+            if not (checkSentinelRange rxArr 16 20 0xA5) then
+                fails <- fails + 1
+
+            // Drain RX via Cursor and verify first 16 bytes arrived intact and RTS re-asserts
+            let rxOut : int array = Array.zeroCreate 16
+            let rxOutV = View.ofArray rxOut
+            let rdRes = McuUartPump.readRxIntoWithCursor satRes.State rxRo rxOutV (Faults.create 16) 16
+            if rdRes.Count <> 16 || rdRes.Error <> SerialError.SerialOk || rdRes.Cursor.Offset <> 16 || not rdRes.State.HwFlags.HwRtsAsserted then
+                fails <- fails + 1
+            let mutable ri = 0
+            while ri < 16 do
+                if rxOut.[ri] <> 0x40 + ri then fails <- fails + 1
+                ri <- ri + 1
+
+            // Sticky Cursor.Fault propagation on UART pump WithCursor methods
+            let badCur = Faults.fail (Faults.create 16) FaultKind.FaultProtocolViolation
+            let badR = McuUartPump.readRxIntoWithCursor rdRes.State rxRo rxOutV badCur 4
+            let badW = McuUartPump.writeTxFromWithCursor rdRes.State txV txPayRo badCur 4
+            if badR.Count <> 0 || badR.Error <> SerialError.CursorFaulted || badR.Cursor.Fault <> FaultKind.FaultProtocolViolation then
+                fails <- fails + 1
+            if badW.Count <> 0 || badW.Error <> SerialError.CursorFaulted || badW.Cursor.Fault <> FaultKind.FaultProtocolViolation then
+                fails <- fails + 1
+
+    fails
+
+let testMcuUsbCdcPump () : int =
+    let mutable fails = 0
+
+    // Positive: 7-byte CdcLineCoding wire codec round-trip (921600 = 0x000E1000 -> LE [0x00; 0x10; 0x0E; 0x00], 2stop=2, even=2, 8bits=8)
+    match McuUsbCdcPump.createLineCoding 921600 2 2 8 with
+    | Error _ -> fails <- fails + 1
+    | Ok lc ->
+        let wire : int array = Array.zeroCreate 16
+        let wireV = View.ofArray wire
+        let cEnc = McuUsbCdcPump.encodeLineCoding lc wireV (Faults.create 16)
+        if Faults.isFaulted cEnc || cEnc.Offset <> 7 then
+            fails <- fails + 1
+        if wire.[0] <> 0x00 || wire.[1] <> 0x10 || wire.[2] <> 0x0E || wire.[3] <> 0x00 || wire.[4] <> 2 || wire.[5] <> 2 || wire.[6] <> 8 then
+            fails <- fails + 1
+        let wireRo = View.asReadOnly wireV
+        match McuUsbCdcPump.decodeLineCodingExact wireRo 0 7 with
+        | Ok dec ->
+            if dec.DwDteRate <> 921600 || dec.BCharFormat <> 2 || dec.BParityType <> 2 || dec.BDataBits <> 8 then
+                fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+
+        // Exact-reason negative: short (6B), oversized (8B), invalid charFormat=3, invalid parity=5 (B11!), invalid dataBits=9, unsupported baud
+        match McuUsbCdcPump.decodeLineCodingExact wireRo 0 6 with
+        | Error SerialError.TruncatedFrame -> ()
+        | _ -> fails <- fails + 1
+        match McuUsbCdcPump.decodeLineCodingExact wireRo 0 8 with
+        | Error SerialError.InvalidConfig -> ()
+        | _ -> fails <- fails + 1
+
+        let badFmt : int array = [ 0x00; 0x10; 0x0E; 0x00; 3; 0; 8 ]
+        match McuUsbCdcPump.decodeLineCodingExact (View.asReadOnly (View.ofArray badFmt)) 0 7 with
+        | Error SerialError.InvalidConfig -> ()
+        | _ -> fails <- fails + 1
+        let badParity5 : int array = [ 0x00; 0x10; 0x0E; 0x00; 0; 5; 8 ]
+        match McuUsbCdcPump.decodeLineCodingExact (View.asReadOnly (View.ofArray badParity5)) 0 7 with
+        | Error SerialError.InvalidConfig -> ()
+        | _ -> fails <- fails + 1
+        let badBits : int array = [ 0x00; 0x10; 0x0E; 0x00; 0; 0; 9 ]
+        match McuUsbCdcPump.decodeLineCodingExact (View.asReadOnly (View.ofArray badBits)) 0 7 with
+        | Error SerialError.InvalidConfig -> ()
+        | _ -> fails <- fails + 1
+        let badBaud : int array = [ 0x01; 0x00; 0x00; 0x00; 0; 0; 8 ]
+        match McuUsbCdcPump.decodeLineCodingExact (View.asReadOnly (View.ofArray badBaud)) 0 7 with
+        | Error SerialError.UnsupportedBaud -> ()
+        | _ -> fails <- fails + 1
+
+    // Full-speed (64-byte) USB-CDC pump with RequireDtr = true
+    match McuUsbCdcPump.createUsbCdcPump UsbSpeed.UsbFullSpeed true 64 256 with
+    | Error _ -> fails <- fails + 1
+    | Ok u0 ->
+        let rxArr : int array = Array.zeroCreate 68
+        rxArr.[64] <- 0xCC
+        rxArr.[65] <- 0xCC
+        rxArr.[66] <- 0xCC
+        rxArr.[67] <- 0xCC
+        let txArr : int array = Array.zeroCreate 256
+        let rxV = View.ofArray rxArr
+        let rxRo = View.asReadOnly rxV
+        let txV = View.ofArray txArr
+        let txRo = View.asReadOnly txV
+        let pktOut : int array = Array.zeroCreate 64
+        let pktOutV = View.ofArray pktOut
+        let rxDst : int array = Array.zeroCreate 64
+        let rxDstV = View.ofArray rxDst
+        let emptyIn : int array = Array.zeroCreate 8
+        let emptyInRo = View.asReadOnly (View.ofArray emptyIn)
+
+        // M4 + B11: Literal 0x20 (SET_LINE_CODING) / 0x21 (GET_LINE_CODING) / 0x22 (SET_CONTROL_LINE_STATE) dispatch
+        let lcWire : int array = [ 0x00; 0x10; 0x0E; 0x00; 2; 2; 8 ] // 921600, 2stop, even, 8bit
+        let lcWireRo = View.asReadOnly (View.ofArray lcWire)
+        // Non-zero wValue on 0x20 MUST be rejected (PSTN 1.2 §6.3.10)
+        let badSetWv = McuUsbCdcPump.handleControlRequest u0 0x20 1 lcWireRo 0 7 pktOutV (Faults.create 64)
+        if badSetWv.Error <> SerialError.InvalidConfig then fails <- fails + 1
+        // Valid 0x20 with wValue=0 succeeds
+        let setLcRes = McuUsbCdcPump.handleControlRequest u0 0x20 0 lcWireRo 0 7 pktOutV (Faults.create 64)
+        if setLcRes.Error <> SerialError.SerialOk || setLcRes.State.LineCoding.DwDteRate <> 921600 || setLcRes.State.LineCoding.BParityType <> 2 then
+            fails <- fails + 1
+        // Non-zero wValue or inLen on 0x21 MUST be rejected (PSTN 1.2 §6.3.11)
+        let badGetWv = McuUsbCdcPump.handleControlRequest setLcRes.State 0x21 1 emptyInRo 0 0 pktOutV (Faults.create 64)
+        let badGetLen = McuUsbCdcPump.handleControlRequest setLcRes.State 0x21 0 emptyInRo 0 1 pktOutV (Faults.create 64)
+        if badGetWv.Error <> SerialError.InvalidConfig || badGetLen.Error <> SerialError.InvalidConfig then
+            fails <- fails + 1
+        // Valid 0x21 round-trips exact 7 bytes!
+        let getLcRes = McuUsbCdcPump.handleControlRequest setLcRes.State 0x21 0 emptyInRo 0 0 pktOutV (Faults.create 64)
+        if getLcRes.Error <> SerialError.SerialOk || getLcRes.Cursor.Offset <> 7 then
+            fails <- fails + 1
+        let mutable lci = 0
+        while lci < 7 do
+            if pktOut.[lci] <> lcWire.[lci] then fails <- fails + 1
+            lci <- lci + 1
+        // Non-zero payload length on 0x22 (SET_CONTROL_LINE_STATE) MUST be rejected (PSTN 1.2 §6.3.12)
+        let badCtrlLen = McuUsbCdcPump.handleControlRequest setLcRes.State 0x22 3 emptyInRo 0 1 pktOutV (Faults.create 64)
+        if badCtrlLen.Error <> SerialError.InvalidConfig then fails <- fails + 1
+        // M4: Reserved wValue bits D15..D2 (e.g. 0x0004 and 0x8003) MUST be rejected with InvalidConfig without mutating state (PSTN 1.2 §6.3.12 Table 18)
+        let badCtrlRes1 = McuUsbCdcPump.handleSetControlLineState setLcRes.State 0x0004
+        let badCtrlRes2 = McuUsbCdcPump.handleControlRequest setLcRes.State 0x22 0x8003 emptyInRo 0 0 pktOutV (Faults.create 64)
+        let badCtrlNeg = McuUsbCdcPump.handleSetControlLineState setLcRes.State (-1)
+        if badCtrlRes1.Error <> SerialError.InvalidConfig || badCtrlRes1.State.LinkStatus <> setLcRes.State.LinkStatus || badCtrlRes1.State.DisconnectEpoch <> setLcRes.State.DisconnectEpoch then
+            fails <- fails + 1
+        if badCtrlRes2.Error <> SerialError.InvalidConfig || badCtrlRes2.State.LinkStatus <> setLcRes.State.LinkStatus || badCtrlRes2.State.DisconnectEpoch <> setLcRes.State.DisconnectEpoch then
+            fails <- fails + 1
+        if badCtrlNeg.Error <> SerialError.InvalidConfig || badCtrlNeg.State.DisconnectEpoch <> setLcRes.State.DisconnectEpoch then
+            fails <- fails + 1
+
+        // B6 symmetric DTR gating: BEFORE DTR, BOTH TX AND Bulk OUT AND RX reads return DtrDisconnected!
+        let data128 : int array = Array.zeroCreate 128
+        let mutable di = 0
+        while di < 128 do
+            data128.[di] <- (di * 7 + 3) &&& 255
+            di <- di + 1
+        let data128Ro = View.asReadOnly (View.ofArray data128)
+        let txNoDtr = McuUsbCdcPump.writeTxFrom setLcRes.State txV data128Ro 0 64
+        if txNoDtr.Count <> 0 || txNoDtr.Error <> SerialError.DtrDisconnected || txNoDtr.State.TxRing.Count <> 0 then
+            fails <- fails + 1
+        let outNoDtr = McuUsbCdcPump.onBulkOutPacket setLcRes.State rxV data128Ro 0 16
+        if outNoDtr.Count <> 0 || outNoDtr.Error <> SerialError.DtrDisconnected || outNoDtr.State.RxRing.Count <> 0 || outNoDtr.State.RxPacketsTotal <> 0 then
+            fails <- fails + 1
+        let rdNoDtr = McuUsbCdcPump.readRxInto setLcRes.State rxRo rxDstV 0 16
+        if rdNoDtr.Count <> 0 || rdNoDtr.Error <> SerialError.DtrDisconnected then
+            fails <- fails + 1
+
+        // SET_CONTROL_LINE_STATE (literal 0x22) with DTR=1, RTS=1 (wValue=3, inLen=0) -> LinkUp
+        let upRes = McuUsbCdcPump.handleControlRequest setLcRes.State 0x22 3 emptyInRo 0 0 pktOutV (Faults.create 64)
+        if upRes.Error <> SerialError.SerialOk || upRes.State.LinkStatus <> CdcLinkStatus.CdcLinkUp || not upRes.State.ControlLines.Dtr || not upRes.State.ControlLines.Rts then
+            fails <- fails + 1
+
+        // 1) B5 exact FS counterexample: queue & send 64B (ZlpPending=true) -> queue 1 MORE byte BEFORE polling ->
+        //    next buildNextBulkInPacket MUST emit 0-byte ZLP FIRST, and FOLLOWING poll emits that 1 byte!
+        let w64 = McuUsbCdcPump.writeTxFrom upRes.State txV data128Ro 0 64
+        if w64.Count <> 64 || w64.Error <> SerialError.SerialOk then fails <- fails + 1
+        let b64a = McuUsbCdcPump.buildNextBulkInPacket w64.State txRo pktOutV 0
+        if b64a.PacketLen <> 64 || b64a.IsZlp || b64a.Error <> SerialError.SerialOk || not b64a.State.ZlpPending then
+            fails <- fails + 1
+        // Enqueue 1 new byte (data128.[64]) while ZlpPending is STILL true!
+        let wExtra1 = McuUsbCdcPump.writeTxFrom b64a.State txV data128Ro 64 1
+        if wExtra1.Count <> 1 || wExtra1.Error <> SerialError.SerialOk || not wExtra1.State.ZlpPending || wExtra1.State.TxRing.Count <> 1 then
+            fails <- fails + 1
+        // Next poll MUST emit mandatory 0-byte ZLP BEFORE the newly queued 1 byte!
+        let bZlpFirst = McuUsbCdcPump.buildNextBulkInPacket wExtra1.State txRo pktOutV 0
+        if bZlpFirst.PacketLen <> 0 || not bZlpFirst.IsZlp || bZlpFirst.Error <> SerialError.SerialOk || bZlpFirst.State.ZlpPending || bZlpFirst.State.TxRing.Count <> 1 || bZlpFirst.State.ZlpPacketsTotal <> 1 then
+            fails <- fails + 1
+        // Following poll emits the newly queued 1 byte!
+        let bAfterZlp = McuUsbCdcPump.buildNextBulkInPacket bZlpFirst.State txRo pktOutV 0
+        if bAfterZlp.PacketLen <> 1 || bAfterZlp.IsZlp || bAfterZlp.Error <> SerialError.SerialOk || bAfterZlp.State.ZlpPending || pktOut.[0] <> data128.[64] then
+            fails <- fails + 1
+        let bEmpty = McuUsbCdcPump.buildNextBulkInPacket bAfterZlp.State txRo pktOutV 0
+        if bEmpty.PacketLen <> 0 || bEmpty.IsZlp || bEmpty.Error <> SerialError.WouldBlock then
+            fails <- fails + 1
+
+        // 2) Exact 128-byte FS transfer -> 64B + 64B + mandatory 0-byte ZLP!
+        let w128 = McuUsbCdcPump.writeTxFrom bEmpty.State txV data128Ro 0 128
+        if w128.Count <> 128 || w128.Error <> SerialError.SerialOk then fails <- fails + 1
+        let b128a = McuUsbCdcPump.buildNextBulkInPacket w128.State txRo pktOutV 0
+        if b128a.PacketLen <> 64 || b128a.IsZlp || b128a.Error <> SerialError.SerialOk || b128a.State.ZlpPending then
+            fails <- fails + 1
+        let b128b = McuUsbCdcPump.buildNextBulkInPacket b128a.State txRo pktOutV 0
+        if b128b.PacketLen <> 64 || b128b.IsZlp || b128b.Error <> SerialError.SerialOk || not b128b.State.ZlpPending then
+            fails <- fails + 1
+        let b128c = McuUsbCdcPump.buildNextBulkInPacket b128b.State txRo pktOutV 0
+        if b128c.PacketLen <> 0 || not b128c.IsZlp || b128c.Error <> SerialError.SerialOk || b128c.State.ZlpPacketsTotal <> 2 then
+            fails <- fails + 1
+
+        // 3) 65-byte FS transfer -> 64B + 1B, NO ZLP!
+        let w65 = McuUsbCdcPump.writeTxFrom b128c.State txV data128Ro 0 65
+        if w65.Count <> 65 || w65.Error <> SerialError.SerialOk then fails <- fails + 1
+        let b65a = McuUsbCdcPump.buildNextBulkInPacket w65.State txRo pktOutV 0
+        let b65b = McuUsbCdcPump.buildNextBulkInPacket b65a.State txRo pktOutV 0
+        let b65c = McuUsbCdcPump.buildNextBulkInPacket b65b.State txRo pktOutV 0
+        if b65a.PacketLen <> 64 || b65b.PacketLen <> 1 || b65b.State.ZlpPending || pktOut.[0] <> data128.[64] || b65c.Error <> SerialError.WouldBlock || b65c.State.ZlpPacketsTotal <> 2 then
+            fails <- fails + 1
+
+        // 4) B6 disconnect-with-pending-ZLP + queued TX/RX data -> clean transfer boundary flush on DTR drop!
+        let wDisc64 = McuUsbCdcPump.writeTxFrom b65c.State txV data128Ro 0 64
+        let bDisc64 = McuUsbCdcPump.buildNextBulkInPacket wDisc64.State txRo pktOutV 0 // arms ZlpPending=true
+        let wDiscTail = McuUsbCdcPump.writeTxFrom bDisc64.State txV data128Ro 0 12 // queued stale TX
+        let rxDiscIn = McuUsbCdcPump.onBulkOutPacket wDiscTail.State rxV data128Ro 0 10 // queued stale RX
+        if (not rxDiscIn.State.ZlpPending) || rxDiscIn.State.TxRing.Count <> 12 || rxDiscIn.State.RxRing.Count <> 10 then
+            fails <- fails + 1
+
+        // Drop DTR (wValue=2: RTS=1, DTR=0) -> DtrDisconnected, flushes ZlpPending + stale TX/RX rings!
+        let dropRes = McuUsbCdcPump.handleSetControlLineState rxDiscIn.State 2
+        if dropRes.Error <> SerialError.DtrDisconnected || dropRes.State.LinkStatus <> CdcLinkStatus.CdcLinkDown || dropRes.State.ZlpPending || dropRes.State.TxRing.Count <> 0 || dropRes.State.RxRing.Count <> 0 then
+            fails <- fails + 1
+        // Disconnected Bulk IN, Bulk OUT, and RX read ALL rejected cleanly!
+        let discIn = McuUsbCdcPump.buildNextBulkInPacket dropRes.State txRo pktOutV 0
+        let discOut = McuUsbCdcPump.onBulkOutPacket dropRes.State rxV data128Ro 0 8
+        let discRd = McuUsbCdcPump.readRxInto dropRes.State rxRo rxDstV 0 8
+        if discIn.Error <> SerialError.DtrDisconnected || discOut.Error <> SerialError.DtrDisconnected || discOut.State.RxRing.Count <> 0 || discRd.Error <> SerialError.DtrDisconnected then
+            fails <- fails + 1
+
+        // Reattach DTR (wValue=1) -> clean empty boundary (zero leaked stale data or ZLP), fresh TX succeeds!
+        let reatt = McuUsbCdcPump.handleSetControlLineState dropRes.State 1
+        if reatt.Error <> SerialError.SerialOk || reatt.State.LinkStatus <> CdcLinkStatus.CdcLinkUp || reatt.State.ZlpPending then
+            fails <- fails + 1
+        let cleanAfterReatt = McuUsbCdcPump.buildNextBulkInPacket reatt.State txRo pktOutV 0
+        if cleanAfterReatt.Error <> SerialError.WouldBlock then fails <- fails + 1
+        let freshTx = McuUsbCdcPump.writeTxFrom reatt.State txV data128Ro 0 16
+        let freshIn = McuUsbCdcPump.buildNextBulkInPacket freshTx.State txRo pktOutV 0
+        if freshIn.PacketLen <> 16 || freshIn.Error <> SerialError.SerialOk then fails <- fails + 1
+
+        // Non-cursor USB TX exact TxFull preservation (matching writeTxFromWithCursor)
+        match McuUsbCdcPump.createUsbCdcPump UsbSpeed.UsbFullSpeed false 16 16 with
+        | Error _ -> fails <- fails + 1
+        | Ok uTiny ->
+            let tinyTx : int array = Array.zeroCreate 16
+            let tinyTxV = View.ofArray tinyTx
+            let wFill = McuUsbCdcPump.writeTxFrom uTiny tinyTxV data128Ro 0 16
+            let wFull = McuUsbCdcPump.writeTxFrom wFill.State tinyTxV data128Ro 16 4
+            if wFill.Count <> 16 || wFill.Error <> SerialError.SerialOk || wFull.Count <> 0 || wFull.Error <> SerialError.TxFull || wFull.State.TxRing.Count <> 16 then
+                fails <- fails + 1
+
+        // Bulk OUT overrun latching with zero OOB writes (while DTR is UP)
+        let rxP1 = McuUsbCdcPump.onBulkOutPacket freshIn.State rxV data128Ro 0 64
+        let rxP2 = McuUsbCdcPump.onBulkOutPacket rxP1.State rxV data128Ro 0 16
+        if rxP1.Count <> 64 || rxP1.Error <> SerialError.SerialOk || rxP2.Count <> 0 || rxP2.Error <> SerialError.RxOverrun || rxP2.State.LatchedErrors = 0 then
+            fails <- fails + 1
+        if not (checkSentinelRange rxArr 64 68 0xCC) then
+            fails <- fails + 1
+
+    // B5 High-Speed (512-byte): queue & send 512B -> queue 1 more byte BEFORE polling -> mandatory ZLP FIRST, then 1B!
+    match McuUsbCdcPump.createUsbCdcPump UsbSpeed.UsbHighSpeed false 512 1024 with
+    | Error _ -> fails <- fails + 1
+    | Ok hs0 ->
+        let hsTx : int array = Array.zeroCreate 1024
+        let hsTxV = View.ofArray hsTx
+        let hsTxRo = View.asReadOnly hsTxV
+        let hsData : int array = Array.zeroCreate 513
+        hsData.[512] <- 0x7E
+        let hsDataRo = View.asReadOnly (View.ofArray hsData)
+        let hsOut : int array = Array.zeroCreate 512
+        let hsOutV = View.ofArray hsOut
+        let whs = McuUsbCdcPump.writeTxFrom hs0 hsTxV hsDataRo 0 512
+        if whs.Count <> 512 || whs.Error <> SerialError.SerialOk then fails <- fails + 1
+        let hs1 = McuUsbCdcPump.buildNextBulkInPacket whs.State hsTxRo hsOutV 0
+        if hs1.PacketLen <> 512 || hs1.IsZlp || hs1.Error <> SerialError.SerialOk || not hs1.State.ZlpPending then
+            fails <- fails + 1
+        // Enqueue 1 new byte before servicing pending HS ZLP!
+        let whsExtra = McuUsbCdcPump.writeTxFrom hs1.State hsTxV hsDataRo 512 1
+        if whsExtra.Count <> 1 || whsExtra.Error <> SerialError.SerialOk || not whsExtra.State.ZlpPending then
+            fails <- fails + 1
+        // MUST emit 0-byte ZLP first!
+        let hsZlp = McuUsbCdcPump.buildNextBulkInPacket whsExtra.State hsTxRo hsOutV 0
+        if hsZlp.PacketLen <> 0 || not hsZlp.IsZlp || hsZlp.Error <> SerialError.SerialOk || hsZlp.State.ZlpPending || hsZlp.State.ZlpPacketsTotal <> 1 then
+            fails <- fails + 1
+        // Following poll emits the newly queued 1 byte (0x7E)!
+        let hsNext1 = McuUsbCdcPump.buildNextBulkInPacket hsZlp.State hsTxRo hsOutV 0
+        if hsNext1.PacketLen <> 1 || hsNext1.IsZlp || hsNext1.Error <> SerialError.SerialOk || hsOut.[0] <> 0x7E then
+            fails <- fails + 1
+
+    fails
+
+let testSerialCobsLinkAndResync () : int =
+    let mutable fails = 0
+
+    match SerialConfig.createConfig 921600 SerialDataBits.Bits8 SerialParity.ParityNone SerialStopBits.Stop1 SerialFlowControl.FlowNone 512 512,
+          SerialCobsLink.createLink 128 with
+    | Ok cfg, Ok link0 ->
+        match McuUartPump.createUartPump UartProfile.ProfileEkRa6m5Sci cfg,
+              McuUartPump.createUartPump UartProfile.ProfileArtyA7UartLite cfg with
+        | Ok txUart0, Ok rxUart0 ->
+            let txSlabA : int array = Array.zeroCreate 512
+            let rxSlabB : int array = Array.zeroCreate 512
+            let txSlabAV = View.ofArray txSlabA
+            let txSlabARo = View.asReadOnly txSlabAV
+            let rxSlabBV = View.ofArray rxSlabB
+            let rxSlabBRo = View.asReadOnly rxSlabBV
+
+            let encScratch : int array = Array.zeroCreate 256
+            let wireSlab : int array = Array.zeroCreate 256
+            let asmBuf : int array = Array.zeroCreate 256
+            let decOut : int array = Array.zeroCreate 256
+            let payloadBuf : int array = Array.zeroCreate 128
+
+            let encScratchV = View.ofArray encScratch
+            let wireSlabV = View.ofArray wireSlab
+            let wireSlabRo = View.asReadOnly wireSlabV
+            let asmBufV = View.ofArray asmBuf
+            let decOutV = View.ofArray decOut
+            let payloadRo = View.asReadOnly (View.ofArray payloadBuf)
+            // Literal RA6M5 SSR: TDRE (0x80) | RDRF (0x40)
+            let cleanRxFlags = McuUartPump.decodeEkRa6m5SciSsr (0x80 ||| 0x40) true true false
+
+            // 1) 1,000 clean COBS+CRC32C round-trip frames (including 0-byte, all-zero, and random payloads)
+            let mutable txU = txUart0
+            let mutable rxU = rxUart0
+            let mutable txLink = link0
+            let mutable rxLink = link0
+            let mutable rng = 0x13579BDF
+            let mutable frameIdx = 0
+            while frameIdx < 1000 do
+                let pLen =
+                    if frameIdx = 0 then 0
+                    elif frameIdx = 1 then 16
+                    else (frameIdx % 48) + 1
+                let mutable pi = 0
+                while pi < pLen do
+                    if frameIdx = 1 then
+                        payloadBuf.[pi] <- 0
+                    else
+                        rng <- nextPrng rng
+                        payloadBuf.[pi] <- (rng >>> 8) &&& 255
+                    pi <- pi + 1
+
+                let encRes = SerialCobsLink.encodeFramedToUartTx txLink txU txSlabAV payloadRo 0 pLen encScratchV
+                if encRes.Error <> SerialError.SerialOk || encRes.Written <= pLen then
+                    fails <- fails + 1
+                txU <- encRes.Uart
+                txLink <- encRes.Link
+
+                let drRes = McuUartPump.drainTxIrqBurst txU txSlabARo wireSlabV 0 encRes.Written
+                if drRes.Error <> SerialError.SerialOk || drRes.Count <> encRes.Written then
+                    fails <- fails + 1
+                txU <- drRes.State
+
+                let rxRes = McuUartPump.onRxIrqBurst rxU rxSlabBV wireSlabRo 0 drRes.Count cleanRxFlags
+                if rxRes.Error <> SerialError.SerialOk || rxRes.Count <> drRes.Count then
+                    fails <- fails + 1
+                rxU <- rxRes.State
+
+                let pollRes = SerialCobsLink.pollDecodedFromUart rxLink rxU rxSlabBRo asmBufV decOutV
+                rxU <- pollRes.Uart
+                rxLink <- pollRes.Link
+                match pollRes.Outcome with
+                | SerialPollFrame gotLen ->
+                    if gotLen <> pLen then
+                        fails <- fails + 1
+                    else
+                        let mutable ci = 0
+                        while ci < pLen do
+                            if decOut.[ci] <> payloadBuf.[ci] then fails <- fails + 1
+                            ci <- ci + 1
+                | _ -> fails <- fails + 1
+                frameIdx <- frameIdx + 1
+
+            if txLink.FramesEncoded <> 1000 || rxLink.FramesDecoded <> 1000 then
+                fails <- fails + 1
+
+            // 2) B7 + B11 Atomic TX-full rejection on a PARTIALLY FILLED TX ring:
+            //    assert BOTH count AND every existing queued byte remain 100% unchanged!
+            match SerialConfig.createConfig 115200 SerialDataBits.Bits8 SerialParity.ParityNone SerialStopBits.Stop1 SerialFlowControl.FlowNone 32 32 with
+            | Error _ -> fails <- fails + 1
+            | Ok smallCfg ->
+                match McuUartPump.createUartPump UartProfile.ProfileGenericUart smallCfg with
+                | Error _ -> fails <- fails + 1
+                | Ok smallU ->
+                    let smallTx : int array = Array.zeroCreate 32
+                    let smallTxV = View.ofArray smallTx
+                    let smallTxRo = View.asReadOnly smallTxV
+                    let preBytes : int array = [ 0xA0; 0xA1; 0xA2; 0xA3; 0xA4; 0xA5; 0xA6; 0xA7; 0xA8; 0xA9; 0xAA; 0xAB ]
+                    let preRo = View.asReadOnly (View.ofArray preBytes)
+                    let preW = McuUartPump.writeTxFrom smallU smallTxV preRo 0 12
+                    if preW.Count <> 12 || preW.Error <> SerialError.SerialOk then fails <- fails + 1
+                    // 20-byte payload -> encoded >= 26 bytes > 20 free bytes -> MUST reject atomically with TxFull!
+                    let atomicRes = SerialCobsLink.encodeFramedToUartTx txLink preW.State smallTxV payloadRo 0 20 encScratchV
+                    if atomicRes.Written <> 0 || atomicRes.Error <> SerialError.TxFull || atomicRes.Uart.TxRing.Count <> 12 then
+                        fails <- fails + 1
+                    // Drain the 12 existing queued bytes and verify every single byte is 100% intact!
+                    let verifyPre : int array = Array.zeroCreate 16
+                    let verifyPreV = View.ofArray verifyPre
+                    let drPre = McuUartPump.drainTxIrqBurst atomicRes.Uart smallTxRo verifyPreV 0 12
+                    if drPre.Count <> 12 || drPre.Error <> SerialError.SerialOk then fails <- fails + 1
+                    let mutable pi2 = 0
+                    while pi2 < 12 do
+                        if verifyPre.[pi2] <> preBytes.[pi2] then fails <- fails + 1
+                        pi2 <- pi2 + 1
+
+            // Prepare two distinct canonical valid frames: Frame A ("FRAME-AAAA-1111111") and Frame B ("FIDELITY-SERIAL-OK")
+            let msgA : int array = [
+                70; 82; 65; 77; 69; 45; 65; 65; 65; 65; 45; 49; 49; 49; 49; 49; 49; 49
+            ]
+            let msgARo = View.asReadOnly (View.ofArray msgA)
+            let wireA : int array = Array.zeroCreate 64
+            let wireAV = View.ofArray wireA
+            let cWireA = CobsCrcFramer.encodeFrameInto rxLink.CobsCfg msgARo 0 18 wireAV (Faults.create 64)
+            let wireALen = cWireA.Offset
+            let wireARo = View.asReadOnly wireAV
+
+            let validMsg : int array = [
+                70; 73; 68; 69; 76; 73; 84; 89; 45; 83; 69; 82; 73; 65; 76; 45; 79; 75
+            ]
+            let validMsgRo = View.asReadOnly (View.ofArray validMsg)
+            let validWire : int array = Array.zeroCreate 64
+            let validWireV = View.ofArray validWire
+            let cValid = CobsCrcFramer.encodeFrameInto rxLink.CobsCfg validMsgRo 0 18 validWireV (Faults.create 64)
+            let validWireLen = cValid.Offset
+            let validWireRo = View.asReadOnly validWireV
+
+            // 3) Single-bit CRC flip -> exact CrcMismatch, followed by clean valid frame
+            let flippedWire : int array = Array.zeroCreate validWireLen
+            let mutable fi = 0
+            while fi < validWireLen do
+                flippedWire.[fi] <- validWire.[fi]
+                fi <- fi + 1
+            let flipIdx = validWireLen - 2
+            let origB = flippedWire.[flipIdx]
+            flippedWire.[flipIdx] <- if (origB ^^^ 0x01) = 0 then (origB ^^^ 0x02) else (origB ^^^ 0x01)
+            let rFlip1 = McuUartPump.onRxIrqBurst rxU rxSlabBV (View.asReadOnly (View.ofArray flippedWire)) 0 validWireLen cleanRxFlags
+            let rFlip2 = McuUartPump.onRxIrqBurst rFlip1.State rxSlabBV validWireRo 0 validWireLen cleanRxFlags
+            let pFlip1 = SerialCobsLink.pollDecodedFromUart rxLink rFlip2.State rxSlabBRo asmBufV decOutV
+            match pFlip1.Outcome with
+            | SerialPollError SerialError.CrcMismatch -> ()
+            | _ -> fails <- fails + 1
+            let pFlip2 = SerialCobsLink.pollDecodedFromUart pFlip1.Link pFlip1.Uart rxSlabBRo asmBufV decOutV
+            rxU <- pFlip2.Uart
+            rxLink <- pFlip2.Link
+            match pFlip2.Outcome with
+            | SerialPollFrame gotLen ->
+                if gotLen <> 18 then fails <- fails + 1
+                else
+                    let mutable vi = 0
+                    while vi < 18 do
+                        if decOut.[vi] <> validMsg.[vi] then fails <- fails + 1
+                        vi <- vi + 1
+            | _ -> fails <- fails + 1
+
+            // 4) B11 Explicit MalformedCobs assertion on malformed COBS input ([0x05; 0x11; 0x22; 0x00]),
+            //    followed immediately by clean valid frame delivery!
+            let badCobs : int array = [ 0x05; 0x11; 0x22; 0x00 ]
+            let rMal1 = McuUartPump.onRxIrqBurst rxU rxSlabBV (View.asReadOnly (View.ofArray badCobs)) 0 4 cleanRxFlags
+            let rMal2 = McuUartPump.onRxIrqBurst rMal1.State rxSlabBV validWireRo 0 validWireLen cleanRxFlags
+            let pMal1 = SerialCobsLink.pollDecodedFromUart rxLink rMal2.State rxSlabBRo asmBufV decOutV
+            match pMal1.Outcome with
+            | SerialPollError SerialError.MalformedCobs -> ()
+            | _ -> fails <- fails + 1
+            let pMal2 = SerialCobsLink.pollDecodedFromUart pMal1.Link pMal1.Uart rxSlabBRo asmBufV decOutV
+            rxU <- pMal2.Uart
+            rxLink <- pMal2.Link
+            match pMal2.Outcome with
+            | SerialPollFrame gotLen ->
+                if gotLen <> 18 then fails <- fails + 1
+                else
+                    let mutable vi = 0
+                    while vi < 18 do
+                        if decOut.[vi] <> validMsg.[vi] then fails <- fails + 1
+                        vi <- vi + 1
+            | _ -> fails <- fails + 1
+
+            // 5) 64-byte random noise burst + 0x00 + valid frame -> clean resync!
+            let noise64 : int array = Array.zeroCreate 65
+            let mutable ni = 0
+            while ni < 64 do
+                rng <- nextPrng rng
+                let rawB = (rng >>> 8) &&& 255
+                noise64.[ni] <- if rawB = 0 then 0x55 else rawB
+                ni <- ni + 1
+            noise64.[64] <- 0x00
+            let rNoise1 = McuUartPump.onRxIrqBurst rxU rxSlabBV (View.asReadOnly (View.ofArray noise64)) 0 65 cleanRxFlags
+            let rNoise2 = McuUartPump.onRxIrqBurst rNoise1.State rxSlabBV validWireRo 0 validWireLen cleanRxFlags
+            let pNoise1 = SerialCobsLink.pollDecodedFromUart rxLink rNoise2.State rxSlabBRo asmBufV decOutV
+            match pNoise1.Outcome with
+            | SerialPollError SerialError.CrcMismatch -> ()
+            | SerialPollError SerialError.MalformedCobs -> ()
+            | _ -> fails <- fails + 1
+            let pNoise2 = SerialCobsLink.pollDecodedFromUart pNoise1.Link pNoise1.Uart rxSlabBRo asmBufV decOutV
+            rxU <- pNoise2.Uart
+            rxLink <- pNoise2.Link
+            match pNoise2.Outcome with
+            | SerialPollFrame gotLen ->
+                if gotLen <> 18 || rxLink.AssemblyLen <> 0 then fails <- fails + 1
+                else
+                    let mutable vi = 0
+                    while vi < 18 do
+                        if decOut.[vi] <> validMsg.[vi] then fails <- fails + 1
+                        vi <- vi + 1
+            | _ -> fails <- fails + 1
+
+            // 6) B2 EXACT CODEX COUNTEREXAMPLE:
+            //    Queue [old 0x00, frame A prefix (6B), parity-faulted byte, frame A suffix + 0x00, valid frame B + 0x00]
+            //    ALL BEFORE POLLING!
+            //    Poll 1 MUST report ParityError, Frame A MUST NEVER be reconstructed across the fault,
+            //    and Poll 2 MUST deliver valid Frame B verbatim with zero stale tail bytes!
+            let oldDelim : int array = [ 0x00 ]
+            let rB2a = McuUartPump.onRxIrqBurst rxU rxSlabBV (View.asReadOnly (View.ofArray oldDelim)) 0 1 cleanRxFlags
+            let rB2b = McuUartPump.onRxIrqBurst rB2a.State rxSlabBV wireARo 0 6 cleanRxFlags
+            // Inject parity-faulted byte (literal SSR 0x48 = RDRF|PER) right between Frame A prefix and suffix!
+            let flagsParLit = McuUartPump.decodeEkRa6m5SciSsr 0x48 true true false
+            let rB2c = McuUartPump.onRxIrqByte rB2b.State rxSlabBV 0xEE flagsParLit
+            if rB2c.Error <> SerialError.ParityError then fails <- fails + 1
+            // Queue Frame A suffix (including its trailing 0x00) AND valid Frame B + 0x00 BEFORE polling!
+            let rB2d = McuUartPump.onRxIrqBurst rB2c.State rxSlabBV wireARo 6 (wireALen - 6) cleanRxFlags
+            let rB2e = McuUartPump.onRxIrqBurst rB2d.State rxSlabBV validWireRo 0 validWireLen cleanRxFlags
+
+            let pB2_1 = SerialCobsLink.pollDecodedFromUart rxLink rB2e.State rxSlabBRo asmBufV decOutV
+            match pB2_1.Outcome with
+            | SerialPollError SerialError.ParityError ->
+                if pB2_1.Link.AssemblyLen <> 0 || not pB2_1.Link.NeedDelimResync then fails <- fails + 1
+            | _ -> fails <- fails + 1
+
+            let pB2_2 = SerialCobsLink.pollDecodedFromUart pB2_1.Link pB2_1.Uart rxSlabBRo asmBufV decOutV
+            rxU <- pB2_2.Uart
+            rxLink <- pB2_2.Link
+            match pB2_2.Outcome with
+            | SerialPollFrame gotLen ->
+                if gotLen <> 18 || rxLink.NeedDelimResync || rxLink.AssemblyLen <> 0 then
+                    fails <- fails + 1
+                else
+                    // MUST be Frame B ("FIDELITY-SERIAL-OK"), NEVER Frame A!
+                    let mutable vi = 0
+                    while vi < 18 do
+                        if decOut.[vi] <> validMsg.[vi] then fails <- fails + 1
+                        vi <- vi + 1
+            | _ -> fails <- fails + 1
+
+            // 7) B11 Mid-frame recovery tests for ALL FOUR hardware faults (RxOverrun, FramingError, ParityError, BreakDetected)
+            let faultCases : int array = [ 0x60; 0x50; 0x48; 0x40 ] // ORER|RDRF, FER|RDRF, PER|RDRF, Break+RDRF
+            let expectedErrs : SerialError array = [
+                SerialError.RxOverrun
+                SerialError.FramingError
+                SerialError.ParityError
+                SerialError.BreakDetected
+            ]
+            let tailAndDelim : int array = [ 0xAA; 0xBB; 0xCC; 0x00 ]
+            let tailAndDelimRo = View.asReadOnly (View.ofArray tailAndDelim)
+            let mutable fci = 0
+            while fci < 4 do
+                let rMid1 = McuUartPump.onRxIrqBurst rxU rxSlabBV wireARo 0 6 cleanRxFlags
+                let pMid0 = SerialCobsLink.pollDecodedFromUart rxLink rMid1.State rxSlabBRo asmBufV decOutV
+                match pMid0.Outcome with
+                | SerialPollNeedMore ->
+                    if pMid0.Link.AssemblyLen <> 6 then fails <- fails + 1
+                | _ -> fails <- fails + 1
+
+                let isBreak = (fci = 3)
+                let fFlags = McuUartPump.decodeEkRa6m5SciSsr faultCases.[fci] true true isBreak
+                let rFault = McuUartPump.onRxIrqByte pMid0.Uart rxSlabBV 0xEE fFlags
+                if rFault.Error <> expectedErrs.[fci] then fails <- fails + 1
+                let rTail = McuUartPump.onRxIrqBurst rFault.State rxSlabBV tailAndDelimRo 0 4 cleanRxFlags
+                let rNext = McuUartPump.onRxIrqBurst rTail.State rxSlabBV validWireRo 0 validWireLen cleanRxFlags
+
+                let pErr = SerialCobsLink.pollDecodedFromUart pMid0.Link rNext.State rxSlabBRo asmBufV decOutV
+                match pErr.Outcome with
+                | SerialPollError e ->
+                    if e <> expectedErrs.[fci] || pErr.Link.AssemblyLen <> 0 || not pErr.Link.NeedDelimResync then
+                        fails <- fails + 1
+                | _ -> fails <- fails + 1
+
+                let pRec = SerialCobsLink.pollDecodedFromUart pErr.Link pErr.Uart rxSlabBRo asmBufV decOutV
+                rxU <- pRec.Uart
+                rxLink <- pRec.Link
+                match pRec.Outcome with
+                | SerialPollFrame gotLen ->
+                    if gotLen <> 18 || rxLink.NeedDelimResync || rxLink.AssemblyLen <> 0 then
+                        fails <- fails + 1
+                    else
+                        let mutable vi = 0
+                        while vi < 18 do
+                            if decOut.[vi] <> validMsg.[vi] then fails <- fails + 1
+                            vi <- vi + 1
+                | _ -> fails <- fails + 1
+                fci <- fci + 1
+
+            // 8) B3 exact test: saturate RX ring under FlowRtsCts -> HwRtsAsserted=false ->
+            //    consume complete frame via pollDecodedFromUart -> assert HwRtsAsserted=true IMMEDIATELY!
+            //    PLUS B11 integrated RX saturation -> RxOverrun -> COBS resync -> next valid frame delivered!
+            match SerialConfig.createConfig 115200 SerialDataBits.Bits8 SerialParity.ParityNone SerialStopBits.Stop1 SerialFlowControl.FlowRtsCts 32 32 with
+            | Error _ -> fails <- fails + 1
+            | Ok rtsCfg ->
+                match McuUartPump.createUartPump UartProfile.ProfileEkRa6m5Sci rtsCfg with
+                | Error _ -> fails <- fails + 1
+                | Ok rtsU0 ->
+                    let rtsRx : int array = Array.zeroCreate 32
+                    let rtsRxV = View.ofArray rtsRx
+                    let rtsRxRo = View.asReadOnly rtsRxV
+                    // validWireLen is 24 bytes (18B payload + 4B CRC + 1B COBS + 1B delim); fill remaining 8 bytes with 0x00 idle delimiters to saturate 32B ring!
+                    let pad8 : int array = [ 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00 ]
+                    let rRts1 = McuUartPump.onRxIrqBurst rtsU0 rtsRxV validWireRo 0 validWireLen cleanRxFlags
+                    let remFill = 32 - validWireLen
+                    let rRts2 = McuUartPump.onRxIrqBurst rRts1.State rtsRxV (View.asReadOnly (View.ofArray pad8)) 0 remFill cleanRxFlags
+                    if rRts2.State.RxRing.Count <> 32 || rRts2.State.HwFlags.HwRtsAsserted then
+                        fails <- fails + 1
+                    // Consume complete frame via pollDecodedFromUart -> RTS MUST re-assert immediately!
+                    let pRts = SerialCobsLink.pollDecodedFromUart link0 rRts2.State rtsRxRo asmBufV decOutV
+                    match pRts.Outcome with
+                    | SerialPollFrame gotLen ->
+                        if gotLen <> 18 || not pRts.Uart.HwFlags.HwRtsAsserted then
+                            fails <- fails + 1
+                    | _ -> fails <- fails + 1
+
+                    // Integrated RX saturation -> RxOverrun -> COBS resync -> next valid frame delivered!
+                    let drainPad = SerialCobsLink.pollDecodedFromUart pRts.Link pRts.Uart rtsRxRo asmBufV decOutV
+                    let overBurst : int array = Array.zeroCreate 40
+                    let mutable obi = 0
+                    while obi < 40 do
+                        overBurst.[obi] <- 0x55
+                        obi <- obi + 1
+                    let rSatOver = McuUartPump.onRxIrqBurst drainPad.Uart rtsRxV (View.asReadOnly (View.ofArray overBurst)) 0 40 cleanRxFlags
+                    if rSatOver.Error <> SerialError.RxOverrun || rSatOver.State.HwFlags.HwRtsAsserted then
+                        fails <- fails + 1
+                    // Poll 1: reports RxOverrun, purges saturated ring -> RTS re-asserts!
+                    let pSat1 = SerialCobsLink.pollDecodedFromUart drainPad.Link rSatOver.State rtsRxRo asmBufV decOutV
+                    match pSat1.Outcome with
+                    | SerialPollError SerialError.RxOverrun ->
+                        if (not pSat1.Uart.HwFlags.HwRtsAsserted) || pSat1.Uart.RxRing.Count <> 0 || not pSat1.Link.NeedDelimResync then
+                            fails <- fails + 1
+                    | _ -> fails <- fails + 1
+                    // Feed post-fault tail + 0x00 + valid frame -> Poll 2 delivers valid frame verbatim!
+                    let rSatTail = McuUartPump.onRxIrqBurst pSat1.Uart rtsRxV tailAndDelimRo 0 4 cleanRxFlags
+                    let rSatValid = McuUartPump.onRxIrqBurst rSatTail.State rtsRxV validWireRo 0 validWireLen cleanRxFlags
+                    let pSat2 = SerialCobsLink.pollDecodedFromUart pSat1.Link rSatValid.State rtsRxRo asmBufV decOutV
+                    match pSat2.Outcome with
+                    | SerialPollFrame gotLen ->
+                        if gotLen <> 18 || pSat2.Link.NeedDelimResync then fails <- fails + 1
+                        else
+                            let mutable vi = 0
+                            while vi < 18 do
+                                if decOut.[vi] <> validMsg.[vi] then fails <- fails + 1
+                                vi <- vi + 1
+                    | _ -> fails <- fails + 1
+
+            // 9) BareEnvelopeFramer compatibility over COBS+CRC32C serial ring
+            match BareEnvelopeFramer.createConfig 96 PqAuthAlgorithm.PqAuthNone true with
+            | Error _ -> fails <- fails + 1
+            | Ok bareCfg ->
+                let bareScratch : int array = Array.zeroCreate 128
+                let bareScratchV = View.ofArray bareScratch
+                let bareFrameBuf : int array = Array.zeroCreate 128
+                let bareFrameBufV = View.ofArray bareFrameBuf
+                let emptyPk : int array = Array.zeroCreate 1
+                let emptyPkRo = View.asReadOnly (View.ofArray emptyPk)
+                let bareEnc =
+                    SerialCobsLink.encodeBareEnvelopeFramedToTx txLink bareCfg txU.TxRing txSlabAV 1 0x4242 7 validMsgRo 0 18 bareScratchV encScratchV
+                if bareEnc.Error <> SerialError.SerialOk || bareEnc.Written <= 42 then
+                    fails <- fails + 1
+                else
+                    let pBare = SerialCobsLink.pollDecodedFrame link0 bareEnc.TxRing txSlabARo asmBufV decOutV
+                    match pBare.Outcome with
+                    | SerialPollFrame bareBytes ->
+                        let decRo = View.asReadOnly decOutV
+                        let (bareOutcome, _, winNext, _) =
+                            BareEnvelopeFramer.stepDecode bareCfg (BareEnvelopeFramer.createDecodeState ()) (BareEnvelopeFramer.createReplayWindow ()) emptyPkRo decRo (Faults.create bareBytes) bareFrameBufV
+                        match bareOutcome with
+                        | BareDecoded hdr ->
+                            if hdr.Correlation <> 0x4242 || hdr.SeqNo <> 7 || hdr.PayloadLen <> 18 || winNext.HighestSeq <> 7 then
+                                fails <- fails + 1
+                            else
+                                let mutable vi = 0
+                                while vi < 18 do
+                                    if bareFrameBuf.[hdr.PayloadOffset + vi] <> validMsg.[vi] then fails <- fails + 1
+                                    vi <- vi + 1
+                        | _ -> fails <- fails + 1
+                    | _ -> fails <- fails + 1
+
+            // 10) USB-CDC COBS+CRC framed round-trip + symmetric DTR gating on encodeFramedToUsbTx & pollDecodedFromUsb
+            match McuUsbCdcPump.createUsbCdcPump UsbSpeed.UsbFullSpeed true 256 256 with
+            | Error _ -> fails <- fails + 1
+            | Ok usb0 ->
+                let usbRx : int array = Array.zeroCreate 256
+                let usbTx : int array = Array.zeroCreate 256
+                let usbRxV = View.ofArray usbRx
+                let usbRxRo = View.asReadOnly usbRxV
+                let usbTxV = View.ofArray usbTx
+                let usbTxRo = View.asReadOnly usbTxV
+                let pktBuf : int array = Array.zeroCreate 64
+                let pktBufV = View.ofArray pktBuf
+                let pktBufRo = View.asReadOnly pktBufV
+
+                // Without DTR: both encodeFramedToUsbTx AND pollDecodedFromUsb return DtrDisconnected!
+                let uDropEnc = SerialCobsLink.encodeFramedToUsbTx link0 usb0 usbTxV validMsgRo 0 18 encScratchV
+                if uDropEnc.Written <> 0 || uDropEnc.Error <> SerialError.DtrDisconnected || uDropEnc.Usb.TxRing.Count <> 0 then
+                    fails <- fails + 1
+                let uDropPoll = SerialCobsLink.pollDecodedFromUsb link0 usb0 usbRxRo asmBufV decOutV
+                match uDropPoll.Outcome with
+                | SerialPollError SerialError.DtrDisconnected -> ()
+                | _ -> fails <- fails + 1
+
+                // Assert DTR, encode COBS+CRC frame into USB TX, extract Bulk IN packet, feed Bulk OUT, decode!
+                let usbUpRes = McuUsbCdcPump.handleSetControlLineState uDropEnc.Usb 1
+                if usbUpRes.Error <> SerialError.SerialOk then fails <- fails + 1
+                let uEnc = SerialCobsLink.encodeFramedToUsbTx link0 usbUpRes.State usbTxV validMsgRo 0 18 encScratchV
+                if uEnc.Error <> SerialError.SerialOk || uEnc.Written <= 18 then fails <- fails + 1
+                let inPkt = McuUsbCdcPump.buildNextBulkInPacket uEnc.Usb usbTxRo pktBufV 0
+                if inPkt.Error <> SerialError.SerialOk || inPkt.PacketLen <> uEnc.Written then fails <- fails + 1
+                let outPkt = McuUsbCdcPump.onBulkOutPacket inPkt.State usbRxV pktBufRo 0 inPkt.PacketLen
+                if outPkt.Error <> SerialError.SerialOk || outPkt.Count <> inPkt.PacketLen then fails <- fails + 1
+                let usbPoll = SerialCobsLink.pollDecodedFromUsb link0 outPkt.State usbRxRo asmBufV decOutV
+                match usbPoll.Outcome with
+                | SerialPollFrame gotLen ->
+                    if gotLen <> 18 then fails <- fails + 1
+                    else
+                        let mutable vi = 0
+                        while vi < 18 do
+                            if decOut.[vi] <> validMsg.[vi] then fails <- fails + 1
+                            vi <- vi + 1
+                | _ -> fails <- fails + 1
+
+                // 11) B6 exact split-frame reconnection regression (both polling while disconnected AND drop+reassert BEFORE polling):
+                //     Step 1: Receive first 6 bytes of valid encoded Frame A, poll -> SerialPollNeedMore (AssemblyLen = 6).
+                let rSplit1 = McuUsbCdcPump.onBulkOutPacket usbPoll.Usb usbRxV wireARo 0 6
+                if rSplit1.Error <> SerialError.SerialOk || rSplit1.Count <> 6 then fails <- fails + 1
+                let pSplit1 = SerialCobsLink.pollDecodedFromUsb usbPoll.Link rSplit1.State usbRxRo asmBufV decOutV
+                match pSplit1.Outcome with
+                | SerialPollNeedMore ->
+                    if pSplit1.Link.AssemblyLen <> 6 then fails <- fails + 1
+                | _ -> fails <- fails + 1
+
+                //     Step 2a: Drop DTR (wValue = 0) and poll while disconnected -> DtrDisconnected + AssemblyLen cleared to 0!
+                let disc1 = McuUsbCdcPump.handleSetControlLineState pSplit1.Usb 0
+                if disc1.Error <> SerialError.DtrDisconnected || disc1.State.DisconnectEpoch <> pSplit1.Usb.DisconnectEpoch + 1 then
+                    fails <- fails + 1
+                let pWhileDisc = SerialCobsLink.pollDecodedFromUsb pSplit1.Link disc1.State usbRxRo asmBufV decOutV
+                match pWhileDisc.Outcome with
+                | SerialPollError SerialError.DtrDisconnected ->
+                    if pWhileDisc.Link.AssemblyLen <> 0 || pWhileDisc.Link.NeedDelimResync || pWhileDisc.Link.LastUsbDisconnectEpoch <> disc1.State.DisconnectEpoch then
+                        fails <- fails + 1
+                | _ -> fails <- fails + 1
+
+                //     Step 2b (Exact Cycle 2 audit counterexample):
+                //     Reassert DTR, receive 6-byte prefix of Frame A, poll -> NeedMore (AssemblyLen = 6).
+                //     Drop DTR AND reassert DTR BEFORE polling again!
+                //     Receive remaining bytes of Frame A (including 0x00 delimiter) -> MUST NOT reconstruct Frame A!
+                //     Then receive complete Frame B -> Frame B MUST be delivered verbatim!
+                let reup1 = McuUsbCdcPump.handleSetControlLineState disc1.State 1
+                if reup1.Error <> SerialError.SerialOk then fails <- fails + 1
+                let rSplit2 = McuUsbCdcPump.onBulkOutPacket reup1.State usbRxV wireARo 0 6
+                let pSplit2 = SerialCobsLink.pollDecodedFromUsb pWhileDisc.Link rSplit2.State usbRxRo asmBufV decOutV
+                match pSplit2.Outcome with
+                | SerialPollNeedMore ->
+                    if pSplit2.Link.AssemblyLen <> 6 then fails <- fails + 1
+                | _ -> fails <- fails + 1
+
+                let disc2 = McuUsbCdcPump.handleSetControlLineState pSplit2.Usb 2
+                if disc2.Error <> SerialError.DtrDisconnected || disc2.State.DisconnectEpoch <> pSplit2.Usb.DisconnectEpoch + 1 then
+                    fails <- fails + 1
+                let reup2 = McuUsbCdcPump.handleSetControlLineState disc2.State 1
+                if reup2.Error <> SerialError.SerialOk || reup2.State.DisconnectEpoch <> disc2.State.DisconnectEpoch then
+                    fails <- fails + 1
+                // Feed suffix of Frame A (bytes 6 .. wireALen-1 including 0x00) using old pSplit2.Link (AssemblyLen = 6)!
+                let rSuffixA = McuUsbCdcPump.onBulkOutPacket reup2.State usbRxV wireARo 6 (wireALen - 6)
+                if rSuffixA.Error <> SerialError.SerialOk then fails <- fails + 1
+                let pAfterReconn = SerialCobsLink.pollDecodedFromUsb pSplit2.Link rSuffixA.State usbRxRo asmBufV decOutV
+                match pAfterReconn.Outcome with
+                | SerialPollError SerialError.MalformedCobs ->
+                    if pAfterReconn.Link.AssemblyLen <> 0 || pAfterReconn.Link.LastUsbDisconnectEpoch <> reup2.State.DisconnectEpoch then
+                        fails <- fails + 1
+                | SerialPollError SerialError.CrcMismatch ->
+                    if pAfterReconn.Link.AssemblyLen <> 0 || pAfterReconn.Link.LastUsbDisconnectEpoch <> reup2.State.DisconnectEpoch then
+                        fails <- fails + 1
+                | _ -> fails <- fails + 1
+                // Now receive complete Frame B and verify byte-for-byte delivery!
+                let rFrameB = McuUsbCdcPump.onBulkOutPacket pAfterReconn.Usb usbRxV validWireRo 0 validWireLen
+                if rFrameB.Error <> SerialError.SerialOk || rFrameB.Count <> validWireLen then fails <- fails + 1
+                let pFrameB = SerialCobsLink.pollDecodedFromUsb pAfterReconn.Link rFrameB.State usbRxRo asmBufV decOutV
+                match pFrameB.Outcome with
+                | SerialPollFrame gotLen ->
+                    if gotLen <> 18 || pFrameB.Link.AssemblyLen <> 0 then fails <- fails + 1
+                    else
+                        let mutable vi = 0
+                        while vi < 18 do
+                            if decOut.[vi] <> validMsg.[vi] then fails <- fails + 1
+                            vi <- vi + 1
+                | _ -> fails <- fails + 1
+
+        | _, _ -> fails <- fails + 1
+    | _, _ -> fails <- fails + 1
+
+    fails
+
+let testHostDescriptors () : int =
+    let mutable fails = 0
+
+    match SerialConfig.createConfig 115200 SerialDataBits.Bits8 SerialParity.ParityNone SerialStopBits.Stop1 SerialFlowControl.FlowRtsCts 256 256 with
+    | Error _ -> fails <- fails + 1
+    | Ok cfg ->
+        // 1) B9 + B11 Linux HostTermiosProfile tested with INDEPENDENT literal hex constants (asm-generic/termbits.h)
+        //    ICRNL=0x0100, IXON=0x0400, IXOFF=0x1000, OPOST=0x0001, CS7=0x0020, CS8=0x0030, CREAD=0x0080,
+        //    CLOCAL=0x0800, CMSPAR=0x40000000 (1073741824), CRTSCTS=0x80000000 (2147483648),
+        //    ISIG=0x0001, ICANON=0x0002, ECHO=0x0008, ECHOE=0x0010
+        let linuxDirtyI = 0x0100 ||| 0x0400 ||| 0x1000
+        let linuxDirtyO = 0x0001
+        let linuxDirtyC = 0x0020 ||| 1073741824 // CS7 + inherited CMSPAR!
+        let linuxDirtyL = 0x0001 ||| 0x0002 ||| 0x0008 ||| 0x0010
+
+        match SerialCobsLink.buildHostTermiosProfile PosixTermiosPlatform.PosixLinux cfg true linuxDirtyI linuxDirtyO linuxDirtyC linuxDirtyL with
+        | Error _ -> fails <- fails + 1
+        | Ok tp ->
+            if tp.Platform <> PosixTermiosPlatform.PosixLinux || not (SerialCobsLink.verifyTermiosRawMode tp) then fails <- fails + 1
+            if (tp.CIflag &&& (0x0100 ||| 0x0400 ||| 0x1000)) <> 0 then fails <- fails + 1
+            if (tp.COflag &&& 0x0001) <> 0 then fails <- fails + 1
+            if (tp.CLflag &&& (0x0001 ||| 0x0002 ||| 0x0008 ||| 0x0010)) <> 0 then fails <- fails + 1
+            if (tp.CCflag &&& 0x0030) <> 0x0030 then fails <- fails + 1 // CS8
+            if (tp.CCflag &&& 0x0880) <> 0x0880 then fails <- fails + 1 // CREAD | CLOCAL
+            if (tp.CCflag &&& 1073741824) <> 0 then fails <- fails + 1  // CMSPAR cleared!
+            if (tp.CCflag &&& 2147483648) = 0 then fails <- fails + 1   // CRTSCTS set!
+            if tp.VMin <> 0 || tp.VTime <> 0 then fails <- fails + 1
+
+        // B9 Linux CMSPAR cleared on BOTH ParityEven AND ParityOdd!
+        match SerialConfig.createConfig 115200 SerialDataBits.Bits8 SerialParity.ParityEven SerialStopBits.Stop1 SerialFlowControl.FlowNone 64 64,
+              SerialConfig.createConfig 115200 SerialDataBits.Bits8 SerialParity.ParityOdd SerialStopBits.Stop1 SerialFlowControl.FlowNone 64 64 with
+        | Ok cfgEven, Ok cfgOdd ->
+            match SerialCobsLink.buildHostTermiosProfile PosixTermiosPlatform.PosixLinux cfgEven true 0 0 1073741824 0 with
+            | Ok tpE ->
+                if (tpE.CCflag &&& 1073741824) <> 0 || (tpE.CCflag &&& 0x0100) = 0 || (tpE.CCflag &&& 0x0200) <> 0 then
+                    fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+            match SerialCobsLink.buildHostTermiosProfile PosixTermiosPlatform.PosixLinux cfgOdd true 0 0 1073741824 0 with
+            | Ok tpO ->
+                if (tpO.CCflag &&& 1073741824) <> 0 || (tpO.CCflag &&& 0x0300) <> 0x0300 then
+                    fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+        | _, _ -> fails <- fails + 1
+
+        // 2) B9 + B11 macOS / Darwin HostTermiosProfile tested with INDEPENDENT literal hex constants (xnu/bsd/sys/termios.h)
+        //    IXON=0x0200, ICRNL=0x0100, IXOFF=0x0400, OPOST=0x0001,
+        //    ISIG=0x0080, ICANON=0x0100, ECHO=0x0008, ECHOE=0x0002,
+        //    CS8=0x0300, CREAD=0x0800, CLOCAL=0x8000, CRTSCTS=0x00030000
+        let darwinDirtyI = 0x0200 ||| 0x0100 ||| 0x0400
+        let darwinDirtyO = 0x0001
+        let darwinDirtyC = 0x0200 // Darwin CS7
+        let darwinDirtyL = 0x0080 ||| 0x0100 ||| 0x0008 ||| 0x0002 // Darwin ISIG | ICANON | ECHO | ECHOE
+        match SerialCobsLink.buildHostTermiosProfile PosixTermiosPlatform.PosixDarwin cfg true darwinDirtyI darwinDirtyO darwinDirtyC darwinDirtyL with
+        | Error _ -> fails <- fails + 1
+        | Ok dtp ->
+            if dtp.Platform <> PosixTermiosPlatform.PosixDarwin || not (SerialCobsLink.verifyTermiosRawMode dtp) then fails <- fails + 1
+            // Exact Codex counterexample check: Darwin IXON (0x0200), ICANON (0x0100), ISIG (0x0080) MUST all be cleared!
+            if (dtp.CIflag &&& (0x0200 ||| 0x0100 ||| 0x0400)) <> 0 then fails <- fails + 1
+            if (dtp.COflag &&& 0x0001) <> 0 then fails <- fails + 1
+            if (dtp.CLflag &&& (0x0080 ||| 0x0100 ||| 0x0008 ||| 0x0002)) <> 0 then fails <- fails + 1
+            if (dtp.CCflag &&& 0x0300) <> 0x0300 then fails <- fails + 1     // Darwin CS8
+            if (dtp.CCflag &&& 0x8800) <> 0x8800 then fails <- fails + 1     // Darwin CREAD | CLOCAL
+            if (dtp.CCflag &&& 0x00030000) <> 0x00030000 then fails <- fails + 1 // Darwin CRTSCTS
+
+        // B9 Darwin hardware flow-control regression: CDTR_IFLOW (0x00040000) | CDSR_OFLOW (0x00080000) | CCAR_OFLOW (0x00100000) = 0x001C0000
+        match SerialConfig.createConfig 115200 SerialDataBits.Bits8 SerialParity.ParityNone SerialStopBits.Stop1 SerialFlowControl.FlowNone 64 64 with
+        | Error _ -> fails <- fails + 1
+        | Ok cfgDarwinNone ->
+            match SerialCobsLink.buildHostTermiosProfile PosixTermiosPlatform.PosixDarwin cfgDarwinNone true 0 0 0x001C0000 0 with
+            | Error _ -> fails <- fails + 1
+            | Ok dtpNone ->
+                if dtpNone.CCflag <> 0x00008B00 || not (SerialCobsLink.verifyTermiosRawMode dtpNone) then
+                    fails <- fails + 1
+            // verifyTermiosRawMode MUST reject unintended Darwin hardware flow-control bits (0x001C8B00 and each individual bit)
+            let badDarwinAll : HostTermiosProfile = {
+                Platform = PosixTermiosPlatform.PosixDarwin; IsTty = true; BaudRate = 115200
+                CIflag = 0; COflag = 0; CCflag = 0x001C8B00; CLflag = 0; VMin = 0; VTime = 0
+            }
+            let badDarwinDtr : HostTermiosProfile = {
+                Platform = PosixTermiosPlatform.PosixDarwin; IsTty = true; BaudRate = 115200
+                CIflag = 0; COflag = 0; CCflag = 0x00048B00; CLflag = 0; VMin = 0; VTime = 0
+            }
+            let badDarwinDsr : HostTermiosProfile = {
+                Platform = PosixTermiosPlatform.PosixDarwin; IsTty = true; BaudRate = 115200
+                CIflag = 0; COflag = 0; CCflag = 0x00088B00; CLflag = 0; VMin = 0; VTime = 0
+            }
+            let badDarwinCar : HostTermiosProfile = {
+                Platform = PosixTermiosPlatform.PosixDarwin; IsTty = true; BaudRate = 115200
+                CIflag = 0; COflag = 0; CCflag = 0x00108B00; CLflag = 0; VMin = 0; VTime = 0
+            }
+            if SerialCobsLink.verifyTermiosRawMode badDarwinAll || SerialCobsLink.verifyTermiosRawMode badDarwinDtr || SerialCobsLink.verifyTermiosRawMode badDarwinDsr || SerialCobsLink.verifyTermiosRawMode badDarwinCar then
+                fails <- fails + 1
+
+        // Exact-reason negative: non-TTY rejected with NotTty on both Linux and Darwin
+        match SerialCobsLink.buildHostTermiosProfile PosixTermiosPlatform.PosixLinux cfg false linuxDirtyI linuxDirtyO linuxDirtyC linuxDirtyL with
+        | Error SerialError.NotTty -> ()
+        | _ -> fails <- fails + 1
+        match SerialCobsLink.buildHostTermiosProfile PosixTermiosPlatform.PosixDarwin cfg false darwinDirtyI darwinDirtyO darwinDirtyC darwinDirtyL with
+        | Error SerialError.NotTty -> ()
+        | _ -> fails <- fails + 1
+
+        // M2 validateTtyPath: accepts /dev/tty, /dev/ttyUSB0, /dev/pts/4, /dev/cu.*; rejects .. traversal & non-TTY
+        let devTtyExact = String.toBytes "/dev/tty"
+        let ttyPath = String.toBytes "/dev/ttyUSB0"
+        let ptsPath = String.toBytes "/dev/pts/4"
+        let cuPath = String.toBytes "/dev/cu.usbserial-0001"
+        let travPts = String.toBytes "/dev/pts/../null"
+        let travTty = String.toBytes "/dev/tty/../null"
+        let emptyPts = String.toBytes "/dev/pts/"
+        let regPath = String.toBytes "/tmp/file.bin"
+        match SerialCobsLink.validateTtyPath (View.asReadOnly (View.ofArray devTtyExact)) (Array.length devTtyExact) with
+        | Ok true -> ()
+        | _ -> fails <- fails + 1
+        match SerialCobsLink.validateTtyPath (View.asReadOnly (View.ofArray ttyPath)) (Array.length ttyPath) with
+        | Ok true -> ()
+        | _ -> fails <- fails + 1
+        match SerialCobsLink.validateTtyPath (View.asReadOnly (View.ofArray ptsPath)) (Array.length ptsPath) with
+        | Ok true -> ()
+        | _ -> fails <- fails + 1
+        match SerialCobsLink.validateTtyPath (View.asReadOnly (View.ofArray cuPath)) (Array.length cuPath) with
+        | Ok true -> ()
+        | _ -> fails <- fails + 1
+        match SerialCobsLink.validateTtyPath (View.asReadOnly (View.ofArray travPts)) (Array.length travPts) with
+        | Error SerialError.NotTty -> ()
+        | _ -> fails <- fails + 1
+        match SerialCobsLink.validateTtyPath (View.asReadOnly (View.ofArray travTty)) (Array.length travTty) with
+        | Error SerialError.NotTty -> ()
+        | _ -> fails <- fails + 1
+        match SerialCobsLink.validateTtyPath (View.asReadOnly (View.ofArray emptyPts)) (Array.length emptyPts) with
+        | Error SerialError.NotTty -> ()
+        | _ -> fails <- fails + 1
+        match SerialCobsLink.validateTtyPath (View.asReadOnly (View.ofArray regPath)) (Array.length regPath) with
+        | Error SerialError.NotTty -> ()
+        | _ -> fails <- fails + 1
+
+        // 3) HostWin32Profile: DCB + COMMTIMEOUTS + \\.\COMn path validation
+        let com12 = String.toBytes "\\\\.\\COM12"
+        match SerialCobsLink.buildHostWin32Profile cfg (View.asReadOnly (View.ofArray com12)) (Array.length com12) with
+        | Error _ -> fails <- fails + 1
+        | Ok wp ->
+            if wp.ComPortNumber <> 12 || wp.ByteSize <> 8 || not wp.BinaryMode || not wp.OutxCtsFlow || not wp.OverlappedIo then
+                fails <- fails + 1
+            if wp.ReadIntervalTimeout <> 4294967295 || wp.ReadTotalTimeoutMultiplier <> 0 || wp.ReadTotalTimeoutConstant <> 0 then
+                fails <- fails + 1
+
+        let badComBare = String.toBytes "COM12"
+        let badComZero = String.toBytes "\\\\.\\COM0"
+        let badComHigh = String.toBytes "\\\\.\\COM257"
+        match SerialCobsLink.buildHostWin32Profile cfg (View.asReadOnly (View.ofArray badComBare)) (Array.length badComBare) with
+        | Error SerialError.InvalidConfig -> ()
+        | _ -> fails <- fails + 1
+        match SerialCobsLink.buildHostWin32Profile cfg (View.asReadOnly (View.ofArray badComZero)) (Array.length badComZero) with
+        | Error SerialError.InvalidConfig -> ()
+        | _ -> fails <- fails + 1
+        match SerialCobsLink.buildHostWin32Profile cfg (View.asReadOnly (View.ofArray badComHigh)) (Array.length badComHigh) with
+        | Error SerialError.InvalidConfig -> ()
+        | _ -> fails <- fails + 1
+
+        // 4) M3 HostFtdiSerialProfile: libftdi-aligned H-series 12 MHz clock selection (115200 -> 104.125!)
+        match SerialCobsLink.buildHostFtdiProfile FtdiChip.FtdiFt232R FtdiChannel.FtdiChannelA cfg 2 with
+        | Ok fp ->
+            if fp.HighSpeedClk || fp.BaseClockHz <> 3000000 || fp.IntDivisor <> 26 || fp.FracEighths <> 0 || fp.LatencyTimerMs <> 2 || fp.ErrorPermille > 3 then
+                fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+
+        // H-series FT232H & FT2232H at 115200 select 12 MHz HISPEED with mathematical divisor 104.125 (IntDivisor=104, FracEighths=1)
+        match SerialCobsLink.buildHostFtdiProfile FtdiChip.FtdiFt232H FtdiChannel.FtdiChannelA cfg 2 with
+        | Ok fpH ->
+            if (not fpH.HighSpeedClk) || fpH.BaseClockHz <> 12000000 || fpH.IntDivisor <> 104 || fpH.FracEighths <> 1 || fpH.ActualBaud <> 115246 || fpH.ErrorPermille <> 0 then
+                fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+
+        // M3 rounded achievable FTDI baud: H-series 230400 -> 230216 (matching libftdi, divisor 52.125)
+        match SerialConfig.createConfig 230400 SerialDataBits.Bits8 SerialParity.ParityNone SerialStopBits.Stop1 SerialFlowControl.FlowNone 64 64 with
+        | Error _ -> fails <- fails + 1
+        | Ok cfg230400 ->
+            match SerialCobsLink.buildHostFtdiProfile FtdiChip.FtdiFt232H FtdiChannel.FtdiChannelA cfg230400 2 with
+            | Ok fp230 ->
+                if (not fp230.HighSpeedClk) || fp230.BaseClockHz <> 12000000 || fp230.IntDivisor <> 52 || fp230.FracEighths <> 1 || fp230.ActualBaud <> 230216 || fp230.ErrorPermille > 1 then
+                    fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+
+        // Single-channel FT232R/FT232H reject Channel B; FT2232H accepts Channel B
+        match SerialCobsLink.buildHostFtdiProfile FtdiChip.FtdiFt232R FtdiChannel.FtdiChannelB cfg 2 with
+        | Error SerialError.InvalidConfig -> ()
+        | _ -> fails <- fails + 1
+        match SerialCobsLink.buildHostFtdiProfile FtdiChip.FtdiFt232H FtdiChannel.FtdiChannelB cfg 2 with
+        | Error SerialError.InvalidConfig -> ()
+        | _ -> fails <- fails + 1
+        match SerialCobsLink.buildHostFtdiProfile FtdiChip.FtdiFt2232H FtdiChannel.FtdiChannelB cfg 16 with
+        | Ok fp ->
+            if fp.Channel <> FtdiChannel.FtdiChannelB || fp.LatencyTimerMs <> 16 || not fp.HighSpeedClk || fp.IntDivisor <> 104 || fp.FracEighths <> 1 then
+                fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+
+        // Latency timer out-of-range rejected with InvalidConfig
+        match SerialCobsLink.buildHostFtdiProfile FtdiChip.FtdiFt232H FtdiChannel.FtdiChannelA cfg 0 with
+        | Error SerialError.InvalidConfig -> ()
+        | _ -> fails <- fails + 1
+        match SerialCobsLink.buildHostFtdiProfile FtdiChip.FtdiFt232H FtdiChannel.FtdiChannelA cfg 256 with
+        | Error SerialError.InvalidConfig -> ()
+        | _ -> fails <- fails + 1
+
+    // M3 low-rate FT232H (600 baud) selects 3 MHz base clock (divisor 5000) because 12 MHz / 600 > 16383
+    match SerialConfig.createConfig 600 SerialDataBits.Bits8 SerialParity.ParityNone SerialStopBits.Stop1 SerialFlowControl.FlowNone 64 64 with
+    | Error _ -> fails <- fails + 1
+    | Ok cfg600 ->
+        match SerialCobsLink.buildHostFtdiProfile FtdiChip.FtdiFt232H FtdiChannel.FtdiChannelA cfg600 4 with
+        | Ok fp600 ->
+            if fp600.HighSpeedClk || fp600.BaseClockHz <> 3000000 || fp600.IntDivisor <> 5000 || fp600.FracEighths <> 0 || fp600.ErrorPermille <> 0 then
+                fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+
+    // High-speed 12 Mbps FT232H vs FT232R rejection
+    match SerialConfig.createConfig 12000000 SerialDataBits.Bits8 SerialParity.ParityNone SerialStopBits.Stop1 SerialFlowControl.FlowNone 64 64 with
+    | Error _ -> fails <- fails + 1
+    | Ok cfg12m ->
+        match SerialCobsLink.buildHostFtdiProfile FtdiChip.FtdiFt232H FtdiChannel.FtdiChannelA cfg12m 1 with
+        | Ok fp ->
+            if not fp.HighSpeedClk || fp.IntDivisor <> 1 || fp.FracEighths <> 0 || fp.ActualBaud <> 12000000 || fp.ErrorPermille <> 0 then
+                fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+        match SerialCobsLink.buildHostFtdiProfile FtdiChip.FtdiFt232R FtdiChannel.FtdiChannelA cfg12m 1 with
+        | Error SerialError.UnsupportedBaud -> ()
+        | _ -> fails <- fails + 1
+
+    fails
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let f1 = testSerialConfigAndRing ()
+    let f2 = testMcuUartPump ()
+    let f3 = testMcuUsbCdcPump ()
+    let f4 = testSerialCobsLinkAndResync ()
+    let f5 = testHostDescriptors ()
+    let total = f1 + f2 + f3 + f4 + f5
+    if total = 0 then
+        Console.writeln $"LinkSerialTests: ALL PASSED (config={f1} uart={f2} usbcdc={f3} cobs_resync={f4} host={f5})"
+        0
+    else
+        Console.ewriteln $"LinkSerialTests: FAILED (config={f1} uart={f2} usbcdc={f3} cobs_resync={f4} host={f5})"
+        1

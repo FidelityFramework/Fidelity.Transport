@@ -1,0 +1,820 @@
+///{ Stratum 2B: Pure sans-IO IRQ/DMA-safe MCU UART RX/TX ring pump with explicit hardware
+     status flag decoders for Renesas EK-RA6M5 SCI SSR and Digilent Arty A7 AXI UARTLite
+     STAT_REG, RTS/CTS hardware flow control, exact fault-boundary tracking, hardware TX
+     readiness gating, and sticky Cursor.Fault propagation (Fidelity.Transport #8, TR-002..TR-005, TR-009).
+     100% Pure-NTU Zone A core: zero MMIO pointers, zero FFI, zero heap allocation in hot paths.
+}///
+module Fidelity.Transport.Link.Serial.McuUartPump
+
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Link.Serial.SerialConfig
+
+/// Target board UART peripheral profile.
+type UartProfile =
+    | ProfileEkRa6m5Sci = 0
+    | ProfileArtyA7UartLite = 1
+    | ProfileGenericUart = 2
+
+/// Decoded hardware status and modem-control line flags for one UART poll or IRQ sample.
+/// HwTxReady tracks immediate TX admission (SCI TDRE=1 or UARTLite TX_FIFO_FULL=0), distinct
+/// from HwTxEmpty (SCI TEND=1 or UARTLite TX_FIFO_EMPTY=1).
+type UartHwFlags : struct = {
+    HwRxReady: bool
+    HwTxReady: bool
+    HwTxEmpty: bool
+    HwOverrun: bool
+    HwFramingErr: bool
+    HwParityErr: bool
+    HwBreak: bool
+    HwCtsAsserted: bool
+    HwRtsAsserted: bool
+}
+
+/// Pure sans-IO MCU UART RX/TX ring pump state driving caller-owned RX and TX View<int> slabs.
+/// LatchedErrors is a 4-bit mask: bit0=Overrun, bit1=Framing, bit2=Parity, bit3=Break.
+/// FaultBoundaryDropCount records the exact number of pre-fault bytes sitting at the head of
+/// RxRing when the latest hardware fault occurred so framed resync never matches a stale 0x00.
+type McuUartState : struct = {
+    Profile: UartProfile
+    Config: SerialConfig
+    RxRing: SerialRingState
+    TxRing: SerialRingState
+    HwFlags: UartHwFlags
+    LatchedErrors: int
+    FaultBoundaryDropCount: int
+    RxBytesTotal: int
+    TxBytesTotal: int
+    DroppedRxBytes: int
+}
+    invariant (0 <= LatchedErrors && LatchedErrors <= 15 && 0 <= FaultBoundaryDropCount && FaultBoundaryDropCount <= 65536 && 0 <= RxBytesTotal && 0 <= TxBytesTotal && 0 <= DroppedRxBytes)
+
+/// Value-type result of clearing or consuming latched UART errors.
+type UartLatchResult : struct = {
+    PriorMask: int
+    State: McuUartState
+}
+
+/// Value-type result of single-byte RX IRQ ingestion.
+type UartRxByteResult : struct = {
+    State: McuUartState
+    Error: SerialError
+}
+
+/// Value-type result of single-byte TX IRQ dequeue.
+type UartTxByteResult : struct = {
+    Octet: int
+    State: McuUartState
+    Error: SerialError
+}
+
+/// Value-type result of bulk UART RX/TX burst transfer.
+type UartTransferResult : struct = {
+    Count: int
+    State: McuUartState
+    Error: SerialError
+}
+
+/// Value-type result of Cursor-mediated UART RX/TX transfer.
+type UartCursorResult : struct = {
+    Count: int
+    State: McuUartState
+    Cursor: Cursor
+    Error: SerialError
+}
+
+// ProofKernel Tier 2 guard: combining 4-bit error latch masks preserves the [0..15] invariant.
+prove tr_uart_latch_mask_bounds (a: int) (b: int) =
+    require (0 <= a && a <= 15 && 0 <= b && b <= 15)
+    let merged = a ||| b
+    ensure (0 <= merged && merged <= 15)
+
+// ProofKernel Tier 2 guard: fault-boundary purge discards all pre-fault queued bytes cleanly.
+prove tr_uart_fault_boundary_drop (rxCount: int) (preFaultCount: int) =
+    require (0 <= preFaultCount && preFaultCount <= rxCount && rxCount <= 65536)
+    let postFaultRemaining = rxCount - preFaultCount
+    ensure (0 <= postFaultRemaining && postFaultRemaining <= rxCount && postFaultRemaining + preFaultCount = rxCount)
+
+signature
+    val latchNone () : int
+    val latchOverrun () : int
+    val latchFraming () : int
+    val latchParity () : int
+    val latchBreak () : int
+    val sciSsrTdreBit () : int
+    val sciSsrRdrfBit () : int
+    val sciSsrOrerBit () : int
+    val sciSsrFerBit () : int
+    val sciSsrPerBit () : int
+    val sciSsrTendBit () : int
+    val uartLiteRxValidBit () : int
+    val uartLiteRxFullBit () : int
+    val uartLiteTxEmptyBit () : int
+    val uartLiteTxFullBit () : int
+    val uartLiteOverrunBit () : int
+    val uartLiteFrameErrBit () : int
+    val uartLiteParityErrBit () : int
+    val defaultHwFlags () : UartHwFlags
+    val decodeEkRa6m5SciSsr (ssr: int) (ctsAsserted: bool) (rtsAsserted: bool) (breakDetected: bool) : UartHwFlags
+    val ekRa6m5TxComplete (ssr: int) : bool
+    val decodeArtyA7StatReg (statReg: int) (ctsAsserted: bool) (rtsAsserted: bool) (breakDetected: bool) : UartHwFlags
+    val artyA7TxCanAccept (statReg: int) : bool
+    val createUartPump (profile: UartProfile) (cfg: SerialConfig) : Result<McuUartState, SerialError>
+    val updateHwFlags (st: McuUartState) (flags: UartHwFlags) : McuUartState
+    val setCtsAsserted (st: McuUartState) (ctsAsserted: bool) : McuUartState
+    val withRxRing (st: McuUartState) (nextRx: SerialRingState) : McuUartState
+    val hasLatchedError (st: McuUartState) : bool
+    val primaryLatchedError (latchMask: int) : SerialError
+    val clearLatchedErrors (st: McuUartState) : UartLatchResult
+    val consumeLatchedErrorForResync (st: McuUartState) : UartLatchResult
+    val onRxIrqByte (st: McuUartState) (rxBuf: View<int>) (rxByte: int) (flags: UartHwFlags) : UartRxByteResult
+    val onRxIrqBurst (st: McuUartState) (rxBuf: View<int>) (srcBytes: ReadOnlyView<int>) (srcOff: int) (count: int) (flags: UartHwFlags) : UartTransferResult
+    val nextTxIrqByte (st: McuUartState) (txBuf: ReadOnlyView<int>) : UartTxByteResult
+    val drainTxIrqBurst (st: McuUartState) (txBuf: ReadOnlyView<int>) (wireOut: View<int>) (outOff: int) (maxLen: int) : UartTransferResult
+    val readRxInto (st: McuUartState) (rxBuf: ReadOnlyView<int>) (dst: View<int>) (dstOff: int) (maxLen: int) : UartTransferResult
+    val readRxIntoWithCursor (st: McuUartState) (rxBuf: ReadOnlyView<int>) (dst: View<int>) (cur: Cursor) (maxLen: int) : UartCursorResult
+    val writeTxFrom (st: McuUartState) (txBuf: View<int>) (src: ReadOnlyView<int>) (srcOff: int) (len: int) : UartTransferResult
+    val writeTxFromWithCursor (st: McuUartState) (txBuf: View<int>) (src: ReadOnlyView<int>) (cur: Cursor) (len: int) : UartCursorResult
+end
+module McuUartPump : gradeZero =
+    let literal LATCH_NONE = 0
+    let literal LATCH_OVERRUN = 1
+    let literal LATCH_FRAMING = 2
+    let literal LATCH_PARITY = 4
+    let literal LATCH_BREAK = 8
+
+    // Renesas EK-RA6M5 SCI SSR register bits (Asynchronous Mode).
+    let literal SCI_SSR_TDRE = 0x80
+    let literal SCI_SSR_RDRF = 0x40
+    let literal SCI_SSR_ORER = 0x20
+    let literal SCI_SSR_FER = 0x10
+    let literal SCI_SSR_PER = 0x08
+    let literal SCI_SSR_TEND = 0x04
+
+    // Digilent Arty A7 AXI UARTLite STAT_REG bits (PG142 Table 2-6).
+    let literal UARTLITE_STAT_RX_VALID = 0x01
+    let literal UARTLITE_STAT_RX_FULL = 0x02
+    let literal UARTLITE_STAT_TX_EMPTY = 0x04
+    let literal UARTLITE_STAT_TX_FULL = 0x08
+    let literal UARTLITE_STAT_OVERRUN = 0x20
+    let literal UARTLITE_STAT_FRAME_ERR = 0x40
+    let literal UARTLITE_STAT_PARITY_ERR = 0x80
+
+    let literal MAX_COUNTER = 1073741824
+
+    let latchNone () : int = LATCH_NONE
+    let latchOverrun () : int = LATCH_OVERRUN
+    let latchFraming () : int = LATCH_FRAMING
+    let latchParity () : int = LATCH_PARITY
+    let latchBreak () : int = LATCH_BREAK
+
+    let sciSsrTdreBit () : int = SCI_SSR_TDRE
+    let sciSsrRdrfBit () : int = SCI_SSR_RDRF
+    let sciSsrOrerBit () : int = SCI_SSR_ORER
+    let sciSsrFerBit () : int = SCI_SSR_FER
+    let sciSsrPerBit () : int = SCI_SSR_PER
+    let sciSsrTendBit () : int = SCI_SSR_TEND
+
+    let uartLiteRxValidBit () : int = UARTLITE_STAT_RX_VALID
+    let uartLiteRxFullBit () : int = UARTLITE_STAT_RX_FULL
+    let uartLiteTxEmptyBit () : int = UARTLITE_STAT_TX_EMPTY
+    let uartLiteTxFullBit () : int = UARTLITE_STAT_TX_FULL
+    let uartLiteOverrunBit () : int = UARTLITE_STAT_OVERRUN
+    let uartLiteFrameErrBit () : int = UARTLITE_STAT_FRAME_ERR
+    let uartLiteParityErrBit () : int = UARTLITE_STAT_PARITY_ERR
+
+    let saturatingAdd (cur: int) (delta: int) : int =
+        require (0 <= cur && 0 <= delta)
+        ensure (fun r -> cur <= r && r >= 0)
+        if cur >= MAX_COUNTER then cur
+        elif delta <= MAX_COUNTER - cur then cur + delta
+        else MAX_COUNTER
+
+    let clampDropCount (v: int) : int =
+        ensure (fun r -> 0 <= r && r <= 65536)
+        if v < 0 then 0
+        elif v > 65536 then 65536
+        else v
+
+    let latchBitsFromFlags (flags: UartHwFlags) : int =
+        ensure (fun m -> 0 <= m && m <= 15)
+        let b0 = if flags.HwOverrun then LATCH_OVERRUN else 0
+        let b1 = if flags.HwFramingErr then LATCH_FRAMING else 0
+        let b2 = if flags.HwParityErr then LATCH_PARITY else 0
+        let b3 = if flags.HwBreak then LATCH_BREAK else 0
+        b0 + b1 + b2 + b3
+
+    let mergeLatches (existing: int) (added: int) : int =
+        require (0 <= existing && existing <= 15 && 0 <= added && added <= 15)
+        ensure (fun r -> 0 <= r && r <= 15)
+        let m = existing ||| added
+        if m >= 0 && m <= 15 then m else 15
+
+    let defaultHwFlags () : UartHwFlags =
+        {
+            HwRxReady = false
+            HwTxReady = true
+            HwTxEmpty = true
+            HwOverrun = false
+            HwFramingErr = false
+            HwParityErr = false
+            HwBreak = false
+            HwCtsAsserted = true
+            HwRtsAsserted = true
+        }
+
+    let decodeEkRa6m5SciSsr
+        (ssr: int)
+        (ctsAsserted: bool)
+        (rtsAsserted: bool)
+        (breakDetected: bool) : UartHwFlags =
+        {
+            HwRxReady = (ssr &&& SCI_SSR_RDRF) <> 0
+            HwTxReady = (ssr &&& SCI_SSR_TDRE) <> 0
+            HwTxEmpty = (ssr &&& SCI_SSR_TEND) <> 0
+            HwOverrun = (ssr &&& SCI_SSR_ORER) <> 0
+            HwFramingErr = (ssr &&& SCI_SSR_FER) <> 0
+            HwParityErr = (ssr &&& SCI_SSR_PER) <> 0
+            HwBreak = breakDetected
+            HwCtsAsserted = ctsAsserted
+            HwRtsAsserted = rtsAsserted
+        }
+
+    let ekRa6m5TxComplete (ssr: int) : bool =
+        (ssr &&& SCI_SSR_TEND) <> 0
+
+    let decodeArtyA7StatReg
+        (statReg: int)
+        (ctsAsserted: bool)
+        (rtsAsserted: bool)
+        (breakDetected: bool) : UartHwFlags =
+        {
+            HwRxReady = (statReg &&& UARTLITE_STAT_RX_VALID) <> 0
+            HwTxReady = (statReg &&& UARTLITE_STAT_TX_FULL) = 0
+            HwTxEmpty = (statReg &&& UARTLITE_STAT_TX_EMPTY) <> 0
+            HwOverrun = (statReg &&& UARTLITE_STAT_OVERRUN) <> 0
+            HwFramingErr = (statReg &&& UARTLITE_STAT_FRAME_ERR) <> 0
+            HwParityErr = (statReg &&& UARTLITE_STAT_PARITY_ERR) <> 0
+            HwBreak = breakDetected
+            HwCtsAsserted = ctsAsserted
+            HwRtsAsserted = rtsAsserted
+        }
+
+    let artyA7TxCanAccept (statReg: int) : bool =
+        (statReg &&& UARTLITE_STAT_TX_FULL) = 0
+
+    let isValidProfile (p: UartProfile) : bool =
+        p = UartProfile.ProfileEkRa6m5Sci
+        || p = UartProfile.ProfileArtyA7UartLite
+        || p = UartProfile.ProfileGenericUart
+
+    let createUartPump (profile: UartProfile) (cfg: SerialConfig) : Result<McuUartState, SerialError> =
+        if not (isValidProfile profile) then
+            Error SerialError.InvalidConfig
+        elif profile = UartProfile.ProfileArtyA7UartLite && cfg.StopBits <> SerialStopBits.Stop1 then
+            // AMD PG142 AXI UARTLite IP supports 1 stop bit only.
+            Error SerialError.InvalidConfig
+        elif profile = UartProfile.ProfileArtyA7UartLite && not (SerialConfig.isUartLiteStandardBaud cfg.BaudRate) then
+            Error SerialError.UnsupportedBaud
+        else
+            match SerialConfig.createRing cfg.RxRingCap, SerialConfig.createRing cfg.TxRingCap with
+            | Ok rxR, Ok txR ->
+                Ok {
+                    Profile = profile
+                    Config = cfg
+                    RxRing = rxR
+                    TxRing = txR
+                    HwFlags = defaultHwFlags ()
+                    LatchedErrors = LATCH_NONE
+                    FaultBoundaryDropCount = 0
+                    RxBytesTotal = 0
+                    TxBytesTotal = 0
+                    DroppedRxBytes = 0
+                }
+            | Error e, _ -> Error e
+            | _, Error e -> Error e
+
+    let withUpdatedRts (cfg: SerialConfig) (rxRing: SerialRingState) (flags: UartHwFlags) : UartHwFlags =
+        ensure (fun f ->
+            (cfg.FlowControl <> SerialFlowControl.FlowRtsCts)
+            || (rxRing.Count >= rxRing.Capacity)
+            || (f.HwRtsAsserted = true))
+        if cfg.FlowControl = SerialFlowControl.FlowRtsCts then
+            if rxRing.Count < rxRing.Capacity then
+                {
+                    HwRxReady = flags.HwRxReady
+                    HwTxReady = flags.HwTxReady
+                    HwTxEmpty = flags.HwTxEmpty
+                    HwOverrun = flags.HwOverrun
+                    HwFramingErr = flags.HwFramingErr
+                    HwParityErr = flags.HwParityErr
+                    HwBreak = flags.HwBreak
+                    HwCtsAsserted = flags.HwCtsAsserted
+                    HwRtsAsserted = true
+                }
+            else
+                {
+                    HwRxReady = flags.HwRxReady
+                    HwTxReady = flags.HwTxReady
+                    HwTxEmpty = flags.HwTxEmpty
+                    HwOverrun = flags.HwOverrun
+                    HwFramingErr = flags.HwFramingErr
+                    HwParityErr = flags.HwParityErr
+                    HwBreak = flags.HwBreak
+                    HwCtsAsserted = flags.HwCtsAsserted
+                    HwRtsAsserted = false
+                }
+        else
+            flags
+
+    let updateHwFlags (st: McuUartState) (flags: UartHwFlags) : McuUartState =
+        let newBits = latchBitsFromFlags flags
+        let merged = mergeLatches st.LatchedErrors newBits
+        let nextDrop =
+            if newBits <> LATCH_NONE then clampDropCount st.RxRing.Count
+            else st.FaultBoundaryDropCount
+        let nextFlags = withUpdatedRts st.Config st.RxRing flags
+        {
+            Profile = st.Profile
+            Config = st.Config
+            RxRing = st.RxRing
+            TxRing = st.TxRing
+            HwFlags = nextFlags
+            LatchedErrors = merged
+            FaultBoundaryDropCount = nextDrop
+            RxBytesTotal = st.RxBytesTotal
+            TxBytesTotal = st.TxBytesTotal
+            DroppedRxBytes = st.DroppedRxBytes
+        }
+
+    let setCtsAsserted (st: McuUartState) (ctsAsserted: bool) : McuUartState =
+        let nextFlags =
+            {
+                HwRxReady = st.HwFlags.HwRxReady
+                HwTxReady = st.HwFlags.HwTxReady
+                HwTxEmpty = st.HwFlags.HwTxEmpty
+                HwOverrun = st.HwFlags.HwOverrun
+                HwFramingErr = st.HwFlags.HwFramingErr
+                HwParityErr = st.HwFlags.HwParityErr
+                HwBreak = st.HwFlags.HwBreak
+                HwCtsAsserted = ctsAsserted
+                HwRtsAsserted = st.HwFlags.HwRtsAsserted
+            }
+        {
+            Profile = st.Profile
+            Config = st.Config
+            RxRing = st.RxRing
+            TxRing = st.TxRing
+            HwFlags = nextFlags
+            LatchedErrors = st.LatchedErrors
+            FaultBoundaryDropCount = st.FaultBoundaryDropCount
+            RxBytesTotal = st.RxBytesTotal
+            TxBytesTotal = st.TxBytesTotal
+            DroppedRxBytes = st.DroppedRxBytes
+        }
+
+    /// Centralized RX ring state replacement that recomputes RTS on every consumer RX transition.
+    let withRxRing (st: McuUartState) (nextRx: SerialRingState) : McuUartState =
+        let nextFlags = withUpdatedRts st.Config nextRx st.HwFlags
+        let nextDrop =
+            if nextRx.Count < st.FaultBoundaryDropCount then clampDropCount nextRx.Count
+            else st.FaultBoundaryDropCount
+        {
+            Profile = st.Profile
+            Config = st.Config
+            RxRing = nextRx
+            TxRing = st.TxRing
+            HwFlags = nextFlags
+            LatchedErrors = st.LatchedErrors
+            FaultBoundaryDropCount = nextDrop
+            RxBytesTotal = st.RxBytesTotal
+            TxBytesTotal = st.TxBytesTotal
+            DroppedRxBytes = st.DroppedRxBytes
+        }
+
+    let hasLatchedError (st: McuUartState) : bool =
+        ensure (fun b -> (b = true && st.LatchedErrors <> LATCH_NONE) || (b = false && st.LatchedErrors = LATCH_NONE))
+        if st.LatchedErrors <> LATCH_NONE then true else false
+
+    let primaryLatchedError (latchMask: int) : SerialError =
+        if (latchMask &&& LATCH_BREAK) <> 0 then SerialError.BreakDetected
+        elif (latchMask &&& LATCH_OVERRUN) <> 0 then SerialError.RxOverrun
+        elif (latchMask &&& LATCH_FRAMING) <> 0 then SerialError.FramingError
+        elif (latchMask &&& LATCH_PARITY) <> 0 then SerialError.ParityError
+        else SerialError.SerialOk
+
+    let clearLatchedErrors (st: McuUartState) : UartLatchResult =
+        ensure (fun res -> res.PriorMask = st.LatchedErrors && res.State.LatchedErrors = LATCH_NONE && res.State.FaultBoundaryDropCount = 0)
+        let cleared =
+            {
+                Profile = st.Profile
+                Config = st.Config
+                RxRing = st.RxRing
+                TxRing = st.TxRing
+                HwFlags = st.HwFlags
+                LatchedErrors = LATCH_NONE
+                FaultBoundaryDropCount = 0
+                RxBytesTotal = st.RxBytesTotal
+                TxBytesTotal = st.TxBytesTotal
+                DroppedRxBytes = st.DroppedRxBytes
+            }
+        { PriorMask = st.LatchedErrors; State = cleared }
+
+    let withClearedFaultAndRxRing
+        (st: McuUartState)
+        (purgedRx: SerialRingState)
+        (nextFlags: UartHwFlags) : McuUartState =
+        ensure (fun s ->
+            s.LatchedErrors = LATCH_NONE
+            && s.FaultBoundaryDropCount = 0
+            && s.RxRing = purgedRx)
+        {
+            Profile = st.Profile
+            Config = st.Config
+            RxRing = purgedRx
+            TxRing = st.TxRing
+            HwFlags = nextFlags
+            LatchedErrors = LATCH_NONE
+            FaultBoundaryDropCount = 0
+            RxBytesTotal = st.RxBytesTotal
+            TxBytesTotal = st.TxBytesTotal
+            DroppedRxBytes = st.DroppedRxBytes
+        }
+
+    /// Clears latched hardware errors, purges all queued pre-fault RX bytes up to the exact
+    /// fault boundary (FaultBoundaryDropCount), and immediately recomputes RTS.
+    /// Guarantees framed resynchronization only matches a 0x00 delimiter strictly after the fault.
+    let consumeLatchedErrorForResync (st: McuUartState) : UartLatchResult =
+        ensure (fun res ->
+            res.PriorMask = st.LatchedErrors
+            && res.State.LatchedErrors = LATCH_NONE
+            && res.State.FaultBoundaryDropCount = 0
+            && res.State.RxRing.Capacity = st.RxRing.Capacity
+            && res.State.RxRing.Tail = st.RxRing.Tail
+            && (st.FaultBoundaryDropCount < st.RxRing.Count || res.State.RxRing.Count = 0)
+            && (st.FaultBoundaryDropCount < st.RxRing.Count || res.State.RxRing.Head = st.RxRing.Tail)
+            && (st.FaultBoundaryDropCount >= st.RxRing.Count || res.State.RxRing.Count = st.RxRing.Count - st.FaultBoundaryDropCount)
+            && (st.FaultBoundaryDropCount >= st.RxRing.Count || st.RxRing.Head + st.FaultBoundaryDropCount >= st.RxRing.Capacity || res.State.RxRing.Head = st.RxRing.Head + st.FaultBoundaryDropCount)
+            && (st.FaultBoundaryDropCount >= st.RxRing.Count || st.RxRing.Head + st.FaultBoundaryDropCount < st.RxRing.Capacity || res.State.RxRing.Head = st.RxRing.Head + st.FaultBoundaryDropCount - st.RxRing.Capacity))
+        if st.FaultBoundaryDropCount >= st.RxRing.Count then
+            let purgedRx = SerialConfig.discardBytesAll st.RxRing
+            let nextFlags = withUpdatedRts st.Config purgedRx st.HwFlags
+            let cleared = withClearedFaultAndRxRing st purgedRx nextFlags
+            { PriorMask = st.LatchedErrors; State = cleared }
+        elif st.RxRing.Head + st.FaultBoundaryDropCount < st.RxRing.Capacity then
+            let purgedRx = SerialConfig.discardBytesNoWrap st.RxRing st.FaultBoundaryDropCount
+            let nextFlags = withUpdatedRts st.Config purgedRx st.HwFlags
+            let cleared = withClearedFaultAndRxRing st purgedRx nextFlags
+            { PriorMask = st.LatchedErrors; State = cleared }
+        else
+            let purgedRx = SerialConfig.discardBytesWrap st.RxRing st.FaultBoundaryDropCount
+            let nextFlags = withUpdatedRts st.Config purgedRx st.HwFlags
+            let cleared = withClearedFaultAndRxRing st purgedRx nextFlags
+            { PriorMask = st.LatchedErrors; State = cleared }
+
+    /// Processes a single RX IRQ/DMA byte sample with hardware status flags.
+    /// Latches hardware errors (Break, Overrun, Framing, Parity) without enqueueing corrupt bytes,
+    /// records the exact FaultBoundaryDropCount at the fault instant, validates octet range [0..255],
+    /// and latches RxOverrun cleanly if the RX ring is saturated.
+    let onRxIrqByte
+        (st: McuUartState)
+        (rxBuf: View<int>)
+        (rxByte: int)
+        (flags: UartHwFlags) : UartRxByteResult =
+        let hwBits = latchBitsFromFlags flags
+        let mergedLatch = mergeLatches st.LatchedErrors hwBits
+        if hwBits <> LATCH_NONE then
+            let errOut = primaryLatchedError hwBits
+            let nextFlags = withUpdatedRts st.Config st.RxRing flags
+            let stErr =
+                {
+                    Profile = st.Profile
+                    Config = st.Config
+                    RxRing = st.RxRing
+                    TxRing = st.TxRing
+                    HwFlags = nextFlags
+                    LatchedErrors = mergedLatch
+                    FaultBoundaryDropCount = clampDropCount st.RxRing.Count
+                    RxBytesTotal = st.RxBytesTotal
+                    TxBytesTotal = st.TxBytesTotal
+                    DroppedRxBytes = saturatingAdd st.DroppedRxBytes 1
+                }
+            { State = stErr; Error = errOut }
+        elif not flags.HwRxReady then
+            let nextFlags = withUpdatedRts st.Config st.RxRing flags
+            let stIdle =
+                {
+                    Profile = st.Profile
+                    Config = st.Config
+                    RxRing = st.RxRing
+                    TxRing = st.TxRing
+                    HwFlags = nextFlags
+                    LatchedErrors = mergedLatch
+                    FaultBoundaryDropCount = st.FaultBoundaryDropCount
+                    RxBytesTotal = st.RxBytesTotal
+                    TxBytesTotal = st.TxBytesTotal
+                    DroppedRxBytes = st.DroppedRxBytes
+                }
+            { State = stIdle; Error = SerialError.WouldBlock }
+        else
+            let pushRes = SerialConfig.pushByte st.RxRing rxBuf rxByte SerialError.RxOverrun
+            let nextRx = pushRes.Ring
+            let nextFlags = withUpdatedRts st.Config nextRx flags
+            if pushRes.Error = SerialError.RxOverrun then
+                let latchWithOverrun = mergeLatches mergedLatch LATCH_OVERRUN
+                let stOver =
+                    {
+                        Profile = st.Profile
+                        Config = st.Config
+                        RxRing = nextRx
+                        TxRing = st.TxRing
+                        HwFlags = nextFlags
+                        LatchedErrors = latchWithOverrun
+                        FaultBoundaryDropCount = clampDropCount nextRx.Count
+                        RxBytesTotal = st.RxBytesTotal
+                        TxBytesTotal = st.TxBytesTotal
+                        DroppedRxBytes = saturatingAdd st.DroppedRxBytes 1
+                    }
+                { State = stOver; Error = SerialError.RxOverrun }
+            elif pushRes.Error <> SerialError.SerialOk then
+                let stBad =
+                    {
+                        Profile = st.Profile
+                        Config = st.Config
+                        RxRing = nextRx
+                        TxRing = st.TxRing
+                        HwFlags = nextFlags
+                        LatchedErrors = mergedLatch
+                        FaultBoundaryDropCount = st.FaultBoundaryDropCount
+                        RxBytesTotal = st.RxBytesTotal
+                        TxBytesTotal = st.TxBytesTotal
+                        DroppedRxBytes = st.DroppedRxBytes
+                    }
+                { State = stBad; Error = pushRes.Error }
+            else
+                let stOk =
+                    {
+                        Profile = st.Profile
+                        Config = st.Config
+                        RxRing = nextRx
+                        TxRing = st.TxRing
+                        HwFlags = nextFlags
+                        LatchedErrors = mergedLatch
+                        FaultBoundaryDropCount = st.FaultBoundaryDropCount
+                        RxBytesTotal = saturatingAdd st.RxBytesTotal 1
+                        TxBytesTotal = st.TxBytesTotal
+                        DroppedRxBytes = st.DroppedRxBytes
+                    }
+                { State = stOk; Error = SerialError.SerialOk }
+
+    /// Ingests a DMA/FIFO burst of RX octets. If RX ring saturates mid-burst, latches RxOverrun,
+    /// records the exact FaultBoundaryDropCount, accounts for dropped octets, and never writes OOB.
+    let onRxIrqBurst
+        (st: McuUartState)
+        (rxBuf: View<int>)
+        (srcBytes: ReadOnlyView<int>)
+        (srcOff: int)
+        (count: int)
+        (flags: UartHwFlags) : UartTransferResult =
+        if View.length rxBuf < st.RxRing.Capacity then
+            { Count = 0; State = st; Error = SerialError.InvalidLayout }
+        elif srcOff < 0 || count < 0 || srcOff > View.length srcBytes || count > View.length srcBytes - srcOff then
+            { Count = 0; State = st; Error = SerialError.InvalidLayout }
+        elif count = 0 then
+            let stUpd = updateHwFlags st flags
+            let hwBits = latchBitsFromFlags flags
+            if hwBits <> LATCH_NONE then
+                { Count = 0; State = stUpd; Error = primaryLatchedError hwBits }
+            else
+                { Count = 0; State = stUpd; Error = SerialError.SerialOk }
+        else
+            let hwBits = latchBitsFromFlags flags
+            if hwBits <> LATCH_NONE then
+                let mergedLatch = mergeLatches st.LatchedErrors hwBits
+                let stErr =
+                    {
+                        Profile = st.Profile
+                        Config = st.Config
+                        RxRing = st.RxRing
+                        TxRing = st.TxRing
+                        HwFlags = withUpdatedRts st.Config st.RxRing flags
+                        LatchedErrors = mergedLatch
+                        FaultBoundaryDropCount = clampDropCount st.RxRing.Count
+                        RxBytesTotal = st.RxBytesTotal
+                        TxBytesTotal = st.TxBytesTotal
+                        DroppedRxBytes = saturatingAdd st.DroppedRxBytes count
+                    }
+                { Count = 0; State = stErr; Error = primaryLatchedError hwBits }
+            else
+                let mutable curSt = st
+                let mutable enqueued = 0
+                let mutable i = 0
+                let mutable firstErr = SerialError.SerialOk
+                while i < count do
+                    let stepRes = onRxIrqByte curSt rxBuf srcBytes.[srcOff + i] flags
+                    curSt <- stepRes.State
+                    if stepRes.Error = SerialError.SerialOk then
+                        enqueued <- enqueued + 1
+                    else
+                        if firstErr = SerialError.SerialOk then
+                            firstErr <- stepRes.Error
+                    i <- i + 1
+                { Count = enqueued; State = curSt; Error = firstErr }
+
+    /// Pops the next TX byte for UART TX IRQ/FIFO.
+    /// Enforces BOTH hardware TX readiness (HwTxReady: SCI TDRE=1 or UARTLite TX_FIFO_FULL=0)
+    /// AND FlowRtsCts CTS assertion before popping, returning WouldBlock without dropping bytes.
+    let nextTxIrqByte
+        (st: McuUartState)
+        (txBuf: ReadOnlyView<int>) : UartTxByteResult =
+        ensure (fun res ->
+            (res.Error = SerialError.SerialOk || res.Octet = -1)
+            && (res.Error <> SerialError.SerialOk || 0 <= res.Octet)
+            && (res.Error <> SerialError.SerialOk || res.Octet <= 255)
+            && (res.Error <> SerialError.SerialOk || (0 <= st.TxRing.Head && st.TxRing.Head < View.length txBuf && res.Octet = (txBuf.[st.TxRing.Head] &&& 255)))
+            && (res.Error <> SerialError.InvalidLayout || View.length txBuf < st.TxRing.Capacity)
+            && (res.Error = SerialError.SerialOk || res.State.TxRing.Count = st.TxRing.Count)
+            && (res.Error = SerialError.SerialOk || res.State.TxRing.Head = st.TxRing.Head)
+            && (res.Error = SerialError.SerialOk || res.State.TxRing.Tail = st.TxRing.Tail)
+            && (res.Error <> SerialError.SerialOk || res.State.TxRing.Count = st.TxRing.Count - 1)
+            && (res.Error <> SerialError.SerialOk || res.State.TxRing.Tail = st.TxRing.Tail)
+            && (res.Error <> SerialError.SerialOk || res.State.TxRing.Head = ((st.TxRing.Head + 1) &&& st.TxRing.Mask))
+            && (st.HwFlags.HwTxReady = true || res.Error = SerialError.InvalidLayout || res.Error = SerialError.WouldBlock)
+            && (st.Config.FlowControl <> SerialFlowControl.FlowRtsCts || st.HwFlags.HwCtsAsserted = true || res.Error = SerialError.InvalidLayout || res.Error = SerialError.WouldBlock)
+            && (st.TxRing.Count > 0 || res.Error = SerialError.InvalidLayout || res.Error = SerialError.WouldBlock)
+            && (st.HwFlags.HwTxReady <> true || st.Config.FlowControl = SerialFlowControl.FlowRtsCts || st.TxRing.Count = 0 || res.Error = SerialError.InvalidLayout || res.Error = SerialError.SerialOk)
+            && (st.HwFlags.HwTxReady <> true || st.HwFlags.HwCtsAsserted <> true || st.TxRing.Count = 0 || res.Error = SerialError.InvalidLayout || res.Error = SerialError.SerialOk))
+        if View.length txBuf < st.TxRing.Capacity then
+            { Octet = -1; State = st; Error = SerialError.InvalidLayout }
+        elif st.HwFlags.HwTxReady <> true then
+            { Octet = -1; State = st; Error = SerialError.WouldBlock }
+        elif st.TxRing.Count <= 0 then
+            { Octet = -1; State = st; Error = SerialError.WouldBlock }
+        elif st.Config.FlowControl = SerialFlowControl.FlowRtsCts then
+            if st.HwFlags.HwCtsAsserted <> true then
+                { Octet = -1; State = st; Error = SerialError.WouldBlock }
+            else
+                let popRes = SerialConfig.popByteChecked st.TxRing txBuf
+                let stNext =
+                    {
+                        Profile = st.Profile
+                        Config = st.Config
+                        RxRing = st.RxRing
+                        TxRing = popRes.Ring
+                        HwFlags = st.HwFlags
+                        LatchedErrors = st.LatchedErrors
+                        FaultBoundaryDropCount = st.FaultBoundaryDropCount
+                        RxBytesTotal = st.RxBytesTotal
+                        TxBytesTotal = saturatingAdd st.TxBytesTotal 1
+                        DroppedRxBytes = st.DroppedRxBytes
+                    }
+                { Octet = popRes.Octet; State = stNext; Error = SerialError.SerialOk }
+        else
+            let popRes = SerialConfig.popByteChecked st.TxRing txBuf
+            let stNext =
+                {
+                    Profile = st.Profile
+                    Config = st.Config
+                    RxRing = st.RxRing
+                    TxRing = popRes.Ring
+                    HwFlags = st.HwFlags
+                    LatchedErrors = st.LatchedErrors
+                    FaultBoundaryDropCount = st.FaultBoundaryDropCount
+                    RxBytesTotal = st.RxBytesTotal
+                    TxBytesTotal = saturatingAdd st.TxBytesTotal 1
+                    DroppedRxBytes = st.DroppedRxBytes
+                }
+            { Octet = popRes.Octet; State = stNext; Error = SerialError.SerialOk }
+
+    /// Drains up to maxLen TX octets into a hardware TX FIFO or wire buffer, enforcing both
+    /// hardware TX readiness (HwTxReady) and FlowRtsCts CTS gating.
+    let drainTxIrqBurst
+        (st: McuUartState)
+        (txBuf: ReadOnlyView<int>)
+        (wireOut: View<int>)
+        (outOff: int)
+        (maxLen: int) : UartTransferResult =
+        ensure (fun res ->
+            0 <= res.Count
+            && (res.Error <> SerialError.WouldBlock || res.Count = 0))
+        if View.length txBuf < st.TxRing.Capacity then
+            { Count = 0; State = st; Error = SerialError.InvalidLayout }
+        elif outOff < 0 || maxLen < 0 || outOff > View.length wireOut || maxLen > View.length wireOut - outOff then
+            { Count = 0; State = st; Error = SerialError.InvalidLayout }
+        elif not st.HwFlags.HwTxReady then
+            { Count = 0; State = st; Error = SerialError.WouldBlock }
+        elif st.Config.FlowControl = SerialFlowControl.FlowRtsCts && not st.HwFlags.HwCtsAsserted then
+            { Count = 0; State = st; Error = SerialError.WouldBlock }
+        elif maxLen = 0 || st.TxRing.Count = 0 then
+            { Count = 0; State = st; Error = SerialError.SerialOk }
+        else
+            let dr = SerialConfig.drainToView st.TxRing txBuf wireOut outOff maxLen
+            let nextTxTotal = if dr.Count > 0 then saturatingAdd st.TxBytesTotal dr.Count else st.TxBytesTotal
+            let stNext =
+                {
+                    Profile = st.Profile
+                    Config = st.Config
+                    RxRing = st.RxRing
+                    TxRing = dr.Ring
+                    HwFlags = st.HwFlags
+                    LatchedErrors = st.LatchedErrors
+                    FaultBoundaryDropCount = st.FaultBoundaryDropCount
+                    RxBytesTotal = st.RxBytesTotal
+                    TxBytesTotal = nextTxTotal
+                    DroppedRxBytes = st.DroppedRxBytes
+                }
+            if dr.Error = SerialError.WouldBlock then
+                { Count = 0; State = st; Error = SerialError.WouldBlock }
+            else
+                { Count = dr.Count; State = stNext; Error = dr.Error }
+
+    let readRxInto
+        (st: McuUartState)
+        (rxBuf: ReadOnlyView<int>)
+        (dst: View<int>)
+        (dstOff: int)
+        (maxLen: int) : UartTransferResult =
+        let dr = SerialConfig.drainToView st.RxRing rxBuf dst dstOff maxLen
+        let remDrop = if st.FaultBoundaryDropCount > dr.Count then st.FaultBoundaryDropCount - dr.Count else 0
+        let stBase = withRxRing st dr.Ring
+        let stNext =
+            {
+                Profile = stBase.Profile
+                Config = stBase.Config
+                RxRing = stBase.RxRing
+                TxRing = stBase.TxRing
+                HwFlags = stBase.HwFlags
+                LatchedErrors = stBase.LatchedErrors
+                FaultBoundaryDropCount = clampDropCount remDrop
+                RxBytesTotal = stBase.RxBytesTotal
+                TxBytesTotal = stBase.TxBytesTotal
+                DroppedRxBytes = stBase.DroppedRxBytes
+            }
+        { Count = dr.Count; State = stNext; Error = dr.Error }
+
+    let readRxIntoWithCursor
+        (st: McuUartState)
+        (rxBuf: ReadOnlyView<int>)
+        (dst: View<int>)
+        (cur: Cursor)
+        (maxLen: int) : UartCursorResult =
+        let dr = SerialConfig.drainToViewWithCursor st.RxRing rxBuf dst cur maxLen
+        let remDrop = if st.FaultBoundaryDropCount > dr.Count then st.FaultBoundaryDropCount - dr.Count else 0
+        let stBase = withRxRing st dr.Ring
+        let stNext =
+            {
+                Profile = stBase.Profile
+                Config = stBase.Config
+                RxRing = stBase.RxRing
+                TxRing = stBase.TxRing
+                HwFlags = stBase.HwFlags
+                LatchedErrors = stBase.LatchedErrors
+                FaultBoundaryDropCount = clampDropCount remDrop
+                RxBytesTotal = stBase.RxBytesTotal
+                TxBytesTotal = stBase.TxBytesTotal
+                DroppedRxBytes = stBase.DroppedRxBytes
+            }
+        { Count = dr.Count; State = stNext; Cursor = dr.Cursor; Error = dr.Error }
+
+    let writeTxFrom
+        (st: McuUartState)
+        (txBuf: View<int>)
+        (src: ReadOnlyView<int>)
+        (srcOff: int)
+        (len: int) : UartTransferResult =
+        let pr = SerialConfig.pushFromView st.TxRing txBuf src srcOff len SerialError.TxFull
+        let stNext =
+            {
+                Profile = st.Profile
+                Config = st.Config
+                RxRing = st.RxRing
+                TxRing = pr.Ring
+                HwFlags = st.HwFlags
+                LatchedErrors = st.LatchedErrors
+                FaultBoundaryDropCount = st.FaultBoundaryDropCount
+                RxBytesTotal = st.RxBytesTotal
+                TxBytesTotal = st.TxBytesTotal
+                DroppedRxBytes = st.DroppedRxBytes
+            }
+        { Count = pr.Count; State = stNext; Error = pr.Error }
+
+    let writeTxFromWithCursor
+        (st: McuUartState)
+        (txBuf: View<int>)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor)
+        (len: int) : UartCursorResult =
+        let pr = SerialConfig.pushFromViewWithCursor st.TxRing txBuf src cur len SerialError.TxFull
+        let stNext =
+            {
+                Profile = st.Profile
+                Config = st.Config
+                RxRing = st.RxRing
+                TxRing = pr.Ring
+                HwFlags = st.HwFlags
+                LatchedErrors = st.LatchedErrors
+                FaultBoundaryDropCount = st.FaultBoundaryDropCount
+                RxBytesTotal = st.RxBytesTotal
+                TxBytesTotal = st.TxBytesTotal
+                DroppedRxBytes = st.DroppedRxBytes
+            }
+        { Count = pr.Count; State = stNext; Cursor = pr.Cursor; Error = pr.Error }
