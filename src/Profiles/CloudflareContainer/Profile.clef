@@ -1,14 +1,2809 @@
-///{ Stratum 7 anchor: Fidelity.Transport.Profile.CloudflareContainer (Fidelity.Transport #1, TR-002, TR-003, TR-005, TR-013).
-     Defines stratum identity constants only; zero placeholder success paths.
+// SPDX-License-Identifier: Apache-2.0
+///{ Stratum 7: Fidelity.Transport.Profile.CloudflareContainer (Fidelity.Transport #30, #39 slice 5/6,
+     TR-002, TR-003, TR-005, TR-013, TR-024, TR-025).
+     Apache-2.0 Pure-NTU bidirectional Cloudflare Containers linux/amd64 profile wiring all five
+     Cloudflare Container I/O patterns:
+       1. Inbound HTTP/1.1 & HTTP/2 + gRPC / gRPC-Web / ConnectRPC + ContainerLifecycle readiness/liveness
+          (/healthz, /readyz, 503 when unready/draining) + SignalFdDrain SIGTERM graceful drain with
+          gateway-emitted RFC 9113 GOAWAY(last_stream_id) (explicit PreferIoUring vs PollOnlyExplicit
+          mode with zero silent fallback on seccomp EPERM).
+       2. Bidirectional WebSocket BAREWire channels (RFC 6455 HTTP/1.1 Upgrade and RFC 8441 Extended
+          CONNECT on HTTP/2) for Cloudflare Durable Objects with DO Hibernation attachment serialization,
+          preserved durable-commit/replay continuity across incarnation transitions, and strict
+          transport-vs-durable-admission commit separation.
+       3. Outbound R2 object storage streaming (AWS Signature Version 4 AWS4-HMAC-SHA256 signing &
+          verification via Fidelity.Cryptography Sha256/HmacSha256, S3 UploadPart + ClientStreamingMultipart
+          MultipartBody, and exact bounded Range reads) over Http/Client.
+       4. Outbound D1, KV, and Queues control/data APIs (authoritative ALPN derived from EnabledAlpnMask,
+          HTTP/2 multiplexed client + ConnectRPC / JSON / BAREWire payloads, unconditional TR-024 D1
+          /query retry prohibition, and RFC 9110 Retry-After 429/503 backoff policy) over Http/Client.
+       5. Strict Post-Quantum TLS 1.3 (X25519MLKEM768 / ML-KEM-768 / ML-KEM-1024 + ML-DSA-65 /
+          ML-DSA-87 / FN-DSA-512 / FN-DSA-1024 + CloudEdgeFnDsaAnchor / PLANTS MTC bound directly to
+          cfg.VerifyMode and cfg.PreferredSigScheme) failing closed on classical-only TLS peers.
+     Strictly excludes Link/, Local/, Net/UnikernelIp, Net/Tls/HostTls, Quic/, Protocols/Moq,
+     Farscape, [<FidelityExtern>], [link], Libssl, SafeSSL, and ITransport. Signature-sealed gradeZero.
 }///
 module Fidelity.Transport.Profile.CloudflareContainer.Profile
+
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Hash.Sha256
+open Fidelity.Cryptography.Mac.HmacSha256
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Contracts.Lifecycle
+open Fidelity.Transport.Framing.BareEnvelopeFramer
+open Fidelity.Transport.Net.Sockets.SocketTypes
+open Fidelity.Transport.Net.Sockets.IoUringReactor
+open Fidelity.Transport.Net.Sockets.PollReactor
+open Fidelity.Transport.Net.Sockets.SignalFdDrain
+open Fidelity.Transport.Net.Tls.Contracts.TlsContracts
+open Fidelity.Transport.Net.Tls.Native.PqTrustAnchors
+open Fidelity.Transport.Net.Tls.Native.TlsHandshake
+open Fidelity.Transport.Http.Core.HttpTypes
+open Fidelity.Transport.Http.Core.UtcClock
+open Fidelity.Transport.Http.Core.RespSpan
+open Fidelity.Transport.Http.Http2.HpackCodec
+open Fidelity.Transport.Http.Http2.H2Connection
+open Fidelity.Transport.Http.WebSocket.WsTypes
+open Fidelity.Transport.Http.WebSocket.WsHandshake
+open Fidelity.Transport.Http.WebSocket.WsChannels
+open Fidelity.Transport.Http.Grpc.GrpcWebAndConnect
+open Fidelity.Transport.Http.Server.ServerHandles
+open Fidelity.Transport.Http.Server.ServerAlpn
+open Fidelity.Transport.Http.Server.ContainerLifecycle
+open Fidelity.Transport.Http.Client.HttpClientTypes
+open Fidelity.Transport.Http.Client.RetryPolicy
+open Fidelity.Transport.Http.Client.HttpClient
 
 let literal STRATUM_LAYER = 7
 let literal STRATUM_ID = 701
 let literal PROFILE_ID = 701
 let literal ALLOWS_NETWORK_CLOSURE = true
 
-// ProofKernel Tier 2 guard: one-way stratum DAG ordering and identity bounds.
-prove tr_fidelity_transport_profile_cloudflare_container_layer_bounds (depLayer: int) (layer: int) (sid: int) =
-    require (0 <= depLayer && depLayer <= 7 && layer = 7 && sid = 701)
-    ensure (depLayer <= layer && layer = 7 && sid >= 700 && sid < 800)
+let literal CF_DEFAULT_WORKERS = 2
+let literal CF_DEFAULT_PBUF_RING = 64
+let literal CF_DEFAULT_TX_SLABS = 64
+let literal CF_DEFAULT_POLL_MAX_FDS = 512
+let literal CF_DEFAULT_POLL_TIMEOUT_MS = 50
+let literal CF_DEFAULT_MAX_CONNS = 512
+let literal CF_DEFAULT_MAX_H2_STREAMS = 64
+let literal CF_DEFAULT_DRAIN_WINDOW_MS = 15000
+let literal CF_MAX_DRAIN_WINDOW_MS = 300000
+let literal CF_DEFAULT_MAX_BARE_FRAME = 16384
+let literal CF_DEFAULT_MAX_DO_SESSIONS = 256
+let literal CF_DEFAULT_POOL_SLOTS = 64
+let literal CF_DEFAULT_MAX_RETRIES = 3
+let literal CF_DEFAULT_MAX_RETRY_DELAY_MS = 30000
+let literal MAX_GATEWAY_H2_CONNS = 16
+
+/// Explicit kernel socket reactor mode for Cloudflare Containers (zero silent fallback).
+/// PreferIoUring requires io_uring_setup to succeed and fails closed with SeccompIoUringRestricted
+/// on EPERM; PollOnlyExplicit explicitly selects portable PollReactor.
+type ContainerReactorMode =
+    | PreferIoUring = 1
+    | PollOnlyExplicit = 2
+
+/// Closed structured setup and runtime transition error taxonomy (zero silent fallback).
+type ContainerSetupError =
+    | SeccompIoUringRestricted
+    | ReactorModeMismatch
+    | ReactorSocketFailure of SocketError
+    | ReactorConfigInvalid of FaultKind
+    | LifecycleTransitionFailed of ServerError
+    | GoawayEmitFailed of H2ErrorCode
+
+/// Static capability descriptor for the Stratum 7 CloudflareContainer profile.
+type CloudflareContainerCapabilities : struct = {
+    ProfileId: int
+    StratumLayer: int
+    StrictPqOnly: bool
+    AllowsHostTls: bool
+    AllowsUnikernelIp: bool
+    AllowsQuic: bool
+    AllowsMoq: bool
+    AllowsLocalIpc: bool
+    AllowsLinkSerialRadio: bool
+    SupportsIoUring: bool
+    SupportsPoll: bool
+    SupportsSignalFdDrain: bool
+    SupportsHttp11: bool
+    SupportsHttp2: bool
+    SupportsWebSocket: bool
+    SupportsGrpcConnectRpc: bool
+    SupportsHttpClient: bool
+    SupportsSigV4R2: bool
+    SupportsDoHibernation: bool
+    MaxConnectionsLimit: int
+    MaxConcurrentH2StreamsLimit: int
+    MaxDrainWindowMsLimit: int
+}
+    invariant (
+        ProfileId = 701
+        && StratumLayer = 7
+        && MaxConnectionsLimit = 4096
+        && MaxConcurrentH2StreamsLimit = 128
+        && MaxDrainWindowMsLimit = 300000
+    )
+
+/// Single-authority bounded configuration for CloudflareContainer enforcing strict PQ TLS 1.3,
+/// HTTP/1.1 + HTTP/2 ALPN selection via EnabledAlpnMask (bit 0 = http/1.1, bit 1 = h2; zero
+/// redundant mirror booleans), explicit reactor mode (zero silent fallback), and bounded drain/DO/pool limits.
+type CloudflareContainerConfig : struct = {
+    ReactorMode: ContainerReactorMode
+    WorkerCount: int
+    PbufRingSize: int
+    TxSlabCount: int
+    PollMaxFds: int
+    PollMaxTimeoutMs: int
+    MaxConnections: int
+    MaxConcurrentH2Streams: int
+    DrainGraceWindowMs: int
+    PreferredGroup: PqGroup
+    PreferredSigScheme: PqSigScheme
+    CipherSuite: TlsCipherSuite
+    VerifyMode: TlsVerifyMode
+    EnabledAlpnMask: int
+    MaxBareFrameBytes: int
+    MaxDoHibernationSessions: int
+    MaxOutboundPoolSlots: int
+    MaxOutboundRetries: int
+    MaxRetryDelayMs: int
+}
+    invariant (
+        (ReactorMode = ContainerReactorMode.PreferIoUring
+         || ReactorMode = ContainerReactorMode.PollOnlyExplicit)
+        && 1 <= WorkerCount && WorkerCount <= 256
+        && (PbufRingSize = 16 || PbufRingSize = 32 || PbufRingSize = 64 || PbufRingSize = 128
+            || PbufRingSize = 256 || PbufRingSize = 512 || PbufRingSize = 1024
+            || PbufRingSize = 2048 || PbufRingSize = 4096)
+        && 1 <= TxSlabCount && TxSlabCount <= 1024
+        && 1 <= PollMaxFds && PollMaxFds <= 4096
+        && 0 <= PollMaxTimeoutMs && PollMaxTimeoutMs <= 3600000
+        && 1 <= MaxConnections && MaxConnections <= 4096
+        && 1 <= MaxConcurrentH2Streams && MaxConcurrentH2Streams <= 128
+        && 1 <= DrainGraceWindowMs && DrainGraceWindowMs <= 300000
+        && (PreferredGroup = PqGroup.GroupX25519MlKem768
+            || PreferredGroup = PqGroup.GroupMlKem768
+            || PreferredGroup = PqGroup.GroupMlKem1024)
+        && (PreferredSigScheme = PqSigScheme.SigMlDsa65
+            || PreferredSigScheme = PqSigScheme.SigMlDsa87
+            || PreferredSigScheme = PqSigScheme.SigFnDsa512
+            || PreferredSigScheme = PqSigScheme.SigFnDsa1024)
+        && (CipherSuite = TlsCipherSuite.TlsAes256GcmSha384
+            || CipherSuite = TlsCipherSuite.TlsAes128GcmSha256
+            || CipherSuite = TlsCipherSuite.TlsChaCha20Poly1305Sha256)
+        && 1 <= EnabledAlpnMask && EnabledAlpnMask <= 3
+        && 24 <= MaxBareFrameBytes && MaxBareFrameBytes <= 65536
+        && 1 <= MaxDoHibernationSessions && MaxDoHibernationSessions <= 4096
+        && 1 <= MaxOutboundPoolSlots && MaxOutboundPoolSlots <= 1024
+        && 0 <= MaxOutboundRetries && MaxOutboundRetries <= 16
+        && 0 <= MaxRetryDelayMs && MaxRetryDelayMs <= 300000
+    )
+
+/// AWS Signature Version 4 signing credentials and UTC timestamp for Cloudflare R2 S3-compatible API.
+type R2SigV4Credentials = {
+    AccessKeyId: string
+    SecretAccessKey: string
+    Region: string
+    Service: string
+    AmzDateIso: string
+    DateStamp: string
+}
+
+/// Inclusive byte-range specification for bounded Cloudflare R2 object range reads.
+type R2RangeSpec : struct = {
+    StartByte: int
+    EndByte: int
+}
+    invariant (0 <= StartByte && StartByte <= EndByte)
+
+/// Outbound Cloudflare data/control plane service target (Pattern 4).
+type CloudflareServiceKind =
+    | ServiceD1 = 1
+    | ServiceKv = 2
+    | ServiceQueues = 3
+
+/// Explicit outcome of evaluating Cloudflare D1/KV/Queues 429/503 Retry-After policy.
+type CloudflareRateLimitPolicyResult =
+    | RetryAfterBackoffMs of int
+    | RejectRateLimited429 of int
+    | RejectServiceUnavailable503 of int
+    | NoRetryNeeded
+
+/// Verified snapshot of inbound HTTP/2 + outbound R2 in-flight drain accounting across SIGTERM.
+type ContainerDrainStatus : struct = {
+    LifecyclePhase: ContainerPhase
+    SignalDrainPhase: DrainPhase
+    InboundInFlight: int
+    OutboundR2InFlight: int
+    TotalInFlight: int
+    LastAdmittedH2StreamId: int
+    GoawayLastStreamId: int
+    ExitStatus: int
+    CleanlyDrained: bool
+}
+    invariant (
+        0 <= InboundInFlight
+        && 0 <= OutboundR2InFlight
+        && TotalInFlight = InboundInFlight + OutboundR2InFlight
+        && 0 <= LastAdmittedH2StreamId
+        && 0 <= GoawayLastStreamId
+        && (ExitStatus = 0 || ExitStatus = 124)
+    )
+
+signature
+    /// Sealed opaque Cloudflare Container inbound gateway runtime owning lifecycle, signalfd drain,
+    /// static gRPC/ConnectRPC router, admitted H2 stream boundary, and inbound/outbound in-flight accounting (CCS8461).
+    type ContainerGatewayRuntime
+
+    /// Sealed opaque Cloudflare Durable Object WebSocket BAREWire + Hibernation session (CCS8461).
+    type DoHibernationSession
+
+    /// Sealed opaque outbound Cloudflare R2/D1/KV/Queues HTTP client binding PQ TLS 1.3, authoritative ALPN, and RetryPolicy (CCS8461).
+    type CloudflareOutboundClient
+
+    // Core profile capabilities, invariants, and single-authority configuration
+    val capabilities () : CloudflareContainerCapabilities
+    val verifyProfileInvariants () : bool
+    val defaultConfig () : CloudflareContainerConfig
+    val createConfig
+        (reactorMode: ContainerReactorMode)
+        (workerCount: int)
+        (pbufRingSize: int)
+        (txSlabCount: int)
+        (pollMaxFds: int)
+        (pollMaxTimeoutMs: int)
+        (maxConnections: int)
+        (maxConcurrentH2Streams: int)
+        (drainGraceWindowMs: int)
+        (preferredGroup: PqGroup)
+        (preferredSigScheme: PqSigScheme)
+        (cipherSuite: TlsCipherSuite)
+        (verifyMode: TlsVerifyMode)
+        (allowHttp11Alpn: bool)
+        (allowHttp2Alpn: bool)
+        (maxBareFrameBytes: int)
+        (maxDoHibernationSessions: int)
+        (maxOutboundPoolSlots: int)
+        (maxOutboundRetries: int)
+        (maxRetryDelayMs: int) : Result<CloudflareContainerConfig, FaultKind>
+    val validateConfig (cfg: CloudflareContainerConfig) : Result<CloudflareContainerConfig, FaultKind>
+    val withReactorMode (cfg: CloudflareContainerConfig) (mode: ContainerReactorMode) : Result<CloudflareContainerConfig, FaultKind>
+    val allowsHttp11Alpn (cfg: CloudflareContainerConfig) : bool
+    val allowsHttp2Alpn (cfg: CloudflareContainerConfig) : bool
+    val preferredOutboundAlpn (cfg: CloudflareContainerConfig) : TlsAlpn
+    val validateAlpnMaskConsistency (allowHttp11Alpn: bool) (allowHttp2Alpn: bool) (enabledAlpnMask: int) : Result<int, FaultKind>
+    val validateNegotiatedAlpn (cfg: CloudflareContainerConfig) (alpn: TlsAlpn) : Result<TlsAlpn, FaultKind>
+    val validatePeerPqHandshake
+        (cfg: CloudflareContainerConfig)
+        (groupCode: int)
+        (sigSchemeCode: int)
+        (alpn: TlsAlpn) : Result<PqGroup * PqSigScheme * TlsAlpn, TlsError>
+
+    // Pattern 1: Explicit reactor selection (zero silent fallback on seccomp EPERM),
+    // ContainerLifecycle readiness/liveness, SIGTERM SignalFdDrain + GOAWAY(last_stream_id), HTTP/2 & gRPC/ConnectRPC gateway
+    val createIoUringWorker (ops: IoUringOps) (cfg: CloudflareContainerConfig) (workerId: int) : Result<IoUringReactor, ContainerSetupError>
+    val createPollWorker (cfg: CloudflareContainerConfig) : Result<PollReactor, ContainerSetupError>
+    val createGatewayRuntime (sOps: SignalFdOps) (cfg: CloudflareContainerConfig) (routeCap: int) : Result<ContainerGatewayRuntime, ContainerSetupError>
+    val markGatewayReady (rt: ContainerGatewayRuntime) : Result<ContainerGatewayRuntime, ServerError>
+    val registerGatewayGrpcRoute (rt: ContainerGatewayRuntime) (entry: GrpcRouteEntry) : Result<ContainerGatewayRuntime, GrpcStatus>
+    val lookupGatewayGrpcRoute (rt: ContainerGatewayRuntime) (fullPath: string) : Option<GrpcRouteEntry>
+    val handleGatewayProbe
+        (rt: ContainerGatewayRuntime)
+        (path: ReadOnlyView<int>)
+        (off: int)
+        (len: int)
+        (dst: View<int>)
+        (cur: Cursor)
+        (epochSec: int)
+        (dateCache: HttpDateCache) : int * RespSpan * Cursor
+    val admitInboundH2Stream (rt: ContainerGatewayRuntime) (connId: int) (streamId: int) : Result<ContainerGatewayRuntime, ServerError>
+    val completeInboundRpc (rt: ContainerGatewayRuntime) (nowMs: int) : Result<ContainerGatewayRuntime, ServerError>
+    val admitOutboundR2Upload (rt: ContainerGatewayRuntime) : Result<ContainerGatewayRuntime, ServerError>
+    val completeOutboundR2Upload (rt: ContainerGatewayRuntime) (nowMs: int) : Result<ContainerGatewayRuntime, ServerError>
+    val pollGatewaySignalsAndDrain
+        (sOps: SignalFdOps)
+        (rt: ContainerGatewayRuntime)
+        (nowMs: int) : Result<ContainerGatewayRuntime, ContainerSetupError * ContainerGatewayRuntime>
+    val pollGatewaySignalsAndEmitGoaway
+        (sOps: SignalFdOps)
+        (rt: ContainerGatewayRuntime)
+        (connId: int)
+        (h2Conn: H2ConnectionState)
+        (txDst: View<int>)
+        (txCur: Cursor)
+        (nowMs: int) : Result<ContainerGatewayRuntime * H2ConnectionState * Cursor * bool, ContainerSetupError * ContainerGatewayRuntime>
+    val gatewayConnGoawayLastStreamId (rt: ContainerGatewayRuntime) (connId: int) : int
+    val closeGatewayRuntime (sOps: SignalFdOps) (rt: ContainerGatewayRuntime) : ContainerGatewayRuntime
+    val gatewayDrainStatus (rt: ContainerGatewayRuntime) : ContainerDrainStatus
+    val createInboundH2Endpoint (cfg: CloudflareContainerConfig) (enableConnectProtocol: bool) : Result<H2ConnectionState * H2StreamTable, H2ErrorCode>
+    val createOutboundH2Client (cfg: CloudflareContainerConfig) (enableConnectProtocol: bool) : Result<H2ConnectionState * H2StreamTable, H2ErrorCode>
+    val buildGatewayServerAlpnPolicy (cfg: CloudflareContainerConfig) : Result<ServerAlpnPolicy, ServerError>
+
+    // Pattern 2: Bidirectional WebSocket BAREWire (RFC 6455 + RFC 8441 Extended CONNECT) + DO Hibernation
+    val createDoHibernationSession
+        (cfg: CloudflareContainerConfig)
+        (sessionId: int)
+        (incarnationEpoch: int)
+        (subprotocolTag: int)
+        (authAlg: PqAuthAlgorithm) : Result<DoHibernationSession, WsError>
+    val buildDoExtendedConnectRequest
+        (authority: string)
+        (path: string)
+        (subprotocol: string)
+        (peerEnableConnect: bool) : Result<WsExtendedConnectRequest, WsError>
+    val hibernateDoSessionInto (sess: DoHibernationSession) (dst: View<int>) (cur: Cursor) : Cursor
+    val rehydrateDoSession
+        (cfg: CloudflareContainerConfig)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor)
+        (nextEpoch: int)
+        (authAlg: PqAuthAlgorithm)
+        (priorCommit: DoPriorCommitRecord)
+        (savedReplayWin: ReplayWindow) : Result<DoHibernationSession, FaultKind> * Cursor
+    val encodeDoBareFrameInto
+        (sess: DoHibernationSession)
+        (encSt: WsEncodeState)
+        (maskKey: int)
+        (kind: int)
+        (correlation: int)
+        (seqNo: int)
+        (payload: ReadOnlyView<int>)
+        (payloadOff: int)
+        (payloadLen: int)
+        (wsDst: View<int>)
+        (wsCur: Cursor) : Result<WsEncodeState * Cursor, WsError>
+    val receiveDoBareFrame
+        (sess: DoHibernationSession)
+        (wsCfg: WsCodecConfig)
+        (wsSt: WsDecodeState)
+        (peerPk: ReadOnlyView<int>)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor)
+        (wsPayloadBuf: View<int>)
+        (bareFrameBuf: View<int>) : WsBareReceiveOutcome * WsDecodeState * DoHibernationSession * Cursor
+    val commitDoDurableFrame
+        (sess: DoHibernationSession)
+        (frameSeq: int)
+        (payload: ReadOnlyView<int>)
+        (payloadOff: int)
+        (payloadLen: int)
+        (messageId: int)
+        (commitEv: DoDurableCommitEvidence)
+        (isClosing: bool) : Result<DoAdmissionOutcome * DoHibernationSession, WsError>
+    val doSessionAttachment (sess: DoHibernationSession) : DoHibernationAttachment
+    val doSessionPriorCommit (sess: DoHibernationSession) : DoPriorCommitRecord
+    val doSessionReplayWindow (sess: DoHibernationSession) : ReplayWindow
+
+    // Pattern 3: Outbound R2 object storage streaming (AWS SigV4 AWS4-HMAC-SHA256, S3 UploadPart, MultipartBody, Range reads)
+    val createOutboundClient (cfg: CloudflareContainerConfig) : Result<CloudflareOutboundClient, HttpClientError>
+    val sha256HexLower (src: ReadOnlyView<int>) : Result<string, FaultKind>
+    val computeR2SigV4Headers
+        (creds: R2SigV4Credentials)
+        (methodStr: string)
+        (host: string)
+        (canonicalUri: string)
+        (canonicalQuery: string)
+        (payloadSha256Hex: string)
+        (rangeSpec: Option<R2RangeSpec>) : Result<HttpHeader array, FaultKind>
+    val verifyR2SigV4Authorization
+        (creds: R2SigV4Credentials)
+        (methodStr: string)
+        (host: string)
+        (canonicalUri: string)
+        (canonicalQuery: string)
+        (payloadSha256Hex: string)
+        (authHeader: string) : Result<unit, FaultKind>
+    val buildR2RangeGetRequest
+        (client: CloudflareOutboundClient)
+        (creds: R2SigV4Credentials)
+        (host: string)
+        (objectPath: string)
+        (startByte: int)
+        (endByte: int) : Result<HttpClientRequest, HttpClientError>
+    val buildR2UploadPartRequest
+        (client: CloudflareOutboundClient)
+        (creds: R2SigV4Credentials)
+        (host: string)
+        (objectPath: string)
+        (uploadId: string)
+        (partNumber: int)
+        (partLength: int) : Result<HttpClientRequest, HttpClientError>
+    val streamR2UploadPartInto
+        (req: HttpClientRequest)
+        (partLength: int)
+        (chunkCap: int)
+        (partReader: PartReadFn)
+        (wireDst: View<int>)
+        (wireCur: Cursor) : Result<int * int * Cursor, HttpClientError>
+    val buildR2MultipartUploadRequest
+        (client: CloudflareOutboundClient)
+        (creds: R2SigV4Credentials)
+        (host: string)
+        (objectPath: string)
+        (boundary: string)
+        (parts: StreamingMultipartPart array)
+        (partReader: PartReadFn) : Result<HttpClientRequest, HttpClientError>
+
+    // Pattern 4: Outbound D1, KV, Queues control/data APIs + unconditional TR-024 D1 /query retry exclusion + Retry-After 429/503 policy
+    val isD1QueryPath (path: string) : bool
+    val isRetryProhibitedForService (service: CloudflareServiceKind) (path: string) : bool
+    val buildCloudflareApiRequest
+        (client: CloudflareOutboundClient)
+        (service: CloudflareServiceKind)
+        (method: HttpMethod)
+        (host: string)
+        (path: string)
+        (bearerToken: string)
+        (contentType: string)
+        (body: int array)
+        (explicitIdempotent: bool) : Result<HttpClientRequest, HttpClientError>
+    val evaluateApiRateLimitBackoff
+        (client: CloudflareOutboundClient)
+        (service: CloudflareServiceKind)
+        (path: string)
+        (method: HttpMethod)
+        (explicitIdempotent: bool)
+        (retriesUsed: int)
+        (statusCode: int)
+        (retryAfterHeader: Option<string>)
+        (nowEpochSec: int)
+        (jitterSeed: int) : CloudflareRateLimitPolicyResult
+    val executeOutboundRequest
+        (client: CloudflareOutboundClient)
+        (req: HttpClientRequest)
+        (clockFn: HttpClockFn)
+        (waitFn: HttpWaitFn)
+        (sendFn: HttpSendFn) : Result<HttpClientResponse, HttpClientError>
+    val sendOutboundH2RequestInto
+        (client: CloudflareOutboundClient)
+        (req: HttpClientRequest)
+        (h2Conn: H2ConnectionState)
+        (h2Tbl: H2StreamTable)
+        (encTbl: HpackDynamicTableState)
+        (encStg: HpackDynamicStorage)
+        (hdrScratch: View<int>)
+        (txDst: View<int>)
+        (txCur: Cursor) : Result<int * H2ConnectionState * HpackDynamicTableState * Cursor, HttpClientError>
+    val evaluateOutboundH2ResponseRateLimit
+        (client: CloudflareOutboundClient)
+        (service: CloudflareServiceKind)
+        (req: HttpClientRequest)
+        (statusCode: int)
+        (retryAfterHeader: Option<string>)
+        (retriesUsed: int)
+        (nowEpochSec: int)
+        (jitterSeed: int) : CloudflareRateLimitPolicyResult
+    val outboundHttpClient (client: CloudflareOutboundClient) : HttpClient
+
+    // Pattern 5: Strict PQ TLS 1.3 bound to cfg.VerifyMode & cfg.PreferredSigScheme
+    val validatePeerVerifyConfigForProfile (cfg: CloudflareContainerConfig) (peerVerify: TlsPeerVerifyConfig) : Result<unit, TlsError>
+    val createPqTlsServerSession
+        (cfg: CloudflareContainerConfig)
+        (alpn: TlsAlpn)
+        (identity: TlsServerIdentity) : Result<TlsSession, TlsError>
+    val createPqTlsClientSession
+        (cfg: CloudflareContainerConfig)
+        (alpn: TlsAlpn)
+        (sniHost: ReadOnlyView<int>)
+        (peerVerify: TlsPeerVerifyConfig) : Result<TlsSession, TlsError>
+    val verifyContainerEdgeFnDsaPresentation
+        (scheme: PqSigScheme)
+        (useIpdProfile: bool)
+        (pinnedPk: ReadOnlyView<int>)
+        (presentationMsg: ReadOnlyView<int>)
+        (ctx: ReadOnlyView<int>)
+        (sig: ReadOnlyView<int>)
+        (nowEpochSec: int) : Result<TlsPeerIdentity, TlsError>
+    val verifyContainerPlantsMtcPresentation
+        (store: MtcLandmarkStore)
+        (landmarkId: int)
+        (entryIndex: int)
+        (leafPayload: ReadOnlyView<int>)
+        (proofNodesFlat: ReadOnlyView<int>)
+        (expectedHost: ReadOnlyView<int>)
+        (isIpBytes: bool)
+        (nowEpochSec: int) : Result<TlsPeerIdentity * PqSigScheme * int * int, TlsError>
+end
+
+module CloudflareContainerProfile : gradeZero =
+    type ContainerGatewayRuntime = {
+        Config: CloudflareContainerConfig
+        Lifecycle: ContainerState
+        SignalDrain: SignalFdDrain
+        GrpcRouter: GrpcServiceRouter
+        InboundInFlight: int
+        OutboundR2InFlight: int
+        LastAdmittedH2StreamId: int
+        GoawayEmittedLastStreamId: int
+        ConnLastAdmittedStreamId: int array
+        ConnGoawayLastStreamId: int array
+        ConnGoawayEmitted: bool array
+    }
+
+    type DoHibernationSession = {
+        Attachment: DoHibernationAttachment
+        BareConfig: BareEnvelopeConfig
+        ChannelState: WsBareChannelState
+        ReplayWin: ReplayWindow
+        PriorCommit: DoPriorCommitRecord
+    }
+
+    type CloudflareOutboundClient = {
+        Config: CloudflareContainerConfig
+        RetryCfg: RetryConfig
+        Client: HttpClient
+        Http1Client: Option<HttpClient>
+        ZeroRetryHttp1Client: Option<HttpClient>
+    }
+
+    let capabilities () : CloudflareContainerCapabilities =
+        ensure (fun c ->
+            c.ProfileId = 701
+            && c.StratumLayer = 7
+            && c.StrictPqOnly = true
+            && c.AllowsHostTls = false
+            && c.AllowsUnikernelIp = false
+            && c.AllowsQuic = false
+            && c.AllowsMoq = false
+            && c.AllowsLocalIpc = false
+            && c.AllowsLinkSerialRadio = false
+            && c.SupportsIoUring = true
+            && c.SupportsPoll = true
+            && c.SupportsSignalFdDrain = true
+            && c.SupportsHttp11 = true
+            && c.SupportsHttp2 = true
+            && c.SupportsWebSocket = true
+            && c.SupportsGrpcConnectRpc = true
+            && c.SupportsHttpClient = true
+            && c.SupportsSigV4R2 = true
+            && c.SupportsDoHibernation = true
+            && c.MaxConnectionsLimit = 4096
+            && c.MaxConcurrentH2StreamsLimit = 128
+            && c.MaxDrainWindowMsLimit = 300000)
+        {
+            ProfileId = 701
+            StratumLayer = 7
+            StrictPqOnly = true
+            AllowsHostTls = false
+            AllowsUnikernelIp = false
+            AllowsQuic = false
+            AllowsMoq = false
+            AllowsLocalIpc = false
+            AllowsLinkSerialRadio = false
+            SupportsIoUring = true
+            SupportsPoll = true
+            SupportsSignalFdDrain = true
+            SupportsHttp11 = true
+            SupportsHttp2 = true
+            SupportsWebSocket = true
+            SupportsGrpcConnectRpc = true
+            SupportsHttpClient = true
+            SupportsSigV4R2 = true
+            SupportsDoHibernation = true
+            MaxConnectionsLimit = 4096
+            MaxConcurrentH2StreamsLimit = 128
+            MaxDrainWindowMsLimit = CF_MAX_DRAIN_WINDOW_MS
+        }
+
+    let verifyProfileInvariants () : bool =
+        let caps = capabilities ()
+        let grpPol = TlsContracts.defaultPqGroupPolicy ()
+        let sigPol = TlsContracts.defaultPqSigPolicy ()
+        caps.StrictPqOnly
+        && not caps.AllowsHostTls
+        && not caps.AllowsUnikernelIp
+        && not caps.AllowsQuic
+        && not caps.AllowsMoq
+        && not caps.AllowsLocalIpc
+        && not caps.AllowsLinkSerialRadio
+        && TlsContracts.isPqGroupPolicyValid grpPol
+        && TlsContracts.isPqSigPolicyValid sigPol
+        && TlsContracts.isGroupAdmitted grpPol PqGroup.GroupX25519MlKem768
+        && TlsContracts.isGroupAdmitted grpPol PqGroup.GroupMlKem768
+        && TlsContracts.isSigSchemeAdmitted sigPol PqSigScheme.SigMlDsa65
+        && TlsContracts.isSigSchemeAdmitted sigPol PqSigScheme.SigFnDsa512
+        && TlsContracts.isClassicalGroupCode 0x001D
+        && TlsContracts.isClassicalSigSchemeCode 0x0804
+        && SocketTypes.hasRequiredDrainSignals SIGMASK_REQUIRED_DRAIN
+        && WsChannels.doAttachmentWireBytes () = 40
+        && not (RetryPolicy.isMethodIdempotent HttpMethod.Post)
+        && RetryPolicy.isMethodIdempotent HttpMethod.Get
+
+    let defaultConfig () : CloudflareContainerConfig =
+        ensure (fun cfg ->
+            cfg.ReactorMode = ContainerReactorMode.PollOnlyExplicit
+            && cfg.WorkerCount = 2
+            && cfg.PbufRingSize = 64
+            && cfg.TxSlabCount = 64
+            && cfg.PollMaxFds = 512
+            && cfg.PollMaxTimeoutMs = 50
+            && cfg.MaxConnections = 512
+            && cfg.MaxConcurrentH2Streams = 64
+            && cfg.DrainGraceWindowMs = 15000
+            && cfg.PreferredGroup = PqGroup.GroupX25519MlKem768
+            && cfg.PreferredSigScheme = PqSigScheme.SigFnDsa512
+            && cfg.CipherSuite = TlsCipherSuite.TlsAes256GcmSha384
+            && cfg.VerifyMode = TlsVerifyMode.VerifyFnDsaAnchor
+            && cfg.EnabledAlpnMask = 3
+            && cfg.MaxBareFrameBytes = 16384
+            && cfg.MaxDoHibernationSessions = 256
+            && cfg.MaxOutboundPoolSlots = 64
+            && cfg.MaxOutboundRetries = 3
+            && cfg.MaxRetryDelayMs = 30000)
+        {
+            ReactorMode = ContainerReactorMode.PollOnlyExplicit
+            WorkerCount = CF_DEFAULT_WORKERS
+            PbufRingSize = CF_DEFAULT_PBUF_RING
+            TxSlabCount = CF_DEFAULT_TX_SLABS
+            PollMaxFds = CF_DEFAULT_POLL_MAX_FDS
+            PollMaxTimeoutMs = CF_DEFAULT_POLL_TIMEOUT_MS
+            MaxConnections = CF_DEFAULT_MAX_CONNS
+            MaxConcurrentH2Streams = CF_DEFAULT_MAX_H2_STREAMS
+            DrainGraceWindowMs = CF_DEFAULT_DRAIN_WINDOW_MS
+            PreferredGroup = PqGroup.GroupX25519MlKem768
+            PreferredSigScheme = PqSigScheme.SigFnDsa512
+            CipherSuite = TlsCipherSuite.TlsAes256GcmSha384
+            VerifyMode = TlsVerifyMode.VerifyFnDsaAnchor
+            EnabledAlpnMask = 3
+            MaxBareFrameBytes = CF_DEFAULT_MAX_BARE_FRAME
+            MaxDoHibernationSessions = CF_DEFAULT_MAX_DO_SESSIONS
+            MaxOutboundPoolSlots = CF_DEFAULT_POOL_SLOTS
+            MaxOutboundRetries = CF_DEFAULT_MAX_RETRIES
+            MaxRetryDelayMs = CF_DEFAULT_MAX_RETRY_DELAY_MS
+        }
+
+    let checkReactorMode (mode: ContainerReactorMode) : Result<ContainerReactorMode, FaultKind> =
+        ensure (fun res ->
+            match res with
+            | Ok m ->
+                m = mode
+                && (m = ContainerReactorMode.PreferIoUring || m = ContainerReactorMode.PollOnlyExplicit)
+            | Error e ->
+                e = FaultKind.FaultInvalidSyntax
+                && mode <> ContainerReactorMode.PreferIoUring
+                && mode <> ContainerReactorMode.PollOnlyExplicit)
+        if mode = ContainerReactorMode.PreferIoUring then Ok ContainerReactorMode.PreferIoUring
+        elif mode = ContainerReactorMode.PollOnlyExplicit then Ok ContainerReactorMode.PollOnlyExplicit
+        else Error FaultKind.FaultInvalidSyntax
+
+    let checkPbufRingSize (n: int) : Result<int, FaultKind> =
+        ensure (fun res ->
+            match res with
+            | Ok v ->
+                v = n
+                && (v = 16 || v = 32 || v = 64 || v = 128
+                    || v = 256 || v = 512 || v = 1024
+                    || v = 2048 || v = 4096)
+            | Error e ->
+                e = FaultKind.FaultBoundsExceeded
+                && n <> 16 && n <> 32 && n <> 64 && n <> 128
+                && n <> 256 && n <> 512 && n <> 1024
+                && n <> 2048 && n <> 4096)
+        if n = 16 then Ok 16
+        elif n = 32 then Ok 32
+        elif n = 64 then Ok 64
+        elif n = 128 then Ok 128
+        elif n = 256 then Ok 256
+        elif n = 512 then Ok 512
+        elif n = 1024 then Ok 1024
+        elif n = 2048 then Ok 2048
+        elif n = 4096 then Ok 4096
+        else Error FaultKind.FaultBoundsExceeded
+
+    let checkContainerPqGroup (g: PqGroup) : Result<PqGroup, FaultKind> =
+        ensure (fun res ->
+            match res with
+            | Ok v ->
+                v = g
+                && (v = PqGroup.GroupX25519MlKem768
+                    || v = PqGroup.GroupMlKem768
+                    || v = PqGroup.GroupMlKem1024)
+            | Error e ->
+                e = FaultKind.FaultProtocolViolation
+                && g <> PqGroup.GroupX25519MlKem768
+                && g <> PqGroup.GroupMlKem768
+                && g <> PqGroup.GroupMlKem1024)
+        if g = PqGroup.GroupX25519MlKem768 then Ok PqGroup.GroupX25519MlKem768
+        elif g = PqGroup.GroupMlKem768 then Ok PqGroup.GroupMlKem768
+        elif g = PqGroup.GroupMlKem1024 then Ok PqGroup.GroupMlKem1024
+        else Error FaultKind.FaultProtocolViolation
+
+    let checkContainerPqSigScheme (s: PqSigScheme) : Result<PqSigScheme, FaultKind> =
+        ensure (fun res ->
+            match res with
+            | Ok v ->
+                v = s
+                && (v = PqSigScheme.SigMlDsa65
+                    || v = PqSigScheme.SigMlDsa87
+                    || v = PqSigScheme.SigFnDsa512
+                    || v = PqSigScheme.SigFnDsa1024)
+            | Error e ->
+                e = FaultKind.FaultProtocolViolation
+                && s <> PqSigScheme.SigMlDsa65
+                && s <> PqSigScheme.SigMlDsa87
+                && s <> PqSigScheme.SigFnDsa512
+                && s <> PqSigScheme.SigFnDsa1024)
+        if s = PqSigScheme.SigMlDsa65 then Ok PqSigScheme.SigMlDsa65
+        elif s = PqSigScheme.SigMlDsa87 then Ok PqSigScheme.SigMlDsa87
+        elif s = PqSigScheme.SigFnDsa512 then Ok PqSigScheme.SigFnDsa512
+        elif s = PqSigScheme.SigFnDsa1024 then Ok PqSigScheme.SigFnDsa1024
+        else Error FaultKind.FaultProtocolViolation
+
+    let checkContainerCipherSuite (c: TlsCipherSuite) : Result<TlsCipherSuite, FaultKind> =
+        ensure (fun res ->
+            match res with
+            | Ok v ->
+                v = c
+                && (v = TlsCipherSuite.TlsAes256GcmSha384
+                    || v = TlsCipherSuite.TlsAes128GcmSha256
+                    || v = TlsCipherSuite.TlsChaCha20Poly1305Sha256)
+            | Error e ->
+                e = FaultKind.FaultProtocolViolation
+                && c <> TlsCipherSuite.TlsAes256GcmSha384
+                && c <> TlsCipherSuite.TlsAes128GcmSha256
+                && c <> TlsCipherSuite.TlsChaCha20Poly1305Sha256)
+        if c = TlsCipherSuite.TlsAes256GcmSha384 then Ok TlsCipherSuite.TlsAes256GcmSha384
+        elif c = TlsCipherSuite.TlsAes128GcmSha256 then Ok TlsCipherSuite.TlsAes128GcmSha256
+        elif c = TlsCipherSuite.TlsChaCha20Poly1305Sha256 then Ok TlsCipherSuite.TlsChaCha20Poly1305Sha256
+        else Error FaultKind.FaultProtocolViolation
+
+    let createConfig
+        (reactorMode: ContainerReactorMode)
+        (workerCount: int)
+        (pbufRingSize: int)
+        (txSlabCount: int)
+        (pollMaxFds: int)
+        (pollMaxTimeoutMs: int)
+        (maxConnections: int)
+        (maxConcurrentH2Streams: int)
+        (drainGraceWindowMs: int)
+        (preferredGroup: PqGroup)
+        (preferredSigScheme: PqSigScheme)
+        (cipherSuite: TlsCipherSuite)
+        (verifyMode: TlsVerifyMode)
+        (allowHttp11Alpn: bool)
+        (allowHttp2Alpn: bool)
+        (maxBareFrameBytes: int)
+        (maxDoHibernationSessions: int)
+        (maxOutboundPoolSlots: int)
+        (maxOutboundRetries: int)
+        (maxRetryDelayMs: int) : Result<CloudflareContainerConfig, FaultKind> =
+        ensure (fun res ->
+            match res with
+            | Ok cfg ->
+                cfg.ReactorMode = reactorMode
+                && cfg.WorkerCount = workerCount
+                && 1 <= cfg.WorkerCount && cfg.WorkerCount <= 256
+                && cfg.PbufRingSize = pbufRingSize
+                && cfg.TxSlabCount = txSlabCount
+                && cfg.PollMaxFds = pollMaxFds
+                && cfg.PollMaxTimeoutMs = pollMaxTimeoutMs
+                && cfg.MaxConnections = maxConnections
+                && cfg.MaxConcurrentH2Streams = maxConcurrentH2Streams
+                && cfg.DrainGraceWindowMs = drainGraceWindowMs
+            | Error _ -> true)
+        ensure (fun res ->
+            match res with
+            | Ok cfg ->
+                cfg.PreferredGroup = preferredGroup
+                && cfg.PreferredSigScheme = preferredSigScheme
+                && cfg.CipherSuite = cipherSuite
+                && cfg.VerifyMode = verifyMode
+                && 1 <= cfg.EnabledAlpnMask && cfg.EnabledAlpnMask <= 3
+                && ((allowHttp11Alpn = true && allowHttp2Alpn = true && cfg.EnabledAlpnMask = 3)
+                    || (allowHttp11Alpn = true && allowHttp2Alpn = false && cfg.EnabledAlpnMask = 1)
+                    || (allowHttp11Alpn = false && allowHttp2Alpn = true && cfg.EnabledAlpnMask = 2))
+                && cfg.MaxBareFrameBytes = maxBareFrameBytes
+                && cfg.MaxDoHibernationSessions = maxDoHibernationSessions
+                && cfg.MaxOutboundPoolSlots = maxOutboundPoolSlots
+                && cfg.MaxOutboundRetries = maxOutboundRetries
+                && cfg.MaxRetryDelayMs = maxRetryDelayMs
+            | Error e ->
+                (e = FaultKind.FaultBoundsExceeded
+                 || e = FaultKind.FaultProtocolViolation
+                 || e = FaultKind.FaultInvalidSyntax)
+                && ((workerCount < 1 || workerCount > 256
+                     || txSlabCount < 1 || txSlabCount > 1024
+                     || pollMaxFds < 1 || pollMaxFds > 4096
+                     || pollMaxTimeoutMs < 0 || pollMaxTimeoutMs > 3600000
+                     || maxConnections < 1 || maxConnections > 4096
+                     || maxConcurrentH2Streams < 1 || maxConcurrentH2Streams > 128
+                     || drainGraceWindowMs < 1 || drainGraceWindowMs > 300000
+                     || maxBareFrameBytes < 24 || maxBareFrameBytes > 65536
+                     || maxDoHibernationSessions < 1 || maxDoHibernationSessions > 4096
+                     || maxOutboundPoolSlots < 1 || maxOutboundPoolSlots > 1024
+                     || maxOutboundRetries < 0 || maxOutboundRetries > 16
+                     || maxRetryDelayMs < 0 || maxRetryDelayMs > 300000)
+                    || (reactorMode <> ContainerReactorMode.PreferIoUring
+                        && reactorMode <> ContainerReactorMode.PollOnlyExplicit)
+                    || (pbufRingSize <> 16 && pbufRingSize <> 32 && pbufRingSize <> 64 && pbufRingSize <> 128
+                        && pbufRingSize <> 256 && pbufRingSize <> 512 && pbufRingSize <> 1024
+                        && pbufRingSize <> 2048 && pbufRingSize <> 4096)
+                    || (preferredGroup <> PqGroup.GroupX25519MlKem768
+                        && preferredGroup <> PqGroup.GroupMlKem768
+                        && preferredGroup <> PqGroup.GroupMlKem1024)
+                    || (preferredSigScheme <> PqSigScheme.SigMlDsa65
+                        && preferredSigScheme <> PqSigScheme.SigMlDsa87
+                        && preferredSigScheme <> PqSigScheme.SigFnDsa512
+                        && preferredSigScheme <> PqSigScheme.SigFnDsa1024)
+                    || (cipherSuite <> TlsCipherSuite.TlsAes256GcmSha384
+                        && cipherSuite <> TlsCipherSuite.TlsAes128GcmSha256
+                        && cipherSuite <> TlsCipherSuite.TlsChaCha20Poly1305Sha256)
+                    || (allowHttp11Alpn = false && allowHttp2Alpn = false)))
+        if workerCount < 1 || workerCount > 256 then Error FaultKind.FaultBoundsExceeded
+        elif txSlabCount < 1 || txSlabCount > 1024 then Error FaultKind.FaultBoundsExceeded
+        elif pollMaxFds < 1 || pollMaxFds > 4096 then Error FaultKind.FaultBoundsExceeded
+        elif pollMaxTimeoutMs < 0 || pollMaxTimeoutMs > 3600000 then Error FaultKind.FaultBoundsExceeded
+        elif maxConnections < 1 || maxConnections > 4096 then Error FaultKind.FaultBoundsExceeded
+        elif maxConcurrentH2Streams < 1 || maxConcurrentH2Streams > 128 then Error FaultKind.FaultBoundsExceeded
+        elif drainGraceWindowMs < 1 || drainGraceWindowMs > 300000 then Error FaultKind.FaultBoundsExceeded
+        elif maxBareFrameBytes < 24 || maxBareFrameBytes > 65536 then Error FaultKind.FaultBoundsExceeded
+        elif maxDoHibernationSessions < 1 || maxDoHibernationSessions > 4096 then Error FaultKind.FaultBoundsExceeded
+        elif maxOutboundPoolSlots < 1 || maxOutboundPoolSlots > 1024 then Error FaultKind.FaultBoundsExceeded
+        elif maxOutboundRetries < 0 || maxOutboundRetries > 16 then Error FaultKind.FaultBoundsExceeded
+        elif maxRetryDelayMs < 0 || maxRetryDelayMs > 300000 then Error FaultKind.FaultBoundsExceeded
+        else
+            match checkReactorMode reactorMode with
+            | Error e -> Error e
+            | Ok validMode ->
+                match checkPbufRingSize pbufRingSize with
+                | Error e -> Error e
+                | Ok validPbuf ->
+                    match checkContainerPqGroup preferredGroup with
+                    | Error e -> Error e
+                    | Ok validGrp ->
+                        match checkContainerPqSigScheme preferredSigScheme with
+                        | Error e -> Error e
+                        | Ok validSig ->
+                            match checkContainerCipherSuite cipherSuite with
+                            | Error e -> Error e
+                            | Ok validSuite ->
+                                match allowHttp11Alpn with
+                                | true ->
+                                    match allowHttp2Alpn with
+                                    | true ->
+                                        Ok {
+                                            ReactorMode = validMode
+                                            WorkerCount = workerCount
+                                            PbufRingSize = validPbuf
+                                            TxSlabCount = txSlabCount
+                                            PollMaxFds = pollMaxFds
+                                            PollMaxTimeoutMs = pollMaxTimeoutMs
+                                            MaxConnections = maxConnections
+                                            MaxConcurrentH2Streams = maxConcurrentH2Streams
+                                            DrainGraceWindowMs = drainGraceWindowMs
+                                            PreferredGroup = validGrp
+                                            PreferredSigScheme = validSig
+                                            CipherSuite = validSuite
+                                            VerifyMode = verifyMode
+                                            EnabledAlpnMask = 3
+                                            MaxBareFrameBytes = maxBareFrameBytes
+                                            MaxDoHibernationSessions = maxDoHibernationSessions
+                                            MaxOutboundPoolSlots = maxOutboundPoolSlots
+                                            MaxOutboundRetries = maxOutboundRetries
+                                            MaxRetryDelayMs = maxRetryDelayMs
+                                        }
+                                    | false ->
+                                        Ok {
+                                            ReactorMode = validMode
+                                            WorkerCount = workerCount
+                                            PbufRingSize = validPbuf
+                                            TxSlabCount = txSlabCount
+                                            PollMaxFds = pollMaxFds
+                                            PollMaxTimeoutMs = pollMaxTimeoutMs
+                                            MaxConnections = maxConnections
+                                            MaxConcurrentH2Streams = maxConcurrentH2Streams
+                                            DrainGraceWindowMs = drainGraceWindowMs
+                                            PreferredGroup = validGrp
+                                            PreferredSigScheme = validSig
+                                            CipherSuite = validSuite
+                                            VerifyMode = verifyMode
+                                            EnabledAlpnMask = 1
+                                            MaxBareFrameBytes = maxBareFrameBytes
+                                            MaxDoHibernationSessions = maxDoHibernationSessions
+                                            MaxOutboundPoolSlots = maxOutboundPoolSlots
+                                            MaxOutboundRetries = maxOutboundRetries
+                                            MaxRetryDelayMs = maxRetryDelayMs
+                                        }
+                                | false ->
+                                    match allowHttp2Alpn with
+                                    | true ->
+                                        Ok {
+                                            ReactorMode = validMode
+                                            WorkerCount = workerCount
+                                            PbufRingSize = validPbuf
+                                            TxSlabCount = txSlabCount
+                                            PollMaxFds = pollMaxFds
+                                            PollMaxTimeoutMs = pollMaxTimeoutMs
+                                            MaxConnections = maxConnections
+                                            MaxConcurrentH2Streams = maxConcurrentH2Streams
+                                            DrainGraceWindowMs = drainGraceWindowMs
+                                            PreferredGroup = validGrp
+                                            PreferredSigScheme = validSig
+                                            CipherSuite = validSuite
+                                            VerifyMode = verifyMode
+                                            EnabledAlpnMask = 2
+                                            MaxBareFrameBytes = maxBareFrameBytes
+                                            MaxDoHibernationSessions = maxDoHibernationSessions
+                                            MaxOutboundPoolSlots = maxOutboundPoolSlots
+                                            MaxOutboundRetries = maxOutboundRetries
+                                            MaxRetryDelayMs = maxRetryDelayMs
+                                        }
+                                    | false -> Error FaultKind.FaultProtocolViolation
+
+    let validateConfig (cfg: CloudflareContainerConfig) : Result<CloudflareContainerConfig, FaultKind> =
+        ensure (fun res ->
+            match res with
+            | Ok v ->
+                v = cfg
+                && (v.ReactorMode = ContainerReactorMode.PreferIoUring
+                    || v.ReactorMode = ContainerReactorMode.PollOnlyExplicit)
+                && 1 <= v.EnabledAlpnMask && v.EnabledAlpnMask <= 3
+                && (v.PreferredGroup = PqGroup.GroupX25519MlKem768
+                    || v.PreferredGroup = PqGroup.GroupMlKem768
+                    || v.PreferredGroup = PqGroup.GroupMlKem1024)
+                && (v.PreferredSigScheme = PqSigScheme.SigMlDsa65
+                    || v.PreferredSigScheme = PqSigScheme.SigMlDsa87
+                    || v.PreferredSigScheme = PqSigScheme.SigFnDsa512
+                    || v.PreferredSigScheme = PqSigScheme.SigFnDsa1024)
+                && (v.CipherSuite = TlsCipherSuite.TlsAes256GcmSha384
+                    || v.CipherSuite = TlsCipherSuite.TlsAes128GcmSha256
+                    || v.CipherSuite = TlsCipherSuite.TlsChaCha20Poly1305Sha256)
+            | Error e ->
+                (e = FaultKind.FaultProtocolViolation
+                 || e = FaultKind.FaultBoundsExceeded
+                 || e = FaultKind.FaultInvalidSyntax)
+                && (cfg.EnabledAlpnMask < 1 || cfg.EnabledAlpnMask > 3
+                    || (cfg.ReactorMode <> ContainerReactorMode.PreferIoUring
+                        && cfg.ReactorMode <> ContainerReactorMode.PollOnlyExplicit)
+                    || (cfg.PreferredGroup <> PqGroup.GroupX25519MlKem768
+                        && cfg.PreferredGroup <> PqGroup.GroupMlKem768
+                        && cfg.PreferredGroup <> PqGroup.GroupMlKem1024)
+                    || (cfg.PreferredSigScheme <> PqSigScheme.SigMlDsa65
+                        && cfg.PreferredSigScheme <> PqSigScheme.SigMlDsa87
+                        && cfg.PreferredSigScheme <> PqSigScheme.SigFnDsa512
+                        && cfg.PreferredSigScheme <> PqSigScheme.SigFnDsa1024)
+                    || (cfg.CipherSuite <> TlsCipherSuite.TlsAes256GcmSha384
+                        && cfg.CipherSuite <> TlsCipherSuite.TlsAes128GcmSha256
+                        && cfg.CipherSuite <> TlsCipherSuite.TlsChaCha20Poly1305Sha256)))
+        if cfg.EnabledAlpnMask < 1 || cfg.EnabledAlpnMask > 3 then
+            Error FaultKind.FaultProtocolViolation
+        elif cfg.ReactorMode <> ContainerReactorMode.PreferIoUring
+             && cfg.ReactorMode <> ContainerReactorMode.PollOnlyExplicit then
+            Error FaultKind.FaultInvalidSyntax
+        elif cfg.PreferredGroup <> PqGroup.GroupX25519MlKem768
+             && cfg.PreferredGroup <> PqGroup.GroupMlKem768
+             && cfg.PreferredGroup <> PqGroup.GroupMlKem1024 then
+            Error FaultKind.FaultProtocolViolation
+        elif cfg.PreferredSigScheme <> PqSigScheme.SigMlDsa65
+             && cfg.PreferredSigScheme <> PqSigScheme.SigMlDsa87
+             && cfg.PreferredSigScheme <> PqSigScheme.SigFnDsa512
+             && cfg.PreferredSigScheme <> PqSigScheme.SigFnDsa1024 then
+            Error FaultKind.FaultProtocolViolation
+        elif cfg.CipherSuite <> TlsCipherSuite.TlsAes256GcmSha384
+             && cfg.CipherSuite <> TlsCipherSuite.TlsAes128GcmSha256
+             && cfg.CipherSuite <> TlsCipherSuite.TlsChaCha20Poly1305Sha256 then
+            Error FaultKind.FaultProtocolViolation
+        else
+            Ok cfg
+
+    let withReactorMode (cfg: CloudflareContainerConfig) (mode: ContainerReactorMode) : Result<CloudflareContainerConfig, FaultKind> =
+        ensure (fun res ->
+            match res with
+            | Ok next ->
+                next.ReactorMode = mode
+                && (mode = ContainerReactorMode.PreferIoUring || mode = ContainerReactorMode.PollOnlyExplicit)
+                && next.EnabledAlpnMask = cfg.EnabledAlpnMask
+                && next.MaxConnections = cfg.MaxConnections
+                && next.DrainGraceWindowMs = cfg.DrainGraceWindowMs
+            | Error e ->
+                e = FaultKind.FaultInvalidSyntax
+                && mode <> ContainerReactorMode.PreferIoUring
+                && mode <> ContainerReactorMode.PollOnlyExplicit)
+        if mode = ContainerReactorMode.PreferIoUring || mode = ContainerReactorMode.PollOnlyExplicit then
+            Ok {
+                ReactorMode = mode
+                WorkerCount = cfg.WorkerCount
+                PbufRingSize = cfg.PbufRingSize
+                TxSlabCount = cfg.TxSlabCount
+                PollMaxFds = cfg.PollMaxFds
+                PollMaxTimeoutMs = cfg.PollMaxTimeoutMs
+                MaxConnections = cfg.MaxConnections
+                MaxConcurrentH2Streams = cfg.MaxConcurrentH2Streams
+                DrainGraceWindowMs = cfg.DrainGraceWindowMs
+                PreferredGroup = cfg.PreferredGroup
+                PreferredSigScheme = cfg.PreferredSigScheme
+                CipherSuite = cfg.CipherSuite
+                VerifyMode = cfg.VerifyMode
+                EnabledAlpnMask = cfg.EnabledAlpnMask
+                MaxBareFrameBytes = cfg.MaxBareFrameBytes
+                MaxDoHibernationSessions = cfg.MaxDoHibernationSessions
+                MaxOutboundPoolSlots = cfg.MaxOutboundPoolSlots
+                MaxOutboundRetries = cfg.MaxOutboundRetries
+                MaxRetryDelayMs = cfg.MaxRetryDelayMs
+            }
+        else
+            Error FaultKind.FaultInvalidSyntax
+
+    let allowsHttp11Alpn (cfg: CloudflareContainerConfig) : bool =
+        ensure (fun ok ->
+            (ok = true && (cfg.EnabledAlpnMask = 1 || cfg.EnabledAlpnMask = 3))
+            || (ok = false && cfg.EnabledAlpnMask = 2))
+        if cfg.EnabledAlpnMask = 1 then true
+        elif cfg.EnabledAlpnMask = 2 then false
+        else true
+
+    let allowsHttp2Alpn (cfg: CloudflareContainerConfig) : bool =
+        ensure (fun ok ->
+            (ok = true && (cfg.EnabledAlpnMask = 2 || cfg.EnabledAlpnMask = 3))
+            || (ok = false && cfg.EnabledAlpnMask = 1))
+        if cfg.EnabledAlpnMask = 1 then false
+        elif cfg.EnabledAlpnMask = 2 then true
+        else true
+
+    /// Authoritative outbound ALPN derived directly from EnabledAlpnMask (B2, M2):
+    /// mask 1 -> AlpnHttp11; mask 2 or 3 -> AlpnH2 (never hardcodes AlpnHttp11 on H2-only mask 2).
+    let preferredOutboundAlpn (cfg: CloudflareContainerConfig) : TlsAlpn =
+        ensure (fun a ->
+            (cfg.EnabledAlpnMask = 1 && a = TlsAlpn.AlpnHttp11)
+            || (cfg.EnabledAlpnMask = 2 && a = TlsAlpn.AlpnH2)
+            || (cfg.EnabledAlpnMask = 3 && a = TlsAlpn.AlpnH2))
+        if cfg.EnabledAlpnMask = 1 then TlsAlpn.AlpnHttp11
+        elif cfg.EnabledAlpnMask = 2 then TlsAlpn.AlpnH2
+        else TlsAlpn.AlpnH2
+
+    let validateAlpnMaskConsistency (allowHttp11Alpn: bool) (allowHttp2Alpn: bool) (enabledAlpnMask: int) : Result<int, FaultKind> =
+        ensure (fun res ->
+            match res with
+            | Ok m ->
+                m = enabledAlpnMask
+                && ((allowHttp11Alpn = true && allowHttp2Alpn = true && m = 3)
+                    || (allowHttp11Alpn = true && allowHttp2Alpn = false && m = 1)
+                    || (allowHttp11Alpn = false && allowHttp2Alpn = true && m = 2))
+            | Error e ->
+                e = FaultKind.FaultProtocolViolation
+                && ((allowHttp11Alpn = false && allowHttp2Alpn = false)
+                    || (allowHttp11Alpn = true && allowHttp2Alpn = true && enabledAlpnMask <> 3)
+                    || (allowHttp11Alpn = true && allowHttp2Alpn = false && enabledAlpnMask <> 1)
+                    || (allowHttp11Alpn = false && allowHttp2Alpn = true && enabledAlpnMask <> 2)))
+        match allowHttp11Alpn with
+        | true ->
+            match allowHttp2Alpn with
+            | true ->
+                if enabledAlpnMask = 3 then Ok 3
+                else Error FaultKind.FaultProtocolViolation
+            | false ->
+                if enabledAlpnMask = 1 then Ok 1
+                else Error FaultKind.FaultProtocolViolation
+        | false ->
+            match allowHttp2Alpn with
+            | true ->
+                if enabledAlpnMask = 2 then Ok 2
+                else Error FaultKind.FaultProtocolViolation
+            | false ->
+                Error FaultKind.FaultProtocolViolation
+
+    let validateNegotiatedAlpn (cfg: CloudflareContainerConfig) (alpn: TlsAlpn) : Result<TlsAlpn, FaultKind> =
+        ensure (fun res ->
+            match res with
+            | Ok a ->
+                a = alpn
+                && ((a = TlsAlpn.AlpnHttp11 && (cfg.EnabledAlpnMask = 1 || cfg.EnabledAlpnMask = 3))
+                    || (a = TlsAlpn.AlpnH2 && (cfg.EnabledAlpnMask = 2 || cfg.EnabledAlpnMask = 3)))
+            | Error e ->
+                e = FaultKind.FaultProtocolViolation
+                && (alpn <> TlsAlpn.AlpnHttp11 || cfg.EnabledAlpnMask = 2)
+                && (alpn <> TlsAlpn.AlpnH2 || cfg.EnabledAlpnMask = 1))
+        if alpn = TlsAlpn.AlpnHttp11 then
+            if cfg.EnabledAlpnMask = 1 then Ok TlsAlpn.AlpnHttp11
+            elif cfg.EnabledAlpnMask = 2 then Error FaultKind.FaultProtocolViolation
+            else Ok TlsAlpn.AlpnHttp11
+        elif alpn = TlsAlpn.AlpnH2 then
+            if cfg.EnabledAlpnMask = 1 then Error FaultKind.FaultProtocolViolation
+            elif cfg.EnabledAlpnMask = 2 then Ok TlsAlpn.AlpnH2
+            else Ok TlsAlpn.AlpnH2
+        else
+            Error FaultKind.FaultProtocolViolation
+
+    let resolveAllowedContainerPqGroup (groupCode: int) : Result<PqGroup, TlsError> =
+        ensure (fun res ->
+            match res with
+            | Ok g ->
+                (groupCode = 0x11EC && g = PqGroup.GroupX25519MlKem768)
+                || (groupCode = 0x0201 && g = PqGroup.GroupMlKem768)
+                || (groupCode = 0x0202 && g = PqGroup.GroupMlKem1024)
+            | Error e ->
+                (e = TlsError.ClassicalGroupRejected || e = TlsError.NoMutualGroup)
+                && groupCode <> 0x11EC && groupCode <> 0x0201 && groupCode <> 0x0202)
+        if groupCode = 0x11EC then Ok PqGroup.GroupX25519MlKem768
+        elif groupCode = 0x0201 then Ok PqGroup.GroupMlKem768
+        elif groupCode = 0x0202 then Ok PqGroup.GroupMlKem1024
+        elif TlsContracts.isClassicalGroupCode groupCode then Error TlsError.ClassicalGroupRejected
+        else Error TlsError.NoMutualGroup
+
+    let resolveAllowedContainerPqSigScheme (sigSchemeCode: int) : Result<PqSigScheme, TlsError> =
+        ensure (fun res ->
+            match res with
+            | Ok s ->
+                (sigSchemeCode = 0x0905 && s = PqSigScheme.SigMlDsa65)
+                || (sigSchemeCode = 0x0906 && s = PqSigScheme.SigMlDsa87)
+                || (sigSchemeCode = 0xFE01 && s = PqSigScheme.SigFnDsa512)
+                || (sigSchemeCode = 0xFE02 && s = PqSigScheme.SigFnDsa1024)
+            | Error e ->
+                (e = TlsError.ClassicalSignatureRejected || e = TlsError.NoMutualSignatureScheme)
+                && sigSchemeCode <> 0x0905 && sigSchemeCode <> 0x0906 && sigSchemeCode <> 0xFE01 && sigSchemeCode <> 0xFE02)
+        if sigSchemeCode = 0x0905 then Ok PqSigScheme.SigMlDsa65
+        elif sigSchemeCode = 0x0906 then Ok PqSigScheme.SigMlDsa87
+        elif sigSchemeCode = 0xFE01 then Ok PqSigScheme.SigFnDsa512
+        elif sigSchemeCode = 0xFE02 then Ok PqSigScheme.SigFnDsa1024
+        elif TlsContracts.isClassicalSigSchemeCode sigSchemeCode then Error TlsError.ClassicalSignatureRejected
+        else Error TlsError.NoMutualSignatureScheme
+
+    let validatePeerPqHandshake
+        (cfg: CloudflareContainerConfig)
+        (groupCode: int)
+        (sigSchemeCode: int)
+        (alpn: TlsAlpn) : Result<PqGroup * PqSigScheme * TlsAlpn, TlsError> =
+        ensure (fun res ->
+            match res with
+            | Ok (g, s, a) ->
+                ((groupCode = 0x11EC && g = PqGroup.GroupX25519MlKem768)
+                 || (groupCode = 0x0201 && g = PqGroup.GroupMlKem768)
+                 || (groupCode = 0x0202 && g = PqGroup.GroupMlKem1024))
+                && ((sigSchemeCode = 0x0905 && s = PqSigScheme.SigMlDsa65)
+                    || (sigSchemeCode = 0x0906 && s = PqSigScheme.SigMlDsa87)
+                    || (sigSchemeCode = 0xFE01 && s = PqSigScheme.SigFnDsa512)
+                    || (sigSchemeCode = 0xFE02 && s = PqSigScheme.SigFnDsa1024))
+                && a = alpn
+                && ((a = TlsAlpn.AlpnHttp11 && (cfg.EnabledAlpnMask = 1 || cfg.EnabledAlpnMask = 3))
+                    || (a = TlsAlpn.AlpnH2 && (cfg.EnabledAlpnMask = 2 || cfg.EnabledAlpnMask = 3)))
+            | Error e ->
+                (e = TlsError.ClassicalGroupRejected
+                 || e = TlsError.ClassicalSignatureRejected
+                 || e = TlsError.NoMutualGroup
+                 || e = TlsError.NoMutualSignatureScheme
+                 || e = TlsError.NoApplicationProtocol)
+                && ((groupCode <> 0x11EC && groupCode <> 0x0201 && groupCode <> 0x0202)
+                    || (sigSchemeCode <> 0x0905 && sigSchemeCode <> 0x0906 && sigSchemeCode <> 0xFE01 && sigSchemeCode <> 0xFE02)
+                    || ((alpn <> TlsAlpn.AlpnHttp11 || cfg.EnabledAlpnMask = 2)
+                        && (alpn <> TlsAlpn.AlpnH2 || cfg.EnabledAlpnMask = 1))))
+        match resolveAllowedContainerPqGroup groupCode with
+        | Error e -> Error e
+        | Ok grp ->
+            match resolveAllowedContainerPqSigScheme sigSchemeCode with
+            | Error e -> Error e
+            | Ok sigScheme ->
+                if alpn = TlsAlpn.AlpnHttp11 then
+                    if cfg.EnabledAlpnMask = 1 then Ok (grp, sigScheme, TlsAlpn.AlpnHttp11)
+                    elif cfg.EnabledAlpnMask = 2 then Error TlsError.NoApplicationProtocol
+                    else Ok (grp, sigScheme, TlsAlpn.AlpnHttp11)
+                elif alpn = TlsAlpn.AlpnH2 then
+                    if cfg.EnabledAlpnMask = 1 then Error TlsError.NoApplicationProtocol
+                    elif cfg.EnabledAlpnMask = 2 then Ok (grp, sigScheme, TlsAlpn.AlpnH2)
+                    else Ok (grp, sigScheme, TlsAlpn.AlpnH2)
+                else
+                    Error TlsError.NoApplicationProtocol
+
+    // =========================================================================
+    // Pattern 1: Explicit Reactor Setup (Zero Silent Fallback on Seccomp EPERM),
+    // ContainerLifecycle Readiness/Liveness, SIGTERM SignalFdDrain + GOAWAY
+    // =========================================================================
+
+    let createIoUringWorker (ops: IoUringOps) (cfg: CloudflareContainerConfig) (workerId: int) : Result<IoUringReactor, ContainerSetupError> =
+        if cfg.ReactorMode <> ContainerReactorMode.PreferIoUring then
+            Error ContainerSetupError.ReactorModeMismatch
+        elif workerId < 0 || workerId >= cfg.WorkerCount then
+            Error (ContainerSetupError.ReactorConfigInvalid FaultKind.FaultBoundsExceeded)
+        else
+            match IoUringReactor.defaultWorkerConfig workerId cfg.WorkerCount cfg.PbufRingSize cfg.TxSlabCount with
+            | Error e -> Error (ContainerSetupError.ReactorSocketFailure e)
+            | Ok ringCfg ->
+                match IoUringReactor.createWorkerRing ops ringCfg with
+                | Ok r -> Ok r
+                | Error SocketError.IoUringUnavailable -> Error ContainerSetupError.SeccompIoUringRestricted
+                | Error e -> Error (ContainerSetupError.ReactorSocketFailure e)
+
+    let createPollWorker (cfg: CloudflareContainerConfig) : Result<PollReactor, ContainerSetupError> =
+        if cfg.ReactorMode <> ContainerReactorMode.PollOnlyExplicit then
+            Error ContainerSetupError.ReactorModeMismatch
+        else
+            match PollReactor.create cfg.PollMaxFds cfg.PollMaxTimeoutMs with
+            | Ok r -> Ok r
+            | Error e -> Error (ContainerSetupError.ReactorSocketFailure e)
+
+    let createGatewayRuntime (sOps: SignalFdOps) (cfg: CloudflareContainerConfig) (routeCap: int) : Result<ContainerGatewayRuntime, ContainerSetupError> =
+        if routeCap <= 0 || routeCap > 256 then
+            Error (ContainerSetupError.ReactorConfigInvalid FaultKind.FaultBoundsExceeded)
+        else
+            match validateConfig cfg with
+            | Error fk -> Error (ContainerSetupError.ReactorConfigInvalid fk)
+            | Ok validCfg ->
+                match ContainerLifecycle.createContainer validCfg.MaxConnections with
+                | Error se -> Error (ContainerSetupError.LifecycleTransitionFailed se)
+                | Ok lc ->
+                    let graceNs = validCfg.DrainGraceWindowMs * NS_PER_MS
+                    match SignalFdDrain.create sOps SIGMASK_REQUIRED_DRAIN graceNs with
+                    | Error se -> Error (ContainerSetupError.ReactorSocketFailure se)
+                    | Ok sd ->
+                        let router = GrpcWebAndConnect.createRouter routeCap
+                        let connLast : int array = Array.zeroCreate MAX_GATEWAY_H2_CONNS
+                        let connGoSid : int array = Array.zeroCreate MAX_GATEWAY_H2_CONNS
+                        let connGoSent : bool array = Array.create MAX_GATEWAY_H2_CONNS false
+                        Ok {
+                            Config = validCfg
+                            Lifecycle = lc
+                            SignalDrain = sd
+                            GrpcRouter = router
+                            InboundInFlight = 0
+                            OutboundR2InFlight = 0
+                            LastAdmittedH2StreamId = 0
+                            GoawayEmittedLastStreamId = 0
+                            ConnLastAdmittedStreamId = connLast
+                            ConnGoawayLastStreamId = connGoSid
+                            ConnGoawayEmitted = connGoSent
+                        }
+
+    let markGatewayReady (rt: ContainerGatewayRuntime) : Result<ContainerGatewayRuntime, ServerError> =
+        match ContainerLifecycle.markReady rt.Lifecycle with
+        | Error e -> Error e
+        | Ok nextLc ->
+            Ok {
+                Config = rt.Config
+                Lifecycle = nextLc
+                SignalDrain = rt.SignalDrain
+                GrpcRouter = rt.GrpcRouter
+                InboundInFlight = rt.InboundInFlight
+                OutboundR2InFlight = rt.OutboundR2InFlight
+                LastAdmittedH2StreamId = rt.LastAdmittedH2StreamId
+                GoawayEmittedLastStreamId = rt.GoawayEmittedLastStreamId
+                ConnLastAdmittedStreamId = rt.ConnLastAdmittedStreamId
+                ConnGoawayLastStreamId = rt.ConnGoawayLastStreamId
+                ConnGoawayEmitted = rt.ConnGoawayEmitted
+            }
+
+    let registerGatewayGrpcRoute (rt: ContainerGatewayRuntime) (entry: GrpcRouteEntry) : Result<ContainerGatewayRuntime, GrpcStatus> =
+        if entry.Codec = GrpcCodecKind.CodecBare then
+            match GrpcWebAndConnect.registerBareMethod rt.GrpcRouter entry.ServiceName entry.MethodName entry.FullPath entry.Shape entry.HandlerId with
+            | Error st -> Error st
+            | Ok () -> Ok rt
+        else
+            let desc : GrpcMethodDescriptor = {
+                ServiceName = entry.ServiceName
+                MethodName = entry.MethodName
+                FullPath = entry.FullPath
+                RequestType = "Request"
+                ResponseType = "Response"
+                ClientStreaming = (entry.Shape = GrpcRpcShape.RpcClientStreaming || entry.Shape = GrpcRpcShape.RpcBidiStreaming)
+                ServerStreaming = (entry.Shape = GrpcRpcShape.RpcServerStreaming || entry.Shape = GrpcRpcShape.RpcBidiStreaming)
+            }
+            match GrpcWebAndConnect.registerProtoMethod rt.GrpcRouter desc entry.HandlerId with
+            | Error st -> Error st
+            | Ok () -> Ok rt
+
+    let lookupGatewayGrpcRoute (rt: ContainerGatewayRuntime) (fullPath: string) : Option<GrpcRouteEntry> =
+        match GrpcWebAndConnect.dispatchPathString rt.GrpcRouter fullPath with
+        | Ok entry -> Some entry
+        | Error _ -> None
+
+    let handleGatewayProbe
+        (rt: ContainerGatewayRuntime)
+        (path: ReadOnlyView<int>)
+        (off: int)
+        (len: int)
+        (dst: View<int>)
+        (cur: Cursor)
+        (epochSec: int)
+        (dateCache: HttpDateCache) : int * RespSpan * Cursor =
+        let kind = ContainerLifecycle.classifyProbePath path off len
+        ContainerLifecycle.handleProbe rt.Lifecycle kind dst cur epochSec dateCache
+
+    let checkedInFlightInc (cur: int) (limit: int) : int =
+        require (0 <= cur && cur < limit)
+        ensure (fun r -> r = cur + 1 && 0 < r && r <= limit)
+        cur + 1
+
+    let checkedInFlightDec (cur: int) : int =
+        require (0 < cur)
+        ensure (fun r -> r = cur - 1 && 0 <= r)
+        cur - 1
+
+    let checkedMonotonicStreamId (prevId: int) (streamId: int) : int =
+        require (0 <= prevId && prevId <= 2147483647 && 0 < streamId && streamId <= 2147483647)
+        ensure (fun r -> r >= prevId && r >= streamId && 0 < r && r <= 2147483647)
+        if streamId > prevId then streamId else prevId
+
+    let copyIntArrayWithUpdate (src: int array) (idx: int) (v: int) : int array =
+        let n = src.Length
+        let dst : int array = Array.zeroCreate n
+        let mutable i = 0
+        while i < n do
+            invariant (0 <= i && i <= n)
+            decreases (n - i)
+            dst.[i] <- if i = idx then v else src.[i]
+            i <- i + 1
+        dst
+
+    let copyBoolArrayWithUpdate (src: bool array) (idx: int) (v: bool) : bool array =
+        let n = src.Length
+        let dst : bool array = Array.create n false
+        let mutable i = 0
+        while i < n do
+            invariant (0 <= i && i <= n)
+            decreases (n - i)
+            dst.[i] <- if i = idx then v else src.[i]
+            i <- i + 1
+        dst
+
+    let admitInboundH2Stream (rt: ContainerGatewayRuntime) (connId: int) (streamId: int) : Result<ContainerGatewayRuntime, ServerError> =
+        if connId < 0 || connId >= MAX_GATEWAY_H2_CONNS || connId >= rt.ConnGoawayEmitted.Length || connId >= rt.ConnGoawayLastStreamId.Length || connId >= rt.ConnLastAdmittedStreamId.Length then
+            Error ServerError.InvalidArgument
+        elif streamId <= 0 || streamId > 2147483647 then
+            Error ServerError.InvalidArgument
+        elif rt.ConnGoawayEmitted.[connId] && streamId > rt.ConnGoawayLastStreamId.[connId] then
+            Error ServerError.ServerDraining
+        elif rt.InboundInFlight < 0 || rt.InboundInFlight >= rt.Config.MaxConnections then
+            Error ServerError.AdmissionLimitReached
+        else
+            match ContainerLifecycle.admitRequest rt.Lifecycle with
+            | Error e -> Error e
+            | Ok nextLc ->
+                match SignalFdDrain.admitWork rt.SignalDrain with
+                | Error _ -> Error ServerError.ServerDraining
+                | Ok nextSd ->
+                    let nextIn = checkedInFlightInc rt.InboundInFlight rt.Config.MaxConnections
+                    let prevGlobal =
+                        if rt.LastAdmittedH2StreamId < 0 then 0
+                        elif rt.LastAdmittedH2StreamId > 2147483647 then 2147483647
+                        else rt.LastAdmittedH2StreamId
+                    let prevConnRaw = rt.ConnLastAdmittedStreamId.[connId]
+                    let prevConn =
+                        if prevConnRaw < 0 then 0
+                        elif prevConnRaw > 2147483647 then 2147483647
+                        else prevConnRaw
+                    let nextGlobalSid = checkedMonotonicStreamId prevGlobal streamId
+                    let nextConnSid = checkedMonotonicStreamId prevConn streamId
+                    let nextConnLast = copyIntArrayWithUpdate rt.ConnLastAdmittedStreamId connId nextConnSid
+                    Ok {
+                        Config = rt.Config
+                        Lifecycle = nextLc
+                        SignalDrain = nextSd
+                        GrpcRouter = rt.GrpcRouter
+                        InboundInFlight = nextIn
+                        OutboundR2InFlight = rt.OutboundR2InFlight
+                        LastAdmittedH2StreamId = nextGlobalSid
+                        GoawayEmittedLastStreamId = rt.GoawayEmittedLastStreamId
+                        ConnLastAdmittedStreamId = nextConnLast
+                        ConnGoawayLastStreamId = rt.ConnGoawayLastStreamId
+                        ConnGoawayEmitted = rt.ConnGoawayEmitted
+                    }
+
+    let completeInboundRpc (rt: ContainerGatewayRuntime) (nowMs: int) : Result<ContainerGatewayRuntime, ServerError> =
+        if rt.InboundInFlight <= 0 then
+            Error ServerError.InvalidLifecycleTransition
+        else
+            match ContainerLifecycle.completeRequest rt.Lifecycle nowMs with
+            | Error e -> Error e
+            | Ok nextLc ->
+                match SignalFdDrain.completeWork rt.SignalDrain with
+                | Error _ -> Error ServerError.InvalidLifecycleTransition
+                | Ok nextSd ->
+                    let nextIn = checkedInFlightDec rt.InboundInFlight
+                    Ok {
+                        Config = rt.Config
+                        Lifecycle = nextLc
+                        SignalDrain = nextSd
+                        GrpcRouter = rt.GrpcRouter
+                        InboundInFlight = nextIn
+                        OutboundR2InFlight = rt.OutboundR2InFlight
+                        LastAdmittedH2StreamId = rt.LastAdmittedH2StreamId
+                        GoawayEmittedLastStreamId = rt.GoawayEmittedLastStreamId
+                        ConnLastAdmittedStreamId = rt.ConnLastAdmittedStreamId
+                        ConnGoawayLastStreamId = rt.ConnGoawayLastStreamId
+                        ConnGoawayEmitted = rt.ConnGoawayEmitted
+                    }
+
+    let admitOutboundR2Upload (rt: ContainerGatewayRuntime) : Result<ContainerGatewayRuntime, ServerError> =
+        let lcPhase = ContainerLifecycle.phase rt.Lifecycle
+        if lcPhase = ContainerPhase.Draining || lcPhase = ContainerPhase.Stopped then
+            Error ServerError.ServerDraining
+        elif rt.OutboundR2InFlight < 0 || rt.OutboundR2InFlight >= rt.Config.MaxConnections then
+            Error ServerError.AdmissionLimitReached
+        else
+            match ContainerLifecycle.admitRequest rt.Lifecycle with
+            | Error e -> Error e
+            | Ok nextLc ->
+                match SignalFdDrain.admitWork rt.SignalDrain with
+                | Error _ -> Error ServerError.ServerDraining
+                | Ok nextSd ->
+                    let nextOut = checkedInFlightInc rt.OutboundR2InFlight rt.Config.MaxConnections
+                    Ok {
+                        Config = rt.Config
+                        Lifecycle = nextLc
+                        SignalDrain = nextSd
+                        GrpcRouter = rt.GrpcRouter
+                        InboundInFlight = rt.InboundInFlight
+                        OutboundR2InFlight = nextOut
+                        LastAdmittedH2StreamId = rt.LastAdmittedH2StreamId
+                        GoawayEmittedLastStreamId = rt.GoawayEmittedLastStreamId
+                        ConnLastAdmittedStreamId = rt.ConnLastAdmittedStreamId
+                        ConnGoawayLastStreamId = rt.ConnGoawayLastStreamId
+                        ConnGoawayEmitted = rt.ConnGoawayEmitted
+                    }
+
+    let completeOutboundR2Upload (rt: ContainerGatewayRuntime) (nowMs: int) : Result<ContainerGatewayRuntime, ServerError> =
+        if rt.OutboundR2InFlight <= 0 then
+            Error ServerError.InvalidLifecycleTransition
+        else
+            match ContainerLifecycle.completeRequest rt.Lifecycle nowMs with
+            | Error e -> Error e
+            | Ok nextLc ->
+                match SignalFdDrain.completeWork rt.SignalDrain with
+                | Error _ -> Error ServerError.InvalidLifecycleTransition
+                | Ok nextSd ->
+                    let nextOut = checkedInFlightDec rt.OutboundR2InFlight
+                    Ok {
+                        Config = rt.Config
+                        Lifecycle = nextLc
+                        SignalDrain = nextSd
+                        GrpcRouter = rt.GrpcRouter
+                        InboundInFlight = rt.InboundInFlight
+                        OutboundR2InFlight = nextOut
+                        LastAdmittedH2StreamId = rt.LastAdmittedH2StreamId
+                        GoawayEmittedLastStreamId = rt.GoawayEmittedLastStreamId
+                        ConnLastAdmittedStreamId = rt.ConnLastAdmittedStreamId
+                        ConnGoawayLastStreamId = rt.ConnGoawayLastStreamId
+                        ConnGoawayEmitted = rt.ConnGoawayEmitted
+                    }
+
+    /// Polls signalfd and advances ContainerLifecycle drain state, propagating any onSigTerm
+    /// lifecycle transition error fail-closed (M1: zero discarded transition errors).
+    let pollGatewaySignalsAndDrain
+        (sOps: SignalFdOps)
+        (rt: ContainerGatewayRuntime)
+        (nowMs: int) : Result<ContainerGatewayRuntime, ContainerSetupError * ContainerGatewayRuntime> =
+        if nowMs < 0 || nowMs > MAX_CONTAINER_MS then
+            Error (ContainerSetupError.ReactorSocketFailure SocketError.InvalidArgument, rt)
+        else
+            let nowNs = nowMs * NS_PER_MS
+            match SignalFdDrain.pollSignalAndAdvanceDrain sOps rt.SignalDrain nowNs with
+            | Error (se, nextSd) ->
+                let nextRt : ContainerGatewayRuntime = {
+                    Config = rt.Config
+                    Lifecycle = rt.Lifecycle
+                    SignalDrain = nextSd
+                    GrpcRouter = rt.GrpcRouter
+                    InboundInFlight = rt.InboundInFlight
+                    OutboundR2InFlight = rt.OutboundR2InFlight
+                    LastAdmittedH2StreamId = rt.LastAdmittedH2StreamId
+                    GoawayEmittedLastStreamId = rt.GoawayEmittedLastStreamId
+                    ConnLastAdmittedStreamId = rt.ConnLastAdmittedStreamId
+                    ConnGoawayLastStreamId = rt.ConnGoawayLastStreamId
+                    ConnGoawayEmitted = rt.ConnGoawayEmitted
+                }
+                Error (ContainerSetupError.ReactorSocketFailure se, nextRt)
+            | Ok nextSd ->
+                if SignalFdDrain.isDrainingOrClosed nextSd
+                   && (ContainerLifecycle.phase rt.Lifecycle = ContainerPhase.Starting
+                       || ContainerLifecycle.phase rt.Lifecycle = ContainerPhase.Ready) then
+                    match ContainerLifecycle.onSigTerm rt.Lifecycle nowMs rt.Config.DrainGraceWindowMs with
+                    | Error srvErr ->
+                        let partialRt : ContainerGatewayRuntime = {
+                            Config = rt.Config
+                            Lifecycle = rt.Lifecycle
+                            SignalDrain = nextSd
+                            GrpcRouter = rt.GrpcRouter
+                            InboundInFlight = rt.InboundInFlight
+                            OutboundR2InFlight = rt.OutboundR2InFlight
+                            LastAdmittedH2StreamId = rt.LastAdmittedH2StreamId
+                            GoawayEmittedLastStreamId = rt.GoawayEmittedLastStreamId
+                            ConnLastAdmittedStreamId = rt.ConnLastAdmittedStreamId
+                            ConnGoawayLastStreamId = rt.ConnGoawayLastStreamId
+                            ConnGoawayEmitted = rt.ConnGoawayEmitted
+                        }
+                        Error (ContainerSetupError.LifecycleTransitionFailed srvErr, partialRt)
+                    | Ok dLc ->
+                        let polledLc = ContainerLifecycle.pollDrain dLc nowMs
+                        Ok {
+                            Config = rt.Config
+                            Lifecycle = polledLc
+                            SignalDrain = nextSd
+                            GrpcRouter = rt.GrpcRouter
+                            InboundInFlight = rt.InboundInFlight
+                            OutboundR2InFlight = rt.OutboundR2InFlight
+                            LastAdmittedH2StreamId = rt.LastAdmittedH2StreamId
+                            GoawayEmittedLastStreamId = rt.GoawayEmittedLastStreamId
+                            ConnLastAdmittedStreamId = rt.ConnLastAdmittedStreamId
+                            ConnGoawayLastStreamId = rt.ConnGoawayLastStreamId
+                            ConnGoawayEmitted = rt.ConnGoawayEmitted
+                        }
+                else
+                    let polledLc = ContainerLifecycle.pollDrain rt.Lifecycle nowMs
+                    Ok {
+                        Config = rt.Config
+                        Lifecycle = polledLc
+                        SignalDrain = nextSd
+                        GrpcRouter = rt.GrpcRouter
+                        InboundInFlight = rt.InboundInFlight
+                        OutboundR2InFlight = rt.OutboundR2InFlight
+                        LastAdmittedH2StreamId = rt.LastAdmittedH2StreamId
+                        GoawayEmittedLastStreamId = rt.GoawayEmittedLastStreamId
+                        ConnLastAdmittedStreamId = rt.ConnLastAdmittedStreamId
+                        ConnGoawayLastStreamId = rt.ConnGoawayLastStreamId
+                        ConnGoawayEmitted = rt.ConnGoawayEmitted
+                    }
+
+    /// Gateway-driven SIGTERM poll + per-connection RFC 9113 section 6.8 GOAWAY emission (B5, M1):
+    /// Tracks GOAWAY emission and last_stream_id independently per connId (0..MAX_GATEWAY_H2_CONNS-1)
+    /// so emitting GOAWAY(last_stream_id_A) on connection A never suppresses GOAWAY(last_stream_id_B)
+    /// on connection B during multi-connection graceful drain.
+    let pollGatewaySignalsAndEmitGoaway
+        (sOps: SignalFdOps)
+        (rt: ContainerGatewayRuntime)
+        (connId: int)
+        (h2Conn: H2ConnectionState)
+        (txDst: View<int>)
+        (txCur: Cursor)
+        (nowMs: int) : Result<ContainerGatewayRuntime * H2ConnectionState * Cursor * bool, ContainerSetupError * ContainerGatewayRuntime> =
+        if connId < 0 || connId >= MAX_GATEWAY_H2_CONNS || connId >= rt.ConnGoawayEmitted.Length || connId >= rt.ConnGoawayLastStreamId.Length then
+            Error (ContainerSetupError.ReactorConfigInvalid FaultKind.FaultBoundsExceeded, rt)
+        else
+            match pollGatewaySignalsAndDrain sOps rt nowMs with
+            | Error (err, errRt) -> Error (err, errRt)
+            | Ok rt1 ->
+                let lcPhase = ContainerLifecycle.phase rt1.Lifecycle
+                if (lcPhase = ContainerPhase.Draining || lcPhase = ContainerPhase.Stopped)
+                   && not rt1.ConnGoawayEmitted.[connId]
+                   && not h2Conn.GoawaySent then
+                    let (h2Err, h2Next, nextTxCur) = H2Connection.sendGoawayInto h2Conn H2ErrorCode.H2NoError txDst txCur
+                    if h2Err <> H2ErrorCode.H2NoError then
+                        Error (ContainerSetupError.GoawayEmitFailed h2Err, rt1)
+                    else
+                        let boundSid = h2Next.GoawayLastStreamId
+                        let nextGoSid = copyIntArrayWithUpdate rt1.ConnGoawayLastStreamId connId boundSid
+                        let nextGoSent = copyBoolArrayWithUpdate rt1.ConnGoawayEmitted connId true
+                        let aggGoSid =
+                            if boundSid > rt1.GoawayEmittedLastStreamId then boundSid
+                            else rt1.GoawayEmittedLastStreamId
+                        let rtGo : ContainerGatewayRuntime = {
+                            Config = rt1.Config
+                            Lifecycle = rt1.Lifecycle
+                            SignalDrain = rt1.SignalDrain
+                            GrpcRouter = rt1.GrpcRouter
+                            InboundInFlight = rt1.InboundInFlight
+                            OutboundR2InFlight = rt1.OutboundR2InFlight
+                            LastAdmittedH2StreamId = rt1.LastAdmittedH2StreamId
+                            GoawayEmittedLastStreamId = aggGoSid
+                            ConnLastAdmittedStreamId = rt1.ConnLastAdmittedStreamId
+                            ConnGoawayLastStreamId = nextGoSid
+                            ConnGoawayEmitted = nextGoSent
+                        }
+                        Ok (rtGo, h2Next, nextTxCur, true)
+                else
+                    Ok (rt1, h2Conn, txCur, false)
+
+    let gatewayConnGoawayLastStreamId (rt: ContainerGatewayRuntime) (connId: int) : int =
+        if connId < 0 || connId >= rt.ConnGoawayEmitted.Length || connId >= rt.ConnGoawayLastStreamId.Length then
+            -1
+        elif not rt.ConnGoawayEmitted.[connId] then
+            -1
+        else
+            rt.ConnGoawayLastStreamId.[connId]
+
+    let closeGatewayRuntime (sOps: SignalFdOps) (rt: ContainerGatewayRuntime) : ContainerGatewayRuntime =
+        let closedSd = SignalFdDrain.close sOps rt.SignalDrain
+        {
+            Config = rt.Config
+            Lifecycle = rt.Lifecycle
+            SignalDrain = closedSd
+            GrpcRouter = rt.GrpcRouter
+            InboundInFlight = rt.InboundInFlight
+            OutboundR2InFlight = rt.OutboundR2InFlight
+            LastAdmittedH2StreamId = rt.LastAdmittedH2StreamId
+            GoawayEmittedLastStreamId = rt.GoawayEmittedLastStreamId
+            ConnLastAdmittedStreamId = rt.ConnLastAdmittedStreamId
+            ConnGoawayLastStreamId = rt.ConnGoawayLastStreamId
+            ConnGoawayEmitted = rt.ConnGoawayEmitted
+        }
+
+    let clampNonNeg (x: int) : int =
+        ensure (fun r -> 0 <= r && r <= 1048576)
+        if x < 0 then 0
+        elif x > 1048576 then 1048576
+        else x
+
+    let clampStreamId (x: int) : int =
+        ensure (fun r -> 0 <= r && r <= 2147483647)
+        if x < 0 then 0
+        elif x > 2147483647 then 2147483647
+        else x
+
+    let makeDrainStatus
+        (lcPhase: ContainerPhase)
+        (sdPhase: DrainPhase)
+        (inCnt: int)
+        (outCnt: int)
+        (total: int)
+        (lastSid: int)
+        (goawaySid: int)
+        (isTimeout: bool)
+        (clean: bool) : ContainerDrainStatus =
+        require (0 <= inCnt && inCnt <= 1048576 && 0 <= outCnt && outCnt <= 1048576 && total = inCnt + outCnt && 0 <= lastSid && 0 <= goawaySid)
+        ensure (fun s -> s.InboundInFlight = inCnt && s.OutboundR2InFlight = outCnt && s.TotalInFlight = total)
+        ensure (fun s -> s.LastAdmittedH2StreamId = lastSid && s.GoawayLastStreamId = goawaySid)
+        ensure (fun s -> (isTimeout = true && s.ExitStatus = 124 && s.CleanlyDrained = false) || (isTimeout = false && s.ExitStatus = 0 && s.CleanlyDrained = clean))
+        match isTimeout with
+        | true ->
+            {
+                LifecyclePhase = lcPhase
+                SignalDrainPhase = sdPhase
+                InboundInFlight = inCnt
+                OutboundR2InFlight = outCnt
+                TotalInFlight = total
+                LastAdmittedH2StreamId = lastSid
+                GoawayLastStreamId = goawaySid
+                ExitStatus = 124
+                CleanlyDrained = false
+            }
+        | false ->
+            {
+                LifecyclePhase = lcPhase
+                SignalDrainPhase = sdPhase
+                InboundInFlight = inCnt
+                OutboundR2InFlight = outCnt
+                TotalInFlight = total
+                LastAdmittedH2StreamId = lastSid
+                GoawayLastStreamId = goawaySid
+                ExitStatus = 0
+                CleanlyDrained = clean
+            }
+
+    let gatewayDrainStatus (rt: ContainerGatewayRuntime) : ContainerDrainStatus =
+        let lcPhase = ContainerLifecycle.phase rt.Lifecycle
+        let sdPhase = SignalFdDrain.drainPhase rt.SignalDrain
+        let rawExit = ContainerLifecycle.exitStatus rt.Lifecycle
+        let inCnt = clampNonNeg rt.InboundInFlight
+        let outCnt = clampNonNeg rt.OutboundR2InFlight
+        let total = inCnt + outCnt
+        let lastSid = clampStreamId rt.LastAdmittedH2StreamId
+        let goSid = clampStreamId rt.GoawayEmittedLastStreamId
+        if rawExit = EXIT_DRAIN_TIMEOUT then
+            makeDrainStatus lcPhase sdPhase inCnt outCnt total lastSid goSid true false
+        else
+            let clean =
+                lcPhase = ContainerPhase.Stopped
+                && sdPhase = DrainPhase.DrainClosed
+                && inCnt = 0
+                && outCnt = 0
+            makeDrainStatus lcPhase sdPhase inCnt outCnt total lastSid goSid false clean
+
+    let createInboundH2Endpoint (cfg: CloudflareContainerConfig) (enableConnectProtocol: bool) : Result<H2ConnectionState * H2StreamTable, H2ErrorCode> =
+        if not (allowsHttp2Alpn cfg) then
+            Error H2ErrorCode.H2ProtocolError
+        else
+            let conn = H2Connection.createConnection H2Role.H2RoleServer cfg.MaxConcurrentH2Streams enableConnectProtocol
+            let tbl = H2Connection.createStreamTable cfg.MaxConcurrentH2Streams
+            Ok (conn, tbl)
+
+    let createOutboundH2Client (cfg: CloudflareContainerConfig) (enableConnectProtocol: bool) : Result<H2ConnectionState * H2StreamTable, H2ErrorCode> =
+        if not (allowsHttp2Alpn cfg) then
+            Error H2ErrorCode.H2ProtocolError
+        else
+            let conn = H2Connection.createConnection H2Role.H2RoleClient cfg.MaxConcurrentH2Streams enableConnectProtocol
+            let tbl = H2Connection.createStreamTable cfg.MaxConcurrentH2Streams
+            Ok (conn, tbl)
+
+    let buildGatewayServerAlpnPolicy (cfg: CloudflareContainerConfig) : Result<ServerAlpnPolicy, ServerError> =
+        let allow11 = allowsHttp11Alpn cfg
+        let allow2 = allowsHttp2Alpn cfg
+        let preferred = if allow2 then TlsAlpn.AlpnH2 else TlsAlpn.AlpnHttp11
+        let pol : ServerAlpnPolicy = {
+            AllowHttp11 = allow11
+            AllowH2 = allow2
+            AllowH3 = false
+            PreferredAlpn = preferred
+            AltSvcPort = 0
+            AltSvcMaxAgeSec = 0
+        }
+        ServerAlpn.validateAlpnPolicy pol
+
+    // =========================================================================
+    // Pattern 2: Bidirectional WebSocket BAREWire + Cloudflare DO Hibernation
+    // =========================================================================
+
+    let createDoHibernationSession
+        (cfg: CloudflareContainerConfig)
+        (sessionId: int)
+        (incarnationEpoch: int)
+        (subprotocolTag: int)
+        (authAlg: PqAuthAlgorithm) : Result<DoHibernationSession, WsError> =
+        if sessionId < 0 || sessionId >= cfg.MaxDoHibernationSessions then
+            Error WsError.WsInvalidState
+        else
+            match BareEnvelopeFramer.createConfig cfg.MaxBareFrameBytes authAlg true with
+            | Error fk -> Error (WsError.WsCursorFault fk)
+            | Ok bareCfg ->
+                match WsChannels.createDoAttachment sessionId incarnationEpoch 0 0 subprotocolTag with
+                | Error e -> Error e
+                | Ok att ->
+                    Ok {
+                        Attachment = att
+                        BareConfig = bareCfg
+                        ChannelState = WsChannels.createBareChannelState ()
+                        ReplayWin = BareEnvelopeFramer.createReplayWindow ()
+                        PriorCommit = WsChannels.noPriorCommit ()
+                    }
+
+    let buildDoExtendedConnectRequest
+        (authority: string)
+        (path: string)
+        (subprotocol: string)
+        (peerEnableConnect: bool) : Result<WsExtendedConnectRequest, WsError> =
+        WsHandshake.makeExtendedConnectClientRequest "https" authority path subprotocol peerEnableConnect
+
+    let hibernateDoSessionInto (sess: DoHibernationSession) (dst: View<int>) (cur: Cursor) : Cursor =
+        WsChannels.serializeDoAttachment sess.Attachment dst cur
+
+    /// Rehydrates a Durable Object WebSocket BAREWire session across hibernation while preserving
+    /// durable commit identity (priorCommit) and sliding-window anti-replay continuity (savedReplayWin)
+    /// across incarnation transitions (B6).
+    let rehydrateDoSession
+        (cfg: CloudflareContainerConfig)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor)
+        (nextEpoch: int)
+        (authAlg: PqAuthAlgorithm)
+        (priorCommit: DoPriorCommitRecord)
+        (savedReplayWin: ReplayWindow) : Result<DoHibernationSession, FaultKind> * Cursor =
+        let (deserRes, curAfter) = WsChannels.deserializeDoAttachment src cur
+        match deserRes with
+        | Error fk -> (Error fk, curAfter)
+        | Ok restored ->
+            if restored.SessionId < 0 || restored.SessionId >= cfg.MaxDoHibernationSessions then
+                (Error FaultKind.FaultBoundsExceeded, curAfter)
+            elif priorCommit.HasPriorCommit
+                 && (priorCommit.PriorSessionId <> restored.SessionId
+                     || priorCommit.PriorIncarnationEpoch > restored.IncarnationEpoch) then
+                (Error FaultKind.FaultProtocolViolation, curAfter)
+            elif savedReplayWin.HighestSeq < restored.LastAckedSeq then
+                (Error FaultKind.FaultReplayRejected, curAfter)
+            else
+                match WsChannels.advanceDoIncarnation restored nextEpoch with
+                | Error _ -> (Error FaultKind.FaultProtocolViolation, curAfter)
+                | Ok advanced ->
+                    match BareEnvelopeFramer.createConfig cfg.MaxBareFrameBytes authAlg true with
+                    | Error fk -> (Error fk, curAfter)
+                    | Ok bareCfg ->
+                        let rehydrated : DoHibernationSession = {
+                            Attachment = advanced
+                            BareConfig = bareCfg
+                            ChannelState = WsChannels.createBareChannelState ()
+                            ReplayWin = savedReplayWin
+                            PriorCommit = priorCommit
+                        }
+                        (Ok rehydrated, curAfter)
+
+    let encodeDoBareFrameInto
+        (sess: DoHibernationSession)
+        (encSt: WsEncodeState)
+        (maskKey: int)
+        (kind: int)
+        (correlation: int)
+        (seqNo: int)
+        (payload: ReadOnlyView<int>)
+        (payloadOff: int)
+        (payloadLen: int)
+        (wsDst: View<int>)
+        (wsCur: Cursor) : Result<WsEncodeState * Cursor, WsError> =
+        WsChannels.encodeBarePlainWsFrameInto encSt maskKey sess.BareConfig kind correlation seqNo payload payloadOff payloadLen wsDst wsCur
+
+    let receiveDoBareFrame
+        (sess: DoHibernationSession)
+        (wsCfg: WsCodecConfig)
+        (wsSt: WsDecodeState)
+        (peerPk: ReadOnlyView<int>)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor)
+        (wsPayloadBuf: View<int>)
+        (bareFrameBuf: View<int>) : WsBareReceiveOutcome * WsDecodeState * DoHibernationSession * Cursor =
+        let (outcome, nextWsSt, nextChanSt, nextWin, nextCur) =
+            WsChannels.stepReceiveBareEnvelope wsCfg sess.BareConfig wsSt sess.ChannelState sess.ReplayWin peerPk src cur wsPayloadBuf bareFrameBuf
+        let nextSess : DoHibernationSession = {
+            Attachment = sess.Attachment
+            BareConfig = sess.BareConfig
+            ChannelState = nextChanSt
+            ReplayWin = nextWin
+            PriorCommit = sess.PriorCommit
+        }
+        (outcome, nextWsSt, nextSess, nextCur)
+
+    let commitDoDurableFrame
+        (sess: DoHibernationSession)
+        (frameSeq: int)
+        (payload: ReadOnlyView<int>)
+        (payloadOff: int)
+        (payloadLen: int)
+        (messageId: int)
+        (commitEv: DoDurableCommitEvidence)
+        (isClosing: bool) : Result<DoAdmissionOutcome * DoHibernationSession, WsError> =
+        match WsChannels.observeFrameReceived sess.Attachment frameSeq payload payloadOff payloadLen with
+        | Error e -> Error e
+        | Ok observed ->
+            let (admOut, nextAtt) =
+                WsChannels.evaluateDurableAdmission sess.Attachment observed messageId sess.PriorCommit commitEv isClosing
+            let nextPrior =
+                match admOut with
+                | DoAccepted receipt ->
+                    if receipt.SessionId >= 0
+                       && receipt.IncarnationEpoch >= 0
+                       && receipt.MessageId >= 0
+                       && receipt.ReceiptId >= 0 then
+                        {
+                            HasPriorCommit = true
+                            PriorSessionId = receipt.SessionId
+                            PriorIncarnationEpoch = receipt.IncarnationEpoch
+                            PriorMessageId = receipt.MessageId
+                            PriorPayloadDigest = receipt.PayloadDigest
+                            PriorReceiptId = receipt.ReceiptId
+                        }
+                    else
+                        sess.PriorCommit
+                | _ -> sess.PriorCommit
+            let nextSess : DoHibernationSession = {
+                Attachment = nextAtt
+                BareConfig = sess.BareConfig
+                ChannelState = sess.ChannelState
+                ReplayWin = sess.ReplayWin
+                PriorCommit = nextPrior
+            }
+            Ok (admOut, nextSess)
+
+    let doSessionAttachment (sess: DoHibernationSession) : DoHibernationAttachment =
+        sess.Attachment
+
+    let doSessionPriorCommit (sess: DoHibernationSession) : DoPriorCommitRecord =
+        sess.PriorCommit
+
+    let doSessionReplayWindow (sess: DoHibernationSession) : ReplayWindow =
+        sess.ReplayWin
+
+    // =========================================================================
+    // Pattern 3: Outbound R2 Object Storage Streaming (AWS SigV4, S3 UploadPart,
+    //            MultipartBody, Bounded Range Reads)
+    // =========================================================================
+
+    let hexNibbleLower (v: int) : int =
+        require (0 <= v && v <= 15)
+        ensure (fun b -> (48 <= b && b <= 57) || (97 <= b && b <= 102))
+        if v < 10 then 48 + v else 87 + v
+
+    let bytesToLowerHexString (src: int array) : string =
+        let n = src.Length
+        if n <= 0 then
+            ""
+        else
+            let out : int array = Array.zeroCreate (n * 2)
+            let mutable i = 0
+            while i < n && i * 2 + 1 < out.Length do
+                invariant (0 <= i && i <= n)
+                decreases (n - i)
+                let b = src.[i] &&& 255
+                let hi = (b >>> 4) &&& 15
+                let lo = b &&& 15
+                out.[i * 2] <- hexNibbleLower hi
+                out.[i * 2 + 1] <- hexNibbleLower lo
+                i <- i + 1
+            String.fromBytes out
+
+    let nonNegIntToDecimalString (value: int) : string =
+        require (0 <= value)
+        if value = 0 then
+            "0"
+        else
+            let rev : int array = Array.zeroCreate 24
+            let mutable rem = value
+            let mutable len = 0
+            while rem > 0 && len < 24 do
+                invariant (0 <= rem && 0 <= len && len <= 24)
+                decreases (24 - len)
+                rev.[len] <- 48 + (rem % 10)
+                rem <- rem / 10
+                len <- len + 1
+            let out : int array = Array.zeroCreate len
+            let mutable i = 0
+            while i < len do
+                invariant (0 <= i && i <= len && out.Length = len)
+                decreases (len - i)
+                out.[i] <- rev.[len - 1 - i]
+                i <- i + 1
+            String.fromBytes out
+
+    let isValidLowerHex64 (s: string) : bool =
+        let bs = String.toBytes s
+        if bs.Length <> 64 then
+            false
+        else
+            let mutable ok = true
+            let mutable i = 0
+            while i < 64 && ok do
+                invariant (0 <= i && i <= 64)
+                decreases (64 - i)
+                let c = bs.[i]
+                let isDigit = c >= 48 && c <= 57
+                let isHex = c >= 97 && c <= 102
+                if not isDigit && not isHex then ok <- false
+                i <- i + 1
+            ok
+
+    let sha256HexLower (src: ReadOnlyView<int>) : Result<string, FaultKind> =
+        let digest : int array = Array.zeroCreate 32
+        match Sha256.hashViewInto src (View.ofArray digest) with
+        | Error _ -> Error FaultKind.FaultProtocolViolation
+        | Ok () -> Ok (bytesToLowerHexString digest)
+
+    let constantTimeStrEqual (a: string) (b: string) : bool =
+        let ab = String.toBytes a
+        let bb = String.toBytes b
+        if ab.Length <> bb.Length then
+            false
+        else
+            let mutable diff = 0
+            let mutable i = 0
+            while i < ab.Length do
+                invariant (0 <= i && i <= ab.Length)
+                decreases (ab.Length - i)
+                diff <- diff ||| (ab.[i] ^^^ bb.[i])
+                i <- i + 1
+            diff = 0
+
+    let makeScopedHttpClient (validCfg: CloudflareContainerConfig) (alpn: TlsAlpn) (retryCfg: RetryConfig) : Result<HttpClient, HttpClientError> =
+        let baseCli = HttpClientTypes.defaultClientConfig ()
+        let tlsPol : PqTlsClientPolicy = {
+            GroupPolicy = TlsContracts.defaultPqGroupPolicy ()
+            SigPolicy = TlsContracts.defaultPqSigPolicy ()
+            PreferredGroup = validCfg.PreferredGroup
+            PreferredSuite = validCfg.CipherSuite
+            Alpn = alpn
+            RequirePqKeyExchange = true
+            RequirePqSignature = true
+        }
+        let cliCfg : HttpClientConfig = {
+            ConnectTimeoutMs = baseCli.ConnectTimeoutMs
+            ReadTimeoutMs = baseCli.ReadTimeoutMs
+            TotalTimeoutMs = baseCli.TotalTimeoutMs
+            MaxRedirects = baseCli.MaxRedirects
+            FollowRedirects = baseCli.FollowRedirects
+            AutoDecompress = baseCli.AutoDecompress
+            MaxDecompressedBytes = baseCli.MaxDecompressedBytes
+            MaxResponseWireBytes = baseCli.MaxResponseWireBytes
+            MaxPoolSlots = validCfg.MaxOutboundPoolSlots
+            IdleTtlMs = baseCli.IdleTtlMs
+            ChunkScratchCap = baseCli.ChunkScratchCap
+            Retry = retryCfg
+            TlsPolicy = tlsPol
+        }
+        HttpClient.create cliCfg
+
+    let createOutboundClient (cfg: CloudflareContainerConfig) : Result<CloudflareOutboundClient, HttpClientError> =
+        match validateConfig cfg with
+        | Error _ -> Error (HttpClientError.InvalidConfig "CloudflareContainerConfig failed validation")
+        | Ok validCfg ->
+            let baseDelay =
+                if validCfg.MaxRetryDelayMs < DEFAULT_BASE_RETRY_DELAY_MS then validCfg.MaxRetryDelayMs
+                else DEFAULT_BASE_RETRY_DELAY_MS
+            match HttpClientTypes.makeRetryConfig validCfg.MaxOutboundRetries baseDelay validCfg.MaxRetryDelayMs DEFAULT_JITTER_PERCENT true true true with
+            | Error e -> Error e
+            | Ok retryCfg ->
+                let primaryAlpn = preferredOutboundAlpn validCfg
+                match makeScopedHttpClient validCfg primaryAlpn retryCfg with
+                | Error e -> Error e
+                | Ok primaryCli ->
+                    if allowsHttp11Alpn validCfg then
+                        let zeroRetryCfg = HttpClientTypes.defaultRetryConfig ()
+                        match makeScopedHttpClient validCfg TlsAlpn.AlpnHttp11 retryCfg,
+                              makeScopedHttpClient validCfg TlsAlpn.AlpnHttp11 zeroRetryCfg with
+                        | Ok h1Cli, Ok zeroCli ->
+                            Ok {
+                                Config = validCfg
+                                RetryCfg = retryCfg
+                                Client = primaryCli
+                                Http1Client = Some h1Cli
+                                ZeroRetryHttp1Client = Some zeroCli
+                            }
+                        | Error e, _ -> Error e
+                        | _, Error e -> Error e
+                    else
+                        Ok {
+                            Config = validCfg
+                            RetryCfg = retryCfg
+                            Client = primaryCli
+                            Http1Client = None
+                            ZeroRetryHttp1Client = None
+                        }
+
+    /// Computes genuine AWS Signature Version 4 (AWS4-HMAC-SHA256) headers for Cloudflare R2
+    /// using Fidelity.Cryptography Sha256 and HmacSha256, zeroizing intermediate signing keys on exit.
+    let computeR2SigV4Headers
+        (creds: R2SigV4Credentials)
+        (methodStr: string)
+        (host: string)
+        (canonicalUri: string)
+        (canonicalQuery: string)
+        (payloadSha256Hex: string)
+        (rangeSpec: Option<R2RangeSpec>) : Result<HttpHeader array, FaultKind> =
+        if String.length creds.AccessKeyId = 0
+           || String.length creds.SecretAccessKey = 0
+           || String.length creds.Region = 0
+           || String.length creds.Service = 0
+           || String.length creds.AmzDateIso <> 16
+           || String.length creds.DateStamp <> 8
+           || String.length methodStr = 0
+           || String.length host = 0
+           || String.length canonicalUri = 0 then
+            Error FaultKind.FaultInvalidSyntax
+        elif payloadSha256Hex <> "UNSIGNED-PAYLOAD" && not (isValidLowerHex64 payloadSha256Hex) then
+            Error FaultKind.FaultInvalidSyntax
+        else
+            let canonicalHeaders =
+                "host:" + host + "\n"
+                + "x-amz-content-sha256:" + payloadSha256Hex + "\n"
+                + "x-amz-date:" + creds.AmzDateIso + "\n"
+            let signedHeaders = "host;x-amz-content-sha256;x-amz-date"
+            let canonicalReq =
+                methodStr + "\n"
+                + canonicalUri + "\n"
+                + canonicalQuery + "\n"
+                + canonicalHeaders + "\n"
+                + signedHeaders + "\n"
+                + payloadSha256Hex
+            let canonReqBytes = String.toBytes canonicalReq
+            match sha256HexLower (View.asReadOnly (View.ofArray canonReqBytes)) with
+            | Error fk -> Error fk
+            | Ok canonReqHashHex ->
+                let scope = creds.DateStamp + "/" + creds.Region + "/" + creds.Service + "/aws4_request"
+                let stringToSign =
+                    "AWS4-HMAC-SHA256\n"
+                    + creds.AmzDateIso + "\n"
+                    + scope + "\n"
+                    + canonReqHashHex
+                let kInit = String.toBytes ("AWS4" + creds.SecretAccessKey)
+                let dateBytes = String.toBytes creds.DateStamp
+                let regionBytes = String.toBytes creds.Region
+                let svcBytes = String.toBytes creds.Service
+                let reqTermBytes = String.toBytes "aws4_request"
+                let stsBytes = String.toBytes stringToSign
+                let kDate : int array = Array.zeroCreate 32
+                let kRegion : int array = Array.zeroCreate 32
+                let kService : int array = Array.zeroCreate 32
+                let kSigning : int array = Array.zeroCreate 32
+                let sigBytes : int array = Array.zeroCreate 32
+                let r1 = HmacSha256.computeInto (View.asReadOnly (View.ofArray kInit)) (View.asReadOnly (View.ofArray dateBytes)) (View.ofArray kDate)
+                let r2 =
+                    match r1 with
+                    | Ok () -> HmacSha256.computeInto (View.asReadOnly (View.ofArray kDate)) (View.asReadOnly (View.ofArray regionBytes)) (View.ofArray kRegion)
+                    | Error e -> Error e
+                let r3 =
+                    match r2 with
+                    | Ok () -> HmacSha256.computeInto (View.asReadOnly (View.ofArray kRegion)) (View.asReadOnly (View.ofArray svcBytes)) (View.ofArray kService)
+                    | Error e -> Error e
+                let r4 =
+                    match r3 with
+                    | Ok () -> HmacSha256.computeInto (View.asReadOnly (View.ofArray kService)) (View.asReadOnly (View.ofArray reqTermBytes)) (View.ofArray kSigning)
+                    | Error e -> Error e
+                let r5 =
+                    match r4 with
+                    | Ok () -> HmacSha256.computeInto (View.asReadOnly (View.ofArray kSigning)) (View.asReadOnly (View.ofArray stsBytes)) (View.ofArray sigBytes)
+                    | Error e -> Error e
+                Octets.zeroize (View.ofArray kInit)
+                Octets.zeroize (View.ofArray kDate)
+                Octets.zeroize (View.ofArray kRegion)
+                Octets.zeroize (View.ofArray kService)
+                Octets.zeroize (View.ofArray kSigning)
+                match r5 with
+                | Error _ -> Error FaultKind.FaultProtocolViolation
+                | Ok () ->
+                    let sigHex = bytesToLowerHexString sigBytes
+                    let authVal =
+                        "AWS4-HMAC-SHA256 Credential=" + creds.AccessKeyId + "/" + scope
+                        + ", SignedHeaders=" + signedHeaders
+                        + ", Signature=" + sigHex
+                    match rangeSpec with
+                    | None ->
+                        Ok [
+                            { Name = "Authorization"; Value = authVal }
+                            { Name = "x-amz-date"; Value = creds.AmzDateIso }
+                            { Name = "x-amz-content-sha256"; Value = payloadSha256Hex }
+                        ]
+                    | Some rs ->
+                        if rs.StartByte < 0 || rs.EndByte < rs.StartByte then
+                            Error FaultKind.FaultBoundsExceeded
+                        else
+                            let rangeVal = "bytes=" + nonNegIntToDecimalString rs.StartByte + "-" + nonNegIntToDecimalString rs.EndByte
+                            Ok [
+                                { Name = "Authorization"; Value = authVal }
+                                { Name = "x-amz-date"; Value = creds.AmzDateIso }
+                                { Name = "x-amz-content-sha256"; Value = payloadSha256Hex }
+                                { Name = "Range"; Value = rangeVal }
+                            ]
+
+    /// Verifies an incoming AWS Signature Version 4 Authorization header in constant time (B4).
+    let verifyR2SigV4Authorization
+        (creds: R2SigV4Credentials)
+        (methodStr: string)
+        (host: string)
+        (canonicalUri: string)
+        (canonicalQuery: string)
+        (payloadSha256Hex: string)
+        (authHeader: string) : Result<unit, FaultKind> =
+        match computeR2SigV4Headers creds methodStr host canonicalUri canonicalQuery payloadSha256Hex None with
+        | Error fk -> Error fk
+        | Ok hdrs ->
+            if hdrs.Length > 0 && constantTimeStrEqual hdrs.[0].Value authHeader then
+                Ok ()
+            else
+                Error FaultKind.FaultChecksumMismatch
+
+    let buildR2RangeGetRequest
+        (client: CloudflareOutboundClient)
+        (creds: R2SigV4Credentials)
+        (host: string)
+        (objectPath: string)
+        (startByte: int)
+        (endByte: int) : Result<HttpClientRequest, HttpClientError> =
+        if startByte < 0 || endByte < startByte then
+            Error (HttpClientError.InvalidRequest "invalid R2 byte range")
+        else
+            let emptyBody : int array = Array.zeroCreate 0
+            match sha256HexLower (View.asReadOnly (View.ofArray emptyBody)) with
+            | Error _ -> Error (HttpClientError.InvalidRequest "failed to hash empty payload")
+            | Ok emptyHashHex ->
+                let rangeSpec : R2RangeSpec = { StartByte = startByte; EndByte = endByte }
+                match computeR2SigV4Headers creds "GET" host objectPath "" emptyHashHex (Some rangeSpec) with
+                | Error _ -> Error (HttpClientError.InvalidRequest "invalid R2 SigV4 parameters")
+                | Ok hdrs ->
+                    let baseReq = HttpClientTypes.makeGetRequest true host 443 objectPath
+                    let reqAlpn = preferredOutboundAlpn client.Config
+                    Ok {
+                        Method = baseReq.Method
+                        UseTls = true
+                        Host = baseReq.Host
+                        Port = 443
+                        Path = baseReq.Path
+                        Headers = hdrs
+                        Body = baseReq.Body
+                        Alpn = reqAlpn
+                        ExplicitIdempotentOverride = false
+                        JitterSeed = 11
+                        ConnectTimeoutMs = baseReq.ConnectTimeoutMs
+                        ReadTimeoutMs = baseReq.ReadTimeoutMs
+                        TotalTimeoutMs = baseReq.TotalTimeoutMs
+                        MaxResponseBytes = baseReq.MaxResponseBytes
+                    }
+
+    /// Builds an S3/R2 UploadPart request (`PUT <objectPath>?partNumber=<N>&uploadId=<ID>`)
+    /// with raw contiguous entity body (`Content-Type: application/octet-stream`, `Content-Length`,
+    /// zero MIME multipart boundaries) and canonical-query AWS SigV4 signing (B4).
+    let buildR2UploadPartRequest
+        (client: CloudflareOutboundClient)
+        (creds: R2SigV4Credentials)
+        (host: string)
+        (objectPath: string)
+        (uploadId: string)
+        (partNumber: int)
+        (partLength: int) : Result<HttpClientRequest, HttpClientError> =
+        if String.length uploadId = 0 || partNumber < 1 || partNumber > 10000 || partLength <= 0 then
+            Error (HttpClientError.InvalidRequest "invalid R2 UploadPart uploadId, partNumber (1..10000), or partLength")
+        else
+            let partStr = nonNegIntToDecimalString partNumber
+            let canonQuery = "partNumber=" + partStr + "&uploadId=" + uploadId
+            match computeR2SigV4Headers creds "PUT" host objectPath canonQuery "UNSIGNED-PAYLOAD" None with
+            | Error _ -> Error (HttpClientError.InvalidRequest "invalid R2 UploadPart SigV4 parameters")
+            | Ok sigHdrs ->
+                let lenStr = nonNegIntToDecimalString partLength
+                let hdrs : HttpHeader array = Array.create (sigHdrs.Length + 2) { Name = ""; Value = "" }
+                let mutable i = 0
+                while i < sigHdrs.Length do
+                    invariant (0 <= i && i <= sigHdrs.Length)
+                    decreases (sigHdrs.Length - i)
+                    hdrs.[i] <- sigHdrs.[i]
+                    i <- i + 1
+                hdrs.[sigHdrs.Length] <- { Name = "Content-Type"; Value = "application/octet-stream" }
+                hdrs.[sigHdrs.Length + 1] <- { Name = "Content-Length"; Value = lenStr }
+                let fullPath = objectPath + "?" + canonQuery
+                let emptyBody : int array = Array.zeroCreate 0
+                let baseReq = HttpClientTypes.makePostBytesRequest true host 443 fullPath emptyBody
+                let reqAlpn = preferredOutboundAlpn client.Config
+                Ok {
+                    Method = HttpMethod.Put
+                    UseTls = true
+                    Host = baseReq.Host
+                    Port = 443
+                    Path = fullPath
+                    Headers = hdrs
+                    Body = ClientBytesBody emptyBody
+                    Alpn = reqAlpn
+                    ExplicitIdempotentOverride = false
+                    JitterSeed = 13
+                    ConnectTimeoutMs = baseReq.ConnectTimeoutMs
+                    ReadTimeoutMs = baseReq.ReadTimeoutMs
+                    TotalTimeoutMs = baseReq.TotalTimeoutMs
+                    MaxResponseBytes = baseReq.MaxResponseBytes
+                }
+
+    let writeAsciiStrInto (s: string) (dst: View<int>) (cur: Cursor) : Result<Cursor, HttpClientError> =
+        let bs = String.toBytes s
+        let cap = View.length dst
+        if Faults.isFaulted cur || cur.Offset < 0 || cur.Offset + bs.Length > cur.Limit || cur.Offset + bs.Length > cap then
+            Error (HttpClientError.TransportFault FaultKind.FaultBoundsExceeded)
+        else
+            let mutable i = 0
+            while i < bs.Length do
+                invariant (0 <= i && i <= bs.Length)
+                decreases (bs.Length - i)
+                dst.[cur.Offset + i] <- bs.[i] &&& 255
+                i <- i + 1
+            Ok (Faults.advance cur bs.Length)
+
+    let copyChunkBytesInto (src: int array) (count: int) (dst: View<int>) (dstOff: int) : unit =
+        require (0 <= count && count <= src.Length && 0 <= dstOff && dstOff + count <= View.length dst)
+        let mutable k = 0
+        while k < count do
+            invariant (0 <= k && k <= count)
+            decreases (count - k)
+            dst.[dstOff + k] <- src.[k] &&& 255
+            k <- k + 1
+
+    let streamOneR2UploadPartChunk
+        (partReader: PartReadFn)
+        (chunkBuf: int array)
+        (chunkCap: int)
+        (partLength: int)
+        (offset: int)
+        (wireDst: View<int>)
+        (curOut: Cursor) : Result<int * Cursor, HttpClientError> =
+        let dstCap = View.length wireDst
+        if offset < 0 || offset >= partLength || chunkCap <= 0 || chunkCap > chunkBuf.Length then
+            Error (HttpClientError.TransportFault FaultKind.FaultBoundsExceeded)
+        else
+            let remaining = partLength - offset
+            let reqTake = if remaining < chunkCap then remaining else chunkCap
+            match partReader 0 offset reqTake (View.ofArray chunkBuf) with
+            | Error e -> Error e
+            | Ok got ->
+                if got <= 0 || got > reqTake || got > chunkCap then
+                    Error (HttpClientError.TransportFault FaultKind.FaultTruncated)
+                elif curOut.Offset < 0 || curOut.Offset + got > curOut.Limit || curOut.Offset + got > dstCap then
+                    Error (HttpClientError.TransportFault FaultKind.FaultBoundsExceeded)
+                else
+                    copyChunkBytesInto chunkBuf got wireDst curOut.Offset
+                    Ok (got, Faults.advance curOut got)
+
+    /// Streams an S3/R2 UploadPart PUT request head + raw contiguous part bytes incrementally via
+    /// bounded `partReader` chunks (`<= chunkCap`, zero MIME boundary framing, zero full-part buffering) (B4).
+    let streamR2UploadPartInto
+        (req: HttpClientRequest)
+        (partLength: int)
+        (chunkCap: int)
+        (partReader: PartReadFn)
+        (wireDst: View<int>)
+        (wireCur: Cursor) : Result<int * int * Cursor, HttpClientError> =
+        if req.Method <> HttpMethod.Put || partLength <= 0 || partLength > 16777216 || chunkCap <= 0 || chunkCap > 16384 then
+            Error (HttpClientError.InvalidRequest "streamR2UploadPartInto requires PUT, 1..16777216 partLength, and 1..16384 chunkCap")
+        else
+            let reqLine = "PUT " + req.Path + " HTTP/1.1\r\nHost: " + req.Host + "\r\n"
+            match writeAsciiStrInto reqLine wireDst wireCur with
+            | Error e -> Error e
+            | Ok cur0 ->
+                let mutable c = cur0
+                let mutable hdrErr : Option<HttpClientError> = None
+                let mutable i = 0
+                while i < req.Headers.Length && hdrErr = None do
+                    invariant (0 <= i && i <= req.Headers.Length)
+                    decreases (req.Headers.Length - i)
+                    let line = req.Headers.[i].Name + ": " + req.Headers.[i].Value + "\r\n"
+                    match writeAsciiStrInto line wireDst c with
+                    | Ok cNext -> c <- cNext
+                    | Error e -> hdrErr <- Some e
+                    i <- i + 1
+                match hdrErr with
+                | Some e -> Error e
+                | None ->
+                    match writeAsciiStrInto "\r\n" wireDst c with
+                    | Error e -> Error e
+                    | Ok curBody ->
+                        let chunkBuf : int array = Array.zeroCreate chunkCap
+                        let mutable curOut = curBody
+                        let mutable offset = 0
+                        let mutable chunks = 0
+                        let mutable streamErr : Option<HttpClientError> = None
+                        let mutable stepIdx = 0
+                        while stepIdx < partLength && streamErr = None && offset < partLength do
+                            invariant (0 <= stepIdx && stepIdx <= partLength)
+                            decreases (partLength - stepIdx)
+                            match streamOneR2UploadPartChunk partReader chunkBuf chunkCap partLength offset wireDst curOut with
+                            | Error e -> streamErr <- Some e
+                            | Ok (got, nextCur) ->
+                                curOut <- nextCur
+                                offset <- offset + got
+                                chunks <- chunks + 1
+                            stepIdx <- stepIdx + 1
+                        match streamErr with
+                        | Some e -> Error e
+                        | None ->
+                            if offset <> partLength then
+                                Error (HttpClientError.TransportFault FaultKind.FaultTruncated)
+                            else
+                                Ok (chunks, offset, curOut)
+
+    let buildR2MultipartUploadRequest
+        (client: CloudflareOutboundClient)
+        (creds: R2SigV4Credentials)
+        (host: string)
+        (objectPath: string)
+        (boundary: string)
+        (parts: StreamingMultipartPart array)
+        (partReader: PartReadFn) : Result<HttpClientRequest, HttpClientError> =
+        if parts.Length = 0 then
+            Error (HttpClientError.InvalidRequest "R2 multipart upload requires at least one part")
+        else
+            match computeR2SigV4Headers creds "POST" host objectPath "" "UNSIGNED-PAYLOAD" None with
+            | Error _ -> Error (HttpClientError.InvalidRequest "invalid R2 SigV4 parameters")
+            | Ok hdrs ->
+                let baseReq = HttpClientTypes.makePostStreamingMultipartRequest true host 443 objectPath boundary parts partReader
+                let reqAlpn = preferredOutboundAlpn client.Config
+                Ok {
+                    Method = baseReq.Method
+                    UseTls = true
+                    Host = baseReq.Host
+                    Port = 443
+                    Path = baseReq.Path
+                    Headers = hdrs
+                    Body = baseReq.Body
+                    Alpn = reqAlpn
+                    ExplicitIdempotentOverride = false
+                    JitterSeed = 17
+                    ConnectTimeoutMs = baseReq.ConnectTimeoutMs
+                    ReadTimeoutMs = baseReq.ReadTimeoutMs
+                    TotalTimeoutMs = baseReq.TotalTimeoutMs
+                    MaxResponseBytes = baseReq.MaxResponseBytes
+                }
+
+    // =========================================================================
+    // Pattern 4: Outbound D1, KV, Queues Control/Data APIs + Unconditional
+    //            TR-024 D1 /query Retry Prohibition + Retry-After Policy
+    // =========================================================================
+
+    let serviceTagHeader (svc: CloudflareServiceKind) : string =
+        match svc with
+        | CloudflareServiceKind.ServiceD1 -> "d1"
+        | CloudflareServiceKind.ServiceKv -> "kv"
+        | _ -> "queues"
+
+    let bytesContainsAsciiLower (haystack: int array) (needle: int array) : bool =
+        if needle.Length = 0 then true
+        elif needle.Length > haystack.Length then false
+        else
+            let limit = haystack.Length - needle.Length
+            let mutable found = false
+            let mutable i = 0
+            while i <= limit && not found do
+                invariant (0 <= i && i <= limit + 1)
+                decreases (limit + 1 - i)
+                let mutable eq = true
+                let mutable j = 0
+                while j < needle.Length && eq do
+                    invariant (0 <= j && j <= needle.Length)
+                    decreases (needle.Length - j)
+                    let raw = haystack.[i + j]
+                    let lc = if raw >= 65 && raw <= 90 then raw + 32 else raw
+                    if lc <> needle.[j] then eq <- false
+                    j <- j + 1
+                if eq then found <- true
+                i <- i + 1
+            found
+
+    /// True iff `path` targets Cloudflare D1's `/query` or `/raw` SQL execution endpoint (TR-024, B1).
+    let isD1QueryPath (path: string) : bool =
+        let pb = String.toBytes path
+        let qNeedle = String.toBytes "/query"
+        let rNeedle = String.toBytes "/raw"
+        let d1Needle = String.toBytes "/d1/"
+        bytesContainsAsciiLower pb qNeedle || bytesContainsAsciiLower pb rNeedle || bytesContainsAsciiLower pb d1Needle
+
+    /// Unconditional TR-024 retry prohibition predicate (B1, M2):
+    /// ServiceD1 is ALWAYS prohibited from automatic retries regardless of caller flags, and any
+    /// request path targeting D1 (`/d1/`, `/query`, `/raw`) is unconditionally prohibited as well.
+    let isRetryProhibitedForService (service: CloudflareServiceKind) (path: string) : bool =
+        ensure (fun r -> service <> CloudflareServiceKind.ServiceD1 || r = true)
+        match service with
+        | CloudflareServiceKind.ServiceD1 -> true
+        | _ -> isD1QueryPath path
+
+    let hasD1ServiceHeader (hdrs: HttpHeader array) : bool =
+        let mutable found = false
+        let mutable i = 0
+        while i < hdrs.Length && not found do
+            invariant (0 <= i && i <= hdrs.Length)
+            decreases (hdrs.Length - i)
+            if HttpClientTypes.asciiEqualsIgnoreCase hdrs.[i].Name "X-Cloudflare-Service"
+               && HttpClientTypes.asciiEqualsIgnoreCase hdrs.[i].Value "d1" then
+                found <- true
+            i <- i + 1
+        found
+
+    let buildCloudflareApiRequest
+        (client: CloudflareOutboundClient)
+        (service: CloudflareServiceKind)
+        (method: HttpMethod)
+        (host: string)
+        (path: string)
+        (bearerToken: string)
+        (contentType: string)
+        (body: int array)
+        (explicitIdempotent: bool) : Result<HttpClientRequest, HttpClientError> =
+        if String.length host = 0 || String.length path = 0 || String.length bearerToken = 0 || String.length contentType = 0 then
+            Error (HttpClientError.InvalidRequest "Cloudflare API request requires host, path, bearerToken, and contentType")
+        else
+            let retryProhibited = isRetryProhibitedForService service path
+            let effectiveIdempotent = if retryProhibited then false else explicitIdempotent
+            let hdrs : HttpHeader array = [
+                { Name = "Authorization"; Value = "Bearer " + bearerToken }
+                { Name = "Content-Type"; Value = contentType }
+                { Name = "X-Cloudflare-Service"; Value = serviceTagHeader service }
+            ]
+            let baseReq = HttpClientTypes.makePostBytesRequest true host 443 path body
+            let reqAlpn = preferredOutboundAlpn client.Config
+            Ok {
+                Method = method
+                UseTls = true
+                Host = host
+                Port = 443
+                Path = path
+                Headers = hdrs
+                Body = ClientBytesBody body
+                Alpn = reqAlpn
+                ExplicitIdempotentOverride = effectiveIdempotent
+                JitterSeed = 23
+                ConnectTimeoutMs = baseReq.ConnectTimeoutMs
+                ReadTimeoutMs = baseReq.ReadTimeoutMs
+                TotalTimeoutMs = baseReq.TotalTimeoutMs
+                MaxResponseBytes = baseReq.MaxResponseBytes
+            }
+
+    /// Evaluates RFC 9110 Retry-After backoff for Cloudflare APIs with ProofKernel-proved
+    /// unconditional TR-024 D1 prohibition and non-idempotent POST exclusion (B1, M2).
+    let evaluateApiRateLimitBackoff
+        (client: CloudflareOutboundClient)
+        (service: CloudflareServiceKind)
+        (path: string)
+        (method: HttpMethod)
+        (explicitIdempotent: bool)
+        (retriesUsed: int)
+        (statusCode: int)
+        (retryAfterHeader: Option<string>)
+        (nowEpochSec: int)
+        (jitterSeed: int) : CloudflareRateLimitPolicyResult =
+        ensure (fun r -> statusCode = 429 || statusCode = 503 || r = NoRetryNeeded)
+        ensure (fun r -> service <> CloudflareServiceKind.ServiceD1 || (match r with | RetryAfterBackoffMs _ -> false | _ -> true))
+        ensure (fun r -> method <> HttpMethod.Post || explicitIdempotent = true || (match r with | RetryAfterBackoffMs _ -> false | _ -> true))
+        ensure (fun r -> match r with | RetryAfterBackoffMs ms -> ms >= 0 | _ -> true)
+        if statusCode = 429 || statusCode = 503 then
+            let parsedRetryAfterMs =
+                match retryAfterHeader with
+                | None -> -1
+                | Some hdrVal ->
+                    match RetryPolicy.parseRetryAfterMs hdrVal nowEpochSec client.RetryCfg.MaxRetryDelayMs with
+                    | Some ms -> ms
+                    | None -> -1
+            if service = CloudflareServiceKind.ServiceD1 then
+                if statusCode = 429 then RejectRateLimited429 parsedRetryAfterMs
+                else RejectServiceUnavailable503 parsedRetryAfterMs
+            elif isD1QueryPath path then
+                if statusCode = 429 then RejectRateLimited429 parsedRetryAfterMs
+                else RejectServiceUnavailable503 parsedRetryAfterMs
+            elif method = HttpMethod.Post then
+                match explicitIdempotent with
+                | false ->
+                    if statusCode = 429 then RejectRateLimited429 parsedRetryAfterMs
+                    else RejectServiceUnavailable503 parsedRetryAfterMs
+                | true ->
+                    let decision =
+                        if retriesUsed < 0 || retriesUsed > 16 then
+                            RetryDecision.DoNotRetry
+                        else
+                            RetryPolicy.decideRetryForStatus client.RetryCfg method true retriesUsed statusCode retryAfterHeader nowEpochSec jitterSeed
+                    match decision with
+                    | RetryDecision.RetryAfterDelay delayMs ->
+                        let safeDelay = if delayMs < 0 then 0 else delayMs
+                        RetryAfterBackoffMs safeDelay
+                    | RetryDecision.DoNotRetry ->
+                        if statusCode = 429 then RejectRateLimited429 parsedRetryAfterMs
+                        else RejectServiceUnavailable503 parsedRetryAfterMs
+            else
+                let decision =
+                    if retriesUsed < 0 || retriesUsed > 16 then
+                        RetryDecision.DoNotRetry
+                    else
+                        RetryPolicy.decideRetryForStatus client.RetryCfg method explicitIdempotent retriesUsed statusCode retryAfterHeader nowEpochSec jitterSeed
+                match decision with
+                | RetryDecision.RetryAfterDelay delayMs ->
+                    let safeDelay = if delayMs < 0 then 0 else delayMs
+                    RetryAfterBackoffMs safeDelay
+                | RetryDecision.DoNotRetry ->
+                    if statusCode = 429 then RejectRateLimited429 parsedRetryAfterMs
+                    else RejectServiceUnavailable503 parsedRetryAfterMs
+        else
+            NoRetryNeeded
+
+    /// Executes an outbound HTTP/1.1 request over Http/Client respecting both authoritative ALPN
+    /// admission (B2) and unconditional TR-024 D1 /query & /raw zero-retry enforcement (B1)
+    /// regardless of whether X-Cloudflare-Service was stripped or ExplicitIdempotentOverride tampered.
+    let executeOutboundRequest
+        (client: CloudflareOutboundClient)
+        (req: HttpClientRequest)
+        (clockFn: HttpClockFn)
+        (waitFn: HttpWaitFn)
+        (sendFn: HttpSendFn) : Result<HttpClientResponse, HttpClientError> =
+        if not (allowsHttp11Alpn client.Config) then
+            Error (HttpClientError.UnsupportedAlpn TlsAlpn.AlpnHttp11)
+        else
+            let d1Prohibited = isD1QueryPath req.Path || hasD1ServiceHeader req.Headers
+            let targetClientOpt =
+                if d1Prohibited then client.ZeroRetryHttp1Client
+                else client.Http1Client
+            match targetClientOpt with
+            | None -> Error (HttpClientError.UnsupportedAlpn TlsAlpn.AlpnHttp11)
+            | Some h1Cli ->
+                let dispatchedReq : HttpClientRequest = {
+                    Method = req.Method
+                    UseTls = req.UseTls
+                    Host = req.Host
+                    Port = req.Port
+                    Path = req.Path
+                    Headers = req.Headers
+                    Body = req.Body
+                    Alpn = TlsAlpn.AlpnHttp11
+                    ExplicitIdempotentOverride = if d1Prohibited then false else req.ExplicitIdempotentOverride
+                    JitterSeed = req.JitterSeed
+                    ConnectTimeoutMs = req.ConnectTimeoutMs
+                    ReadTimeoutMs = req.ReadTimeoutMs
+                    TotalTimeoutMs = req.TotalTimeoutMs
+                    MaxResponseBytes = req.MaxResponseBytes
+                }
+                HttpClient.send h1Cli dispatchedReq clockFn waitFn sendFn
+
+    let asciiLowerString (s: string) : string =
+        let src = String.toBytes s
+        let dst : int array = Array.zeroCreate src.Length
+        let mutable i = 0
+        while i < src.Length do
+            invariant (0 <= i && i <= src.Length)
+            decreases (src.Length - i)
+            let b = src.[i]
+            dst.[i] <- if b >= 65 && b <= 90 then b + 32 else b
+            i <- i + 1
+        String.fromBytes dst
+
+    let httpMethodToken (m: HttpMethod) : string =
+        match m with
+        | HttpMethod.Get -> "GET"
+        | HttpMethod.Head -> "HEAD"
+        | HttpMethod.Post -> "POST"
+        | HttpMethod.Put -> "PUT"
+        | HttpMethod.Delete -> "DELETE"
+        | HttpMethod.Patch -> "PATCH"
+        | HttpMethod.Options -> "OPTIONS"
+        | HttpMethod.Connect -> "CONNECT"
+        | _ -> "GET"
+
+    /// Encodes and transmits an outbound Cloudflare API request built via buildCloudflareApiRequest
+    /// onto a new multiplexed HTTP/2 stream obeying cfg.EnabledAlpnMask (B2).
+    let sendOutboundH2RequestInto
+        (client: CloudflareOutboundClient)
+        (req: HttpClientRequest)
+        (h2Conn: H2ConnectionState)
+        (h2Tbl: H2StreamTable)
+        (encTbl: HpackDynamicTableState)
+        (encStg: HpackDynamicStorage)
+        (hdrScratch: View<int>)
+        (txDst: View<int>)
+        (txCur: Cursor) : Result<int * H2ConnectionState * HpackDynamicTableState * Cursor, HttpClientError> =
+        if not (allowsHttp2Alpn client.Config) then
+            Error (HttpClientError.UnsupportedAlpn TlsAlpn.AlpnH2)
+        else
+            match H2Connection.openLocalStream h2Conn h2Tbl with
+            | Error _ -> Error (HttpClientError.TransportFault FaultKind.FaultBoundsExceeded)
+            | Ok (sid, conn1) ->
+                let encPair (blk: HpackEncodeBlockState) (tbl: HpackDynamicTableState) (cur: Cursor) (name: string) (value: string) =
+                    let nb = String.toBytes name
+                    let vb = String.toBytes value
+                    HpackCodec.encodeBlockHeaderInto blk tbl encStg hdrScratch cur (View.asReadOnly (View.ofArray nb)) 0 nb.Length (View.asReadOnly (View.ofArray vb)) 0 vb.Length HpackIndexMode.HpackWithoutIndexing false
+                let blk0 = HpackCodec.beginEncodeBlock ()
+                let (e1, b1, t1, c1) = encPair blk0 encTbl (Faults.create (View.length hdrScratch)) ":method" (httpMethodToken req.Method)
+                let (e2, b2, t2, c2) = encPair b1 t1 c1 ":scheme" "https"
+                let (e3, b3, t3, c3) = encPair b2 t2 c2 ":authority" req.Host
+                let (e4, b4, t4, c4) = encPair b3 t3 c3 ":path" req.Path
+                if e1 <> HpackError.HpackErrNone || e2 <> HpackError.HpackErrNone || e3 <> HpackError.HpackErrNone || e4 <> HpackError.HpackErrNone then
+                    Error (HttpClientError.TransportFault FaultKind.FaultBoundsExceeded)
+                else
+                    let mutable curBlk = b4
+                    let mutable curTbl = t4
+                    let mutable curPos = c4
+                    let mutable hdrOk = true
+                    let mutable i = 0
+                    while i < req.Headers.Length && hdrOk do
+                        invariant (0 <= i && i <= req.Headers.Length)
+                        decreases (req.Headers.Length - i)
+                        let lname = asciiLowerString req.Headers.[i].Name
+                        let (eh, nb, nt, nc) = encPair curBlk curTbl curPos lname req.Headers.[i].Value
+                        if eh <> HpackError.HpackErrNone then
+                            hdrOk <- false
+                        else
+                            curBlk <- nb
+                            curTbl <- nt
+                            curPos <- nc
+                        i <- i + 1
+                    if not hdrOk then
+                        Error (HttpClientError.TransportFault FaultKind.FaultBoundsExceeded)
+                    else
+                        let bodyBytes =
+                            match req.Body with
+                            | ClientBytesBody arr -> arr
+                            | _ -> Array.zeroCreate 0
+                        let hasBody = bodyBytes.Length > 0
+                        let (eH, conn2, tx1) =
+                            H2Connection.sendRequestHeadersInto conn1 h2Tbl curTbl encStg sid (not hasBody) false false false (View.asReadOnly hdrScratch) 0 curPos.Offset txDst txCur
+                        if eH <> H2ErrorCode.H2NoError then
+                            Error (HttpClientError.TransportFault FaultKind.FaultProtocolViolation)
+                        elif not hasBody then
+                            Ok (sid, conn2, curTbl, tx1)
+                        else
+                            let (eD, conn3, tx2) =
+                                H2Connection.sendDataFrameInto conn2 h2Tbl sid true (View.asReadOnly (View.ofArray bodyBytes)) 0 bodyBytes.Length txDst tx1
+                            if eD <> H2ErrorCode.H2NoError then
+                                Error (HttpClientError.TransportFault FaultKind.FaultProtocolViolation)
+                            else
+                                Ok (sid, conn3, curTbl, tx2)
+
+    /// Routes HTTP/2 `:status` 429/503 and `retry-after` responses through the profile's
+    /// unconditional TR-024 D1 prohibition and RFC 9110 Retry-After policy (B1, B2, M2).
+    let evaluateOutboundH2ResponseRateLimit
+        (client: CloudflareOutboundClient)
+        (service: CloudflareServiceKind)
+        (req: HttpClientRequest)
+        (statusCode: int)
+        (retryAfterHeader: Option<string>)
+        (retriesUsed: int)
+        (nowEpochSec: int)
+        (jitterSeed: int) : CloudflareRateLimitPolicyResult =
+        ensure (fun r -> statusCode = 429 || statusCode = 503 || r = NoRetryNeeded)
+        ensure (fun r -> service <> CloudflareServiceKind.ServiceD1 || (match r with | RetryAfterBackoffMs _ -> false | _ -> true))
+        ensure (fun r -> match r with | RetryAfterBackoffMs ms -> ms >= 0 | _ -> true)
+        if service = CloudflareServiceKind.ServiceD1 then
+            evaluateApiRateLimitBackoff client CloudflareServiceKind.ServiceD1 req.Path req.Method false retriesUsed statusCode retryAfterHeader nowEpochSec jitterSeed
+        elif isD1QueryPath req.Path || hasD1ServiceHeader req.Headers then
+            evaluateApiRateLimitBackoff client CloudflareServiceKind.ServiceD1 req.Path req.Method false retriesUsed statusCode retryAfterHeader nowEpochSec jitterSeed
+        else
+            evaluateApiRateLimitBackoff client service req.Path req.Method req.ExplicitIdempotentOverride retriesUsed statusCode retryAfterHeader nowEpochSec jitterSeed
+
+    let outboundHttpClient (client: CloudflareOutboundClient) : HttpClient =
+        client.Client
+
+    // =========================================================================
+    // Pattern 5: Strict PQ TLS 1.3 Bound to cfg.VerifyMode & cfg.PreferredSigScheme (B3)
+    // =========================================================================
+
+    /// Builds a strict single-scheme PqSigPolicy bound directly to cfg.PreferredSigScheme (B3)
+    /// so both FN-DSA and PLANTS MTC handshakes enforce cfg.PreferredSigScheme on the wire.
+    let sigPolicyForScheme (scheme: PqSigScheme) : PqSigPolicy =
+        {
+            AllowMlDsa44 = (scheme = PqSigScheme.SigMlDsa44)
+            AllowMlDsa65 = (scheme = PqSigScheme.SigMlDsa65)
+            AllowMlDsa87 = (scheme = PqSigScheme.SigMlDsa87)
+            AllowSlhDsaSha2_128s = (scheme = PqSigScheme.SigSlhDsaSha2_128s)
+            AllowSlhDsaExtended = TlsContracts.isSlhDsaScheme scheme && scheme <> PqSigScheme.SigSlhDsaSha2_128s
+            AllowFnDsa512 = (scheme = PqSigScheme.SigFnDsa512)
+            AllowFnDsa1024 = (scheme = PqSigScheme.SigFnDsa1024)
+        }
+
+    let serverIdentitySigScheme (identity: TlsServerIdentity) : PqSigScheme =
+        match identity with
+        | ServerMlDsaIdentity (s, _, _, _, _, _) -> s
+        | ServerSlhDsaIdentity (s, _, _, _, _) -> s
+        | ServerFnDsaIdentity (s, _, _, _, _, _, _) -> s
+
+    let serverIdentityCredFormat (identity: TlsServerIdentity) : TlsCredentialFormat =
+        match identity with
+        | ServerMlDsaIdentity (_, fmt, _, _, _, _) -> fmt
+        | ServerSlhDsaIdentity (_, fmt, _, _, _) -> fmt
+        | ServerFnDsaIdentity (_, fmt, _, _, _, _, _) -> fmt
+
+    let isFnDsaServerIdentity (identity: TlsServerIdentity) : bool =
+        match identity with
+        | ServerFnDsaIdentity _ -> true
+        | _ -> false
+
+    /// Enforces consistency between cfg.VerifyMode / cfg.PreferredSigScheme and server identity (B3).
+    let validateServerIdentityForProfile (cfg: CloudflareContainerConfig) (identity: TlsServerIdentity) : Result<unit, TlsError> =
+        let idScheme = serverIdentitySigScheme identity
+        let credFmt = serverIdentityCredFormat identity
+        if idScheme <> cfg.PreferredSigScheme then
+            Error TlsError.NoMutualSignatureScheme
+        else
+            match cfg.VerifyMode with
+            | TlsVerifyMode.VerifyFnDsaAnchor ->
+                if isFnDsaServerIdentity identity && credFmt = TlsCredentialFormat.CredentialRawPublicKeyOnly then Ok ()
+                else Error TlsError.UnknownTrustAnchor
+            | TlsVerifyMode.VerifyPlantsMtc ->
+                if credFmt = TlsCredentialFormat.CredentialX509Der then Ok ()
+                else Error TlsError.UnknownTrustAnchor
+            | TlsVerifyMode.VerifyHostPqStore ->
+                if credFmt = TlsCredentialFormat.CredentialX509Der then Ok ()
+                else Error TlsError.UnknownTrustAnchor
+            | TlsVerifyMode.VerifyPinnedPqRoot ->
+                if credFmt = TlsCredentialFormat.CredentialRawPublicKeyOnly then Ok ()
+                else Error TlsError.UnknownTrustAnchor
+            | _ -> Error TlsError.UnknownTrustAnchor
+
+    /// Enforces exact consistency between cfg.VerifyMode / cfg.PreferredSigScheme and peerVerify (B3).
+    let validatePeerVerifyConfigForProfile (cfg: CloudflareContainerConfig) (peerVerify: TlsPeerVerifyConfig) : Result<unit, TlsError> =
+        match cfg.VerifyMode, peerVerify with
+        | TlsVerifyMode.VerifyFnDsaAnchor, PeerVerifyFnDsaAnchor (scheme, _, _, _, _) ->
+            if scheme = cfg.PreferredSigScheme then Ok ()
+            else Error TlsError.NoMutualSignatureScheme
+        | TlsVerifyMode.VerifyPlantsMtc, PeerVerifyPlantsMtc _ -> Ok ()
+        | TlsVerifyMode.VerifyPlantsMtc, PeerVerifyPlantsX509Mtc _ -> Ok ()
+        | TlsVerifyMode.VerifyPinnedPqRoot, PeerVerifyPinnedRawPq (scheme, _, _) ->
+            if scheme = cfg.PreferredSigScheme then Ok ()
+            else Error TlsError.NoMutualSignatureScheme
+        | TlsVerifyMode.VerifyHostPqStore, PeerVerifyPqX509Store _ -> Ok ()
+        | _ -> Error TlsError.UnknownTrustAnchor
+
+    let createPqTlsServerSession
+        (cfg: CloudflareContainerConfig)
+        (alpn: TlsAlpn)
+        (identity: TlsServerIdentity) : Result<TlsSession, TlsError> =
+        match validateNegotiatedAlpn cfg alpn with
+        | Error _ -> Error TlsError.NoApplicationProtocol
+        | Ok validAlpn ->
+            match validateServerIdentityForProfile cfg identity with
+            | Error e -> Error e
+            | Ok () ->
+                let grpPol = TlsContracts.defaultPqGroupPolicy ()
+                let sigPol = sigPolicyForScheme cfg.PreferredSigScheme
+                TlsHandshake.createServerSession grpPol sigPol cfg.CipherSuite validAlpn identity
+
+    let createPqTlsClientSession
+        (cfg: CloudflareContainerConfig)
+        (alpn: TlsAlpn)
+        (sniHost: ReadOnlyView<int>)
+        (peerVerify: TlsPeerVerifyConfig) : Result<TlsSession, TlsError> =
+        match validateNegotiatedAlpn cfg alpn with
+        | Error _ -> Error TlsError.NoApplicationProtocol
+        | Ok validAlpn ->
+            match validatePeerVerifyConfigForProfile cfg peerVerify with
+            | Error e -> Error e
+            | Ok () ->
+                let grpPol = TlsContracts.defaultPqGroupPolicy ()
+                let sigPol = sigPolicyForScheme cfg.PreferredSigScheme
+                TlsHandshake.createClientSession grpPol sigPol cfg.PreferredGroup cfg.CipherSuite validAlpn sniHost peerVerify
+
+    let verifyContainerEdgeFnDsaPresentation
+        (scheme: PqSigScheme)
+        (useIpdProfile: bool)
+        (pinnedPk: ReadOnlyView<int>)
+        (presentationMsg: ReadOnlyView<int>)
+        (ctx: ReadOnlyView<int>)
+        (sig: ReadOnlyView<int>)
+        (nowEpochSec: int) : Result<TlsPeerIdentity, TlsError> =
+        PqTrustAnchors.verifyCloudEdgeFnDsaAnchor scheme useIpdProfile pinnedPk presentationMsg ctx sig nowEpochSec
+
+    let verifyContainerPlantsMtcPresentation
+        (store: MtcLandmarkStore)
+        (landmarkId: int)
+        (entryIndex: int)
+        (leafPayload: ReadOnlyView<int>)
+        (proofNodesFlat: ReadOnlyView<int>)
+        (expectedHost: ReadOnlyView<int>)
+        (isIpBytes: bool)
+        (nowEpochSec: int) : Result<TlsPeerIdentity * PqSigScheme * int * int, TlsError> =
+        PqTrustAnchors.verifyPlantsMtcProof store landmarkId entryIndex leafPayload proofNodesFlat expectedHost isIpBytes nowEpochSec
