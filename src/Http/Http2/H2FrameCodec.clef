@@ -1,0 +1,846 @@
+///{ Stratum Http/Http2: Pure-NTU sans-IO RFC 9113 HTTP/2 binary frame header and payload codec
+     over bounded ReadOnlyView<int> / View<int> slices with sticky Cursor.Fault propagation,
+     symmetric read/write frame & SETTINGS validation, atomic-before-write output bounds checks,
+     and RFC 9113 Section 6.6 PUSH_PROMISE support
+     (Fidelity.Transport #25, TR-002, TR-003, TR-004, TR-005, TR-020, TR-025).
+     Zero heap allocations, zero C callbacks, zero exceptions, inline ProofKernel contracts
+     on runtime functions, signature-sealed gradeZero.
+}///
+module Fidelity.Transport.Http.Http2.H2FrameCodec
+
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Http.Core.HttpTypes
+
+let literal H2_FRAME_HEADER_LEN = 9
+let literal H2_MIN_MAX_FRAME_SIZE = 16384
+let literal H2_MAX_MAX_FRAME_SIZE = 16777215
+let literal H2_MAX_WINDOW_SIZE = 2147483647
+let literal H2_DEFAULT_INITIAL_WINDOW_SIZE = 65535
+let literal H2_DEFAULT_HEADER_TABLE_SIZE = 4096
+let literal H2_STREAM_ID_MASK = 2147483647
+
+// RFC 9113 Frame Flags
+let literal H2_FLAG_NONE = 0
+let literal H2_FLAG_END_STREAM = 1
+let literal H2_FLAG_ACK = 1
+let literal H2_FLAG_END_HEADERS = 4
+let literal H2_FLAG_PADDED = 8
+let literal H2_FLAG_PRIORITY = 32
+
+// RFC 9113 + RFC 8441 Settings Identifiers
+let literal H2_SETTINGS_HEADER_TABLE_SIZE = 1
+let literal H2_SETTINGS_ENABLE_PUSH = 2
+let literal H2_SETTINGS_MAX_CONCURRENT_STREAMS = 3
+let literal H2_SETTINGS_INITIAL_WINDOW_SIZE = 4
+let literal H2_SETTINGS_MAX_FRAME_SIZE = 5
+let literal H2_SETTINGS_MAX_HEADER_LIST_SIZE = 6
+let literal H2_SETTINGS_ENABLE_CONNECT_PROTOCOL = 8
+
+/// RFC 9113 Section 7 Error Codes.
+type H2ErrorCode =
+    | H2NoError = 0
+    | H2ProtocolError = 1
+    | H2InternalError = 2
+    | H2FlowControlError = 3
+    | H2SettingsTimeout = 4
+    | H2StreamClosed = 5
+    | H2FrameSizeError = 6
+    | H2RefusedStream = 7
+    | H2Cancel = 8
+    | H2CompressionError = 9
+    | H2ConnectError = 10
+    | H2EnhanceYourCalm = 11
+    | H2InadequateSecurity = 12
+    | H2Http11Required = 13
+
+/// RFC 9113 Section 6 Frame Types.
+type H2FrameType =
+    | FrameData = 0
+    | FrameHeaders = 1
+    | FramePriority = 2
+    | FrameRstStream = 3
+    | FrameSettings = 4
+    | FramePushPromise = 5
+    | FramePing = 6
+    | FrameGoaway = 7
+    | FrameWindowUpdate = 8
+    | FrameContinuation = 9
+
+/// Validated 9-byte RFC 9113 frame header value struct.
+type H2FrameHeader : struct = {
+    PayloadLen: int
+    FrameType: int
+    Flags: int
+    StreamId: int
+}
+    invariant (0 <= PayloadLen && PayloadLen <= 16777215 && 0 <= FrameType && FrameType <= 255 && 0 <= Flags && Flags <= 255 && 0 <= StreamId && StreamId <= 2147483647)
+
+/// Zero-copy unpadded DATA or HEADERS payload descriptor inside the caller's receive buffer.
+type H2PayloadSlice : struct = {
+    DataOff: int
+    DataLen: int
+    PadLen: int
+    HasPriority: bool
+    StreamDep: int
+    Exclusive: bool
+    Weight: int
+}
+    invariant (0 <= DataOff && 0 <= DataLen && 0 <= PadLen && 0 <= StreamDep && StreamDep <= 2147483647 && 0 <= Weight && Weight <= 255)
+
+/// Zero-copy unpadded PUSH_PROMISE payload descriptor inside the caller's receive buffer.
+type H2PushPromiseSlice : struct = {
+    PromisedStreamId: int
+    DataOff: int
+    DataLen: int
+    PadLen: int
+}
+    invariant (0 < PromisedStreamId && PromisedStreamId <= 2147483647 && 0 <= DataOff && 0 <= DataLen && 0 <= PadLen)
+
+/// Single 6-byte RFC 9113 SETTINGS parameter pair.
+type H2SettingEntry : struct = {
+    Id: int
+    Value: int
+}
+    invariant (0 <= Id && Id <= 65535 && 0 <= Value && Value <= 4294967295)
+
+/// Parsed RFC 9113 GOAWAY frame payload.
+type H2GoawayPayload : struct = {
+    LastStreamId: int
+    ErrorCode: int
+    DebugOff: int
+    DebugLen: int
+}
+    invariant (0 <= LastStreamId && LastStreamId <= 2147483647 && 0 <= ErrorCode && ErrorCode <= 4294967295 && 0 <= DebugOff && 0 <= DebugLen)
+
+/// Incremental frame header parse status (Wait vs Parsed vs Protocol/Size Fault).
+type H2FrameParseStatus =
+    | FrameNeedMore
+    | FrameParsed of H2FrameHeader
+    | FrameError of H2ErrorCode
+
+signature
+    val errorCodeToInt (code: H2ErrorCode) : int
+    val intToErrorCode (raw: int) : H2ErrorCode
+    val errorCodeToFault (code: H2ErrorCode) : FaultKind
+    val checkedUnpaddedDataLen (payloadLen: int) (headerPrefix: int) (padLen: int) : int
+    val isValidMaxFrameSize (sz: int) : bool
+    val validateFrameHeader (hdr: H2FrameHeader) (maxFrameSize: int) (allowPush: bool) : H2ErrorCode
+    val validateOutboundFrameHeader (hdr: H2FrameHeader) (maxFrameSize: int) (allowPush: bool) : H2ErrorCode
+    val parseFrameHeader (src: ReadOnlyView<int>) (cur: Cursor) (maxFrameSize: int) (allowPush: bool) : H2FrameParseStatus * Cursor
+    val writeFrameHeaderInto (dst: View<int>) (cur: Cursor) (hdr: H2FrameHeader) (maxFrameSize: int) : H2ErrorCode * Cursor
+
+    val stripDataPadding (src: ReadOnlyView<int>) (payloadOff: int) (hdr: H2FrameHeader) : Result<H2PayloadSlice, H2ErrorCode>
+    val stripHeadersPayload (src: ReadOnlyView<int>) (payloadOff: int) (hdr: H2FrameHeader) : Result<H2PayloadSlice, H2ErrorCode>
+    val stripPushPromisePayload (src: ReadOnlyView<int>) (payloadOff: int) (hdr: H2FrameHeader) : Result<H2PushPromiseSlice, H2ErrorCode>
+    val validatePriorityPayload (src: ReadOnlyView<int>) (payloadOff: int) (hdr: H2FrameHeader) : H2ErrorCode
+    val parseRstStreamPayload (src: ReadOnlyView<int>) (payloadOff: int) (hdr: H2FrameHeader) : Result<int, H2ErrorCode>
+    val parseWindowUpdatePayload (src: ReadOnlyView<int>) (payloadOff: int) (hdr: H2FrameHeader) : Result<int, H2ErrorCode>
+    val validateSetting (entry: H2SettingEntry) : H2ErrorCode
+    val parseSettingAt (src: ReadOnlyView<int>) (payloadOff: int) (settingIdx: int) (payloadLen: int) : Result<H2SettingEntry, H2ErrorCode>
+    val parsePingPayload (src: ReadOnlyView<int>) (payloadOff: int) (hdr: H2FrameHeader) (dst8: View<int>) (dstOff: int) : H2ErrorCode
+    val parseGoawayPayload (src: ReadOnlyView<int>) (payloadOff: int) (hdr: H2FrameHeader) : Result<H2GoawayPayload, H2ErrorCode>
+
+    val writeDataFrameInto (dst: View<int>) (cur: Cursor) (streamId: int) (endStream: bool) (payload: ReadOnlyView<int>) (payloadOff: int) (payloadLen: int) (maxFrameSize: int) : H2ErrorCode * Cursor
+    val writeHeadersFrameInto (dst: View<int>) (cur: Cursor) (streamId: int) (endStream: bool) (endHeaders: bool) (frag: ReadOnlyView<int>) (fragOff: int) (fragLen: int) (maxFrameSize: int) : H2ErrorCode * Cursor
+    val writePushPromiseFrameInto (dst: View<int>) (cur: Cursor) (streamId: int) (promisedStreamId: int) (endHeaders: bool) (frag: ReadOnlyView<int>) (fragOff: int) (fragLen: int) (maxFrameSize: int) : H2ErrorCode * Cursor
+    val writeContinuationFrameInto (dst: View<int>) (cur: Cursor) (streamId: int) (endHeaders: bool) (frag: ReadOnlyView<int>) (fragOff: int) (fragLen: int) (maxFrameSize: int) : H2ErrorCode * Cursor
+    val writeRstStreamFrameInto (dst: View<int>) (cur: Cursor) (streamId: int) (errCode: H2ErrorCode) : H2ErrorCode * Cursor
+    val writeSettingsFrameInto (dst: View<int>) (cur: Cursor) (ids: ReadOnlyView<int>) (vals: ReadOnlyView<int>) (count: int) : H2ErrorCode * Cursor
+    val writeSettingsAckFrameInto (dst: View<int>) (cur: Cursor) : H2ErrorCode * Cursor
+    val writePingFrameInto (dst: View<int>) (cur: Cursor) (isAck: bool) (opaque8: ReadOnlyView<int>) (opaqueOff: int) : H2ErrorCode * Cursor
+    val writeGoawayFrameInto (dst: View<int>) (cur: Cursor) (lastStreamId: int) (errCode: H2ErrorCode) (debugSrc: ReadOnlyView<int>) (debugOff: int) (debugLen: int) (maxFrameSize: int) : H2ErrorCode * Cursor
+    val writeGoawayNoDebugFrameInto (dst: View<int>) (cur: Cursor) (lastStreamId: int) (errCode: H2ErrorCode) : H2ErrorCode * Cursor
+    val writeWindowUpdateFrameInto (dst: View<int>) (cur: Cursor) (streamId: int) (increment: int) : H2ErrorCode * Cursor
+end
+module H2FrameCodec : gradeZero =
+    let errorCodeToInt (code: H2ErrorCode) : int = int code
+
+    let intToErrorCode (raw: int) : H2ErrorCode =
+        match raw with
+        | 0 -> H2ErrorCode.H2NoError
+        | 1 -> H2ErrorCode.H2ProtocolError
+        | 2 -> H2ErrorCode.H2InternalError
+        | 3 -> H2ErrorCode.H2FlowControlError
+        | 4 -> H2ErrorCode.H2SettingsTimeout
+        | 5 -> H2ErrorCode.H2StreamClosed
+        | 6 -> H2ErrorCode.H2FrameSizeError
+        | 7 -> H2ErrorCode.H2RefusedStream
+        | 8 -> H2ErrorCode.H2Cancel
+        | 9 -> H2ErrorCode.H2CompressionError
+        | 10 -> H2ErrorCode.H2ConnectError
+        | 11 -> H2ErrorCode.H2EnhanceYourCalm
+        | 12 -> H2ErrorCode.H2InadequateSecurity
+        | 13 -> H2ErrorCode.H2Http11Required
+        | _ -> H2ErrorCode.H2InternalError
+
+    let errorCodeToFault (code: H2ErrorCode) : FaultKind =
+        match code with
+        | H2ErrorCode.H2NoError -> FaultKind.FaultNone
+        | H2ErrorCode.H2FrameSizeError -> FaultKind.FaultLengthOverflow
+        | H2ErrorCode.H2FlowControlError -> FaultKind.FaultLengthOverflow
+        | H2ErrorCode.H2CompressionError -> FaultKind.FaultDecompressionLimit
+        | _ -> FaultKind.FaultProtocolViolation
+
+    let checkedUnpaddedDataLen (payloadLen: int) (headerPrefix: int) (padLen: int) : int =
+        require (0 <= payloadLen && 0 <= headerPrefix && 0 <= padLen && headerPrefix + padLen <= payloadLen)
+        ensure (fun r -> r = payloadLen - (headerPrefix + padLen) && 0 <= r && r <= payloadLen)
+        let totalOverhead = headerPrefix + padLen
+        payloadLen - totalOverhead
+
+    let isValidMaxFrameSize (sz: int) : bool =
+        sz >= H2_MIN_MAX_FRAME_SIZE && sz <= H2_MAX_MAX_FRAME_SIZE
+
+    let validateFrameHeader (hdr: H2FrameHeader) (maxFrameSize: int) (allowPush: bool) : H2ErrorCode =
+        if not (isValidMaxFrameSize maxFrameSize) then
+            H2ErrorCode.H2InternalError
+        elif hdr.PayloadLen > maxFrameSize then
+            H2ErrorCode.H2FrameSizeError
+        elif hdr.FrameType = int H2FrameType.FrameData then
+            if hdr.StreamId = 0 then H2ErrorCode.H2ProtocolError
+            else H2ErrorCode.H2NoError
+        elif hdr.FrameType = int H2FrameType.FrameHeaders then
+            if hdr.StreamId = 0 then H2ErrorCode.H2ProtocolError
+            else H2ErrorCode.H2NoError
+        elif hdr.FrameType = int H2FrameType.FramePriority then
+            if hdr.StreamId = 0 then H2ErrorCode.H2ProtocolError
+            elif hdr.PayloadLen <> 5 then H2ErrorCode.H2FrameSizeError
+            else H2ErrorCode.H2NoError
+        elif hdr.FrameType = int H2FrameType.FrameRstStream then
+            if hdr.StreamId = 0 then H2ErrorCode.H2ProtocolError
+            elif hdr.PayloadLen <> 4 then H2ErrorCode.H2FrameSizeError
+            else H2ErrorCode.H2NoError
+        elif hdr.FrameType = int H2FrameType.FrameSettings then
+            if hdr.StreamId <> 0 then H2ErrorCode.H2ProtocolError
+            elif (hdr.Flags &&& H2_FLAG_ACK) <> 0 && hdr.PayloadLen <> 0 then H2ErrorCode.H2FrameSizeError
+            elif (hdr.PayloadLen % 6) <> 0 then H2ErrorCode.H2FrameSizeError
+            else H2ErrorCode.H2NoError
+        elif hdr.FrameType = int H2FrameType.FramePushPromise then
+            if hdr.StreamId = 0 then H2ErrorCode.H2ProtocolError
+            elif not allowPush then H2ErrorCode.H2ProtocolError
+            elif hdr.PayloadLen < 4 then H2ErrorCode.H2FrameSizeError
+            else H2ErrorCode.H2NoError
+        elif hdr.FrameType = int H2FrameType.FramePing then
+            if hdr.StreamId <> 0 then H2ErrorCode.H2ProtocolError
+            elif hdr.PayloadLen <> 8 then H2ErrorCode.H2FrameSizeError
+            else H2ErrorCode.H2NoError
+        elif hdr.FrameType = int H2FrameType.FrameGoaway then
+            if hdr.StreamId <> 0 then H2ErrorCode.H2ProtocolError
+            elif hdr.PayloadLen < 8 then H2ErrorCode.H2FrameSizeError
+            else H2ErrorCode.H2NoError
+        elif hdr.FrameType = int H2FrameType.FrameWindowUpdate then
+            if hdr.PayloadLen <> 4 then H2ErrorCode.H2FrameSizeError
+            else H2ErrorCode.H2NoError
+        elif hdr.FrameType = int H2FrameType.FrameContinuation then
+            if hdr.StreamId = 0 then H2ErrorCode.H2ProtocolError
+            else H2ErrorCode.H2NoError
+        else
+            // Unknown extension frame types are permitted by RFC 9113 Section 4.1 (and ignored unless mid-header-block).
+            H2ErrorCode.H2NoError
+
+    /// Symmetric outbound frame header validation: enforces all read-side stream/length rules,
+    /// forbids undefined flags on standard RFC 9113 frame types, and enforces mandatory
+    /// flag-dependent minimum payload lengths (PADDED DATA >= 1, PRIORITY/PADDED HEADERS >= 1/5/6,
+    /// PUSH_PROMISE >= 4 / PADDED PUSH_PROMISE >= 5; B06).
+    let validateOutboundFrameHeader (hdr: H2FrameHeader) (maxFrameSize: int) (allowPush: bool) : H2ErrorCode =
+        let baseErr = validateFrameHeader hdr maxFrameSize allowPush
+        if baseErr <> H2ErrorCode.H2NoError then
+            baseErr
+        elif hdr.FrameType = int H2FrameType.FrameData then
+            // Allowed flags: END_STREAM (1) | PADDED (8) = 9
+            if (hdr.Flags &&& (255 - 9)) <> 0 then H2ErrorCode.H2ProtocolError
+            elif (hdr.Flags &&& H2_FLAG_PADDED) <> 0 && hdr.PayloadLen < 1 then H2ErrorCode.H2FrameSizeError
+            else H2ErrorCode.H2NoError
+        elif hdr.FrameType = int H2FrameType.FrameHeaders then
+            // Allowed flags: END_STREAM (1) | END_HEADERS (4) | PADDED (8) | PRIORITY (32) = 45
+            if (hdr.Flags &&& (255 - 45)) <> 0 then H2ErrorCode.H2ProtocolError
+            else
+                let minLen =
+                    (if (hdr.Flags &&& H2_FLAG_PADDED) <> 0 then 1 else 0) +
+                    (if (hdr.Flags &&& H2_FLAG_PRIORITY) <> 0 then 5 else 0)
+                if hdr.PayloadLen < minLen then H2ErrorCode.H2FrameSizeError
+                else H2ErrorCode.H2NoError
+        elif hdr.FrameType = int H2FrameType.FramePriority then
+            if hdr.Flags <> 0 then H2ErrorCode.H2ProtocolError
+            else H2ErrorCode.H2NoError
+        elif hdr.FrameType = int H2FrameType.FrameRstStream then
+            if hdr.Flags <> 0 then H2ErrorCode.H2ProtocolError
+            else H2ErrorCode.H2NoError
+        elif hdr.FrameType = int H2FrameType.FrameSettings then
+            // Allowed flags: ACK (1)
+            if (hdr.Flags &&& (255 - 1)) <> 0 then H2ErrorCode.H2ProtocolError
+            else H2ErrorCode.H2NoError
+        elif hdr.FrameType = int H2FrameType.FramePushPromise then
+            // Allowed flags: END_HEADERS (4) | PADDED (8) = 12
+            if (hdr.Flags &&& (255 - 12)) <> 0 then H2ErrorCode.H2ProtocolError
+            else
+                let minLen = if (hdr.Flags &&& H2_FLAG_PADDED) <> 0 then 5 else 4
+                if hdr.PayloadLen < minLen then H2ErrorCode.H2FrameSizeError
+                else H2ErrorCode.H2NoError
+        elif hdr.FrameType = int H2FrameType.FramePing then
+            // Allowed flags: ACK (1)
+            if (hdr.Flags &&& (255 - 1)) <> 0 then H2ErrorCode.H2ProtocolError
+            else H2ErrorCode.H2NoError
+        elif hdr.FrameType = int H2FrameType.FrameGoaway then
+            if hdr.Flags <> 0 then H2ErrorCode.H2ProtocolError
+            else H2ErrorCode.H2NoError
+        elif hdr.FrameType = int H2FrameType.FrameWindowUpdate then
+            if hdr.Flags <> 0 then H2ErrorCode.H2ProtocolError
+            else H2ErrorCode.H2NoError
+        elif hdr.FrameType = int H2FrameType.FrameContinuation then
+            // Allowed flags: END_HEADERS (4)
+            if (hdr.Flags &&& (255 - 4)) <> 0 then H2ErrorCode.H2ProtocolError
+            else H2ErrorCode.H2NoError
+        else
+            H2ErrorCode.H2NoError
+
+    let parseFrameHeader (src: ReadOnlyView<int>) (cur: Cursor) (maxFrameSize: int) (allowPush: bool) : H2FrameParseStatus * Cursor =
+        if Faults.isFaulted cur then
+            (FrameError H2ErrorCode.H2ProtocolError, cur)
+        elif not (isValidMaxFrameSize maxFrameSize) then
+            (FrameError H2ErrorCode.H2InternalError, Faults.fail cur FaultKind.FaultBoundsExceeded)
+        elif cur.Limit > View.length src then
+            (FrameError H2ErrorCode.H2ProtocolError, Faults.fail cur FaultKind.FaultBoundsExceeded)
+        elif Faults.remaining cur < H2_FRAME_HEADER_LEN then
+            (FrameNeedMore, cur)
+        else
+            let (b0, c1) = Faults.tryReadOctet src cur
+            let (b1, c2) = Faults.tryReadOctet src c1
+            let (b2, c3) = Faults.tryReadOctet src c2
+            let (ft, c4) = Faults.tryReadOctet src c3
+            let (fl, c5) = Faults.tryReadOctet src c4
+            let (rawSid, c6) = Faults.tryReadU32Be src c5
+            if Faults.isFaulted c6 then
+                (FrameError H2ErrorCode.H2ProtocolError, c6)
+            else
+                let len = (b0 <<< 16) ||| (b1 <<< 8) ||| b2
+                // RFC 9113 Section 4.1: Reserved R bit MUST be ignored on receive.
+                let sid = rawSid &&& H2_STREAM_ID_MASK
+                if len >= 0 && len <= H2_MAX_MAX_FRAME_SIZE && ft >= 0 && ft <= 255 && fl >= 0 && fl <= 255 && sid >= 0 && sid <= H2_STREAM_ID_MASK then
+                    let hdr : H2FrameHeader = {
+                        PayloadLen = len
+                        FrameType = ft
+                        Flags = fl
+                        StreamId = sid
+                    }
+                    let vErr = validateFrameHeader hdr maxFrameSize allowPush
+                    if vErr <> H2ErrorCode.H2NoError then
+                        (FrameError vErr, Faults.fail c6 (errorCodeToFault vErr))
+                    else
+                        (FrameParsed hdr, c6)
+                else
+                    (FrameError H2ErrorCode.H2ProtocolError, Faults.fail c6 FaultKind.FaultProtocolViolation)
+
+    let writeFrameHeaderInto (dst: View<int>) (cur: Cursor) (hdr: H2FrameHeader) (maxFrameSize: int) : H2ErrorCode * Cursor =
+        if Faults.isFaulted cur then
+            (H2ErrorCode.H2ProtocolError, cur)
+        else
+            let vErr = validateOutboundFrameHeader hdr maxFrameSize true
+            if vErr <> H2ErrorCode.H2NoError then
+                (vErr, Faults.fail cur (errorCodeToFault vErr))
+            elif Faults.remaining cur < H2_FRAME_HEADER_LEN then
+                (H2ErrorCode.H2FrameSizeError, Faults.fail cur FaultKind.FaultBoundsExceeded)
+            else
+                let c1 = Faults.writeOctet dst cur ((hdr.PayloadLen >>> 16) &&& 255)
+                let c2 = Faults.writeOctet dst c1 ((hdr.PayloadLen >>> 8) &&& 255)
+                let c3 = Faults.writeOctet dst c2 (hdr.PayloadLen &&& 255)
+                let c4 = Faults.writeOctet dst c3 (hdr.FrameType &&& 255)
+                let c5 = Faults.writeOctet dst c4 (hdr.Flags &&& 255)
+                // RFC 9113 Section 4.1: Reserved R bit MUST remain unset (0) when sending.
+                let c6 = Faults.writeU32Be dst c5 (hdr.StreamId &&& H2_STREAM_ID_MASK)
+                if Faults.isFaulted c6 then
+                    (H2ErrorCode.H2InternalError, c6)
+                else
+                    (H2ErrorCode.H2NoError, c6)
+
+    let stripDataPadding (src: ReadOnlyView<int>) (payloadOff: int) (hdr: H2FrameHeader) : Result<H2PayloadSlice, H2ErrorCode> =
+        let n = View.length src
+        if payloadOff < 0 || payloadOff > n || hdr.PayloadLen > n - payloadOff then
+            Error H2ErrorCode.H2FrameSizeError
+        elif hdr.StreamId = 0 then
+            Error H2ErrorCode.H2ProtocolError
+        elif (hdr.Flags &&& H2_FLAG_PADDED) = 0 then
+            Ok {
+                DataOff = payloadOff
+                DataLen = hdr.PayloadLen
+                PadLen = 0
+                HasPriority = false
+                StreamDep = 0
+                Exclusive = false
+                Weight = 0
+            }
+        elif hdr.PayloadLen < 1 then
+            Error H2ErrorCode.H2FrameSizeError
+        else
+            let padLen = src.[payloadOff]
+            if padLen < 0 || padLen > 255 then
+                Error H2ErrorCode.H2ProtocolError
+            elif 1 + padLen > hdr.PayloadLen then
+                // RFC 9113 Section 6.1: pad length >= payload length is PROTOCOL_ERROR.
+                Error H2ErrorCode.H2ProtocolError
+            else
+                let dataLen = checkedUnpaddedDataLen hdr.PayloadLen 1 padLen
+                Ok {
+                    DataOff = payloadOff + 1
+                    DataLen = dataLen
+                    PadLen = padLen
+                    HasPriority = false
+                    StreamDep = 0
+                    Exclusive = false
+                    Weight = 0
+                }
+
+    let stripHeadersPayload (src: ReadOnlyView<int>) (payloadOff: int) (hdr: H2FrameHeader) : Result<H2PayloadSlice, H2ErrorCode> =
+        let n = View.length src
+        if payloadOff < 0 || payloadOff > n || hdr.PayloadLen > n - payloadOff then
+            Error H2ErrorCode.H2FrameSizeError
+        elif hdr.StreamId = 0 then
+            Error H2ErrorCode.H2ProtocolError
+        else
+            let isPadded = (hdr.Flags &&& H2_FLAG_PADDED) <> 0
+            let hasPrio = (hdr.Flags &&& H2_FLAG_PRIORITY) <> 0
+            let mutable off = payloadOff
+            let mutable prefixBytes = 0
+            let mutable padLen = 0
+            let mutable ok = true
+            let mutable err = H2ErrorCode.H2NoError
+            if isPadded then
+                if hdr.PayloadLen < 1 then
+                    ok <- false
+                    err <- H2ErrorCode.H2FrameSizeError
+                else
+                    padLen <- src.[off]
+                    if padLen < 0 || padLen > 255 then
+                        ok <- false
+                        err <- H2ErrorCode.H2ProtocolError
+                    else
+                        off <- off + 1
+                        prefixBytes <- prefixBytes + 1
+            let mutable excl = false
+            let mutable streamDep = 0
+            let mutable weight = 0
+            if ok && hasPrio then
+                if prefixBytes + 5 > hdr.PayloadLen then
+                    ok <- false
+                    err <- H2ErrorCode.H2FrameSizeError
+                else
+                    let b0 = src.[off]
+                    let b1 = src.[off + 1]
+                    let b2 = src.[off + 2]
+                    let b3 = src.[off + 3]
+                    let w = src.[off + 4]
+                    if b0 < 0 || b0 > 255 || b1 < 0 || b1 > 255 || b2 < 0 || b2 > 255 || b3 < 0 || b3 > 255 || w < 0 || w > 255 then
+                        ok <- false
+                        err <- H2ErrorCode.H2ProtocolError
+                    else
+                        let rawDep = (b0 <<< 24) ||| (b1 <<< 16) ||| (b2 <<< 8) ||| b3
+                        excl <- (b0 &&& 128) <> 0
+                        streamDep <- rawDep &&& H2_STREAM_ID_MASK
+                        weight <- w
+                        off <- off + 5
+                        prefixBytes <- prefixBytes + 5
+            if not ok then
+                Error err
+            elif prefixBytes < 0 || padLen < 0 || prefixBytes + padLen > hdr.PayloadLen then
+                Error H2ErrorCode.H2ProtocolError
+            else
+                let dataLen = checkedUnpaddedDataLen hdr.PayloadLen prefixBytes padLen
+                if off >= 0 && streamDep >= 0 && streamDep <= H2_STREAM_ID_MASK && weight >= 0 && weight <= 255 then
+                    Ok {
+                        DataOff = off
+                        DataLen = dataLen
+                        PadLen = padLen
+                        HasPriority = hasPrio
+                        StreamDep = streamDep
+                        Exclusive = excl
+                        Weight = weight
+                    }
+                else
+                    Error H2ErrorCode.H2ProtocolError
+
+    let stripPushPromisePayload (src: ReadOnlyView<int>) (payloadOff: int) (hdr: H2FrameHeader) : Result<H2PushPromiseSlice, H2ErrorCode> =
+        let n = View.length src
+        if payloadOff < 0 || payloadOff > n || hdr.PayloadLen > n - payloadOff then
+            Error H2ErrorCode.H2FrameSizeError
+        elif hdr.StreamId = 0 then
+            Error H2ErrorCode.H2ProtocolError
+        else
+            let isPadded = (hdr.Flags &&& H2_FLAG_PADDED) <> 0
+            let mutable off = payloadOff
+            let mutable prefixBytes = 0
+            let mutable padLen = 0
+            let mutable ok = true
+            let mutable err = H2ErrorCode.H2NoError
+            if isPadded then
+                if hdr.PayloadLen < 5 then
+                    ok <- false
+                    err <- H2ErrorCode.H2FrameSizeError
+                else
+                    padLen <- src.[off]
+                    if padLen < 0 || padLen > 255 then
+                        ok <- false
+                        err <- H2ErrorCode.H2ProtocolError
+                    else
+                        off <- off + 1
+                        prefixBytes <- prefixBytes + 1
+            if not ok then
+                Error err
+            elif prefixBytes + 4 > hdr.PayloadLen then
+                Error H2ErrorCode.H2FrameSizeError
+            else
+                let b0 = src.[off]
+                let b1 = src.[off + 1]
+                let b2 = src.[off + 2]
+                let b3 = src.[off + 3]
+                if b0 < 0 || b0 > 255 || b1 < 0 || b1 > 255 || b2 < 0 || b2 > 255 || b3 < 0 || b3 > 255 then
+                    Error H2ErrorCode.H2ProtocolError
+                else
+                    let rawPromised = (b0 <<< 24) ||| (b1 <<< 16) ||| (b2 <<< 8) ||| b3
+                    let promisedId = rawPromised &&& H2_STREAM_ID_MASK
+                    off <- off + 4
+                    prefixBytes <- prefixBytes + 4
+                    if promisedId <= 0 || promisedId > H2_STREAM_ID_MASK then
+                        Error H2ErrorCode.H2ProtocolError
+                    elif prefixBytes < 0 || padLen < 0 || prefixBytes + padLen > hdr.PayloadLen then
+                        Error H2ErrorCode.H2ProtocolError
+                    else
+                        let dataLen = checkedUnpaddedDataLen hdr.PayloadLen prefixBytes padLen
+                        if off >= 0 && padLen >= 0 && dataLen >= 0 then
+                            Ok {
+                                PromisedStreamId = promisedId
+                                DataOff = off
+                                DataLen = dataLen
+                                PadLen = padLen
+                            }
+                        else
+                            Error H2ErrorCode.H2ProtocolError
+
+    let validatePriorityPayload (src: ReadOnlyView<int>) (payloadOff: int) (hdr: H2FrameHeader) : H2ErrorCode =
+        let n = View.length src
+        if hdr.StreamId = 0 then H2ErrorCode.H2ProtocolError
+        elif hdr.PayloadLen <> 5 then H2ErrorCode.H2FrameSizeError
+        elif payloadOff < 0 || payloadOff > n || 5 > n - payloadOff then H2ErrorCode.H2FrameSizeError
+        elif Faults.findInvalidOctetInRange src payloadOff 5 <> -1 then H2ErrorCode.H2ProtocolError
+        else H2ErrorCode.H2NoError
+
+    let parseRstStreamPayload (src: ReadOnlyView<int>) (payloadOff: int) (hdr: H2FrameHeader) : Result<int, H2ErrorCode> =
+        let n = View.length src
+        if hdr.StreamId = 0 then Error H2ErrorCode.H2ProtocolError
+        elif hdr.PayloadLen <> 4 then Error H2ErrorCode.H2FrameSizeError
+        elif payloadOff < 0 || payloadOff > n || 4 > n - payloadOff then Error H2ErrorCode.H2FrameSizeError
+        else
+            let cur = Faults.createAt payloadOff (payloadOff + 4)
+            let (errCode, c1) = Faults.tryReadU32Be src cur
+            if Faults.isFaulted c1 then Error H2ErrorCode.H2ProtocolError
+            else Ok errCode
+
+    let parseWindowUpdatePayload (src: ReadOnlyView<int>) (payloadOff: int) (hdr: H2FrameHeader) : Result<int, H2ErrorCode> =
+        let n = View.length src
+        if hdr.PayloadLen <> 4 then Error H2ErrorCode.H2FrameSizeError
+        elif payloadOff < 0 || payloadOff > n || 4 > n - payloadOff then Error H2ErrorCode.H2FrameSizeError
+        else
+            let cur = Faults.createAt payloadOff (payloadOff + 4)
+            let (rawInc, c1) = Faults.tryReadU32Be src cur
+            if Faults.isFaulted c1 then Error H2ErrorCode.H2ProtocolError
+            else
+                let inc = rawInc &&& H2_STREAM_ID_MASK
+                // RFC 9113 Section 6.9: WINDOW_UPDATE with increment 0 MUST be treated as PROTOCOL_ERROR.
+                if inc = 0 then Error H2ErrorCode.H2ProtocolError
+                else Ok inc
+
+    let validateSetting (entry: H2SettingEntry) : H2ErrorCode =
+        if entry.Id = H2_SETTINGS_ENABLE_PUSH then
+            if entry.Value = 0 || entry.Value = 1 then H2ErrorCode.H2NoError
+            else H2ErrorCode.H2ProtocolError
+        elif entry.Id = H2_SETTINGS_INITIAL_WINDOW_SIZE then
+            if entry.Value <= H2_MAX_WINDOW_SIZE then H2ErrorCode.H2NoError
+            else H2ErrorCode.H2FlowControlError
+        elif entry.Id = H2_SETTINGS_MAX_FRAME_SIZE then
+            if isValidMaxFrameSize entry.Value then H2ErrorCode.H2NoError
+            else H2ErrorCode.H2ProtocolError
+        elif entry.Id = H2_SETTINGS_ENABLE_CONNECT_PROTOCOL then
+            if entry.Value = 0 || entry.Value = 1 then H2ErrorCode.H2NoError
+            else H2ErrorCode.H2ProtocolError
+        else
+            // Unknown settings MUST be ignored per RFC 9113 Section 6.5.2.
+            H2ErrorCode.H2NoError
+
+    let parseSettingAt (src: ReadOnlyView<int>) (payloadOff: int) (settingIdx: int) (payloadLen: int) : Result<H2SettingEntry, H2ErrorCode> =
+        let n = View.length src
+        if settingIdx < 0 || payloadLen < 0 || (payloadLen % 6) <> 0 then
+            Error H2ErrorCode.H2FrameSizeError
+        elif settingIdx * 6 + 6 > payloadLen then
+            Error H2ErrorCode.H2FrameSizeError
+        elif payloadOff < 0 || payloadOff > n || payloadLen > n - payloadOff then
+            Error H2ErrorCode.H2FrameSizeError
+        else
+            let off = payloadOff + settingIdx * 6
+            let cur = Faults.createAt off (off + 6)
+            let (sid, c1) = Faults.tryReadU16Be src cur
+            let (sval, c2) = Faults.tryReadU32Be src c1
+            if Faults.isFaulted c2 then
+                Error H2ErrorCode.H2ProtocolError
+            elif sid >= 0 && sid <= 65535 && sval >= 0 && sval <= 4294967295 then
+                let entry : H2SettingEntry = { Id = sid; Value = sval }
+                let vErr = validateSetting entry
+                if vErr <> H2ErrorCode.H2NoError then Error vErr
+                else Ok entry
+            else
+                Error H2ErrorCode.H2ProtocolError
+
+    let parsePingPayload (src: ReadOnlyView<int>) (payloadOff: int) (hdr: H2FrameHeader) (dst8: View<int>) (dstOff: int) : H2ErrorCode =
+        let n = View.length src
+        let dn = View.length dst8
+        if hdr.StreamId <> 0 then H2ErrorCode.H2ProtocolError
+        elif hdr.PayloadLen <> 8 then H2ErrorCode.H2FrameSizeError
+        elif payloadOff < 0 || payloadOff > n || 8 > n - payloadOff then H2ErrorCode.H2FrameSizeError
+        elif dstOff < 0 || dstOff > dn || 8 > dn - dstOff then H2ErrorCode.H2InternalError
+        else
+            let cur = Faults.createAt payloadOff (payloadOff + 8)
+            let c1 = Faults.copyOut src cur 8 dst8 dstOff
+            if Faults.isFaulted c1 then H2ErrorCode.H2ProtocolError
+            else H2ErrorCode.H2NoError
+
+    let parseGoawayPayload (src: ReadOnlyView<int>) (payloadOff: int) (hdr: H2FrameHeader) : Result<H2GoawayPayload, H2ErrorCode> =
+        let n = View.length src
+        if hdr.StreamId <> 0 then Error H2ErrorCode.H2ProtocolError
+        elif hdr.PayloadLen < 8 then Error H2ErrorCode.H2FrameSizeError
+        elif payloadOff < 0 || payloadOff > n || hdr.PayloadLen > n - payloadOff then Error H2ErrorCode.H2FrameSizeError
+        else
+            let cur = Faults.createAt payloadOff (payloadOff + 8)
+            let (rawLast, c1) = Faults.tryReadU32Be src cur
+            let (errCode, c2) = Faults.tryReadU32Be src c1
+            if Faults.isFaulted c2 then
+                Error H2ErrorCode.H2ProtocolError
+            else
+                let lastId = rawLast &&& H2_STREAM_ID_MASK
+                let debugOff = payloadOff + 8
+                let debugLen = hdr.PayloadLen - 8
+                if lastId >= 0 && lastId <= H2_STREAM_ID_MASK && errCode >= 0 && errCode <= 4294967295 && debugOff >= 0 && debugLen >= 0 then
+                    Ok {
+                        LastStreamId = lastId
+                        ErrorCode = errCode
+                        DebugOff = debugOff
+                        DebugLen = debugLen
+                    }
+                else
+                    Error H2ErrorCode.H2ProtocolError
+
+    let writeDataFrameInto (dst: View<int>) (cur: Cursor) (streamId: int) (endStream: bool) (payload: ReadOnlyView<int>) (payloadOff: int) (payloadLen: int) (maxFrameSize: int) : H2ErrorCode * Cursor =
+        if Faults.isFaulted cur then
+            (H2ErrorCode.H2ProtocolError, cur)
+        elif streamId <= 0 || streamId > H2_STREAM_ID_MASK then
+            (H2ErrorCode.H2ProtocolError, Faults.fail cur FaultKind.FaultProtocolViolation)
+        elif payloadLen < 0 || payloadLen > maxFrameSize || payloadLen > H2_MAX_MAX_FRAME_SIZE then
+            (H2ErrorCode.H2FrameSizeError, Faults.fail cur FaultKind.FaultLengthOverflow)
+        elif Faults.remaining cur < H2_FRAME_HEADER_LEN + payloadLen then
+            (H2ErrorCode.H2FrameSizeError, Faults.fail cur FaultKind.FaultBoundsExceeded)
+        else
+            let flags = if endStream then H2_FLAG_END_STREAM else H2_FLAG_NONE
+            let hdr : H2FrameHeader = { PayloadLen = payloadLen; FrameType = int H2FrameType.FrameData; Flags = flags; StreamId = streamId }
+            let (hErr, c1) = writeFrameHeaderInto dst cur hdr maxFrameSize
+            if hErr <> H2ErrorCode.H2NoError then (hErr, c1)
+            else
+                let c2 = Faults.writeFrom dst c1 payload payloadOff payloadLen
+                if Faults.isFaulted c2 then (H2ErrorCode.H2InternalError, c2)
+                else (H2ErrorCode.H2NoError, c2)
+
+    let writeHeadersFrameInto (dst: View<int>) (cur: Cursor) (streamId: int) (endStream: bool) (endHeaders: bool) (frag: ReadOnlyView<int>) (fragOff: int) (fragLen: int) (maxFrameSize: int) : H2ErrorCode * Cursor =
+        if Faults.isFaulted cur then
+            (H2ErrorCode.H2ProtocolError, cur)
+        elif streamId <= 0 || streamId > H2_STREAM_ID_MASK then
+            (H2ErrorCode.H2ProtocolError, Faults.fail cur FaultKind.FaultProtocolViolation)
+        elif fragLen < 0 || fragLen > maxFrameSize || fragLen > H2_MAX_MAX_FRAME_SIZE then
+            (H2ErrorCode.H2FrameSizeError, Faults.fail cur FaultKind.FaultLengthOverflow)
+        elif Faults.remaining cur < H2_FRAME_HEADER_LEN + fragLen then
+            (H2ErrorCode.H2FrameSizeError, Faults.fail cur FaultKind.FaultBoundsExceeded)
+        else
+            let f1 = if endStream then H2_FLAG_END_STREAM else 0
+            let f2 = if endHeaders then H2_FLAG_END_HEADERS else 0
+            let hdr : H2FrameHeader = { PayloadLen = fragLen; FrameType = int H2FrameType.FrameHeaders; Flags = f1 + f2; StreamId = streamId }
+            let (hErr, c1) = writeFrameHeaderInto dst cur hdr maxFrameSize
+            if hErr <> H2ErrorCode.H2NoError then (hErr, c1)
+            else
+                let c2 = Faults.writeFrom dst c1 frag fragOff fragLen
+                if Faults.isFaulted c2 then (H2ErrorCode.H2InternalError, c2)
+                else (H2ErrorCode.H2NoError, c2)
+
+    let writePushPromiseFrameInto (dst: View<int>) (cur: Cursor) (streamId: int) (promisedStreamId: int) (endHeaders: bool) (frag: ReadOnlyView<int>) (fragOff: int) (fragLen: int) (maxFrameSize: int) : H2ErrorCode * Cursor =
+        if Faults.isFaulted cur then
+            (H2ErrorCode.H2ProtocolError, cur)
+        elif streamId <= 0 || streamId > H2_STREAM_ID_MASK || promisedStreamId <= 0 || promisedStreamId > H2_STREAM_ID_MASK || (promisedStreamId % 2) <> 0 then
+            (H2ErrorCode.H2ProtocolError, Faults.fail cur FaultKind.FaultProtocolViolation)
+        elif fragLen < 0 || fragLen > maxFrameSize - 4 || 4 + fragLen > H2_MAX_MAX_FRAME_SIZE then
+            (H2ErrorCode.H2FrameSizeError, Faults.fail cur FaultKind.FaultLengthOverflow)
+        elif Faults.remaining cur < H2_FRAME_HEADER_LEN + 4 + fragLen then
+            (H2ErrorCode.H2FrameSizeError, Faults.fail cur FaultKind.FaultBoundsExceeded)
+        else
+            let flags = if endHeaders then H2_FLAG_END_HEADERS else 0
+            let hdr : H2FrameHeader = { PayloadLen = 4 + fragLen; FrameType = int H2FrameType.FramePushPromise; Flags = flags; StreamId = streamId }
+            let (hErr, c1) = writeFrameHeaderInto dst cur hdr maxFrameSize
+            if hErr <> H2ErrorCode.H2NoError then (hErr, c1)
+            else
+                let c2 = Faults.writeU32Be dst c1 (promisedStreamId &&& H2_STREAM_ID_MASK)
+                if Faults.isFaulted c2 then (H2ErrorCode.H2InternalError, c2)
+                else
+                    let c3 = Faults.writeFrom dst c2 frag fragOff fragLen
+                    if Faults.isFaulted c3 then (H2ErrorCode.H2InternalError, c3)
+                    else (H2ErrorCode.H2NoError, c3)
+
+    let writeContinuationFrameInto (dst: View<int>) (cur: Cursor) (streamId: int) (endHeaders: bool) (frag: ReadOnlyView<int>) (fragOff: int) (fragLen: int) (maxFrameSize: int) : H2ErrorCode * Cursor =
+        if Faults.isFaulted cur then
+            (H2ErrorCode.H2ProtocolError, cur)
+        elif streamId <= 0 || streamId > H2_STREAM_ID_MASK then
+            (H2ErrorCode.H2ProtocolError, Faults.fail cur FaultKind.FaultProtocolViolation)
+        elif fragLen < 0 || fragLen > maxFrameSize || fragLen > H2_MAX_MAX_FRAME_SIZE then
+            (H2ErrorCode.H2FrameSizeError, Faults.fail cur FaultKind.FaultLengthOverflow)
+        elif Faults.remaining cur < H2_FRAME_HEADER_LEN + fragLen then
+            (H2ErrorCode.H2FrameSizeError, Faults.fail cur FaultKind.FaultBoundsExceeded)
+        else
+            let flags = if endHeaders then H2_FLAG_END_HEADERS else 0
+            let hdr : H2FrameHeader = { PayloadLen = fragLen; FrameType = int H2FrameType.FrameContinuation; Flags = flags; StreamId = streamId }
+            let (hErr, c1) = writeFrameHeaderInto dst cur hdr maxFrameSize
+            if hErr <> H2ErrorCode.H2NoError then (hErr, c1)
+            else
+                let c2 = Faults.writeFrom dst c1 frag fragOff fragLen
+                if Faults.isFaulted c2 then (H2ErrorCode.H2InternalError, c2)
+                else (H2ErrorCode.H2NoError, c2)
+
+    let writeRstStreamFrameInto (dst: View<int>) (cur: Cursor) (streamId: int) (errCode: H2ErrorCode) : H2ErrorCode * Cursor =
+        if Faults.isFaulted cur then
+            (H2ErrorCode.H2ProtocolError, cur)
+        elif streamId <= 0 || streamId > H2_STREAM_ID_MASK then
+            (H2ErrorCode.H2ProtocolError, Faults.fail cur FaultKind.FaultProtocolViolation)
+        elif Faults.remaining cur < H2_FRAME_HEADER_LEN + 4 then
+            (H2ErrorCode.H2FrameSizeError, Faults.fail cur FaultKind.FaultBoundsExceeded)
+        else
+            let hdr : H2FrameHeader = { PayloadLen = 4; FrameType = int H2FrameType.FrameRstStream; Flags = 0; StreamId = streamId }
+            let (hErr, c1) = writeFrameHeaderInto dst cur hdr H2_MIN_MAX_FRAME_SIZE
+            if hErr <> H2ErrorCode.H2NoError then (hErr, c1)
+            else
+                let c2 = Faults.writeU32Be dst c1 (int errCode)
+                if Faults.isFaulted c2 then (H2ErrorCode.H2InternalError, c2)
+                else (H2ErrorCode.H2NoError, c2)
+
+    let writeSettingsFrameInto (dst: View<int>) (cur: Cursor) (ids: ReadOnlyView<int>) (vals: ReadOnlyView<int>) (count: int) : H2ErrorCode * Cursor =
+        if Faults.isFaulted cur then
+            (H2ErrorCode.H2ProtocolError, cur)
+        elif count < 0 || count > View.length ids || count > View.length vals || count > 2730 then
+            (H2ErrorCode.H2FrameSizeError, Faults.fail cur FaultKind.FaultBoundsExceeded)
+        else
+            let payloadLen = count * 6
+            if Faults.remaining cur < H2_FRAME_HEADER_LEN + payloadLen then
+                (H2ErrorCode.H2FrameSizeError, Faults.fail cur FaultKind.FaultBoundsExceeded)
+            else
+                // Symmetric write-side SETTINGS validation: reject any invalid setting before writing.
+                let mutable vErr = H2ErrorCode.H2NoError
+                let mutable vi = 0
+                while vi < count && vErr = H2ErrorCode.H2NoError do
+                    let sid = ids.[vi]
+                    let sval = vals.[vi]
+                    if sid < 0 || sid > 65535 || sval < 0 || sval > 4294967295 then
+                        vErr <- H2ErrorCode.H2ProtocolError
+                    else
+                        let entry : H2SettingEntry = { Id = sid; Value = sval }
+                        vErr <- validateSetting entry
+                    vi <- vi + 1
+                if vErr <> H2ErrorCode.H2NoError then
+                    (vErr, Faults.fail cur (errorCodeToFault vErr))
+                else
+                    let hdr : H2FrameHeader = { PayloadLen = payloadLen; FrameType = int H2FrameType.FrameSettings; Flags = 0; StreamId = 0 }
+                    let (hErr, c1) = writeFrameHeaderInto dst cur hdr H2_MIN_MAX_FRAME_SIZE
+                    if hErr <> H2ErrorCode.H2NoError then (hErr, c1)
+                    else
+                        let mutable c = c1
+                        let mutable i = 0
+                        while i < count && Faults.isOk c do
+                            c <- Faults.writeU16Be dst c ids.[i]
+                            c <- Faults.writeU32Be dst c vals.[i]
+                            i <- i + 1
+                        if Faults.isFaulted c then (H2ErrorCode.H2InternalError, c)
+                        else (H2ErrorCode.H2NoError, c)
+
+    let writeSettingsAckFrameInto (dst: View<int>) (cur: Cursor) : H2ErrorCode * Cursor =
+        if Faults.isFaulted cur then
+            (H2ErrorCode.H2ProtocolError, cur)
+        elif Faults.remaining cur < H2_FRAME_HEADER_LEN then
+            (H2ErrorCode.H2FrameSizeError, Faults.fail cur FaultKind.FaultBoundsExceeded)
+        else
+            let hdr : H2FrameHeader = { PayloadLen = 0; FrameType = int H2FrameType.FrameSettings; Flags = H2_FLAG_ACK; StreamId = 0 }
+            writeFrameHeaderInto dst cur hdr H2_MIN_MAX_FRAME_SIZE
+
+    let writePingFrameInto (dst: View<int>) (cur: Cursor) (isAck: bool) (opaque8: ReadOnlyView<int>) (opaqueOff: int) : H2ErrorCode * Cursor =
+        if Faults.isFaulted cur then
+            (H2ErrorCode.H2ProtocolError, cur)
+        elif Faults.remaining cur < H2_FRAME_HEADER_LEN + 8 then
+            (H2ErrorCode.H2FrameSizeError, Faults.fail cur FaultKind.FaultBoundsExceeded)
+        elif opaqueOff < 0 || opaqueOff > View.length opaque8 || 8 > View.length opaque8 - opaqueOff then
+            (H2ErrorCode.H2FrameSizeError, Faults.fail cur FaultKind.FaultBoundsExceeded)
+        else
+            let flags = if isAck then H2_FLAG_ACK else 0
+            let hdr : H2FrameHeader = { PayloadLen = 8; FrameType = int H2FrameType.FramePing; Flags = flags; StreamId = 0 }
+            let (hErr, c1) = writeFrameHeaderInto dst cur hdr H2_MIN_MAX_FRAME_SIZE
+            if hErr <> H2ErrorCode.H2NoError then (hErr, c1)
+            else
+                let c2 = Faults.writeFrom dst c1 opaque8 opaqueOff 8
+                if Faults.isFaulted c2 then (H2ErrorCode.H2InternalError, c2)
+                else (H2ErrorCode.H2NoError, c2)
+
+    let writeGoawayFrameInto (dst: View<int>) (cur: Cursor) (lastStreamId: int) (errCode: H2ErrorCode) (debugSrc: ReadOnlyView<int>) (debugOff: int) (debugLen: int) (maxFrameSize: int) : H2ErrorCode * Cursor =
+        if Faults.isFaulted cur then
+            (H2ErrorCode.H2ProtocolError, cur)
+        elif lastStreamId < 0 || lastStreamId > H2_STREAM_ID_MASK then
+            (H2ErrorCode.H2ProtocolError, Faults.fail cur FaultKind.FaultProtocolViolation)
+        elif debugLen < 0 || debugLen > maxFrameSize - 8 || 8 + debugLen > H2_MAX_MAX_FRAME_SIZE then
+            (H2ErrorCode.H2FrameSizeError, Faults.fail cur FaultKind.FaultLengthOverflow)
+        elif Faults.remaining cur < H2_FRAME_HEADER_LEN + 8 + debugLen then
+            (H2ErrorCode.H2FrameSizeError, Faults.fail cur FaultKind.FaultBoundsExceeded)
+        else
+            let hdr : H2FrameHeader = { PayloadLen = 8 + debugLen; FrameType = int H2FrameType.FrameGoaway; Flags = 0; StreamId = 0 }
+            let (hErr, c1) = writeFrameHeaderInto dst cur hdr maxFrameSize
+            if hErr <> H2ErrorCode.H2NoError then (hErr, c1)
+            else
+                let c2 = Faults.writeU32Be dst c1 (lastStreamId &&& H2_STREAM_ID_MASK)
+                let c3 = Faults.writeU32Be dst c2 (int errCode)
+                if debugLen = 0 then
+                    if Faults.isFaulted c3 then (H2ErrorCode.H2InternalError, c3)
+                    else (H2ErrorCode.H2NoError, c3)
+                else
+                    let c4 = Faults.writeFrom dst c3 debugSrc debugOff debugLen
+                    if Faults.isFaulted c4 then (H2ErrorCode.H2InternalError, c4)
+                    else (H2ErrorCode.H2NoError, c4)
+
+    /// Zero-allocation scalar GOAWAY writer without debug data (no temporary array literal).
+    let writeGoawayNoDebugFrameInto (dst: View<int>) (cur: Cursor) (lastStreamId: int) (errCode: H2ErrorCode) : H2ErrorCode * Cursor =
+        if Faults.isFaulted cur then
+            (H2ErrorCode.H2ProtocolError, cur)
+        elif lastStreamId < 0 || lastStreamId > H2_STREAM_ID_MASK then
+            (H2ErrorCode.H2ProtocolError, Faults.fail cur FaultKind.FaultProtocolViolation)
+        elif Faults.remaining cur < H2_FRAME_HEADER_LEN + 8 then
+            (H2ErrorCode.H2FrameSizeError, Faults.fail cur FaultKind.FaultBoundsExceeded)
+        else
+            let hdr : H2FrameHeader = { PayloadLen = 8; FrameType = int H2FrameType.FrameGoaway; Flags = 0; StreamId = 0 }
+            let (hErr, c1) = writeFrameHeaderInto dst cur hdr H2_MIN_MAX_FRAME_SIZE
+            if hErr <> H2ErrorCode.H2NoError then (hErr, c1)
+            else
+                let c2 = Faults.writeU32Be dst c1 (lastStreamId &&& H2_STREAM_ID_MASK)
+                let c3 = Faults.writeU32Be dst c2 (int errCode)
+                if Faults.isFaulted c3 then (H2ErrorCode.H2InternalError, c3)
+                else (H2ErrorCode.H2NoError, c3)
+
+    let writeWindowUpdateFrameInto (dst: View<int>) (cur: Cursor) (streamId: int) (increment: int) : H2ErrorCode * Cursor =
+        if Faults.isFaulted cur then
+            (H2ErrorCode.H2ProtocolError, cur)
+        elif streamId < 0 || streamId > H2_STREAM_ID_MASK then
+            (H2ErrorCode.H2ProtocolError, Faults.fail cur FaultKind.FaultProtocolViolation)
+        elif increment <= 0 || increment > H2_MAX_WINDOW_SIZE then
+            (H2ErrorCode.H2ProtocolError, Faults.fail cur FaultKind.FaultProtocolViolation)
+        elif Faults.remaining cur < H2_FRAME_HEADER_LEN + 4 then
+            (H2ErrorCode.H2FrameSizeError, Faults.fail cur FaultKind.FaultBoundsExceeded)
+        else
+            let hdr : H2FrameHeader = { PayloadLen = 4; FrameType = int H2FrameType.FrameWindowUpdate; Flags = 0; StreamId = streamId }
+            let (hErr, c1) = writeFrameHeaderInto dst cur hdr H2_MIN_MAX_FRAME_SIZE
+            if hErr <> H2ErrorCode.H2NoError then (hErr, c1)
+            else
+                let c2 = Faults.writeU32Be dst c1 (increment &&& H2_STREAM_ID_MASK)
+                if Faults.isFaulted c2 then (H2ErrorCode.H2InternalError, c2)
+                else (H2ErrorCode.H2NoError, c2)

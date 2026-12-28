@@ -1,0 +1,2197 @@
+///{ Stratum Http/Http2: Bounded RFC 7541 HPACK static table (Appendix A) with O(1)
+     open-addressed reverse-lookup hash table, fixed-capacity SoA ring-backed dynamic table
+     with mandatory metadata capacity >= MaxSize / 32, prefix-integer codec (N = 4..8),
+     block-level dynamic-table-size-update state machine (RFC 7541 Section 4.2),
+     uniform mandatory sensitive-header Never-Indexed policy (authorization, cookie,
+     proxy-authorization, set-cookie), HPACK bomb defense, and header block encoder/decoder
+     (Fidelity.Transport #26, TR-002, TR-003, TR-004, TR-005, TR-020, TR-025).
+     Pure-NTU Zone A core: zero heap allocations on encode/decode hot paths, zero FFI,
+     zero exceptions, inline ProofKernel contracts on runtime functions, signature-sealed gradeZero.
+}///
+module Fidelity.Transport.Http.Http2.HpackCodec
+
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Http.Core.HttpTypes
+open Fidelity.Transport.Http.Http2.HpackHuffman
+
+let literal HPACK_STATIC_COUNT = 61
+let literal HPACK_STATIC_HASH_CAP = 128
+let literal HPACK_STATIC_HASH_MASK = 127
+let literal HPACK_ENTRY_OVERHEAD = 32
+let literal HPACK_INT_MAX = 4294967295
+let literal HPACK_DEFAULT_TABLE_SIZE = 4096
+let literal HPACK_DEFAULT_MAX_HEADER_LIST_SIZE = 16384
+let literal HPACK_DEFAULT_MAX_HEADER_COUNT = 128
+let literal HPACK_MAX_FIELD_LEN = 1073741823
+
+/// HPACK encoding indexing mode for a header field.
+type HpackIndexMode =
+    | HpackIndexed = 0
+    | HpackWithoutIndexing = 1
+    | HpackNeverIndexed = 2
+
+/// Fixed-capacity ring-backed HPACK dynamic table state with inline ProofKernel bounds invariant.
+/// Guarantees EntryCap >= HardCapBytes / 32 (so byte-budget eviction never triggers premature
+/// slot eviction), Count * 32 <= CurrentBytes <= MaxTableBytes <= ProtocolMaxBytes <= HardCapBytes,
+/// and bounded pending RFC 7541 Section 4.2 size-update state.
+type HpackDynamicTableState : struct = {
+    MaxTableBytes: int
+    ProtocolMaxBytes: int
+    HardCapBytes: int
+    CurrentBytes: int
+    EntryCap: int
+    HeadIdx: int
+    Count: int
+    ByteBufCap: int
+    ByteWritePos: int
+    HasPendingSizeUpdate: bool
+    PendingMinSize: int
+    PendingTargetSize: int
+    RequireLeadingSizeUpdate: bool
+    RequiredMaxTableSize: int
+}
+    invariant (0 <= CurrentBytes && CurrentBytes <= MaxTableBytes &&
+               MaxTableBytes <= ProtocolMaxBytes && ProtocolMaxBytes <= HardCapBytes &&
+               0 < EntryCap && HardCapBytes <= EntryCap * 32 + 31 &&
+               0 <= HeadIdx && HeadIdx < EntryCap &&
+               0 <= Count && Count <= EntryCap && Count * 32 <= CurrentBytes &&
+               0 < ByteBufCap && HardCapBytes <= ByteBufCap &&
+               0 <= ByteWritePos && ByteWritePos < ByteBufCap &&
+               0 <= PendingMinSize && PendingMinSize <= PendingTargetSize &&
+               PendingTargetSize <= ProtocolMaxBytes &&
+               0 <= RequiredMaxTableSize && RequiredMaxTableSize <= ProtocolMaxBytes)
+
+/// Explicit RFC 7541 Section 4.2 block-level encoding phase state.
+/// Enforces at most two leading dynamic table size updates (minimum then final target)
+/// strictly before any header field representation.
+type HpackEncodeBlockState : struct = {
+    SizeUpdatesEmitted: int
+    FirstUpdateSize: int
+    HeadersEmitted: int
+}
+    invariant (0 <= SizeUpdatesEmitted && SizeUpdatesEmitted <= 2 && 0 <= FirstUpdateSize && 0 <= HeadersEmitted)
+
+/// Caller-owned flat primitive SoA backing storage for the dynamic table (allocated once per connection).
+/// Carries declared EntryCap and ByteBufCap validated against HpackDynamicTableState before every access.
+type HpackDynamicStorage = {
+    NameOff: int array
+    NameLen: int array
+    ValOff: int array
+    ValLen: int array
+    ByteRing: int array
+    EntryId: int array
+    HistSeq: int array
+    HistSemId: int array
+    HistSemTag: int array
+    HistEvictTime: int array
+    EntryCap: int
+    ByteBufCap: int
+}
+
+/// Caller-owned flat primitive SoA table for decoded header spans (zero per-block allocation).
+type HpackHeaderTable = {
+    NameOff: int array
+    NameLen: int array
+    ValOff: int array
+    ValLen: int array
+    NeverIndexed: int array
+    Cap: int
+}
+
+/// Bounded HPACK decoding limits (HPACK bomb protection).
+type HpackDecodeLimits : struct = {
+    MaxHeaderListSize: int
+    MaxHeaderCount: int
+}
+    invariant (0 <= MaxHeaderListSize && 0 <= MaxHeaderCount)
+
+/// Result summary of decoding one HPACK header block.
+/// Proves decoded list bytes and expanded output bytes stay strictly within configured maximum,
+/// and on Ok (OkFlag = 1) proves ExpandedOutputBytes = OutEndOffset - OutStartOffset exactly (B22).
+type HpackDecodeResult : struct = {
+    Ok: bool
+    OkFlag: int
+    Error: HpackError
+    HeaderCount: int
+    HeaderListBytes: int
+    ExpandedOutputBytes: int
+    MaxHeaderListBytes: int
+    OutStartOffset: int
+    OutEndOffset: int
+}
+    invariant (0 <= OkFlag && OkFlag <= 1 &&
+               0 <= HeaderCount && 0 <= HeaderListBytes && 0 <= ExpandedOutputBytes &&
+               0 <= MaxHeaderListBytes && HeaderListBytes <= MaxHeaderListBytes &&
+               ExpandedOutputBytes <= HeaderListBytes &&
+               0 <= OutStartOffset && OutStartOffset <= OutEndOffset &&
+               (OkFlag = 0 || ExpandedOutputBytes = OutEndOffset - OutStartOffset))
+
+/// Read-only inspection summary of an encoded HPACK header block against live encoder dynamic state
+/// (zero allocation, non-mutating; used to bind outbound HTTP/2 semantics & SETTINGS sync to wire bytes).
+type HpackBlockInspection : struct = {
+    Valid: bool
+    SizeUpdateCount: int
+    FirstSizeUpdate: int
+    LastSizeUpdate: int
+    MinSizeUpdate: int
+    MaxSizeUpdate: int
+    SawPseudo: bool
+    SawMethodHead: bool
+    SawMethodGet: bool
+    SawMethodConnect: bool
+    SawMethodOther: bool
+    SawProtocol: bool
+    SawProtocolWebsocket: bool
+    StatusCode: int
+    SawMultipleStatus: bool
+}
+
+signature
+    val minEntryCapForBytes (hardCapBytes: int) : int
+    val staticTableCount () : int
+    val staticEntryName (idx: int) : string
+    val staticEntryValue (idx: int) : string
+    val staticLookupExact (nameSrc: ReadOnlyView<int>) (nameOff: int) (nameLen: int) (valSrc: ReadOnlyView<int>) (valOff: int) (valLen: int) : int
+    val staticLookupName (nameSrc: ReadOnlyView<int>) (nameOff: int) (nameLen: int) : int
+
+    val checkedPrefixMask (prefixBits: int) : int
+    val checkedAddHpackInt (acc: int) (term: int) : int
+    val checkedEntrySize (nameLen: int) (valLen: int) : int
+    val checkedDynRingSlot (headIdx: int) (relIdx: int) (count: int) (entryCap: int) : int
+    val checkedNextRingIdx (cur: int) (cap: int) : int
+    val checkedSubTableBytes (curBytes: int) (evictBytes: int) : int
+    val checkedInsertRemainBudget (activeMaxBytes: int) (entrySize: int) : int
+    val checkedShouldEvictMore (curBytes: int) (maxRemainBytes: int) : bool
+    val checkedEvictionStep (curBytes: int) (targetBytes: int) (eSize: int) : int
+    val checkedAddTableBytes (curBytes: int) (entryBytes: int) (maxBytes: int) : int
+    val checkedApplyTableSizeUpdate (newSize: int) (protocolMax: int) (hardCap: int) : int
+    val checkedAddHeaderListBytes (curBytes: int) (addBytes: int) (maxBytes: int) : int
+    val checkedExpandedOutputAdvance (prevExpanded: int) (addedPayload: int) (maxExpanded: int) (outBeforeOff: int) (outAfterOff: int) : int
+    val checkedDecodeOutputAccounting (expandedBytes: int) (listBytes: int) (maxList: int) (outStart: int) (outEnd: int) : int
+    val finalizeDecodeSuccess (hdrCount: int) (listBytes: int) (expandedBytes: int) (maxList: int) (outStart: int) (outEnd: int) : HpackDecodeResult
+
+    val isSensitiveHeaderName (src: ReadOnlyView<int>) (off: int) (len: int) : bool
+    val storageMatchesState (st: HpackDynamicTableState) (storage: HpackDynamicStorage) : bool
+    val sumDynamicEntryBytes (st: HpackDynamicTableState) (storage: HpackDynamicStorage) : int
+
+    val encodeIntInto (dst: View<int>) (cur: Cursor) (prefixBits: int) (prefixMaskHigh: int) (value: int) : HpackError * Cursor
+    val decodeInt (src: ReadOnlyView<int>) (cur: Cursor) (prefixBits: int) : int * HpackError * Cursor
+
+    val createDynamicStorage (entryCap: int) (byteBufCap: int) : HpackDynamicStorage
+    val createDynamicTable (protocolMaxBytes: int) (hardCapBytes: int) (storage: HpackDynamicStorage) : Result<HpackDynamicTableState, HpackError>
+    val createHeaderTable (cap: int) : HpackHeaderTable
+    val defaultDecodeLimits () : HpackDecodeLimits
+    val makeDecodeLimits (maxHeaderListSize: int) (maxHeaderCount: int) : Result<HpackDecodeLimits, HpackError>
+
+    val setProtocolMaxTableSize (st: HpackDynamicTableState) (storage: HpackDynamicStorage) (newProtocolMax: int) : Result<HpackDynamicTableState, HpackError>
+    val onRemoteSettingsTableSize (st: HpackDynamicTableState) (storage: HpackDynamicStorage) (newRemoteMax: int) : Result<HpackDynamicTableState, HpackError>
+    val onLocalSettingsTableSizeAcked (st: HpackDynamicTableState) (storage: HpackDynamicStorage) (newLocalMax: int) : Result<HpackDynamicTableState, HpackError>
+    val applyTableSizeUpdate (st: HpackDynamicTableState) (storage: HpackDynamicStorage) (newMaxBytes: int) : Result<HpackDynamicTableState, HpackError>
+    val dynamicInsert (st: HpackDynamicTableState) (storage: HpackDynamicStorage) (nameSrc: ReadOnlyView<int>) (nameOff: int) (nameLen: int) (valSrc: ReadOnlyView<int>) (valOff: int) (valLen: int) : Result<HpackDynamicTableState, HpackError>
+    val dynamicLookupExact (st: HpackDynamicTableState) (storage: HpackDynamicStorage) (nameSrc: ReadOnlyView<int>) (nameOff: int) (nameLen: int) (valSrc: ReadOnlyView<int>) (valOff: int) (valLen: int) : int
+    val dynamicLookupName (st: HpackDynamicTableState) (storage: HpackDynamicStorage) (nameSrc: ReadOnlyView<int>) (nameOff: int) (nameLen: int) : int
+    val dynamicEntryLengths (st: HpackDynamicTableState) (storage: HpackDynamicStorage) (relIdx: int) : int * int
+    val copyDynamicEntryInto (st: HpackDynamicTableState) (storage: HpackDynamicStorage) (relIdx: int) (dst: View<int>) (dstCur: Cursor) : HpackError * int * int * int * int * Cursor
+
+    val encodeStringInto (dst: View<int>) (cur: Cursor) (src: ReadOnlyView<int>) (off: int) (len: int) (useHuffman: bool) : HpackError * Cursor
+    val beginEncodeBlock () : HpackEncodeBlockState
+    val encodeBlockSizeUpdateInto (blk: HpackEncodeBlockState) (st: HpackDynamicTableState) (storage: HpackDynamicStorage) (dst: View<int>) (cur: Cursor) (newSize: int) : HpackError * HpackEncodeBlockState * HpackDynamicTableState * Cursor
+    val flushPendingTableSizeUpdatesInto (blk: HpackEncodeBlockState) (st: HpackDynamicTableState) (storage: HpackDynamicStorage) (dst: View<int>) (cur: Cursor) : HpackError * HpackEncodeBlockState * HpackDynamicTableState * Cursor
+    val encodeBlockHeaderInto (blk: HpackEncodeBlockState) (st: HpackDynamicTableState) (storage: HpackDynamicStorage) (dst: View<int>) (cur: Cursor) (nameSrc: ReadOnlyView<int>) (nameOff: int) (nameLen: int) (valSrc: ReadOnlyView<int>) (valOff: int) (valLen: int) (mode: HpackIndexMode) (useHuffman: bool) : HpackError * HpackEncodeBlockState * HpackDynamicTableState * Cursor
+    val encodeBlockHeaderWithVectorModeInto (blk: HpackEncodeBlockState) (st: HpackDynamicTableState) (storage: HpackDynamicStorage) (dst: View<int>) (cur: Cursor) (nameSrc: ReadOnlyView<int>) (nameOff: int) (nameLen: int) (valSrc: ReadOnlyView<int>) (valOff: int) (valLen: int) (mode: HpackIndexMode) (useHuffman: bool) : HpackError * HpackEncodeBlockState * HpackDynamicTableState * Cursor
+
+    val decodeHeaderBlock (st: HpackDynamicTableState) (storage: HpackDynamicStorage) (limits: HpackDecodeLimits) (src: ReadOnlyView<int>) (srcCur: Cursor) (outBuf: View<int>) (outCur: Cursor) (outHeaders: HpackHeaderTable) : HpackDecodeResult * HpackDynamicTableState * Cursor * Cursor
+    val inspectHeaderBlock (st: HpackDynamicTableState) (storage: HpackDynamicStorage) (src: ReadOnlyView<int>) (off: int) (len: int) : HpackBlockInspection
+end
+module HpackCodec : gradeZero =
+    // RFC 7541 Appendix A: 61 static header names (1-based index i maps to array slot i - 1).
+    let staticNames : string array =
+        [ ":authority"; ":method"; ":method"; ":path"; ":path"
+          ":scheme"; ":scheme"; ":status"; ":status"; ":status"
+          ":status"; ":status"; ":status"; ":status"; "accept-charset"
+          "accept-encoding"; "accept-language"; "accept-ranges"; "accept"; "access-control-allow-origin"
+          "age"; "allow"; "authorization"; "cache-control"; "content-disposition"
+          "content-encoding"; "content-language"; "content-length"; "content-location"; "content-range"
+          "content-type"; "cookie"; "date"; "etag"; "expect"
+          "expires"; "from"; "host"; "if-match"; "if-modified-since"
+          "if-none-match"; "if-range"; "if-unmodified-since"; "last-modified"; "link"
+          "location"; "max-forwards"; "proxy-authenticate"; "proxy-authorization"; "range"
+          "referer"; "refresh"; "retry-after"; "server"; "set-cookie"
+          "strict-transport-security"; "transfer-encoding"; "user-agent"; "vary"; "via"
+          "www-authenticate" ]
+
+    // RFC 7541 Appendix A: 61 static header values (1-based index i maps to array slot i - 1).
+    let staticValues : string array =
+        [ ""; "GET"; "POST"; "/"; "/index.html"
+          "http"; "https"; "200"; "204"; "206"
+          "304"; "400"; "404"; "500"; ""
+          "gzip, deflate"; ""; ""; ""; ""
+          ""; ""; ""; ""; ""
+          ""; ""; ""; ""; ""
+          ""; ""; ""; ""; ""
+          ""; ""; ""; ""; ""
+          ""; ""; ""; ""; ""
+          ""; ""; ""; ""; ""
+          ""; ""; ""; ""; ""
+          ""; ""; ""; ""; ""
+          "" ]
+
+    // Deterministic 128-slot open-addressed reverse-lookup hash table over all 52 distinct
+    // RFC 7541 Appendix A static names (hash: h = (h * 31 + b) &&& 127; max linear probe = 2).
+    // Slot stores 1-based first static index (0 = empty) and contiguous span count.
+    let staticHashIdx : int array =
+        [ 0; 0; 0; 58; 0; 0; 0; 15; 19; 29; 0; 0; 0; 42; 31; 60
+          0; 0; 24; 0; 0; 34; 39; 47; 0; 0; 0; 2; 0; 0; 0; 0
+          41; 44; 0; 0; 0; 0; 0; 26; 38; 0; 37; 0; 8; 27; 33; 51
+          55; 0; 59; 0; 36; 46; 0; 0; 0; 0; 28; 18; 0; 50; 0; 43
+          0; 0; 0; 54; 0; 0; 0; 0; 0; 1; 22; 61; 0; 0; 0; 0
+          0; 0; 0; 0; 48; 0; 0; 0; 0; 35; 49; 52; 0; 0; 0; 4
+          6; 0; 0; 20; 25; 32; 40; 0; 56; 30; 0; 0; 0; 0; 0; 0
+          0; 0; 0; 0; 0; 57; 0; 53; 16; 23; 45; 0; 0; 17; 0; 21 ]
+
+    let staticHashCnt : int array =
+        [ 0; 0; 0; 1; 0; 0; 0; 1; 1; 1; 0; 0; 0; 1; 1; 1
+          0; 0; 1; 0; 0; 1; 1; 1; 0; 0; 0; 2; 0; 0; 0; 0
+          1; 1; 0; 0; 0; 0; 0; 1; 1; 0; 1; 0; 7; 1; 1; 1
+          1; 0; 1; 0; 1; 1; 0; 0; 0; 0; 1; 1; 0; 1; 0; 1
+          0; 0; 0; 1; 0; 0; 0; 0; 0; 1; 1; 1; 0; 0; 0; 0
+          0; 0; 0; 0; 1; 0; 0; 0; 0; 1; 1; 1; 0; 0; 0; 2
+          2; 0; 0; 1; 1; 1; 1; 0; 1; 1; 0; 0; 0; 0; 0; 0
+          0; 0; 0; 0; 0; 1; 0; 1; 1; 1; 1; 0; 0; 1; 0; 1 ]
+
+    let minEntryCapForBytes (hardCapBytes: int) : int =
+        if hardCapBytes < HPACK_ENTRY_OVERHEAD then 1
+        else hardCapBytes / HPACK_ENTRY_OVERHEAD
+
+    let staticTableCount () : int = HPACK_STATIC_COUNT
+
+    let staticEntryName (idx: int) : string =
+        if idx < 1 || idx > HPACK_STATIC_COUNT then ""
+        else staticNames.[idx - 1]
+
+    let staticEntryValue (idx: int) : string =
+        if idx < 1 || idx > HPACK_STATIC_COUNT then ""
+        else staticValues.[idx - 1]
+
+    let viewEqStrExact (src: ReadOnlyView<int>) (off: int) (len: int) (s: string) : bool =
+        let n = View.length src
+        if off < 0 || len < 0 || off > n || len > n - off || len <> s.Length then
+            false
+        else
+            let mutable ok = true
+            let mutable i = 0
+            while i < len && ok do
+                if src.[off + i] <> ((int s.[i]) &&& 255) then
+                    ok <- false
+                i <- i + 1
+            ok
+
+    let toLowerAscii (b: int) : int =
+        if b >= 65 && b <= 90 then b + 32 else b
+
+    let viewEqStrLowerAscii (src: ReadOnlyView<int>) (off: int) (len: int) (lowerTarget: string) : bool =
+        let n = View.length src
+        if off < 0 || len < 0 || off > n || len > n - off || len <> lowerTarget.Length then
+            false
+        else
+            let mutable ok = true
+            let mutable i = 0
+            while i < len && ok do
+                if toLowerAscii src.[off + i] <> ((int lowerTarget.[i]) &&& 255) then
+                    ok <- false
+                i <- i + 1
+            ok
+
+    let hashNameBucket (src: ReadOnlyView<int>) (off: int) (len: int) : int =
+        let mutable h = 0
+        let mutable i = 0
+        while i < len do
+            h <- (h * 31 + (src.[off + i] &&& 255)) &&& HPACK_STATIC_HASH_MASK
+            i <- i + 1
+        h
+
+    /// O(1) open-addressed static name lookup returning (firstIdx, spanCount), or (0, 0) if absent.
+    let staticHashProbe (nameSrc: ReadOnlyView<int>) (nameOff: int) (nameLen: int) : int * int =
+        let n = View.length nameSrc
+        if nameOff < 0 || nameLen <= 0 || nameLen > 27 || nameOff > n || nameLen > n - nameOff then
+            (0, 0)
+        else
+            let mutable slot = hashNameBucket nameSrc nameOff nameLen
+            let mutable probes = 0
+            let mutable foundIdx = 0
+            let mutable foundCnt = 0
+            let mutable stop = false
+            while probes < 4 && not stop do
+                let idx1 = staticHashIdx.[slot]
+                if idx1 = 0 then
+                    stop <- true
+                elif viewEqStrExact nameSrc nameOff nameLen staticNames.[idx1 - 1] then
+                    foundIdx <- idx1
+                    foundCnt <- staticHashCnt.[slot]
+                    stop <- true
+                else
+                    slot <- (slot + 1) &&& HPACK_STATIC_HASH_MASK
+                    probes <- probes + 1
+            (foundIdx, foundCnt)
+
+    let staticLookupName (nameSrc: ReadOnlyView<int>) (nameOff: int) (nameLen: int) : int =
+        let (firstIdx, _) = staticHashProbe nameSrc nameOff nameLen
+        firstIdx
+
+    let staticLookupExact (nameSrc: ReadOnlyView<int>) (nameOff: int) (nameLen: int) (valSrc: ReadOnlyView<int>) (valOff: int) (valLen: int) : int =
+        let (firstIdx, spanCnt) = staticHashProbe nameSrc nameOff nameLen
+        if firstIdx = 0 then 0
+        else
+            let mutable found = 0
+            let mutable k = 0
+            while k < spanCnt && found = 0 do
+                let idx1 = firstIdx + k
+                if viewEqStrExact valSrc valOff valLen staticValues.[idx1 - 1] then
+                    found <- idx1
+                k <- k + 1
+            found
+
+    let checkedPrefixMask (prefixBits: int) : int =
+        require (1 <= prefixBits && prefixBits <= 8)
+        ensure (fun r -> 1 <= r && r <= 255)
+        match prefixBits with
+        | 1 -> 1
+        | 2 -> 3
+        | 3 -> 7
+        | 4 -> 15
+        | 5 -> 31
+        | 6 -> 63
+        | 7 -> 127
+        | _ -> 255
+
+    let checkedAddHpackInt (acc: int) (term: int) : int =
+        require (0 <= acc && acc <= HPACK_INT_MAX && 0 <= term && term <= HPACK_INT_MAX - acc)
+        ensure (fun r -> r = acc + term && acc <= r && r <= HPACK_INT_MAX)
+        acc + term
+
+    let checkedEntrySize (nameLen: int) (valLen: int) : int =
+        require (0 <= nameLen && 0 <= valLen && nameLen <= HPACK_MAX_FIELD_LEN && valLen <= HPACK_MAX_FIELD_LEN)
+        ensure (fun r -> r = nameLen + valLen + HPACK_ENTRY_OVERHEAD && r >= HPACK_ENTRY_OVERHEAD)
+        nameLen + valLen + HPACK_ENTRY_OVERHEAD
+
+    let checkedDynRingSlot (headIdx: int) (relIdx: int) (count: int) (entryCap: int) : int =
+        require (0 < entryCap && 0 <= headIdx && headIdx < entryCap && 0 < count && count <= entryCap && 0 <= relIdx && relIdx < count && relIdx < entryCap)
+        ensure (fun r -> 0 <= r && r < entryCap)
+        if headIdx >= relIdx then
+            headIdx - relIdx
+        else
+            let gap = relIdx - headIdx
+            entryCap - gap
+
+    let checkedNextRingIdx (cur: int) (cap: int) : int =
+        require (0 < cap && 0 <= cur && cur < cap)
+        ensure (fun r -> 0 <= r && r < cap)
+        if cur + 1 < cap then cur + 1 else 0
+
+    let checkedSubTableBytes (curBytes: int) (evictBytes: int) : int =
+        require (0 <= evictBytes && evictBytes <= curBytes)
+        ensure (fun r -> r = curBytes - evictBytes && 0 <= r && r <= curBytes)
+        curBytes - evictBytes
+
+    /// ProofKernel-verified exact insertion remaining budget (B21):
+    /// proves maxRemainBytes = activeMaxBytes - entrySize so off-by-one premature eviction is statically refused.
+    let checkedInsertRemainBudget (activeMaxBytes: int) (entrySize: int) : int =
+        require (0 <= entrySize && entrySize <= activeMaxBytes)
+        ensure (fun r -> r = activeMaxBytes - entrySize && 0 <= r && r <= activeMaxBytes)
+        activeMaxBytes - entrySize
+
+    /// ProofKernel-verified exact FIFO eviction continuation predicate (B21):
+    /// proves eviction continues iff curBytes strictly exceeds maxRemainBytes.
+    let checkedShouldEvictMore (curBytes: int) (maxRemainBytes: int) : bool =
+        require (0 <= curBytes && 0 <= maxRemainBytes)
+        ensure (fun b -> b = (curBytes > maxRemainBytes))
+        curBytes > maxRemainBytes
+
+    /// ProofKernel-verified exact eviction step (B21): requires curBytes strictly exceeds targetBytes
+    /// so an extra valid entry can never be evicted once curBytes <= targetBytes, and proves exact subtraction.
+    let checkedEvictionStep (curBytes: int) (targetBytes: int) (eSize: int) : int =
+        require (0 <= targetBytes && targetBytes < curBytes && HPACK_ENTRY_OVERHEAD <= eSize && eSize <= curBytes)
+        ensure (fun r -> r = curBytes - eSize && 0 <= r && r < curBytes && curBytes - r = eSize)
+        curBytes - eSize
+
+    let checkedAddTableBytes (curBytes: int) (entryBytes: int) (maxBytes: int) : int =
+        require (0 <= curBytes && HPACK_ENTRY_OVERHEAD <= entryBytes && curBytes <= maxBytes - entryBytes)
+        ensure (fun r -> r = curBytes + entryBytes && curBytes < r && r <= maxBytes)
+        curBytes + entryBytes
+
+    let checkedApplyTableSizeUpdate (newSize: int) (protocolMax: int) (hardCap: int) : int =
+        require (0 <= newSize && newSize <= protocolMax && protocolMax <= hardCap)
+        ensure (fun r -> r = newSize && 0 <= r && r <= protocolMax && r <= hardCap)
+        newSize
+
+    let checkedAddHeaderListBytes (curBytes: int) (addBytes: int) (maxBytes: int) : int =
+        require (0 <= curBytes && 0 <= addBytes && curBytes <= maxBytes && addBytes <= maxBytes - curBytes)
+        ensure (fun r -> r = curBytes + addBytes && curBytes <= r && r <= maxBytes)
+        curBytes + addBytes
+
+    let checkedExpandedOutputAdvance (prevExpanded: int) (addedPayload: int) (maxExpanded: int) (outBeforeOff: int) (outAfterOff: int) : int =
+        require (0 <= prevExpanded && 0 <= addedPayload && prevExpanded <= maxExpanded && addedPayload <= maxExpanded - prevExpanded && 0 <= outBeforeOff && outAfterOff = outBeforeOff + addedPayload)
+        ensure (fun r -> r = prevExpanded + addedPayload && 0 <= r && r <= maxExpanded && r - prevExpanded = outAfterOff - outBeforeOff)
+        prevExpanded + addedPayload
+
+    /// ProofKernel-verified exact decode expanded-output accounting helper (B22):
+    /// proves returned expanded output equals outEnd - outStart and stays <= listBytes <= maxList.
+    let checkedDecodeOutputAccounting (expandedBytes: int) (listBytes: int) (maxList: int) (outStart: int) (outEnd: int) : int =
+        require (0 <= expandedBytes && 0 <= listBytes && 0 <= maxList &&
+                 listBytes <= maxList && expandedBytes <= listBytes &&
+                 0 <= outStart && outStart <= outEnd && expandedBytes = outEnd - outStart)
+        ensure (fun r -> r = outEnd - outStart && r = expandedBytes && 0 <= r && r <= listBytes && r <= maxList)
+        expandedBytes
+
+    /// ProofKernel-verified successful decode result constructor (B22):
+    /// proves Ok = true (OkFlag = 1) implies ExpandedOutputBytes = outEnd - outStart and stays <= maxList.
+    let finalizeDecodeSuccess (hdrCount: int) (listBytes: int) (expandedBytes: int) (maxList: int) (outStart: int) (outEnd: int) : HpackDecodeResult =
+        require (0 <= hdrCount && 0 <= listBytes && 0 <= expandedBytes && 0 <= maxList &&
+                 listBytes <= maxList && expandedBytes <= listBytes &&
+                 0 <= outStart && outStart <= outEnd && expandedBytes = outEnd - outStart)
+        let verifiedExpanded = checkedDecodeOutputAccounting expandedBytes listBytes maxList outStart outEnd
+        {
+            Ok = true
+            OkFlag = 1
+            Error = HpackError.HpackErrNone
+            HeaderCount = hdrCount
+            HeaderListBytes = listBytes
+            ExpandedOutputBytes = verifiedExpanded
+            MaxHeaderListBytes = maxList
+            OutStartOffset = outStart
+            OutEndOffset = outEnd
+        }
+
+    /// Mandatory sensitive-header Never-Indexed policy (RFC 7541 Section 7.1.3):
+    /// authorization, proxy-authorization, cookie, set-cookie (case-insensitive ASCII).
+    let isSensitiveHeaderName (src: ReadOnlyView<int>) (off: int) (len: int) : bool =
+        if len = 6 then viewEqStrLowerAscii src off len "cookie"
+        elif len = 10 then viewEqStrLowerAscii src off len "set-cookie"
+        elif len = 13 then viewEqStrLowerAscii src off len "authorization"
+        elif len = 19 then viewEqStrLowerAscii src off len "proxy-authorization"
+        else false
+
+    let isSetCookieHeaderName (src: ReadOnlyView<int>) (off: int) (len: int) : bool =
+        len = 10 && viewEqStrLowerAscii src off len "set-cookie"
+
+    /// Verify that caller-supplied SoA backing storage satisfies all HpackDynamicTableState capacities.
+    let storageMatchesState (st: HpackDynamicTableState) (storage: HpackDynamicStorage) : bool =
+        storage.EntryCap = st.EntryCap &&
+        storage.ByteBufCap = st.ByteBufCap &&
+        storage.NameOff.Length >= st.EntryCap &&
+        storage.NameLen.Length >= st.EntryCap &&
+        storage.ValOff.Length >= st.EntryCap &&
+        storage.ValLen.Length >= st.EntryCap &&
+        storage.ByteRing.Length >= st.ByteBufCap &&
+        storage.EntryId.Length >= st.EntryCap &&
+        storage.HistSeq.Length >= 1 &&
+        storage.HistSemId.Length >= 256 &&
+        storage.HistSemTag.Length >= 256 &&
+        storage.HistEvictTime.Length >= 256 &&
+        st.ByteBufCap >= st.HardCapBytes
+
+    let headerTableValid (tbl: HpackHeaderTable) : bool =
+        tbl.Cap >= 1 &&
+        tbl.NameOff.Length >= tbl.Cap &&
+        tbl.NameLen.Length >= tbl.Cap &&
+        tbl.ValOff.Length >= tbl.Cap &&
+        tbl.ValLen.Length >= tbl.Cap &&
+        tbl.NeverIndexed.Length >= tbl.Cap
+
+    /// Sum entry sizes across all surviving entries in the dynamic table for exact accounting verification.
+    let sumDynamicEntryBytes (st: HpackDynamicTableState) (storage: HpackDynamicStorage) : int =
+        if not (storageMatchesState st storage) then -1
+        else
+            let mutable total = 0
+            let mutable rel = 0
+            let mutable ok = true
+            while rel < st.Count && ok do
+                let slot = checkedDynRingSlot st.HeadIdx rel st.Count st.EntryCap
+                let nLen = storage.NameLen.[slot]
+                let vLen = storage.ValLen.[slot]
+                if nLen < 0 || vLen < 0 || nLen > HPACK_MAX_FIELD_LEN || vLen > HPACK_MAX_FIELD_LEN then
+                    ok <- false
+                else
+                    let eSize = checkedEntrySize nLen vLen
+                    total <- total + eSize
+                rel <- rel + 1
+            if ok then total else -1
+
+    let encodeIntInto (dst: View<int>) (cur: Cursor) (prefixBits: int) (prefixMaskHigh: int) (value: int) : HpackError * Cursor =
+        if Faults.isFaulted cur then
+            (HpackError.HpackErrCursorFault, cur)
+        elif prefixBits < 1 || prefixBits > 8 then
+            (HpackError.HpackErrInvalidPrefixBits, Faults.fail cur FaultKind.FaultInvalidSyntax)
+        elif value < 0 || value > HPACK_INT_MAX then
+            (HpackError.HpackErrIntOverflow, Faults.fail cur FaultKind.FaultLengthOverflow)
+        else
+            let mask = checkedPrefixMask prefixBits
+            let highBits = prefixMaskHigh &&& (255 - mask)
+            if value < mask then
+                let c1 = Faults.writeOctet dst cur (highBits ||| value)
+                if Faults.isFaulted c1 then (HpackError.HpackErrOutputBufferTooSmall, c1)
+                else (HpackError.HpackErrNone, c1)
+            else
+                let mutable c = Faults.writeOctet dst cur (highBits ||| mask)
+                let mutable rem = value - mask
+                while rem >= 128 && Faults.isOk c do
+                    let octet = (rem &&& 127) ||| 128
+                    c <- Faults.writeOctet dst c octet
+                    rem <- rem / 128
+                if Faults.isOk c then
+                    c <- Faults.writeOctet dst c (rem &&& 127)
+                if Faults.isFaulted c then (HpackError.HpackErrOutputBufferTooSmall, c)
+                else (HpackError.HpackErrNone, c)
+
+    let decodeInt (src: ReadOnlyView<int>) (cur: Cursor) (prefixBits: int) : int * HpackError * Cursor =
+        if Faults.isFaulted cur then
+            (0, HpackError.HpackErrCursorFault, cur)
+        elif prefixBits < 1 || prefixBits > 8 then
+            (0, HpackError.HpackErrInvalidPrefixBits, Faults.fail cur FaultKind.FaultInvalidSyntax)
+        else
+            let (firstByte, c1) = Faults.tryReadOctet src cur
+            if Faults.isFaulted c1 then
+                let err = if c1.Fault = FaultKind.FaultInvalidOctet then HpackError.HpackErrInvalidOctet else HpackError.HpackErrTruncated
+                (0, err, c1)
+            else
+                let mask = checkedPrefixMask prefixBits
+                let initVal = firstByte &&& mask
+                if initVal < mask then
+                    (initVal, HpackError.HpackErrNone, c1)
+                else
+                    let mutable acc = initVal
+                    let mutable c = c1
+                    let mutable contIdx = 0
+                    let mutable doneFlag = false
+                    let mutable err = HpackError.HpackErrNone
+                    while not doneFlag && err = HpackError.HpackErrNone do
+                        if contIdx >= 5 then
+                            err <- HpackError.HpackErrIntOverflow
+                        else
+                            let (b, cn) = Faults.tryReadOctet src c
+                            c <- cn
+                            if Faults.isFaulted c then
+                                err <- if c.Fault = FaultKind.FaultInvalidOctet then HpackError.HpackErrInvalidOctet else HpackError.HpackErrTruncated
+                            else
+                                let low7 = b &&& 127
+                                let hasMore = (b &&& 128) <> 0
+                                if contIdx = 4 && low7 > 15 then
+                                    err <- HpackError.HpackErrIntOverflow
+                                else
+                                    let term =
+                                        match contIdx with
+                                        | 0 -> low7
+                                        | 1 -> low7 * 128
+                                        | 2 -> low7 * 16384
+                                        | 3 -> low7 * 2097152
+                                        | _ -> low7 * 268435456
+                                    if acc < 0 || acc > HPACK_INT_MAX || term < 0 || term > HPACK_INT_MAX - acc then
+                                        err <- HpackError.HpackErrIntOverflow
+                                    else
+                                        acc <- checkedAddHpackInt acc term
+                                        contIdx <- contIdx + 1
+                                        if not hasMore then
+                                            doneFlag <- true
+                    if err <> HpackError.HpackErrNone then
+                        (0, err, Faults.fail c (HpackHuffman.hpackErrorToFault err))
+                    else
+                        (acc, HpackError.HpackErrNone, c)
+
+    let createDynamicStorage (entryCap: int) (byteBufCap: int) : HpackDynamicStorage =
+        let eCap = if entryCap < 1 then 1 else entryCap
+        let bCap = if byteBufCap < 1 then 1 else byteBufCap
+        let hId : int array = Array.zeroCreate 256
+        let hEv : int array = Array.zeroCreate 256
+        let mutable hi = 0
+        while hi < 256 do
+            hId.[hi] <- -1
+            hEv.[hi] <- -1
+            hi <- hi + 1
+        let eId : int array = Array.zeroCreate eCap
+        let mutable ei = 0
+        while ei < eCap do
+            eId.[ei] <- -1
+            ei <- ei + 1
+        {
+            NameOff = Array.zeroCreate eCap
+            NameLen = Array.zeroCreate eCap
+            ValOff = Array.zeroCreate eCap
+            ValLen = Array.zeroCreate eCap
+            ByteRing = Array.zeroCreate bCap
+            EntryId = eId
+            HistSeq = Array.zeroCreate 1
+            HistSemId = hId
+            HistSemTag = Array.zeroCreate 256
+            HistEvictTime = hEv
+            EntryCap = eCap
+            ByteBufCap = bCap
+        }
+
+    let createDynamicTable (protocolMaxBytes: int) (hardCapBytes: int) (storage: HpackDynamicStorage) : Result<HpackDynamicTableState, HpackError> =
+        let eCap = storage.EntryCap
+        let bCap = storage.ByteBufCap
+        if hardCapBytes < 0 || protocolMaxBytes < 0 || eCap < 1 || bCap < 1 then
+            Error HpackError.HpackErrBoundsExceeded
+        elif storage.NameOff.Length < eCap || storage.NameLen.Length < eCap || storage.ValOff.Length < eCap || storage.ValLen.Length < eCap || storage.ByteRing.Length < bCap then
+            Error HpackError.HpackErrBoundsExceeded
+        elif bCap < hardCapBytes then
+            Error HpackError.HpackErrBoundsExceeded
+        // RFC 7541 Section 4.1: minimum entry size is 32 bytes; metadata capacity MUST satisfy EntryCap >= HardCapBytes / 32.
+        elif hardCapBytes > eCap * HPACK_ENTRY_OVERHEAD + 31 then
+            Error HpackError.HpackErrBoundsExceeded
+        else
+            let effectiveProto = if protocolMaxBytes <= hardCapBytes then protocolMaxBytes else hardCapBytes
+            Ok {
+                MaxTableBytes = effectiveProto
+                ProtocolMaxBytes = effectiveProto
+                HardCapBytes = hardCapBytes
+                CurrentBytes = 0
+                EntryCap = eCap
+                HeadIdx = 0
+                Count = 0
+                ByteBufCap = bCap
+                ByteWritePos = 0
+                HasPendingSizeUpdate = false
+                PendingMinSize = effectiveProto
+                PendingTargetSize = effectiveProto
+                RequireLeadingSizeUpdate = false
+                RequiredMaxTableSize = effectiveProto
+            }
+
+    let createHeaderTable (cap: int) : HpackHeaderTable =
+        let c = if cap < 1 then 1 else cap
+        {
+            NameOff = Array.zeroCreate c
+            NameLen = Array.zeroCreate c
+            ValOff = Array.zeroCreate c
+            ValLen = Array.zeroCreate c
+            NeverIndexed = Array.zeroCreate c
+            Cap = c
+        }
+
+    let defaultDecodeLimits () : HpackDecodeLimits =
+        {
+            MaxHeaderListSize = HPACK_DEFAULT_MAX_HEADER_LIST_SIZE
+            MaxHeaderCount = HPACK_DEFAULT_MAX_HEADER_COUNT
+        }
+
+    let makeDecodeLimits (maxHeaderListSize: int) (maxHeaderCount: int) : Result<HpackDecodeLimits, HpackError> =
+        if maxHeaderListSize < 0 || maxHeaderCount < 0 then
+            Error HpackError.HpackErrBoundsExceeded
+        else
+            Ok {
+                MaxHeaderListSize = maxHeaderListSize
+                MaxHeaderCount = maxHeaderCount
+            }
+
+    /// Sum entry sizes across the first `count` surviving entries starting from `headIdx`.
+    let sumSurvivingEntryBytes (headIdx: int) (count: int) (entryCap: int) (storage: HpackDynamicStorage) : int =
+        if entryCap < 1 || headIdx < 0 || headIdx >= entryCap || count < 0 || count > entryCap ||
+           storage.NameLen.Length < entryCap || storage.ValLen.Length < entryCap then
+            -1
+        else
+            let mutable total = 0
+            let mutable rel = 0
+            let mutable ok = true
+            while rel < count && ok do
+                let slot = checkedDynRingSlot headIdx rel count entryCap
+                let nLen = storage.NameLen.[slot]
+                let vLen = storage.ValLen.[slot]
+                if nLen < 0 || vLen < 0 || nLen > HPACK_MAX_FIELD_LEN || vLen > HPACK_MAX_FIELD_LEN then
+                    ok <- false
+                else
+                    let eSize = checkedEntrySize nLen vLen
+                    total <- total + eSize
+                rel <- rel + 1
+            if ok then total else -1
+
+    /// Evict oldest FIFO entries strictly by byte budget until CurrentBytes <= targetBytes (B21).
+    /// Enforces exact conservation: pre-eviction sum = CurrentBytes, eviction stops immediately once
+    /// curBytes <= targetBytes (verified by checkedEvictionStep), and post-eviction surviving sum = curBytes.
+    let evictToFitBytes (st: HpackDynamicTableState) (storage: HpackDynamicStorage) (targetBytes: int) : bool * int * int =
+        let preSum = sumDynamicEntryBytes st storage
+        if preSum <> st.CurrentBytes then
+            (false, 0, 0)
+        else
+            let mutable curBytes = st.CurrentBytes
+            let mutable curCount = st.Count
+            let target = if targetBytes < 0 then 0 else targetBytes
+            let mutable ok = true
+            while curBytes >= 0 && checkedShouldEvictMore curBytes target && curCount > 0 && ok do
+                let oldestRel = curCount - 1
+                let slot = checkedDynRingSlot st.HeadIdx oldestRel curCount st.EntryCap
+                let nLen = storage.NameLen.[slot]
+                let vLen = storage.ValLen.[slot]
+                if nLen < 0 || vLen < 0 || nLen > HPACK_MAX_FIELD_LEN || vLen > HPACK_MAX_FIELD_LEN then
+                    ok <- false
+                else
+                    let eSize = checkedEntrySize nLen vLen
+                    if curBytes > target && eSize <= curBytes then
+                        curBytes <- checkedEvictionStep curBytes target eSize
+                        curCount <- curCount - 1
+                    else
+                        ok <- false
+            if not ok then (false, 0, 0)
+            elif curBytes > target then (false, 0, 0)
+            elif curCount = 0 && curBytes <> 0 then (false, 0, 0)
+            elif curCount * HPACK_ENTRY_OVERHEAD > curBytes then (false, 0, 0)
+            elif sumSurvivingEntryBytes st.HeadIdx curCount st.EntryCap storage <> curBytes then (false, 0, 0)
+            else (true, curBytes, curCount)
+
+    /// Stamp half-step eviction timestamp on every entry evicted from rel = keepCount .. st.Count - 1.
+    /// Size-update evictions use even time (2 * seq), dead at refTime = 2 * seq; insert/oversized-clear
+    /// evictions use odd time (2 * seq + 1), live before insert (2 * seq) and dead after (2 * (seq + 1)).
+    let markRangeEvicted (st: HpackDynamicTableState) (storage: HpackDynamicStorage) (keepCount: int) (evictTime: int) : unit =
+        let mutable rel = if keepCount < 0 then 0 else keepCount
+        while rel < st.Count do
+            let slot = checkedDynRingSlot st.HeadIdx rel st.Count st.EntryCap
+            let eid = storage.EntryId.[slot]
+            if eid >= 0 then
+                let jSlot = eid &&& 255
+                if storage.HistSemId.[jSlot] = eid && storage.HistEvictTime.[jSlot] < 0 then
+                    storage.HistEvictTime.[jSlot] <- evictTime
+            rel <- rel + 1
+
+    let setProtocolMaxTableSize (st: HpackDynamicTableState) (storage: HpackDynamicStorage) (newProtocolMax: int) : Result<HpackDynamicTableState, HpackError> =
+        if not (storageMatchesState st storage) then
+            Error HpackError.HpackErrBoundsExceeded
+        else
+            let clamped =
+                if newProtocolMax < 0 then 0
+                elif newProtocolMax > st.HardCapBytes then st.HardCapBytes
+                else newProtocolMax
+            let nextMax = if st.MaxTableBytes <= clamped then st.MaxTableBytes else clamped
+            let (okEv, nextCurBytes, nextCount) = evictToFitBytes st storage nextMax
+            if not okEv then
+                Error HpackError.HpackErrBoundsExceeded
+            else
+                markRangeEvicted st storage nextCount (storage.HistSeq.[0] * 2)
+                let nextPendingMin = if st.PendingMinSize <= clamped then st.PendingMinSize else clamped
+                let nextPendingTarget = if st.PendingTargetSize <= clamped then st.PendingTargetSize else clamped
+                let finalMin = if nextPendingMin <= nextPendingTarget then nextPendingMin else nextPendingTarget
+                let nextReqMax = if st.RequiredMaxTableSize <= clamped then st.RequiredMaxTableSize else clamped
+                if nextCurBytes >= 0 && nextCurBytes <= nextMax && nextMax <= clamped && clamped <= st.HardCapBytes &&
+                   nextCount >= 0 && nextCount <= st.EntryCap && nextCount * HPACK_ENTRY_OVERHEAD <= nextCurBytes &&
+                   finalMin >= 0 && finalMin <= nextPendingTarget && nextPendingTarget <= clamped &&
+                   nextReqMax >= 0 && nextReqMax <= clamped then
+                    Ok {
+                        MaxTableBytes = nextMax
+                        ProtocolMaxBytes = clamped
+                        HardCapBytes = st.HardCapBytes
+                        CurrentBytes = nextCurBytes
+                        EntryCap = st.EntryCap
+                        HeadIdx = st.HeadIdx
+                        Count = nextCount
+                        ByteBufCap = st.ByteBufCap
+                        ByteWritePos = st.ByteWritePos
+                        HasPendingSizeUpdate = st.HasPendingSizeUpdate
+                        PendingMinSize = finalMin
+                        PendingTargetSize = nextPendingTarget
+                        RequireLeadingSizeUpdate = st.RequireLeadingSizeUpdate
+                        RequiredMaxTableSize = nextReqMax
+                    }
+                else
+                    Error HpackError.HpackErrBoundsExceeded
+
+    /// Encoder-side SETTINGS_HEADER_TABLE_SIZE handler (RFC 9113 Section 4.3.1 / RFC 7541 Section 4.2).
+    /// Matches decoder-side onLocalSettingsTableSizeAcked symmetry (B02/B07): whenever newRemoteMax < ProtocolMaxBytes
+    /// (even if MaxTableBytes was already voluntarily shrunk <= newRemoteMax), arms HasPendingSizeUpdate so
+    /// encoder and decoder never disagree after voluntary shrink + SETTINGS reduction.
+    let onRemoteSettingsTableSize (st: HpackDynamicTableState) (storage: HpackDynamicStorage) (newRemoteMax: int) : Result<HpackDynamicTableState, HpackError> =
+        if not (storageMatchesState st storage) then
+            Error HpackError.HpackErrBoundsExceeded
+        else
+            let target =
+                if newRemoteMax < 0 then 0
+                elif newRemoteMax > st.HardCapBytes then st.HardCapBytes
+                else newRemoteMax
+            let nextMax = if st.MaxTableBytes <= target then st.MaxTableBytes else target
+            let (okEv, nextCurBytes, nextCount) = evictToFitBytes st storage nextMax
+            if not okEv then
+                Error HpackError.HpackErrBoundsExceeded
+            else
+                markRangeEvicted st storage nextCount (storage.HistSeq.[0] * 2)
+                let reducedProto = target < st.ProtocolMaxBytes
+                let needUpdate = st.HasPendingSizeUpdate || target < st.MaxTableBytes || reducedProto || target <> st.MaxTableBytes
+                let nextTarget =
+                    if reducedProto then nextMax
+                    else target
+                let candMin =
+                    if st.HasPendingSizeUpdate then
+                        if target < st.PendingMinSize then target else st.PendingMinSize
+                    elif reducedProto then
+                        nextMax
+                    else
+                        if target < st.MaxTableBytes then target else st.MaxTableBytes
+                let nextMin = if candMin <= nextTarget then candMin else nextTarget
+                let nextReqMax = if st.RequiredMaxTableSize <= target then st.RequiredMaxTableSize else target
+                if nextCurBytes >= 0 && nextCurBytes <= nextMax && nextMax <= target && target <= st.HardCapBytes &&
+                   nextCount >= 0 && nextCount <= st.EntryCap && nextCount * HPACK_ENTRY_OVERHEAD <= nextCurBytes &&
+                   nextMin >= 0 && nextMin <= nextTarget && nextTarget <= target &&
+                   nextReqMax >= 0 && nextReqMax <= target then
+                    Ok {
+                        MaxTableBytes = nextMax
+                        ProtocolMaxBytes = target
+                        HardCapBytes = st.HardCapBytes
+                        CurrentBytes = nextCurBytes
+                        EntryCap = st.EntryCap
+                        HeadIdx = st.HeadIdx
+                        Count = nextCount
+                        ByteBufCap = st.ByteBufCap
+                        ByteWritePos = st.ByteWritePos
+                        HasPendingSizeUpdate = needUpdate
+                        PendingMinSize = nextMin
+                        PendingTargetSize = nextTarget
+                        RequireLeadingSizeUpdate = st.RequireLeadingSizeUpdate
+                        RequiredMaxTableSize = nextReqMax
+                    }
+                else
+                    Error HpackError.HpackErrBoundsExceeded
+
+    /// Decoder-side SETTINGS_HEADER_TABLE_SIZE ACK handler (RFC 9113 Section 4.3.1 / RFC 7541 Section 4.2).
+    /// When the peer acknowledges a local SETTINGS_HEADER_TABLE_SIZE reduction, requires the peer's
+    /// next header block to open with a dynamic table size update <= the reduced size.
+    let onLocalSettingsTableSizeAcked (st: HpackDynamicTableState) (storage: HpackDynamicStorage) (newLocalMax: int) : Result<HpackDynamicTableState, HpackError> =
+        if not (storageMatchesState st storage) then
+            Error HpackError.HpackErrBoundsExceeded
+        else
+            let clamped =
+                if newLocalMax < 0 then 0
+                elif newLocalMax > st.HardCapBytes then st.HardCapBytes
+                else newLocalMax
+            let reduced = clamped < st.MaxTableBytes || clamped < st.ProtocolMaxBytes
+            let nextMax = if st.MaxTableBytes <= clamped then st.MaxTableBytes else clamped
+            let (okEv, nextCurBytes, nextCount) = evictToFitBytes st storage nextMax
+            if not okEv then
+                Error HpackError.HpackErrBoundsExceeded
+            else
+                markRangeEvicted st storage nextCount (storage.HistSeq.[0] * 2)
+                let nextReqFlag = st.RequireLeadingSizeUpdate || reduced
+                let nextReqMax =
+                    if st.RequireLeadingSizeUpdate then
+                        if clamped < st.RequiredMaxTableSize then clamped else st.RequiredMaxTableSize
+                    else
+                        clamped
+                let nextPendingMin = if st.PendingMinSize <= clamped then st.PendingMinSize else clamped
+                let nextPendingTarget = if st.PendingTargetSize <= clamped then st.PendingTargetSize else clamped
+                let finalMin = if nextPendingMin <= nextPendingTarget then nextPendingMin else nextPendingTarget
+                if nextCurBytes >= 0 && nextCurBytes <= nextMax && nextMax <= clamped && clamped <= st.HardCapBytes &&
+                   nextCount >= 0 && nextCount <= st.EntryCap && nextCount * HPACK_ENTRY_OVERHEAD <= nextCurBytes &&
+                   finalMin >= 0 && finalMin <= nextPendingTarget && nextPendingTarget <= clamped &&
+                   nextReqMax >= 0 && nextReqMax <= clamped then
+                    Ok {
+                        MaxTableBytes = nextMax
+                        ProtocolMaxBytes = clamped
+                        HardCapBytes = st.HardCapBytes
+                        CurrentBytes = nextCurBytes
+                        EntryCap = st.EntryCap
+                        HeadIdx = st.HeadIdx
+                        Count = nextCount
+                        ByteBufCap = st.ByteBufCap
+                        ByteWritePos = st.ByteWritePos
+                        HasPendingSizeUpdate = st.HasPendingSizeUpdate
+                        PendingMinSize = finalMin
+                        PendingTargetSize = nextPendingTarget
+                        RequireLeadingSizeUpdate = nextReqFlag
+                        RequiredMaxTableSize = nextReqMax
+                    }
+                else
+                    Error HpackError.HpackErrBoundsExceeded
+
+    let applyTableSizeUpdate (st: HpackDynamicTableState) (storage: HpackDynamicStorage) (newMaxBytes: int) : Result<HpackDynamicTableState, HpackError> =
+        if not (storageMatchesState st storage) then
+            Error HpackError.HpackErrBoundsExceeded
+        elif newMaxBytes < 0 || newMaxBytes > st.ProtocolMaxBytes then
+            Error HpackError.HpackErrTableSizeExceeded
+        else
+            let validMax = checkedApplyTableSizeUpdate newMaxBytes st.ProtocolMaxBytes st.HardCapBytes
+            let (okEv, nextCurBytes, nextCount) = evictToFitBytes st storage validMax
+            if not okEv then
+                Error HpackError.HpackErrBoundsExceeded
+            elif nextCurBytes >= 0 && nextCurBytes <= validMax && nextCount >= 0 && nextCount <= st.EntryCap && nextCount * HPACK_ENTRY_OVERHEAD <= nextCurBytes then
+                markRangeEvicted st storage nextCount (storage.HistSeq.[0] * 2)
+                Ok {
+                    MaxTableBytes = validMax
+                    ProtocolMaxBytes = st.ProtocolMaxBytes
+                    HardCapBytes = st.HardCapBytes
+                    CurrentBytes = nextCurBytes
+                    EntryCap = st.EntryCap
+                    HeadIdx = st.HeadIdx
+                    Count = nextCount
+                    ByteBufCap = st.ByteBufCap
+                    ByteWritePos = st.ByteWritePos
+                    HasPendingSizeUpdate = st.HasPendingSizeUpdate
+                    PendingMinSize = st.PendingMinSize
+                    PendingTargetSize = st.PendingTargetSize
+                    RequireLeadingSizeUpdate = st.RequireLeadingSizeUpdate
+                    RequiredMaxTableSize = st.RequiredMaxTableSize
+                }
+            else
+                Error HpackError.HpackErrBoundsExceeded
+
+    let ringWriteBytes (ring: int array) (ringCap: int) (startPos: int) (src: ReadOnlyView<int>) (srcOff: int) (len: int) : bool * int =
+        let srcN = View.length src
+        if ringCap < 1 || ringCap > ring.Length || startPos < 0 || startPos >= ringCap || srcOff < 0 || len < 0 || srcOff > srcN || len > srcN - srcOff then
+            (false, 0)
+        else
+            let mutable pos = startPos
+            let mutable i = 0
+            let mutable ok = true
+            while i < len && ok do
+                if pos < 0 || pos >= ringCap || pos >= ring.Length then
+                    ok <- false
+                else
+                    ring.[pos] <- src.[srcOff + i] &&& 255
+                    pos <- checkedNextRingIdx pos ringCap
+                i <- i + 1
+            (ok, pos)
+
+    let ringEqView (ring: int array) (ringCap: int) (ringOff: int) (ringLen: int) (src: ReadOnlyView<int>) (srcOff: int) (srcLen: int) : bool =
+        let n = View.length src
+        if ringLen <> srcLen || ringCap < 1 || ringCap > ring.Length || ringOff < 0 || ringOff >= ringCap || srcOff < 0 || srcLen < 0 || srcOff > n || srcLen > n - srcOff then
+            false
+        else
+            let mutable ok = true
+            let mutable pos = ringOff
+            let mutable i = 0
+            while i < ringLen && ok do
+                if pos < 0 || pos >= ringCap || pos >= ring.Length then
+                    ok <- false
+                elif ring.[pos] <> src.[srcOff + i] then
+                    ok <- false
+                else
+                    pos <- checkedNextRingIdx pos ringCap
+                i <- i + 1
+            ok
+
+    let makeInsertedTableState (st: HpackDynamicTableState) (nextCurBytes: int) (newHead: int) (nextCount: int) (nextBytePos: int) : Result<HpackDynamicTableState, HpackError> =
+        if nextCurBytes >= 0 && nextCurBytes <= st.MaxTableBytes &&
+           newHead >= 0 && newHead < st.EntryCap &&
+           nextCount >= 0 && nextCount <= st.EntryCap &&
+           nextCount * 32 <= nextCurBytes &&
+           nextBytePos >= 0 && nextBytePos < st.ByteBufCap then
+            Ok {
+                MaxTableBytes = st.MaxTableBytes
+                ProtocolMaxBytes = st.ProtocolMaxBytes
+                HardCapBytes = st.HardCapBytes
+                CurrentBytes = nextCurBytes
+                EntryCap = st.EntryCap
+                HeadIdx = newHead
+                Count = nextCount
+                ByteBufCap = st.ByteBufCap
+                ByteWritePos = nextBytePos
+                HasPendingSizeUpdate = st.HasPendingSizeUpdate
+                PendingMinSize = st.PendingMinSize
+                PendingTargetSize = st.PendingTargetSize
+                RequireLeadingSizeUpdate = st.RequireLeadingSizeUpdate
+                RequiredMaxTableSize = st.RequiredMaxTableSize
+            }
+        else
+            Error HpackError.HpackErrBoundsExceeded
+
+    let computeEntrySemTag (nameSrc: ReadOnlyView<int>) (nameOff: int) (nameLen: int) (valSrc: ReadOnlyView<int>) (valOff: int) (valLen: int) : int =
+        let nLim = View.length nameSrc
+        let vLim = View.length valSrc
+        if nameOff < 0 || nameLen <= 0 || nameOff > nLim || nameLen > nLim - nameOff then 0
+        elif valOff < 0 || valLen < 0 || valOff > vLim || valLen > vLim - valOff then 0
+        elif nameSrc.[nameOff] <> 58 then 0
+        else
+            let mutable tag = 1
+            if nameLen = 7 && viewEqStrLowerAscii nameSrc nameOff nameLen ":method" && nameSrc.[nameOff + 1] = 109 then
+                tag <- tag ||| (1 <<< 18)
+                if valLen = 3 && valSrc.[valOff] = 71 && valSrc.[valOff + 1] = 69 && valSrc.[valOff + 2] = 84 then
+                    tag <- tag ||| 2
+                elif valLen = 4 && valSrc.[valOff] = 72 && valSrc.[valOff + 1] = 69 && valSrc.[valOff + 2] = 65 && valSrc.[valOff + 3] = 68 then
+                    tag <- tag ||| 4
+                elif valLen = 7 && valSrc.[valOff] = 67 && valSrc.[valOff + 1] = 79 && valSrc.[valOff + 2] = 78 && valSrc.[valOff + 3] = 78 && valSrc.[valOff + 4] = 69 && valSrc.[valOff + 5] = 67 && valSrc.[valOff + 6] = 84 then
+                    tag <- tag ||| 8
+                else
+                    tag <- tag ||| 16
+            elif nameLen = 9 && nameSrc.[nameOff + 1] = 112 && nameSrc.[nameOff + 2] = 114 && nameSrc.[nameOff + 3] = 111 && nameSrc.[nameOff + 4] = 116 && nameSrc.[nameOff + 5] = 111 && nameSrc.[nameOff + 6] = 99 && nameSrc.[nameOff + 7] = 111 && nameSrc.[nameOff + 8] = 108 then
+                tag <- tag ||| (1 <<< 19) ||| 32
+                if valLen = 9 && valSrc.[valOff] = 119 && valSrc.[valOff + 1] = 101 && valSrc.[valOff + 2] = 98 && valSrc.[valOff + 3] = 115 && valSrc.[valOff + 4] = 111 && valSrc.[valOff + 5] = 99 && valSrc.[valOff + 6] = 107 && valSrc.[valOff + 7] = 101 && valSrc.[valOff + 8] = 116 then
+                    tag <- tag ||| 64
+            elif nameLen = 7 && nameSrc.[nameOff + 1] = 115 && nameSrc.[nameOff + 2] = 116 && nameSrc.[nameOff + 3] = 97 && nameSrc.[nameOff + 4] = 116 && nameSrc.[nameOff + 5] = 117 && nameSrc.[nameOff + 6] = 115 then
+                tag <- tag ||| (1 <<< 20)
+                if valLen = 3 then
+                    let d0 = valSrc.[valOff] - 48
+                    let d1 = valSrc.[valOff + 1] - 48
+                    let d2 = valSrc.[valOff + 2] - 48
+                    if d0 >= 1 && d0 <= 5 && d1 >= 0 && d1 <= 9 && d2 >= 0 && d2 <= 9 then
+                        let stCode = d0 * 100 + d1 * 10 + d2
+                        tag <- tag ||| 128 ||| (stCode <<< 8)
+            tag
+
+    let dynamicInsert (st: HpackDynamicTableState) (storage: HpackDynamicStorage) (nameSrc: ReadOnlyView<int>) (nameOff: int) (nameLen: int) (valSrc: ReadOnlyView<int>) (valOff: int) (valLen: int) : Result<HpackDynamicTableState, HpackError> =
+        if not (storageMatchesState st storage) then
+            Error HpackError.HpackErrBoundsExceeded
+        else
+            let nLen = View.length nameSrc
+            let vLen = View.length valSrc
+            if nameOff < 0 || nameLen < 0 || nameOff > nLen || nameLen > nLen - nameOff then
+                Error HpackError.HpackErrBoundsExceeded
+            elif valOff < 0 || valLen < 0 || valOff > vLen || valLen > vLen - valOff then
+                Error HpackError.HpackErrBoundsExceeded
+            elif nameLen > HPACK_MAX_FIELD_LEN || valLen > HPACK_MAX_FIELD_LEN then
+                // RFC 7541 Section 4.4: entry larger than max table size empties the dynamic table without error.
+                let seqId = storage.HistSeq.[0]
+                let evTime = seqId * 2 + 1
+                markRangeEvicted st storage 0 evTime
+                let jSlot = seqId &&& 255
+                storage.HistSemId.[jSlot] <- seqId
+                storage.HistSemTag.[jSlot] <- 0
+                storage.HistEvictTime.[jSlot] <- evTime
+                storage.HistSeq.[0] <- seqId + 1
+                Ok {
+                    MaxTableBytes = st.MaxTableBytes
+                    ProtocolMaxBytes = st.ProtocolMaxBytes
+                    HardCapBytes = st.HardCapBytes
+                    CurrentBytes = 0
+                    EntryCap = st.EntryCap
+                    HeadIdx = 0
+                    Count = 0
+                    ByteBufCap = st.ByteBufCap
+                    ByteWritePos = 0
+                    HasPendingSizeUpdate = st.HasPendingSizeUpdate
+                    PendingMinSize = st.PendingMinSize
+                    PendingTargetSize = st.PendingTargetSize
+                    RequireLeadingSizeUpdate = st.RequireLeadingSizeUpdate
+                    RequiredMaxTableSize = st.RequiredMaxTableSize
+                }
+            else
+                let eSize = checkedEntrySize nameLen valLen
+                if eSize > st.MaxTableBytes || nameLen + valLen > st.ByteBufCap then
+                    // RFC 7541 Section 4.4: oversized entry clears dynamic table without error.
+                    let seqId = storage.HistSeq.[0]
+                    let evTime = seqId * 2 + 1
+                    markRangeEvicted st storage 0 evTime
+                    let jSlot = seqId &&& 255
+                    storage.HistSemId.[jSlot] <- seqId
+                    storage.HistSemTag.[jSlot] <- 0
+                    storage.HistEvictTime.[jSlot] <- evTime
+                    storage.HistSeq.[0] <- seqId + 1
+                    Ok {
+                        MaxTableBytes = st.MaxTableBytes
+                        ProtocolMaxBytes = st.ProtocolMaxBytes
+                        HardCapBytes = st.HardCapBytes
+                        CurrentBytes = 0
+                        EntryCap = st.EntryCap
+                        HeadIdx = 0
+                        Count = 0
+                        ByteBufCap = st.ByteBufCap
+                        ByteWritePos = 0
+                        HasPendingSizeUpdate = st.HasPendingSizeUpdate
+                        PendingMinSize = st.PendingMinSize
+                        PendingTargetSize = st.PendingTargetSize
+                        RequireLeadingSizeUpdate = st.RequireLeadingSizeUpdate
+                        RequiredMaxTableSize = st.RequiredMaxTableSize
+                    }
+                else
+                    let maxRemainBytes = checkedInsertRemainBudget st.MaxTableBytes eSize
+                    let (okEv, evictedBytes, evictedCount) = evictToFitBytes st storage maxRemainBytes
+                    if not okEv then
+                        Error HpackError.HpackErrBoundsExceeded
+                    elif evictedCount < 0 || evictedCount >= st.EntryCap then
+                        Error HpackError.HpackErrBoundsExceeded
+                    else
+                        let newHead =
+                            if evictedCount = 0 then 0
+                            else checkedNextRingIdx st.HeadIdx st.EntryCap
+                        let namePos = st.ByteWritePos
+                        let (okW1, valPos) = ringWriteBytes storage.ByteRing st.ByteBufCap namePos nameSrc nameOff nameLen
+                        let (okW2, nextBytePos) =
+                            if okW1 then ringWriteBytes storage.ByteRing st.ByteBufCap valPos valSrc valOff valLen
+                            else (false, 0)
+                        if not okW1 || not okW2 then
+                            Error HpackError.HpackErrBoundsExceeded
+                        elif newHead < 0 || newHead >= st.EntryCap || newHead >= storage.NameOff.Length then
+                            Error HpackError.HpackErrBoundsExceeded
+                        else
+                            let seqId = storage.HistSeq.[0]
+                            markRangeEvicted st storage evictedCount (seqId * 2 + 1)
+                            storage.NameOff.[newHead] <- namePos
+                            storage.NameLen.[newHead] <- nameLen
+                            storage.ValOff.[newHead] <- valPos
+                            storage.ValLen.[newHead] <- valLen
+                            storage.EntryId.[newHead] <- seqId
+                            if evictedBytes >= 0 && evictedBytes <= st.MaxTableBytes - eSize &&
+                               nextBytePos >= 0 && nextBytePos < st.ByteBufCap then
+                                let nextCurBytes = checkedAddTableBytes evictedBytes eSize st.MaxTableBytes
+                                let nextCount = evictedCount + 1
+                                match makeInsertedTableState st nextCurBytes newHead nextCount nextBytePos with
+                                | Error e -> Error e
+                                | Ok nextSt ->
+                                    if sumDynamicEntryBytes nextSt storage <> nextSt.CurrentBytes then
+                                        Error HpackError.HpackErrBoundsExceeded
+                                    else
+                                        let jSlot = seqId &&& 255
+                                        storage.HistSemId.[jSlot] <- seqId
+                                        storage.HistSemTag.[jSlot] <- computeEntrySemTag nameSrc nameOff nameLen valSrc valOff valLen
+                                        storage.HistEvictTime.[jSlot] <- -1
+                                        storage.HistSeq.[0] <- seqId + 1
+                                        Ok nextSt
+                            else
+                                Error HpackError.HpackErrBoundsExceeded
+
+    let dynamicLookupExact (st: HpackDynamicTableState) (storage: HpackDynamicStorage) (nameSrc: ReadOnlyView<int>) (nameOff: int) (nameLen: int) (valSrc: ReadOnlyView<int>) (valOff: int) (valLen: int) : int =
+        if not (storageMatchesState st storage) then 0
+        else
+            let mutable found = 0
+            let mutable rel = 0
+            while rel < st.Count && found = 0 do
+                let slot = checkedDynRingSlot st.HeadIdx rel st.Count st.EntryCap
+                if ringEqView storage.ByteRing st.ByteBufCap storage.NameOff.[slot] storage.NameLen.[slot] nameSrc nameOff nameLen &&
+                   ringEqView storage.ByteRing st.ByteBufCap storage.ValOff.[slot] storage.ValLen.[slot] valSrc valOff valLen then
+                    found <- HPACK_STATIC_COUNT + 1 + rel
+                rel <- rel + 1
+            found
+
+    let dynamicLookupName (st: HpackDynamicTableState) (storage: HpackDynamicStorage) (nameSrc: ReadOnlyView<int>) (nameOff: int) (nameLen: int) : int =
+        if not (storageMatchesState st storage) then 0
+        else
+            let mutable found = 0
+            let mutable rel = 0
+            while rel < st.Count && found = 0 do
+                let slot = checkedDynRingSlot st.HeadIdx rel st.Count st.EntryCap
+                if ringEqView storage.ByteRing st.ByteBufCap storage.NameOff.[slot] storage.NameLen.[slot] nameSrc nameOff nameLen then
+                    found <- HPACK_STATIC_COUNT + 1 + rel
+                rel <- rel + 1
+            found
+
+    let dynamicEntryLengths (st: HpackDynamicTableState) (storage: HpackDynamicStorage) (relIdx: int) : int * int =
+        if not (storageMatchesState st storage) || relIdx < 0 || relIdx >= st.Count then (-1, -1)
+        else
+            let slot = checkedDynRingSlot st.HeadIdx relIdx st.Count st.EntryCap
+            (storage.NameLen.[slot], storage.ValLen.[slot])
+
+    let copyRingIntoCursor (ring: int array) (ringCap: int) (ringOff: int) (len: int) (dst: View<int>) (dstCur: Cursor) : HpackError * Cursor =
+        if Faults.isFaulted dstCur then
+            (HpackError.HpackErrCursorFault, dstCur)
+        elif ringCap < 1 || ringCap > ring.Length || ringOff < 0 || ringOff >= ringCap || len < 0 then
+            (HpackError.HpackErrBoundsExceeded, Faults.fail dstCur FaultKind.FaultBoundsExceeded)
+        elif len > Faults.remaining dstCur then
+            (HpackError.HpackErrOutputBufferTooSmall, Faults.fail dstCur FaultKind.FaultBoundsExceeded)
+        else
+            let mutable c = dstCur
+            let mutable pos = ringOff
+            let mutable i = 0
+            while i < len && Faults.isOk c do
+                if pos < 0 || pos >= ringCap || pos >= ring.Length then
+                    c <- Faults.fail c FaultKind.FaultBoundsExceeded
+                else
+                    c <- Faults.writeOctet dst c (ring.[pos] &&& 255)
+                    pos <- checkedNextRingIdx pos ringCap
+                i <- i + 1
+            if Faults.isFaulted c then (HpackError.HpackErrOutputBufferTooSmall, c)
+            else (HpackError.HpackErrNone, c)
+
+    let copyDynamicEntryInto (st: HpackDynamicTableState) (storage: HpackDynamicStorage) (relIdx: int) (dst: View<int>) (dstCur: Cursor) : HpackError * int * int * int * int * Cursor =
+        if not (storageMatchesState st storage) then
+            (HpackError.HpackErrBoundsExceeded, 0, 0, 0, 0, Faults.fail dstCur FaultKind.FaultBoundsExceeded)
+        elif relIdx < 0 || relIdx >= st.Count then
+            (HpackError.HpackErrInvalidIndex, 0, 0, 0, 0, Faults.fail dstCur FaultKind.FaultInvalidSyntax)
+        else
+            let slot = checkedDynRingSlot st.HeadIdx relIdx st.Count st.EntryCap
+            let nOff = dstCur.Offset
+            let nLen = storage.NameLen.[slot]
+            let (err1, c1) = copyRingIntoCursor storage.ByteRing st.ByteBufCap storage.NameOff.[slot] nLen dst dstCur
+            if err1 <> HpackError.HpackErrNone then
+                (err1, 0, 0, 0, 0, c1)
+            else
+                let vOff = c1.Offset
+                let vLen = storage.ValLen.[slot]
+                let (err2, c2) = copyRingIntoCursor storage.ByteRing st.ByteBufCap storage.ValOff.[slot] vLen dst c1
+                if err2 <> HpackError.HpackErrNone then
+                    (err2, 0, 0, 0, 0, c2)
+                else
+                    (HpackError.HpackErrNone, nOff, nLen, vOff, vLen, c2)
+
+    let copyStrIntoCursor (s: string) (dst: View<int>) (dstCur: Cursor) : HpackError * Cursor =
+        if Faults.isFaulted dstCur then
+            (HpackError.HpackErrCursorFault, dstCur)
+        elif s.Length > Faults.remaining dstCur then
+            (HpackError.HpackErrOutputBufferTooSmall, Faults.fail dstCur FaultKind.FaultBoundsExceeded)
+        else
+            let mutable c = dstCur
+            let mutable i = 0
+            while i < s.Length && Faults.isOk c do
+                c <- Faults.writeOctet dst c ((int s.[i]) &&& 255)
+                i <- i + 1
+            if Faults.isFaulted c then (HpackError.HpackErrOutputBufferTooSmall, c)
+            else (HpackError.HpackErrNone, c)
+
+    let encodeStringInto (dst: View<int>) (cur: Cursor) (src: ReadOnlyView<int>) (off: int) (len: int) (useHuffman: bool) : HpackError * Cursor =
+        if Faults.isFaulted cur then
+            (HpackError.HpackErrCursorFault, cur)
+        else
+            let n = View.length src
+            if off < 0 || len < 0 || off > n || len > n - off then
+                (HpackError.HpackErrBoundsExceeded, Faults.fail cur FaultKind.FaultBoundsExceeded)
+            elif useHuffman then
+                let hLen = HpackHuffman.encodedByteLength src off len
+                if hLen < 0 then
+                    (HpackError.HpackErrInvalidOctet, Faults.fail cur FaultKind.FaultInvalidOctet)
+                else
+                    let (err1, c1) = encodeIntInto dst cur 7 128 hLen
+                    if err1 <> HpackError.HpackErrNone then (err1, c1)
+                    else HpackHuffman.encodeInto src off len dst c1
+            else
+                let (err1, c1) = encodeIntInto dst cur 7 0 len
+                if err1 <> HpackError.HpackErrNone then (err1, c1)
+                else
+                    let c2 = Faults.writeFrom dst c1 src off len
+                    if Faults.isFaulted c2 then
+                        let err2 = if c2.Fault = FaultKind.FaultInvalidOctet then HpackError.HpackErrInvalidOctet else HpackError.HpackErrOutputBufferTooSmall
+                        (err2, c2)
+                    else
+                        (HpackError.HpackErrNone, c2)
+
+    let beginEncodeBlock () : HpackEncodeBlockState =
+        {
+            SizeUpdatesEmitted = 0
+            FirstUpdateSize = 0
+            HeadersEmitted = 0
+        }
+
+    let clearPendingSizeUpdate (s: HpackDynamicTableState) : HpackDynamicTableState =
+        {
+            MaxTableBytes = s.MaxTableBytes
+            ProtocolMaxBytes = s.ProtocolMaxBytes
+            HardCapBytes = s.HardCapBytes
+            CurrentBytes = s.CurrentBytes
+            EntryCap = s.EntryCap
+            HeadIdx = s.HeadIdx
+            Count = s.Count
+            ByteBufCap = s.ByteBufCap
+            ByteWritePos = s.ByteWritePos
+            HasPendingSizeUpdate = false
+            PendingMinSize = s.MaxTableBytes
+            PendingTargetSize = s.MaxTableBytes
+            RequireLeadingSizeUpdate = s.RequireLeadingSizeUpdate
+            RequiredMaxTableSize = s.RequiredMaxTableSize
+        }
+
+    let incBlockHeaders (b: HpackEncodeBlockState) : HpackEncodeBlockState =
+        {
+            SizeUpdatesEmitted = b.SizeUpdatesEmitted
+            FirstUpdateSize = b.FirstUpdateSize
+            HeadersEmitted = b.HeadersEmitted + 1
+        }
+
+    let encodeBlockSizeUpdateInto (blk: HpackEncodeBlockState) (st: HpackDynamicTableState) (storage: HpackDynamicStorage) (dst: View<int>) (cur: Cursor) (newSize: int) : HpackError * HpackEncodeBlockState * HpackDynamicTableState * Cursor =
+        if not (storageMatchesState st storage) then
+            (HpackError.HpackErrBoundsExceeded, blk, st, Faults.fail cur FaultKind.FaultBoundsExceeded)
+        elif newSize < 0 then
+            (HpackError.HpackErrTableSizeExceeded, blk, st, Faults.fail cur FaultKind.FaultDecompressionLimit)
+        elif blk.HeadersEmitted > 0 then
+            (HpackError.HpackErrSizeUpdateMidBlock, blk, st, Faults.fail cur FaultKind.FaultProtocolViolation)
+        elif blk.SizeUpdatesEmitted >= 2 then
+            (HpackError.HpackErrSizeUpdateMidBlock, blk, st, Faults.fail cur FaultKind.FaultProtocolViolation)
+        elif blk.SizeUpdatesEmitted = 1 && newSize < blk.FirstUpdateSize then
+            (HpackError.HpackErrSizeUpdateMidBlock, blk, st, Faults.fail cur FaultKind.FaultProtocolViolation)
+        else
+            match applyTableSizeUpdate st storage newSize with
+            | Error e -> (e, blk, st, Faults.fail cur (HpackHuffman.hpackErrorToFault e))
+            | Ok nextSt0 ->
+                let (err, nextCur) = encodeIntInto dst cur 5 32 newSize
+                if err <> HpackError.HpackErrNone then
+                    (err, blk, st, nextCur)
+                else
+                    let nextBlk : HpackEncodeBlockState = {
+                        SizeUpdatesEmitted = blk.SizeUpdatesEmitted + 1
+                        FirstUpdateSize = if blk.SizeUpdatesEmitted = 0 then newSize else blk.FirstUpdateSize
+                        HeadersEmitted = 0
+                    }
+                    let clearedPending =
+                        if not nextSt0.HasPendingSizeUpdate then false
+                        elif nextSt0.PendingMinSize < nextSt0.PendingTargetSize then
+                            // Cleared once we have emitted min (first) and reached target (second)
+                            blk.SizeUpdatesEmitted = 1 && blk.FirstUpdateSize <= nextSt0.PendingMinSize && newSize = nextSt0.PendingTargetSize
+                        else
+                            newSize <= nextSt0.PendingMinSize && newSize = nextSt0.PendingTargetSize
+                    let nextSt = if clearedPending then clearPendingSizeUpdate nextSt0 else nextSt0
+                    (HpackError.HpackErrNone, nextBlk, nextSt, nextCur)
+
+    let flushPendingTableSizeUpdatesInto (blk: HpackEncodeBlockState) (st: HpackDynamicTableState) (storage: HpackDynamicStorage) (dst: View<int>) (cur: Cursor) : HpackError * HpackEncodeBlockState * HpackDynamicTableState * Cursor =
+        if not (storageMatchesState st storage) then
+            (HpackError.HpackErrBoundsExceeded, blk, st, Faults.fail cur FaultKind.FaultBoundsExceeded)
+        elif not st.HasPendingSizeUpdate then
+            (HpackError.HpackErrNone, blk, st, cur)
+        elif blk.HeadersEmitted > 0 then
+            (HpackError.HpackErrSizeUpdateMidBlock, blk, st, Faults.fail cur FaultKind.FaultProtocolViolation)
+        elif st.PendingMinSize < st.PendingTargetSize then
+            let (e1, blk1, st1, c1) = encodeBlockSizeUpdateInto blk st storage dst cur st.PendingMinSize
+            if e1 <> HpackError.HpackErrNone then (e1, blk, st, c1)
+            else encodeBlockSizeUpdateInto blk1 st1 storage dst c1 st.PendingTargetSize
+        else
+            encodeBlockSizeUpdateInto blk st storage dst cur st.PendingTargetSize
+
+    // Private wire-level writers: never exported in signature so sensitive-name policy and
+    // table consistency cannot be bypassed by callers.
+    let writeIndexedWireInto (dst: View<int>) (cur: Cursor) (idx: int) : HpackError * Cursor =
+        if idx < 1 then
+            (HpackError.HpackErrInvalidIndex, Faults.fail cur FaultKind.FaultInvalidSyntax)
+        else
+            encodeIntInto dst cur 7 128 idx
+
+    let writeLiteralWireInto (dst: View<int>) (cur: Cursor) (prefixBits: int) (prefixMaskHigh: int) (nameIdx: int) (nameSrc: ReadOnlyView<int>) (nameOff: int) (nameLen: int) (valSrc: ReadOnlyView<int>) (valOff: int) (valLen: int) (useHuffman: bool) : HpackError * Cursor =
+        if nameIdx < 0 then
+            (HpackError.HpackErrInvalidIndex, Faults.fail cur FaultKind.FaultInvalidSyntax)
+        else
+            let (err1, c1) = encodeIntInto dst cur prefixBits prefixMaskHigh nameIdx
+            if err1 <> HpackError.HpackErrNone then
+                (err1, c1)
+            elif nameIdx = 0 then
+                let (err2, c2) = encodeStringInto dst c1 nameSrc nameOff nameLen useHuffman
+                if err2 <> HpackError.HpackErrNone then (err2, c2)
+                else encodeStringInto dst c2 valSrc valOff valLen useHuffman
+            else
+                encodeStringInto dst c1 valSrc valOff valLen useHuffman
+
+    let encodeBlockHeaderCore (allowSetCookieVectorIndexing: bool) (blk: HpackEncodeBlockState) (st: HpackDynamicTableState) (storage: HpackDynamicStorage) (dst: View<int>) (cur: Cursor) (nameSrc: ReadOnlyView<int>) (nameOff: int) (nameLen: int) (valSrc: ReadOnlyView<int>) (valOff: int) (valLen: int) (mode: HpackIndexMode) (useHuffman: bool) : HpackError * HpackEncodeBlockState * HpackDynamicTableState * Cursor =
+        if not (storageMatchesState st storage) then
+            (HpackError.HpackErrBoundsExceeded, blk, st, Faults.fail cur FaultKind.FaultBoundsExceeded)
+        else
+            let (flushErr, blkAfterFlush, stAfterFlush, curAfterFlush) =
+                if blk.HeadersEmitted = 0 && st.HasPendingSizeUpdate then
+                    flushPendingTableSizeUpdatesInto blk st storage dst cur
+                else
+                    (HpackError.HpackErrNone, blk, st, cur)
+            if flushErr <> HpackError.HpackErrNone then
+                (flushErr, blk, st, curAfterFlush)
+            elif stAfterFlush.HasPendingSizeUpdate then
+                (HpackError.HpackErrSizeUpdateMidBlock, blk, st, Faults.fail curAfterFlush FaultKind.FaultProtocolViolation)
+            else
+                // Mandatory Never-Indexed enforcement across all production encoding paths (RFC 7541 Section 7.1.3).
+                // RFC 7541 Appendix C wire-vector conformance mode (encodeBlockHeaderWithVectorModeInto) strictly
+                // allows set-cookie incremental indexing when verifying Appendix C.5.3 / C.6.3 golden vectors.
+                let forceNeverIndexed =
+                    if isSensitiveHeaderName nameSrc nameOff nameLen then
+                        not (allowSetCookieVectorIndexing && isSetCookieHeaderName nameSrc nameOff nameLen)
+                    else
+                        false
+                let effectiveMode =
+                    if forceNeverIndexed then HpackIndexMode.HpackNeverIndexed
+                    else mode
+                let nextBlk = incBlockHeaders blkAfterFlush
+                match effectiveMode with
+                | HpackIndexMode.HpackNeverIndexed ->
+                    let sName = staticLookupName nameSrc nameOff nameLen
+                    let nameIdx = if sName > 0 then sName else dynamicLookupName stAfterFlush storage nameSrc nameOff nameLen
+                    let (err, nextCur) = writeLiteralWireInto dst curAfterFlush 4 16 nameIdx nameSrc nameOff nameLen valSrc valOff valLen useHuffman
+                    if err <> HpackError.HpackErrNone then (err, blkAfterFlush, stAfterFlush, nextCur)
+                    else (HpackError.HpackErrNone, nextBlk, stAfterFlush, nextCur)
+                | HpackIndexMode.HpackWithoutIndexing ->
+                    let sName = staticLookupName nameSrc nameOff nameLen
+                    let nameIdx = if sName > 0 then sName else dynamicLookupName stAfterFlush storage nameSrc nameOff nameLen
+                    let (err, nextCur) = writeLiteralWireInto dst curAfterFlush 4 0 nameIdx nameSrc nameOff nameLen valSrc valOff valLen useHuffman
+                    if err <> HpackError.HpackErrNone then (err, blkAfterFlush, stAfterFlush, nextCur)
+                    else (HpackError.HpackErrNone, nextBlk, stAfterFlush, nextCur)
+                | _ ->
+                    let sExact = staticLookupExact nameSrc nameOff nameLen valSrc valOff valLen
+                    if sExact > 0 then
+                        let (err, nextCur) = writeIndexedWireInto dst curAfterFlush sExact
+                        if err <> HpackError.HpackErrNone then (err, blkAfterFlush, stAfterFlush, nextCur)
+                        else (HpackError.HpackErrNone, nextBlk, stAfterFlush, nextCur)
+                    else
+                        let dExact = dynamicLookupExact stAfterFlush storage nameSrc nameOff nameLen valSrc valOff valLen
+                        if dExact > 0 then
+                            let (err, nextCur) = writeIndexedWireInto dst curAfterFlush dExact
+                            if err <> HpackError.HpackErrNone then (err, blkAfterFlush, stAfterFlush, nextCur)
+                            else (HpackError.HpackErrNone, nextBlk, stAfterFlush, nextCur)
+                        else
+                            let sName = staticLookupName nameSrc nameOff nameLen
+                            let nameIdx = if sName > 0 then sName else dynamicLookupName stAfterFlush storage nameSrc nameOff nameLen
+                            let (err, nextCur) = writeLiteralWireInto dst curAfterFlush 6 64 nameIdx nameSrc nameOff nameLen valSrc valOff valLen useHuffman
+                            if err <> HpackError.HpackErrNone then
+                                (err, blkAfterFlush, stAfterFlush, nextCur)
+                            else
+                                match dynamicInsert stAfterFlush storage nameSrc nameOff nameLen valSrc valOff valLen with
+                                | Error insErr -> (insErr, blkAfterFlush, stAfterFlush, Faults.fail nextCur (HpackHuffman.hpackErrorToFault insErr))
+                                | Ok nextSt -> (HpackError.HpackErrNone, nextBlk, nextSt, nextCur)
+
+    /// Production header encoder enforcing HpackPolicyStrict (mandatory Never-Indexed on
+    /// authorization, cookie, proxy-authorization, and set-cookie) and block-level sequencing (B03, B04).
+    let encodeBlockHeaderInto (blk: HpackEncodeBlockState) (st: HpackDynamicTableState) (storage: HpackDynamicStorage) (dst: View<int>) (cur: Cursor) (nameSrc: ReadOnlyView<int>) (nameOff: int) (nameLen: int) (valSrc: ReadOnlyView<int>) (valOff: int) (valLen: int) (mode: HpackIndexMode) (useHuffman: bool) : HpackError * HpackEncodeBlockState * HpackDynamicTableState * Cursor =
+        encodeBlockHeaderCore false blk st storage dst cur nameSrc nameOff nameLen valSrc valOff valLen mode useHuffman
+
+    /// Explicit RFC 7541 Appendix C wire-vector conformance encoder: permits literal-with-incremental-indexing
+    /// on set-cookie strictly for Appendix C.5.3 / C.6.3 golden wire verification while preserving
+    /// Never-Indexed enforcement on authorization, cookie, and proxy-authorization (B24).
+    let encodeBlockHeaderWithVectorModeInto (blk: HpackEncodeBlockState) (st: HpackDynamicTableState) (storage: HpackDynamicStorage) (dst: View<int>) (cur: Cursor) (nameSrc: ReadOnlyView<int>) (nameOff: int) (nameLen: int) (valSrc: ReadOnlyView<int>) (valOff: int) (valLen: int) (mode: HpackIndexMode) (useHuffman: bool) : HpackError * HpackEncodeBlockState * HpackDynamicTableState * Cursor =
+        encodeBlockHeaderCore true blk st storage dst cur nameSrc nameOff nameLen valSrc valOff valLen mode useHuffman
+
+    let decodeStringInto (src: ReadOnlyView<int>) (srcCur: Cursor) (dst: View<int>) (dstCur: Cursor) (maxOutBytes: int) : HpackError * int * int * Cursor * Cursor =
+        if Faults.isFaulted srcCur || Faults.isFaulted dstCur then
+            (HpackError.HpackErrCursorFault, 0, 0, srcCur, dstCur)
+        elif maxOutBytes < 0 then
+            (HpackError.HpackErrHeaderListTooLarge, 0, 0, Faults.fail srcCur FaultKind.FaultDecompressionLimit, Faults.fail dstCur FaultKind.FaultDecompressionLimit)
+        elif srcCur.Offset >= srcCur.Limit || srcCur.Limit > View.length src then
+            (HpackError.HpackErrTruncated, 0, 0, Faults.fail srcCur FaultKind.FaultTruncated, Faults.fail dstCur FaultKind.FaultTruncated)
+        else
+            let firstByte = src.[srcCur.Offset]
+            if firstByte < 0 || firstByte > 255 then
+                (HpackError.HpackErrInvalidOctet, 0, 0, Faults.fail srcCur FaultKind.FaultInvalidOctet, Faults.fail dstCur FaultKind.FaultInvalidOctet)
+            else
+                let isHuff = (firstByte &&& 128) <> 0
+                let (strLen, lenErr, cAfterLen) = decodeInt src srcCur 7
+                if lenErr <> HpackError.HpackErrNone then
+                    (lenErr, 0, 0, cAfterLen, Faults.fail dstCur (HpackHuffman.hpackErrorToFault lenErr))
+                elif strLen > Faults.remaining cAfterLen then
+                    (HpackError.HpackErrTruncated, 0, 0, Faults.fail cAfterLen FaultKind.FaultTruncated, Faults.fail dstCur FaultKind.FaultTruncated)
+                elif isHuff then
+                    let startOff = dstCur.Offset
+                    let (hErr, nextSrc, nextDst) = HpackHuffman.decodeInto src cAfterLen strLen dst dstCur maxOutBytes
+                    if hErr <> HpackError.HpackErrNone then
+                        (hErr, 0, 0, nextSrc, nextDst)
+                    else
+                        (HpackError.HpackErrNone, startOff, nextDst.Offset - startOff, nextSrc, nextDst)
+                else
+                    if strLen > maxOutBytes then
+                        (HpackError.HpackErrHeaderListTooLarge, 0, 0, Faults.fail cAfterLen FaultKind.FaultDecompressionLimit, Faults.fail dstCur FaultKind.FaultDecompressionLimit)
+                    elif strLen > Faults.remaining dstCur then
+                        (HpackError.HpackErrOutputBufferTooSmall, 0, 0, Faults.fail cAfterLen FaultKind.FaultBoundsExceeded, Faults.fail dstCur FaultKind.FaultBoundsExceeded)
+                    else
+                        let startOff = dstCur.Offset
+                        let nextSrc = Faults.copyOut src cAfterLen strLen dst startOff
+                        if Faults.isFaulted nextSrc then
+                            let e = if nextSrc.Fault = FaultKind.FaultInvalidOctet then HpackError.HpackErrInvalidOctet else HpackError.HpackErrTruncated
+                            (e, 0, 0, nextSrc, Faults.fail dstCur nextSrc.Fault)
+                        else
+                            let nextDst = Faults.advance dstCur strLen
+                            if Faults.isFaulted nextDst then
+                                (HpackError.HpackErrOutputBufferTooSmall, 0, 0, Faults.fail nextSrc FaultKind.FaultBoundsExceeded, nextDst)
+                            else
+                                (HpackError.HpackErrNone, startOff, strLen, nextSrc, nextDst)
+
+    let makeDecodeErrorResult (err: HpackError) (hdrCount: int) (listBytes: int) (expandedBytes: int) (maxList: int) (outStart: int) (outEnd: int) : HpackDecodeResult =
+        let safeMax = if maxList >= 0 then maxList else 0
+        let safeList = if listBytes >= 0 && listBytes <= safeMax then listBytes else 0
+        let safeExp = if expandedBytes >= 0 && expandedBytes <= safeList then expandedBytes else 0
+        let safeCnt = if hdrCount >= 0 then hdrCount else 0
+        let safeStart = if outStart >= 0 then outStart else 0
+        let safeEnd = if outEnd >= safeStart then outEnd else safeStart
+        if 0 <= safeCnt && 0 <= safeList && 0 <= safeExp && 0 <= safeMax &&
+           safeList <= safeMax && safeExp <= safeList &&
+           0 <= safeStart && safeStart <= safeEnd then
+            {
+                Ok = false
+                OkFlag = 0
+                Error = err
+                HeaderCount = safeCnt
+                HeaderListBytes = safeList
+                ExpandedOutputBytes = safeExp
+                MaxHeaderListBytes = safeMax
+                OutStartOffset = safeStart
+                OutEndOffset = safeEnd
+            }
+        else
+            {
+                Ok = false
+                OkFlag = 0
+                Error = err
+                HeaderCount = 0
+                HeaderListBytes = 0
+                ExpandedOutputBytes = 0
+                MaxHeaderListBytes = 0
+                OutStartOffset = 0
+                OutEndOffset = 0
+            }
+
+    let decodeHeaderBlock (st: HpackDynamicTableState) (storage: HpackDynamicStorage) (limits: HpackDecodeLimits) (src: ReadOnlyView<int>) (srcCur: Cursor) (outBuf: View<int>) (outCur: Cursor) (outHeaders: HpackHeaderTable) : HpackDecodeResult * HpackDynamicTableState * Cursor * Cursor =
+        let maxList = limits.MaxHeaderListSize
+        let outStart = outCur.Offset
+        if Faults.isFaulted srcCur || Faults.isFaulted outCur then
+            (makeDecodeErrorResult HpackError.HpackErrCursorFault 0 0 0 maxList outStart outStart, st, srcCur, outCur)
+        elif not (storageMatchesState st storage) || not (headerTableValid outHeaders) then
+            let fSrc = Faults.fail srcCur FaultKind.FaultBoundsExceeded
+            let fOut = Faults.fail outCur FaultKind.FaultBoundsExceeded
+            (makeDecodeErrorResult HpackError.HpackErrBoundsExceeded 0 0 0 maxList outStart outStart, st, fSrc, fOut)
+        elif srcCur.Limit > View.length src || outCur.Limit > View.length outBuf then
+            let fSrc = Faults.fail srcCur FaultKind.FaultBoundsExceeded
+            let fOut = Faults.fail outCur FaultKind.FaultBoundsExceeded
+            (makeDecodeErrorResult HpackError.HpackErrBoundsExceeded 0 0 0 maxList outStart outStart, st, fSrc, fOut)
+        else
+            let mutable dyn = st
+            let mutable scur = srcCur
+            let mutable ocur = outCur
+            let mutable allowSizeUpdate = true
+            let mutable sizeUpdateCount = 0
+            let mutable firstUpdateSize = 0
+            let mutable sawRequiredMinUpdate = not st.RequireLeadingSizeUpdate
+            let mutable hdrCount = 0
+            let mutable listBytes = 0
+            let mutable expandedBytes = 0
+            let mutable err = HpackError.HpackErrNone
+            while scur.Offset < scur.Limit && err = HpackError.HpackErrNone do
+                let b = src.[scur.Offset]
+                if b < 0 || b > 255 then
+                    err <- HpackError.HpackErrInvalidOctet
+                elif (b &&& 224) = 32 then
+                    // RFC 7541 Sections 4.2 & 6.3: Dynamic Table Size Update (001xxxxx).
+                    // Strictly leading, at most 2 updates, 2nd update >= 1st update, all <= ProtocolMaxBytes.
+                    if not allowSizeUpdate then
+                        err <- HpackError.HpackErrSizeUpdateMidBlock
+                    elif sizeUpdateCount >= 2 then
+                        err <- HpackError.HpackErrSizeUpdateMidBlock
+                    else
+                        let (newSize, iErr, nextScur) = decodeInt src scur 5
+                        scur <- nextScur
+                        if iErr <> HpackError.HpackErrNone then
+                            err <- iErr
+                        elif sizeUpdateCount = 1 && newSize < firstUpdateSize then
+                            err <- HpackError.HpackErrSizeUpdateMidBlock
+                        else
+                            match applyTableSizeUpdate dyn storage newSize with
+                            | Error e -> err <- e
+                            | Ok nextDyn ->
+                                dyn <- nextDyn
+                                if sizeUpdateCount = 0 then firstUpdateSize <- newSize
+                                sizeUpdateCount <- sizeUpdateCount + 1
+                                if dyn.RequireLeadingSizeUpdate && newSize <= dyn.RequiredMaxTableSize then
+                                    sawRequiredMinUpdate <- true
+                else
+                    // First header field ends dynamic table size update phase.
+                    if allowSizeUpdate && dyn.RequireLeadingSizeUpdate && not sawRequiredMinUpdate then
+                        err <- HpackError.HpackErrTableSizeExceeded
+                    else
+                        allowSizeUpdate <- false
+                        if (b &&& 128) <> 0 then
+                            // RFC 7541 Section 6.1: Indexed Header Field Representation (1xxxxxxx)
+                            let (idx, iErr, nextScur) = decodeInt src scur 7
+                            scur <- nextScur
+                            if iErr <> HpackError.HpackErrNone then
+                                err <- iErr
+                            elif idx < 1 || idx > HPACK_STATIC_COUNT + dyn.Count then
+                                err <- HpackError.HpackErrInvalidIndex
+                            elif hdrCount >= limits.MaxHeaderCount || hdrCount >= outHeaders.Cap then
+                                err <- HpackError.HpackErrHeaderCountExceeded
+                            elif idx <= HPACK_STATIC_COUNT then
+                                let sName = staticNames.[idx - 1]
+                                let sVal = staticValues.[idx - 1]
+                                let snLen = sName.Length
+                                let svLen = sVal.Length
+                                if snLen < 0 || svLen < 0 || snLen > HPACK_MAX_FIELD_LEN || svLen > HPACK_MAX_FIELD_LEN then
+                                    err <- HpackError.HpackErrInvalidIndex
+                                else
+                                    let eSize = checkedEntrySize snLen svLen
+                                    let curListBytes = listBytes
+                                    if curListBytes < 0 || eSize < 0 || curListBytes > maxList || eSize > maxList - curListBytes then
+                                        err <- HpackError.HpackErrHeaderListTooLarge
+                                    else
+                                        let nextListBytes = checkedAddHeaderListBytes curListBytes eSize maxList
+                                        let outBefore = ocur.Offset
+                                        let nOff = outBefore
+                                        let (ce1, oc1) = copyStrIntoCursor sName outBuf ocur
+                                        if ce1 <> HpackError.HpackErrNone then
+                                            ocur <- oc1
+                                            err <- ce1
+                                        else
+                                            let vOff = oc1.Offset
+                                            let (ce2, oc2) = copyStrIntoCursor sVal outBuf oc1
+                                            if ce2 <> HpackError.HpackErrNone then
+                                                ocur <- oc2
+                                                err <- ce2
+                                            else
+                                                let addedPayload = snLen + svLen
+                                                let curExpanded = expandedBytes
+                                                if curExpanded >= 0 && addedPayload >= 0 && curExpanded <= nextListBytes && addedPayload <= nextListBytes - curExpanded && oc2.Offset = outBefore + addedPayload then
+                                                    let nextExpanded = checkedExpandedOutputAdvance curExpanded addedPayload nextListBytes outBefore oc2.Offset
+                                                    ocur <- oc2
+                                                    outHeaders.NameOff.[hdrCount] <- nOff
+                                                    outHeaders.NameLen.[hdrCount] <- snLen
+                                                    outHeaders.ValOff.[hdrCount] <- vOff
+                                                    outHeaders.ValLen.[hdrCount] <- svLen
+                                                    outHeaders.NeverIndexed.[hdrCount] <- 0
+                                                    hdrCount <- hdrCount + 1
+                                                    listBytes <- nextListBytes
+                                                    expandedBytes <- nextExpanded
+                                                else
+                                                    err <- HpackError.HpackErrBoundsExceeded
+                            else
+                                let relIdx = idx - HPACK_STATIC_COUNT - 1
+                                let (nLen, vLen) = dynamicEntryLengths dyn storage relIdx
+                                if nLen < 0 || vLen < 0 || nLen > HPACK_MAX_FIELD_LEN || vLen > HPACK_MAX_FIELD_LEN then
+                                    err <- HpackError.HpackErrInvalidIndex
+                                else
+                                    let eSize = checkedEntrySize nLen vLen
+                                    let curListBytes = listBytes
+                                    if curListBytes < 0 || eSize < 0 || curListBytes > maxList || eSize > maxList - curListBytes then
+                                        err <- HpackError.HpackErrHeaderListTooLarge
+                                    else
+                                        let nextListBytes = checkedAddHeaderListBytes curListBytes eSize maxList
+                                        let outBefore = ocur.Offset
+                                        let (ce, nOff, rnLen, vOff, rvLen, oc2) = copyDynamicEntryInto dyn storage relIdx outBuf ocur
+                                        ocur <- oc2
+                                        if ce <> HpackError.HpackErrNone then
+                                            err <- ce
+                                        else
+                                            let addedPayload = rnLen + rvLen
+                                            let curExpanded = expandedBytes
+                                            if curExpanded >= 0 && addedPayload >= 0 && curExpanded <= nextListBytes && addedPayload <= nextListBytes - curExpanded && oc2.Offset = outBefore + addedPayload then
+                                                let nextExpanded = checkedExpandedOutputAdvance curExpanded addedPayload nextListBytes outBefore oc2.Offset
+                                                outHeaders.NameOff.[hdrCount] <- nOff
+                                                outHeaders.NameLen.[hdrCount] <- rnLen
+                                                outHeaders.ValOff.[hdrCount] <- vOff
+                                                outHeaders.ValLen.[hdrCount] <- rvLen
+                                                outHeaders.NeverIndexed.[hdrCount] <- 0
+                                                hdrCount <- hdrCount + 1
+                                                listBytes <- nextListBytes
+                                                expandedBytes <- nextExpanded
+                                            else
+                                                err <- HpackError.HpackErrBoundsExceeded
+                        else
+                            // RFC 7541 Section 6.2: Literal Header Field (Incremental 01xxxxxx, Without 0000xxxx, Never 0001xxxx)
+                            let shouldIndex = (b &&& 192) = 64
+                            let isNever = (b &&& 240) = 16
+                            let prefixBits = if shouldIndex then 6 else 4
+                            let (nameIdx, iErr, nextScur) = decodeInt src scur prefixBits
+                            scur <- nextScur
+                            if iErr <> HpackError.HpackErrNone then
+                                err <- iErr
+                            elif hdrCount >= limits.MaxHeaderCount || hdrCount >= outHeaders.Cap then
+                                err <- HpackError.HpackErrHeaderCountExceeded
+                            elif listBytes > limits.MaxHeaderListSize - HPACK_ENTRY_OVERHEAD then
+                                err <- HpackError.HpackErrHeaderListTooLarge
+                            else
+                                let remAfterOverhead = (limits.MaxHeaderListSize - listBytes) - HPACK_ENTRY_OVERHEAD
+                                let outBefore = ocur.Offset
+                                let mutable nOff = 0
+                                let mutable nLen = 0
+                                if nameIdx = 0 then
+                                    let (ne, noff, nlen, ns, no) = decodeStringInto src scur outBuf ocur remAfterOverhead
+                                    scur <- ns
+                                    ocur <- no
+                                    if ne <> HpackError.HpackErrNone then err <- ne
+                                    else
+                                        nOff <- noff
+                                        nLen <- nlen
+                                elif nameIdx > HPACK_STATIC_COUNT + dyn.Count then
+                                    err <- HpackError.HpackErrInvalidIndex
+                                elif nameIdx <= HPACK_STATIC_COUNT then
+                                    let sName = staticNames.[nameIdx - 1]
+                                    if sName.Length > remAfterOverhead then
+                                        err <- HpackError.HpackErrHeaderListTooLarge
+                                    else
+                                        nOff <- ocur.Offset
+                                        nLen <- sName.Length
+                                        let (ce, oc1) = copyStrIntoCursor sName outBuf ocur
+                                        ocur <- oc1
+                                        if ce <> HpackError.HpackErrNone then err <- ce
+                                else
+                                    let relIdx = nameIdx - HPACK_STATIC_COUNT - 1
+                                    let (dnLen, _) = dynamicEntryLengths dyn storage relIdx
+                                    if dnLen < 0 then
+                                        err <- HpackError.HpackErrInvalidIndex
+                                    elif dnLen > remAfterOverhead then
+                                        err <- HpackError.HpackErrHeaderListTooLarge
+                                    else
+                                        let slot = checkedDynRingSlot dyn.HeadIdx relIdx dyn.Count dyn.EntryCap
+                                        nOff <- ocur.Offset
+                                        nLen <- dnLen
+                                        let (ce, oc1) = copyRingIntoCursor storage.ByteRing dyn.ByteBufCap storage.NameOff.[slot] dnLen outBuf ocur
+                                        ocur <- oc1
+                                        if ce <> HpackError.HpackErrNone then err <- ce
+                                if err = HpackError.HpackErrNone then
+                                    let remForVal = remAfterOverhead - nLen
+                                    let (ve, vOff, vLen, ns2, no2) = decodeStringInto src scur outBuf ocur remForVal
+                                    scur <- ns2
+                                    ocur <- no2
+                                    if ve <> HpackError.HpackErrNone then
+                                        err <- ve
+                                    elif nLen < 0 || vLen < 0 || nLen > HPACK_MAX_FIELD_LEN || vLen > HPACK_MAX_FIELD_LEN then
+                                        err <- HpackError.HpackErrHeaderListTooLarge
+                                    else
+                                        let eSize = checkedEntrySize nLen vLen
+                                        let curListBytes = listBytes
+                                        if curListBytes < 0 || eSize < 0 || curListBytes > maxList || eSize > maxList - curListBytes then
+                                            err <- HpackError.HpackErrHeaderListTooLarge
+                                        else
+                                            let nextListBytes = checkedAddHeaderListBytes curListBytes eSize maxList
+                                            let addedPayload = nLen + vLen
+                                            let curExpanded = expandedBytes
+                                            if curExpanded >= 0 && addedPayload >= 0 && curExpanded <= nextListBytes && addedPayload <= nextListBytes - curExpanded && ocur.Offset = outBefore + addedPayload then
+                                                let nextExpanded = checkedExpandedOutputAdvance curExpanded addedPayload nextListBytes outBefore ocur.Offset
+                                                outHeaders.NameOff.[hdrCount] <- nOff
+                                                outHeaders.NameLen.[hdrCount] <- nLen
+                                                outHeaders.ValOff.[hdrCount] <- vOff
+                                                outHeaders.ValLen.[hdrCount] <- vLen
+                                                outHeaders.NeverIndexed.[hdrCount] <- if isNever then 1 else 0
+                                                hdrCount <- hdrCount + 1
+                                                listBytes <- nextListBytes
+                                                expandedBytes <- nextExpanded
+                                                if shouldIndex then
+                                                    let outRo = View.asReadOnly outBuf
+                                                    match dynamicInsert dyn storage outRo nOff nLen outRo vOff vLen with
+                                                    | Error insErr -> err <- insErr
+                                                    | Ok nextDyn -> dyn <- nextDyn
+                                            else
+                                                err <- HpackError.HpackErrBoundsExceeded
+            if err = HpackError.HpackErrNone && dyn.RequireLeadingSizeUpdate && not sawRequiredMinUpdate then
+                err <- HpackError.HpackErrTableSizeExceeded
+            if err <> HpackError.HpackErrNone then
+                let fk = HpackHuffman.hpackErrorToFault err
+                (makeDecodeErrorResult err hdrCount listBytes expandedBytes maxList outStart ocur.Offset, dyn, Faults.fail scur fk, Faults.fail ocur fk)
+            elif hdrCount < 0 || listBytes < 0 || listBytes > maxList || expandedBytes < 0 || expandedBytes > listBytes ||
+                 outStart < 0 || ocur.Offset < outStart || expandedBytes <> ocur.Offset - outStart ||
+                 sumDynamicEntryBytes dyn storage <> dyn.CurrentBytes then
+                // B21/B22: Never substitute silent 0 on accounting violation; fail explicitly with COMPRESSION_ERROR.
+                let fk = FaultKind.FaultDecompressionLimit
+                (makeDecodeErrorResult HpackError.HpackErrBoundsExceeded hdrCount listBytes expandedBytes maxList outStart ocur.Offset, dyn, Faults.fail scur fk, Faults.fail ocur fk)
+            else
+                let finalDyn : HpackDynamicTableState =
+                    if dyn.RequireLeadingSizeUpdate then
+                        {
+                            MaxTableBytes = dyn.MaxTableBytes
+                            ProtocolMaxBytes = dyn.ProtocolMaxBytes
+                            HardCapBytes = dyn.HardCapBytes
+                            CurrentBytes = dyn.CurrentBytes
+                            EntryCap = dyn.EntryCap
+                            HeadIdx = dyn.HeadIdx
+                            Count = dyn.Count
+                            ByteBufCap = dyn.ByteBufCap
+                            ByteWritePos = dyn.ByteWritePos
+                            HasPendingSizeUpdate = dyn.HasPendingSizeUpdate
+                            PendingMinSize = dyn.PendingMinSize
+                            PendingTargetSize = dyn.PendingTargetSize
+                            RequireLeadingSizeUpdate = false
+                            RequiredMaxTableSize = dyn.MaxTableBytes
+                        }
+                    else
+                        dyn
+                let okRes = finalizeDecodeSuccess hdrCount listBytes expandedBytes maxList outStart ocur.Offset
+                (okRes, finalDyn, scur, ocur)
+
+    // ---- Zero-allocation read-only HPACK header-block inspector (B02/B07/B08/B09/B15/B16/B17) ----
+
+    let invalidInspection () : HpackBlockInspection =
+        {
+            Valid = false
+            SizeUpdateCount = 0
+            FirstSizeUpdate = 0
+            LastSizeUpdate = 0
+            MinSizeUpdate = 0
+            MaxSizeUpdate = 0
+            SawPseudo = false
+            SawMethodHead = false
+            SawMethodGet = false
+            SawMethodConnect = false
+            SawMethodOther = false
+            SawProtocol = false
+            SawProtocolWebsocket = false
+            StatusCode = 0
+            SawMultipleStatus = false
+        }
+
+    let ringEqStrExact (ring: int array) (ringCap: int) (ringOff: int) (ringLen: int) (s: string) : bool =
+        if ringLen <> s.Length || ringCap < 1 || ringCap > ring.Length || ringOff < 0 || ringOff >= ringCap then
+            false
+        else
+            let mutable ok = true
+            let mutable pos = ringOff
+            let mutable i = 0
+            while i < ringLen && ok do
+                if pos < 0 || pos >= ringCap || pos >= ring.Length then
+                    ok <- false
+                elif ring.[pos] <> ((int s.[i]) &&& 255) then
+                    ok <- false
+                else
+                    pos <- checkedNextRingIdx pos ringCap
+                i <- i + 1
+            ok
+
+    let ringParseThreeDigitStatus (ring: int array) (ringCap: int) (ringOff: int) (ringLen: int) : int =
+        if ringLen <> 3 || ringCap < 1 || ringCap > ring.Length || ringOff < 0 || ringOff >= ringCap then
+            -1
+        else
+            let p0 = ringOff
+            let p1 = checkedNextRingIdx p0 ringCap
+            let p2 = checkedNextRingIdx p1 ringCap
+            let d0 = ring.[p0] - 48
+            let d1 = ring.[p1] - 48
+            let d2 = ring.[p2] - 48
+            if d0 < 1 || d0 > 5 || d1 < 0 || d1 > 9 || d2 < 0 || d2 > 9 then -1
+            else d0 * 100 + d1 * 10 + d2
+
+    let viewParseThreeDigitStatus (v: ReadOnlyView<int>) (off: int) (len: int) : int =
+        let n = View.length v
+        if len <> 3 || off < 0 || off > n || 3 > n - off then -1
+        else
+            let d0 = v.[off] - 48
+            let d1 = v.[off + 1] - 48
+            let d2 = v.[off + 2] - 48
+            if d0 < 1 || d0 > 5 || d1 < 0 || d1 > 9 || d2 < 0 || d2 > 9 then -1
+            else d0 * 100 + d1 * 10 + d2
+
+    /// Zero-allocation exact Huffman equality check against an ASCII string literal using canonical RFC 7541 Appendix B codes.
+    let huffmanEqStr (src: ReadOnlyView<int>) (off: int) (len: int) (expected: string) : bool =
+        let n = View.length src
+        if off < 0 || len < 0 || off > n || len > n - off then false
+        else
+            let mutable acc = 0
+            let mutable accBits = 0
+            let mutable pos = 0
+            let mutable ok = true
+            let mutable i = 0
+            while i < expected.Length && ok do
+                let sym = (int expected.[i]) &&& 255
+                let code = HpackHuffman.symbolCode sym
+                let bLen = HpackHuffman.symbolBitLength sym
+                if bLen < 5 || bLen > 30 then
+                    ok <- false
+                else
+                    acc <- (acc <<< bLen) ||| code
+                    accBits <- accBits + bLen
+                    while accBits >= 8 && ok do
+                        if pos >= len then
+                            ok <- false
+                        else
+                            let shift = accBits - 8
+                            let outByte = (acc >>> shift) &&& 255
+                            if src.[off + pos] <> outByte then
+                                ok <- false
+                            else
+                                accBits <- shift
+                                acc <- if shift = 0 then 0 else acc &&& ((1 <<< shift) - 1)
+                                pos <- pos + 1
+                i <- i + 1
+            if not ok then false
+            elif accBits > 0 && accBits < 8 then
+                if pos + 1 <> len then false
+                else
+                    let padBits = 8 - accBits
+                    let padMask = HpackHuffman.checkedHuffmanPadMask padBits
+                    let finalByte = ((acc <<< padBits) ||| padMask) &&& 255
+                    src.[off + pos] = finalByte
+            elif accBits = 0 then
+                pos = len
+            else
+                false
+
+    /// Zero-allocation exact Huffman 3-digit HTTP status parser (RFC 7541 Appendix B codes for '0'..'9').
+    let huffmanParseThreeDigitStatus (src: ReadOnlyView<int>) (off: int) (len: int) : int =
+        let n = View.length src
+        if (len <> 2 && len <> 3) || off < 0 || off > n || len > n - off then -1
+        else
+            let mutable bits = 0
+            let mutable bi = 0
+            let mutable ok = true
+            while bi < len && ok do
+                let b = src.[off + bi]
+                if b < 0 || b > 255 then ok <- false
+                else bits <- (bits <<< 8) ||| b
+                bi <- bi + 1
+            if not ok then -1
+            else
+                let mutable remBits = len * 8
+                let mutable d0 = -1
+                let mutable d1 = -1
+                let mutable d2 = -1
+                let mutable di = 0
+                while di < 3 && ok do
+                    if remBits < 5 then
+                        ok <- false
+                    else
+                        let top5 = (bits >>> (remBits - 5)) &&& 31
+                        let mutable digit = -1
+                        if top5 <= 2 then
+                            digit <- top5
+                            remBits <- remBits - 5
+                        elif remBits >= 6 then
+                            let top6 = (bits >>> (remBits - 6)) &&& 63
+                            if top6 >= 25 && top6 <= 31 then
+                                digit <- top6 - 22
+                                remBits <- remBits - 6
+                            else
+                                ok <- false
+                        else
+                            ok <- false
+                        if ok then
+                            if di = 0 then d0 <- digit
+                            elif di = 1 then d1 <- digit
+                            else d2 <- digit
+                    di <- di + 1
+                if not ok || remBits < 0 || remBits >= 8 then -1
+                else
+                    let padOk =
+                        if remBits = 0 then true
+                        else
+                            let padMask = HpackHuffman.checkedHuffmanPadMask remBits
+                            (bits &&& padMask) = padMask
+                    if not padOk || d0 < 1 || d0 > 5 || d1 < 0 || d1 > 9 || d2 < 0 || d2 > 9 then -1
+                    else d0 * 100 + d1 * 10 + d2
+
+    /// Read-only, zero-allocation HPACK block inspection resolving static, literal (plain & Huffman),
+    /// and dynamic table entries against the live post-encode dynamic table without mutating it.
+    let inspectHeaderBlock (st: HpackDynamicTableState) (storage: HpackDynamicStorage) (src: ReadOnlyView<int>) (off: int) (len: int) : HpackBlockInspection =
+        let n = View.length src
+        if not (storageMatchesState st storage) || off < 0 || len < 0 || off > n || len > n - off then
+            invalidInspection ()
+        else
+            let endPos = off + len
+            // Pass 1: validate framing & count incremental-indexing literals in this block so dynamic
+            // indices resolve accurately against the live post-encode dynamic table even when a block
+            // mixes dynamic references with subsequent incremental insertions.
+            let mutable totalInserts = 0
+            let mutable p1Cur = Faults.createAt off endPos
+            let mutable p1Ok = true
+            while p1Cur.Offset < p1Cur.Limit && p1Ok do
+                let b = src.[p1Cur.Offset]
+                if b < 0 || b > 255 then
+                    p1Ok <- false
+                elif (b &&& 224) = 32 then
+                    let (_, iErr, nextC) = decodeInt src p1Cur 5
+                    if iErr <> HpackError.HpackErrNone then p1Ok <- false else p1Cur <- nextC
+                elif (b &&& 128) <> 0 then
+                    let (_, iErr, nextC) = decodeInt src p1Cur 7
+                    if iErr <> HpackError.HpackErrNone then p1Ok <- false else p1Cur <- nextC
+                else
+                    let shouldIndex = (b &&& 192) = 64
+                    let prefixBits = if shouldIndex then 6 else 4
+                    let (nameIdx, iErr, afterIdx) = decodeInt src p1Cur prefixBits
+                    if iErr <> HpackError.HpackErrNone then
+                        p1Ok <- false
+                    else
+                        p1Cur <- afterIdx
+                        if nameIdx = 0 then
+                            if p1Cur.Offset >= p1Cur.Limit then p1Ok <- false
+                            else
+                                let (nLen, nErr, nStart) = decodeInt src p1Cur 7
+                                if nErr <> HpackError.HpackErrNone || nLen < 0 || nLen > Faults.remaining nStart then
+                                    p1Ok <- false
+                                else
+                                    p1Cur <- Faults.advance nStart nLen
+                        if p1Ok then
+                            if p1Cur.Offset >= p1Cur.Limit then p1Ok <- false
+                            else
+                                let (vLen, vErr, vStart) = decodeInt src p1Cur 7
+                                if vErr <> HpackError.HpackErrNone || vLen < 0 || vLen > Faults.remaining vStart then
+                                    p1Ok <- false
+                                else
+                                    p1Cur <- Faults.advance vStart vLen
+                                    if shouldIndex then
+                                        totalInserts <- totalInserts + 1
+            if not p1Ok then
+                invalidInspection ()
+            else
+                // Pass 2: semantic & size-update inspection (static + dynamic + plain/Huffman literal)
+                let mutable cur = Faults.createAt off endPos
+                let mutable valid = true
+                let mutable allowSizeUpdate = true
+                let mutable sizeUpdateCount = 0
+                let mutable firstSizeUpd = 0
+                let mutable lastSizeUpd = 0
+                let mutable minSizeUpd = 0
+                let mutable maxSizeUpd = 0
+                let mutable sawPseudo = false
+                let mutable sawMethodHead = false
+                let mutable sawMethodGet = false
+                let mutable sawMethodConnect = false
+                let mutable sawMethodOther = false
+                let mutable sawProtocol = false
+                let mutable sawProtocolWs = false
+                let mutable statusCode = 0
+                let mutable sawMultiStatus = false
+                let mutable insertsSoFar = 0
+                while cur.Offset < cur.Limit && valid do
+                    let b = src.[cur.Offset]
+                    if (b &&& 224) = 32 then
+                        if not allowSizeUpdate || sizeUpdateCount >= 2 then
+                            valid <- false
+                        else
+                            let (sz, iErr, nextC) = decodeInt src cur 5
+                            if iErr <> HpackError.HpackErrNone || sz < 0 then
+                                valid <- false
+                            elif sizeUpdateCount = 1 && sz < firstSizeUpd then
+                                valid <- false
+                            else
+                                if sizeUpdateCount = 0 then
+                                    firstSizeUpd <- sz
+                                    minSizeUpd <- sz
+                                    maxSizeUpd <- sz
+                                else
+                                    if sz < minSizeUpd then minSizeUpd <- sz
+                                    if sz > maxSizeUpd then maxSizeUpd <- sz
+                                lastSizeUpd <- sz
+                                sizeUpdateCount <- sizeUpdateCount + 1
+                                cur <- nextC
+                    else
+                        allowSizeUpdate <- false
+                        if (b &&& 128) <> 0 then
+                            let (idx, iErr, nextC) = decodeInt src cur 7
+                            if iErr <> HpackError.HpackErrNone || idx < 1 then
+                                valid <- false
+                            else
+                                cur <- nextC
+                                if idx <= HPACK_STATIC_COUNT then
+                                    if idx >= 1 && idx <= 14 then sawPseudo <- true
+                                    if idx = 2 then sawMethodGet <- true
+                                    elif idx = 3 then sawMethodOther <- true
+                                    elif idx = 8 then
+                                        if statusCode > 0 then sawMultiStatus <- true else statusCode <- 200
+                                    elif idx = 9 then
+                                        if statusCode > 0 then sawMultiStatus <- true else statusCode <- 204
+                                    elif idx = 10 then
+                                        if statusCode > 0 then sawMultiStatus <- true else statusCode <- 206
+                                    elif idx = 11 then
+                                        if statusCode > 0 then sawMultiStatus <- true else statusCode <- 304
+                                    elif idx = 12 then
+                                        if statusCode > 0 then sawMultiStatus <- true else statusCode <- 400
+                                    elif idx = 13 then
+                                        if statusCode > 0 then sawMultiStatus <- true else statusCode <- 404
+                                    elif idx = 14 then
+                                        if statusCode > 0 then sawMultiStatus <- true else statusCode <- 500
+                                else
+                                    let relBase = idx - HPACK_STATIC_COUNT - 1
+                                    let histTotal = storage.HistSeq.[0]
+                                    let refSeq = (histTotal - totalInserts) + insertsSoFar
+                                    let refTime = refSeq * 2
+                                    let entryId = refSeq - 1 - relBase
+                                    let rel = relBase + (totalInserts - insertsSoFar)
+                                    if rel >= 0 && rel < st.Count && storage.EntryId.[checkedDynRingSlot st.HeadIdx rel st.Count st.EntryCap] = entryId then
+                                        let slot = checkedDynRingSlot st.HeadIdx rel st.Count st.EntryCap
+                                        let dnOff = storage.NameOff.[slot]
+                                        let dnLen = storage.NameLen.[slot]
+                                        let dvOff = storage.ValOff.[slot]
+                                        let dvLen = storage.ValLen.[slot]
+                                        if dnLen > 0 && dnOff >= 0 && dnOff < st.ByteBufCap && storage.ByteRing.[dnOff] = 58 then
+                                            sawPseudo <- true
+                                            if ringEqStrExact storage.ByteRing st.ByteBufCap dnOff dnLen ":method" then
+                                                if ringEqStrExact storage.ByteRing st.ByteBufCap dvOff dvLen "GET" then sawMethodGet <- true
+                                                elif ringEqStrExact storage.ByteRing st.ByteBufCap dvOff dvLen "HEAD" then sawMethodHead <- true
+                                                elif ringEqStrExact storage.ByteRing st.ByteBufCap dvOff dvLen "CONNECT" then sawMethodConnect <- true
+                                                else sawMethodOther <- true
+                                            elif ringEqStrExact storage.ByteRing st.ByteBufCap dnOff dnLen ":protocol" then
+                                                sawProtocol <- true
+                                                if ringEqStrExact storage.ByteRing st.ByteBufCap dvOff dvLen "websocket" then sawProtocolWs <- true
+                                            elif ringEqStrExact storage.ByteRing st.ByteBufCap dnOff dnLen ":status" then
+                                                let parsed = ringParseThreeDigitStatus storage.ByteRing st.ByteBufCap dvOff dvLen
+                                                if parsed > 0 then
+                                                    if statusCode > 0 then sawMultiStatus <- true else statusCode <- parsed
+                                    else
+                                        // B09/B15/B16/B17: Resolve entries evicted by later insertions/oversized clears within
+                                        // the same block using half-step liveness (evictTime < 0 || evictTime > refTime);
+                                        // reject already-evicted or nonexistent dynamic indices fail-closed!
+                                        let jSlot = entryId &&& 255
+                                        let evTime = if entryId >= 0 then storage.HistEvictTime.[jSlot] else 0
+                                        if relBase >= 0 && entryId >= 0 && histTotal - entryId <= 256 &&
+                                           storage.HistSemId.[jSlot] = entryId && (evTime < 0 || evTime > refTime) then
+                                            let tag = storage.HistSemTag.[jSlot]
+                                            if (tag &&& 1) <> 0 then
+                                                sawPseudo <- true
+                                                if (tag &&& 2) <> 0 then sawMethodGet <- true
+                                                if (tag &&& 4) <> 0 then sawMethodHead <- true
+                                                if (tag &&& 8) <> 0 then sawMethodConnect <- true
+                                                if (tag &&& 16) <> 0 then sawMethodOther <- true
+                                                if (tag &&& 32) <> 0 then sawProtocol <- true
+                                                if (tag &&& 64) <> 0 then sawProtocolWs <- true
+                                                if (tag &&& 128) <> 0 then
+                                                    let parsed = (tag >>> 8) &&& 1023
+                                                    if parsed > 0 then
+                                                        if statusCode > 0 then sawMultiStatus <- true else statusCode <- parsed
+                                        else
+                                            valid <- false
+                        else
+                            let shouldIndex = (b &&& 192) = 64
+                            let prefixBits = if shouldIndex then 6 else 4
+                            let (nameIdx, iErr, afterIdx) = decodeInt src cur prefixBits
+                            if iErr <> HpackError.HpackErrNone then
+                                valid <- false
+                            else
+                                cur <- afterIdx
+                                // nameKind: 0 = regular, 1 = :method, 2 = :protocol, 3 = :status
+                                let mutable nameKind = 0
+                                if nameIdx = 0 then
+                                    let nHuff = (src.[cur.Offset] &&& 128) <> 0
+                                    let (nLen, _, nStart) = decodeInt src cur 7
+                                    if not nHuff then
+                                        if nLen > 0 && src.[nStart.Offset] = 58 then
+                                            sawPseudo <- true
+                                            if viewEqStrExact src nStart.Offset nLen ":method" then nameKind <- 1
+                                            elif viewEqStrExact src nStart.Offset nLen ":protocol" then nameKind <- 2
+                                            elif viewEqStrExact src nStart.Offset nLen ":status" then nameKind <- 3
+                                    else
+                                        if nLen > 0 && (src.[nStart.Offset] &&& 254) = 184 then
+                                            sawPseudo <- true
+                                            if huffmanEqStr src nStart.Offset nLen ":method" then nameKind <- 1
+                                            elif huffmanEqStr src nStart.Offset nLen ":protocol" then nameKind <- 2
+                                            elif huffmanEqStr src nStart.Offset nLen ":status" then nameKind <- 3
+                                    cur <- Faults.advance nStart nLen
+                                elif nameIdx <= HPACK_STATIC_COUNT then
+                                    if nameIdx >= 1 && nameIdx <= 14 then sawPseudo <- true
+                                    if nameIdx = 2 || nameIdx = 3 then nameKind <- 1
+                                    elif nameIdx >= 8 && nameIdx <= 14 then nameKind <- 3
+                                else
+                                    let relBase = nameIdx - HPACK_STATIC_COUNT - 1
+                                    let histTotal = storage.HistSeq.[0]
+                                    let refSeq = (histTotal - totalInserts) + insertsSoFar
+                                    let refTime = refSeq * 2
+                                    let entryId = refSeq - 1 - relBase
+                                    let rel = relBase + (totalInserts - insertsSoFar)
+                                    if rel >= 0 && rel < st.Count && storage.EntryId.[checkedDynRingSlot st.HeadIdx rel st.Count st.EntryCap] = entryId then
+                                        let slot = checkedDynRingSlot st.HeadIdx rel st.Count st.EntryCap
+                                        let dnOff = storage.NameOff.[slot]
+                                        let dnLen = storage.NameLen.[slot]
+                                        if dnLen > 0 && dnOff >= 0 && dnOff < st.ByteBufCap && storage.ByteRing.[dnOff] = 58 then
+                                            sawPseudo <- true
+                                            if ringEqStrExact storage.ByteRing st.ByteBufCap dnOff dnLen ":method" then nameKind <- 1
+                                            elif ringEqStrExact storage.ByteRing st.ByteBufCap dnOff dnLen ":protocol" then nameKind <- 2
+                                            elif ringEqStrExact storage.ByteRing st.ByteBufCap dnOff dnLen ":status" then nameKind <- 3
+                                    else
+                                        let jSlot = entryId &&& 255
+                                        let evTime = if entryId >= 0 then storage.HistEvictTime.[jSlot] else 0
+                                        if relBase >= 0 && entryId >= 0 && histTotal - entryId <= 256 &&
+                                           storage.HistSemId.[jSlot] = entryId && (evTime < 0 || evTime > refTime) then
+                                            let tag = storage.HistSemTag.[jSlot]
+                                            if (tag &&& 1) <> 0 then
+                                                sawPseudo <- true
+                                                if (tag &&& (1 <<< 18)) <> 0 then nameKind <- 1
+                                                elif (tag &&& (1 <<< 19)) <> 0 then nameKind <- 2
+                                                elif (tag &&& (1 <<< 20)) <> 0 then nameKind <- 3
+                                        else
+                                            valid <- false
+                                if valid then
+                                    let vHuff = (src.[cur.Offset] &&& 128) <> 0
+                                    let (vLen, _, vStart) = decodeInt src cur 7
+                                    if nameKind = 1 then
+                                        if not vHuff then
+                                            if viewEqStrExact src vStart.Offset vLen "GET" then sawMethodGet <- true
+                                            elif viewEqStrExact src vStart.Offset vLen "HEAD" then sawMethodHead <- true
+                                            elif viewEqStrExact src vStart.Offset vLen "CONNECT" then sawMethodConnect <- true
+                                            else sawMethodOther <- true
+                                        else
+                                            if huffmanEqStr src vStart.Offset vLen "GET" then sawMethodGet <- true
+                                            elif huffmanEqStr src vStart.Offset vLen "HEAD" then sawMethodHead <- true
+                                            elif huffmanEqStr src vStart.Offset vLen "CONNECT" then sawMethodConnect <- true
+                                            else sawMethodOther <- true
+                                    elif nameKind = 2 then
+                                        sawProtocol <- true
+                                        if (not vHuff && viewEqStrExact src vStart.Offset vLen "websocket") ||
+                                           (vHuff && huffmanEqStr src vStart.Offset vLen "websocket") then
+                                            sawProtocolWs <- true
+                                    elif nameKind = 3 then
+                                        let parsed =
+                                            if not vHuff then viewParseThreeDigitStatus src vStart.Offset vLen
+                                            else huffmanParseThreeDigitStatus src vStart.Offset vLen
+                                        if parsed > 0 then
+                                            if statusCode > 0 then sawMultiStatus <- true else statusCode <- parsed
+                                    cur <- Faults.advance vStart vLen
+                                    if shouldIndex then
+                                        insertsSoFar <- insertsSoFar + 1
+                {
+                    Valid = valid
+                    SizeUpdateCount = sizeUpdateCount
+                    FirstSizeUpdate = firstSizeUpd
+                    LastSizeUpdate = lastSizeUpd
+                    MinSizeUpdate = minSizeUpd
+                    MaxSizeUpdate = maxSizeUpd
+                    SawPseudo = sawPseudo
+                    SawMethodHead = sawMethodHead
+                    SawMethodGet = sawMethodGet
+                    SawMethodConnect = sawMethodConnect
+                    SawMethodOther = sawMethodOther
+                    SawProtocol = sawProtocol
+                    SawProtocolWebsocket = sawProtocolWs
+                    StatusCode = statusCode
+                    SawMultipleStatus = sawMultiStatus
+                }
