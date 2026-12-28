@@ -1,0 +1,1445 @@
+///{ Stratum 5: Olivier-style SubscriberEgressActor for zero-copy MoQ relay fan-out
+     (Fidelity.Transport #37, TR-002, TR-004, TR-017, TR-023, TR-025).
+     - Explicit two-stage sans-IO transport ownership (B4):
+       1) pollNextTransmit / pollNextTransmitSlotInPlace moves the highest-priority queued
+          BoylandShare into an explicit in-flight transport table, advances InflightCount and
+          InflightBytes, and hands the QUIC consumer an EgressSendAction (or in-flight slot)
+          WITHOUT releasing the BoylandShare prematurely.
+       2) onTransmitComplete / completeTransmitInPlace releases the transport-owned BoylandShare
+          back to SharedObjectArena, decrements InflightCount and InflightBytes, and increments
+          DeliveredObjects ONLY when the transport confirms transmission completion.
+     - On subscriber disconnect, deterministically drains 100% of BOTH queued BoylandShares AND
+       outstanding in-flight transport-owned BoylandShares back to SharedObjectArena (zero leaks).
+     - Under MOQT draft-10 section 6 congestion shedding (B6, B7):
+       * Detects stalled subscribers AND positive-but-insufficient congestion windows
+         (CwndBytes - InflightBytes < PayloadLen).
+       * Pre-allocation GOP shedding (shedOlderGroupsForNewGop / shedOlderGroupsInPlace) releases
+         older-group shares (BOTH queued AND stalled in-flight transmissions!) BEFORE new slab
+         allocation so stalled viewers never exhaust or stall publisher ingress, and rejects late
+         onTransmitComplete on cancelled tokens cleanly with Error SendCancelled (zero double-release).
+       * At high watermark, compares the incoming candidate directly against the worst queued victim;
+         if the incoming object is lower priority than every queued item, sheds the incoming object
+         immediately while preserving all higher-priority queued objects intact.
+     - Preallocated SoA Meta cells + sealed ShareSlotTable ensure zero per-delivery heap allocations
+       in the hot path (flat process RSS across sustained streaming).
+     - Pure-NTU Zone A core: signature-sealed, zero payload byte copies, inline ProofKernel contracts.
+}///
+module Fidelity.Transport.Protocols.Moq.Relay.SubscriberEgressActor
+
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Quic.Contracts.QuicVarInt
+open Fidelity.Transport.Protocols.Moq.MoqTypes
+open Fidelity.Transport.Protocols.Moq.Relay.SharedObjectArena
+open SharedObjectArena
+
+/// Per-subscriber bounded egress queue, in-flight transport capacities, and lossless cancelled-token bitset.
+let literal EGRESS_MAX_QUEUE = 64
+let literal EGRESS_MAX_INFLIGHT = 64
+let literal EGRESS_DEFAULT_CWND = 65536
+let literal EGRESS_MAX_GROUP_SENTINEL = 4611686018427387903
+let literal EGRESS_CANCEL_BITSET_WORDS = 1024
+let literal EGRESS_CANCEL_BITS_PER_WORD = 30
+let literal EGRESS_MAX_SEND_TOKEN = 30720
+
+/// Metadata paired with a sealed BoylandShare inside a subscriber's egress queue.
+type EgressQueuedMeta : struct = {
+    TrackAlias: int
+    GroupId: int
+    SubgroupId: int
+    ObjectId: int
+    PublisherPriority: int
+    PayloadLen: int
+    EnqueuedAtMs: int
+    SlabIdx: int
+}
+    invariant (
+        0 <= TrackAlias
+        && 0 <= GroupId
+        && 0 <= SubgroupId
+        && 0 <= ObjectId
+        && 0 <= PublisherPriority && PublisherPriority <= 255
+        && 0 <= PayloadLen
+        && 0 <= EnqueuedAtMs
+        && 0 <= SlabIdx)
+
+/// Explicit sans-IO send action handed to a QUIC transport consumer by pollNextTransmit (B4).
+/// Ownership of `Share` remains pinned in the actor's in-flight table until onTransmitComplete
+/// or disconnectSubscriber releases it back to SharedObjectArena.
+type EgressSendAction : struct = {
+    SendTokenId: int
+    TrackAlias: int
+    GroupId: int
+    SubgroupId: int
+    ObjectId: int
+    PublisherPriority: int
+    PayloadLen: int
+    Share: BoylandShare
+}
+    invariant (
+        1 <= SendTokenId
+        && 0 <= TrackAlias
+        && 0 <= GroupId
+        && 0 <= SubgroupId
+        && 0 <= ObjectId
+        && 0 <= PublisherPriority && PublisherPriority <= 255
+        && 0 <= PayloadLen)
+
+/// Olivier-style actor command union for per-subscriber egress control.
+type EgressCommand =
+    | CmdEnqueueShare of EgressQueuedMeta * BoylandShare
+    | CmdCompleteTransmit of int
+    | CmdUpdateCongestion of int * bool
+    | CmdShedOverBudget
+    | CmdDisconnect
+
+/// Outcome summary of an egress actor command step.
+type EgressStepOutcome : struct = {
+    DeliveredCount: int
+    DeliveredBytes: int
+    ShedObjects: int
+    ShedGroups: int
+    ReturnedShares: int
+    ReclaimedSlabs: int
+    LastGroupId: int
+    LastObjectId: int
+}
+    invariant (
+        0 <= DeliveredCount
+        && 0 <= DeliveredBytes
+        && 0 <= ShedObjects
+        && 0 <= ShedGroups
+        && 0 <= ReturnedShares
+        && 0 <= ReclaimedSlabs
+        && 0 <= LastGroupId
+        && 0 <= LastObjectId)
+
+/// Read-only per-subscriber egress telemetry snapshot.
+type EgressTelemetry : struct = {
+    SubscriberId: int
+    QueuedCount: int
+    InflightCount: int
+    CwndBytes: int
+    InflightBytes: int
+    IsStalled: bool
+    Disconnected: bool
+    DeliveredObjects: int
+    DeliveredBytes: int
+    DroppedObjects: int
+    DroppedGroups: int
+    ReleasedShares: int
+    CancelledInflightCount: int
+    LatestGroupSeen: int
+}
+    invariant (
+        0 <= SubscriberId
+        && 0 <= QueuedCount && QueuedCount <= 64
+        && 0 <= InflightCount && InflightCount <= 64
+        && 0 <= CwndBytes
+        && 0 <= InflightBytes
+        && 0 <= DeliveredObjects
+        && 0 <= DeliveredBytes
+        && 0 <= DroppedObjects
+        && 0 <= DroppedGroups
+        && 0 <= ReleasedShares
+        && 0 <= CancelledInflightCount
+        && 0 <= LatestGroupSeen)
+
+signature
+    type SubscriberEgressState
+
+    val canTransmitUnderCwndFlag (cwndBytes: int) (inflightBytes: int) (payloadLen: int) (stalledFlag: int) : bool
+    val canTransmitUnderCwnd (cwndBytes: int) (inflightBytes: int) (payloadLen: int) (isStalled: bool) : bool
+    val isHigherShedPriority (aGroup: int) (aPrio: int) (aSubgroup: int) (aEnqMs: int) (aObjId: int) (bGroup: int) (bPrio: int) (bSubgroup: int) (bEnqMs: int) (bObjId: int) (newestGroup: int) : bool
+    val isHigherSendPriority (aPrio: int) (aGroup: int) (aSubgroup: int) (aObjId: int) (bPrio: int) (bGroup: int) (bSubgroup: int) (bObjId: int) : bool
+
+    val createSubscriberEgress (subscriberId: int) (queueCap: int) (highWatermark: int) (cwndBytes: int) : Result<SubscriberEgressState, RelayError>
+    val createSubscriberPool (count: int) (queueCap: int) (highWatermark: int) (cwndBytes: int) : Result<SubscriberEgressState array, RelayError>
+
+    val isCongestedForPayload (st: SubscriberEgressState) (incomingPayloadLen: int) : bool
+    val countReclaimableOlderGroupShares (st: SubscriberEgressState) (incomingGroupId: int) (incomingPayloadLen: int) : int
+    val accumulateReclaimableSharesBySlab (st: SubscriberEgressState) (arena: SharedObjectArenaState) (incomingGroupId: int) (incomingPayloadLen: int) (reclaimBySlab: int array) : int
+    val shedOlderGroupsForNewGop (st: SubscriberEgressState) (arena: SharedObjectArenaState) (incomingGroupId: int) (incomingPayloadLen: int) : Result<EgressStepOutcome * SubscriberEgressState * SharedObjectArenaState, RelayError>
+    val enqueueShare (st: SubscriberEgressState) (arena: SharedObjectArenaState) (meta: EgressQueuedMeta) (share: BoylandShare) : Result<EgressStepOutcome * SubscriberEgressState * SharedObjectArenaState, RelayError>
+    val shedForCongestion (st: SubscriberEgressState) (arena: SharedObjectArenaState) : Result<EgressStepOutcome * SubscriberEgressState * SharedObjectArenaState, RelayError>
+    val pollNextTransmit (st: SubscriberEgressState) (arena: SharedObjectArenaState) : Result<Option<EgressSendAction> * SubscriberEgressState, RelayError>
+    val onTransmitComplete (st: SubscriberEgressState) (arena: SharedObjectArenaState) (sendTokenId: int) : Result<EgressStepOutcome * SubscriberEgressState * SharedObjectArenaState, RelayError>
+    val updateCongestion (st: SubscriberEgressState) (newCwndBytes: int) (isStalled: bool) : SubscriberEgressState
+    val disconnectSubscriber (st: SubscriberEgressState) (arena: SharedObjectArenaState) : Result<EgressStepOutcome * SubscriberEgressState * SharedObjectArenaState, RelayError>
+    val stepActor (st: SubscriberEgressState) (arena: SharedObjectArenaState) (cmd: EgressCommand) : Result<EgressStepOutcome * SubscriberEgressState * SharedObjectArenaState, RelayError>
+
+    val shedOlderGroupsInPlace (st: SubscriberEgressState) (arena: SharedObjectArenaState) (incomingGroupId: int) (incomingPayloadLen: int) : int
+    val enqueueFromHandleSlotInPlace (st: SubscriberEgressState) (arena: SharedObjectArenaState) (handles: HandleSlotTable) (hIdx: int) (trackAlias: int) (groupId: int) (subgroupId: int) (objectId: int) (pubPriority: int) (payloadLen: int) (enqMs: int) : int
+    val pollNextTransmitSlotInPlace (st: SubscriberEgressState) (arena: SharedObjectArenaState) : int
+    val inflightSendTokenAt (st: SubscriberEgressState) (ifSlot: int) : int
+    val inflightGroupIdAt (st: SubscriberEgressState) (ifSlot: int) : int
+    val inflightObjectIdAt (st: SubscriberEgressState) (ifSlot: int) : int
+    val inflightPayloadLenAt (st: SubscriberEgressState) (ifSlot: int) : int
+    val verifyInflightPayloadExact (st: SubscriberEgressState) (arena: SharedObjectArenaState) (ifSlot: int) (expected: ReadOnlyView<int>) (expectedLen: int) : int
+    val completeTransmitInPlace (st: SubscriberEgressState) (arena: SharedObjectArenaState) (sendTokenId: int) : int
+
+    val telemetry (st: SubscriberEgressState) : EgressTelemetry
+    val subscriberId (st: SubscriberEgressState) : int
+    val queuedCount (st: SubscriberEgressState) : int
+    val inflightCount (st: SubscriberEgressState) : int
+    val isStalled (st: SubscriberEgressState) : bool
+    val isDisconnected (st: SubscriberEgressState) : bool
+    val oldestQueuedGroup (st: SubscriberEgressState) : int
+end
+
+module SubscriberEgressActor : gradeZero =
+    let literal QSLOT_EMPTY = 0
+    let literal QSLOT_OCCUPIED = 1
+
+    let literal EM_QUEUED_CNT = 0
+    let literal EM_INFLIGHT_CNT = 1
+    let literal EM_CWND_BYTES = 2
+    let literal EM_INFLIGHT_BYTES = 3
+    let literal EM_STALLED = 4
+    let literal EM_DISCONNECTED = 5
+    let literal EM_LATEST_GROUP = 6
+    let literal EM_NEXT_SEND_TOK = 7
+    let literal EM_DELIVERED_OBJS = 8
+    let literal EM_DELIVERED_BYTES = 9
+    let literal EM_DROPPED_OBJS = 10
+    let literal EM_DROPPED_GRPS = 11
+    let literal EM_RELEASED_SHARES = 12
+    let literal EM_CANCELLED_IF = 13
+    let literal EM_LAST_RECLAIMED = 14
+    let literal EM_LAST_SHED_GRPS = 15
+    let literal EM_LEN = 16
+
+    let literal RC_ERR_INVALID_SEND_TOKEN = -12
+    let literal RC_ERR_SEND_CANCELLED = -13
+    let literal RC_ERR_QUEUE_FULL = -16
+    let literal RC_ERR_INVALID_SHARE_TOKEN = -3
+
+    /// SoA buffers for a subscriber's bounded egress queue (10 fields, single sealed ShareSlotTable).
+    type EgressQueueBuffers = {
+        QActive: int array
+        QTrackAlias: int array
+        QGroupId: int array
+        QSubgroupId: int array
+        QObjectId: int array
+        QPubPriority: int array
+        QPayloadLen: int array
+        QEnqueuedAtMs: int array
+        QSlabIdx: int array
+        QShareTbl: ShareSlotTable
+    }
+
+    /// SoA buffers for transport-owned in-flight BoylandShares awaiting QUIC transmit completion (11 fields).
+    type EgressInflightBuffers = {
+        IFActive: int array
+        IFTokenId: int array
+        IFTrackAlias: int array
+        IFGroupId: int array
+        IFSubgroupId: int array
+        IFObjectId: int array
+        IFPubPriority: int array
+        IFPayloadLen: int array
+        IFSlabIdx: int array
+        IFShareTbl: ShareSlotTable
+        IFCancelledBits: int array
+    }
+
+    /// Sealed per-subscriber Olivier actor state with preallocated Meta cells (zero per-op heap alloc).
+    type SubscriberEgressState = {
+        SubscriberId: int
+        QueueCap: int
+        HighWatermark: int
+        Meta: int array
+        Buf: EgressQueueBuffers
+        Inflight: EgressInflightBuffers
+        ScratchShare: ShareSlotTable
+    }
+        invariant (
+            0 <= SubscriberId
+            && 1 <= QueueCap && QueueCap <= 64
+            && 1 <= HighWatermark && HighWatermark <= QueueCap)
+
+    let emptyOutcome () : EgressStepOutcome =
+        let o : EgressStepOutcome = {
+            DeliveredCount = 0
+            DeliveredBytes = 0
+            ShedObjects = 0
+            ShedGroups = 0
+            ReturnedShares = 0
+            ReclaimedSlabs = 0
+            LastGroupId = 0
+            LastObjectId = 0
+        }
+        o
+
+    let nonNegInt (v: int) : int =
+        ensure (fun r -> 0 <= r)
+        if v < 0 then 0 else v
+
+    let clampPrio (v: int) : int =
+        ensure (fun r -> 0 <= r && r <= 255)
+        if v < 0 then 0
+        elif v > 255 then 255
+        else v
+
+    let clampQueue (v: int) : int =
+        ensure (fun r -> 0 <= r && r <= 64)
+        if v < 0 then 0
+        elif v > 64 then 64
+        else v
+
+    let readEm (st: SubscriberEgressState) (idx: int) : int =
+        ensure (fun r -> 0 <= r)
+        if idx >= 0 && idx < st.Meta.Length && st.Meta.[idx] >= 0 then st.Meta.[idx] else 0
+
+    let writeEm (st: SubscriberEgressState) (idx: int) (v: int) : unit =
+        if idx >= 0 && idx < st.Meta.Length then
+            st.Meta.[idx] <- if v < 0 then 0 else v
+
+    /// ProofKernel-verified QUIC congestion budget admission check (flag form: 0 = active, 1 = stalled):
+    /// exact biconditional on active AND payloadLen <= cwndBytes - inflightBytes (overflow-safe).
+    let canTransmitUnderCwndFlag (cwndBytes: int) (inflightBytes: int) (payloadLen: int) (stalledFlag: int) : bool =
+        require (0 <= cwndBytes && 0 <= inflightBytes && 0 <= payloadLen && (stalledFlag = 0 || stalledFlag = 1))
+        ensure (fun ok ->
+            (ok = true && stalledFlag = 0 && inflightBytes <= cwndBytes && payloadLen <= cwndBytes - inflightBytes)
+            || (ok = false && (stalledFlag = 1 || inflightBytes > cwndBytes || payloadLen > cwndBytes - inflightBytes)))
+        if stalledFlag = 1 then false
+        elif inflightBytes > cwndBytes then false
+        elif payloadLen > cwndBytes - inflightBytes then false
+        else true
+
+    let canTransmitUnderCwnd (cwndBytes: int) (inflightBytes: int) (payloadLen: int) (isStalled: bool) : bool =
+        require (0 <= cwndBytes && 0 <= inflightBytes && 0 <= payloadLen)
+        let flag = if isStalled then 1 else 0
+        canTransmitUnderCwndFlag cwndBytes inflightBytes payloadLen flag
+
+    /// ProofKernel-verified congestion shedding comparator (strict weak ordering per MOQT draft-10 section 6):
+    /// 1) Older groups (groupId < newestGroup) ALWAYS shed before the current live GOP window,
+    ///    ordered oldest GroupId first so stalled viewers never pin slabs past one GOP window.
+    /// 2) Higher numeric PublisherPriority (lower MoQ priority) sheds first.
+    /// 3) Tie-break by oldest SubgroupId, EnqueuedAtMs, and ObjectId.
+    let isHigherShedPriority
+        (aGroup: int) (aPrio: int) (aSubgroup: int) (aEnqMs: int) (aObjId: int)
+        (bGroup: int) (bPrio: int) (bSubgroup: int) (bEnqMs: int) (bObjId: int)
+        (newestGroup: int) : bool =
+        require (0 <= aGroup && 0 <= bGroup && 0 <= newestGroup && 0 <= aPrio && aPrio <= 255 && 0 <= bPrio && bPrio <= 255)
+        ensure (fun res ->
+            res = false || aGroup <> bGroup || aPrio <> bPrio || aSubgroup <> bSubgroup || aEnqMs <> bEnqMs || aObjId <> bObjId)
+        if aGroup < newestGroup && bGroup >= newestGroup then true
+        elif aGroup >= newestGroup && bGroup < newestGroup then false
+        elif aGroup < bGroup then true
+        elif aGroup > bGroup then false
+        elif aPrio > bPrio then true
+        elif aPrio < bPrio then false
+        elif aSubgroup < bSubgroup then true
+        elif aSubgroup > bSubgroup then false
+        elif aEnqMs < bEnqMs then true
+        elif aEnqMs > bEnqMs then false
+        elif aObjId < bObjId then true
+        else false
+
+    /// ProofKernel-verified MoQ egress send comparator:
+    /// lowest numeric PublisherPriority (highest priority) transmits first, then oldest Group/Subgroup/Object.
+    let isHigherSendPriority
+        (aPrio: int) (aGroup: int) (aSubgroup: int) (aObjId: int)
+        (bPrio: int) (bGroup: int) (bSubgroup: int) (bObjId: int) : bool =
+        require (0 <= aPrio && aPrio <= 255 && 0 <= bPrio && bPrio <= 255 && 0 <= aGroup && 0 <= bGroup)
+        ensure (fun res ->
+            res = false || aPrio <> bPrio || aGroup <> bGroup || aSubgroup <> bSubgroup || aObjId <> bObjId)
+        if aPrio < bPrio then true
+        elif aPrio > bPrio then false
+        elif aGroup < bGroup then true
+        elif aGroup > bGroup then false
+        elif aSubgroup < bSubgroup then true
+        elif aSubgroup > bSubgroup then false
+        elif aObjId < bObjId then true
+        else false
+
+    let makeEgressUnchecked (subscriberId: int) (queueCap: int) (highWatermark: int) (cwndBytes: int) : SubscriberEgressState =
+        require (0 <= subscriberId && 1 <= queueCap && queueCap <= EGRESS_MAX_QUEUE && 1 <= highWatermark && highWatermark <= queueCap && 0 <= cwndBytes)
+        let buf : EgressQueueBuffers = {
+            QActive = Array.zeroCreate queueCap
+            QTrackAlias = Array.zeroCreate queueCap
+            QGroupId = Array.zeroCreate queueCap
+            QSubgroupId = Array.zeroCreate queueCap
+            QObjectId = Array.zeroCreate queueCap
+            QPubPriority = Array.zeroCreate queueCap
+            QPayloadLen = Array.zeroCreate queueCap
+            QEnqueuedAtMs = Array.zeroCreate queueCap
+            QSlabIdx = Array.zeroCreate queueCap
+            QShareTbl = SharedObjectArena.createShareSlotTable queueCap
+        }
+        let infl : EgressInflightBuffers = {
+            IFActive = Array.zeroCreate EGRESS_MAX_INFLIGHT
+            IFTokenId = Array.zeroCreate EGRESS_MAX_INFLIGHT
+            IFTrackAlias = Array.zeroCreate EGRESS_MAX_INFLIGHT
+            IFGroupId = Array.zeroCreate EGRESS_MAX_INFLIGHT
+            IFSubgroupId = Array.zeroCreate EGRESS_MAX_INFLIGHT
+            IFObjectId = Array.zeroCreate EGRESS_MAX_INFLIGHT
+            IFPubPriority = Array.zeroCreate EGRESS_MAX_INFLIGHT
+            IFPayloadLen = Array.zeroCreate EGRESS_MAX_INFLIGHT
+            IFSlabIdx = Array.zeroCreate EGRESS_MAX_INFLIGHT
+            IFShareTbl = SharedObjectArena.createShareSlotTable EGRESS_MAX_INFLIGHT
+            IFCancelledBits = Array.zeroCreate EGRESS_CANCEL_BITSET_WORDS
+        }
+        let meta = Array.zeroCreate EM_LEN
+        meta.[EM_CWND_BYTES] <- cwndBytes
+        meta.[EM_NEXT_SEND_TOK] <- 1
+        let st : SubscriberEgressState = {
+            SubscriberId = subscriberId
+            QueueCap = queueCap
+            HighWatermark = highWatermark
+            Meta = meta
+            Buf = buf
+            Inflight = infl
+            ScratchShare = SharedObjectArena.createShareSlotTable 1
+        }
+        st
+
+    let createSubscriberEgress
+        (subscriberId: int)
+        (queueCap: int)
+        (highWatermark: int)
+        (cwndBytes: int) : Result<SubscriberEgressState, RelayError> =
+        if subscriberId < 0 || queueCap < 1 || queueCap > EGRESS_MAX_QUEUE || highWatermark < 1 || highWatermark > queueCap || cwndBytes < 0 then
+            Error InvalidConfig
+        else
+            Ok (makeEgressUnchecked subscriberId queueCap highWatermark cwndBytes)
+
+    /// Allocates a pool of `count` independent SubscriberEgressState actors with distinct queue and in-flight buffers.
+    let createSubscriberPool
+        (count: int)
+        (queueCap: int)
+        (highWatermark: int)
+        (cwndBytes: int) : Result<SubscriberEgressState array, RelayError> =
+        if count < 1 || count > 512 || queueCap < 1 || queueCap > EGRESS_MAX_QUEUE || highWatermark < 1 || highWatermark > queueCap || cwndBytes < 0 then
+            Error InvalidConfig
+        else
+            let first = makeEgressUnchecked 0 queueCap highWatermark cwndBytes
+            let pool = Array.create count first
+            let mutable i = 1
+            while i < count do
+                invariant (1 <= i && i <= count)
+                decreases (count - i)
+                pool.[i] <- makeEgressUnchecked i queueCap highWatermark cwndBytes
+                i <- i + 1
+            Ok pool
+
+    /// Returns true if any queued object cannot fit within the subscriber's remaining QUIC cwnd
+    /// (catches positive-but-insufficient congestion windows per B7).
+    let hasBlockedQueuedObject (st: SubscriberEgressState) : bool =
+        let cap = st.QueueCap
+        let cwnd = readEm st EM_CWND_BYTES
+        let ifBytes = readEm st EM_INFLIGHT_BYTES
+        let stalled = readEm st EM_STALLED = 1
+        let mutable blocked = false
+        let mutable i = 0
+        while i < cap && i < st.Buf.QActive.Length && i < st.Buf.QPayloadLen.Length && not blocked do
+            invariant (0 <= i && i <= cap)
+            decreases (cap - i)
+            if st.Buf.QActive.[i] = QSLOT_OCCUPIED then
+                let pLen = nonNegInt st.Buf.QPayloadLen.[i]
+                if not (canTransmitUnderCwnd cwnd ifBytes pLen stalled) then
+                    blocked <- true
+            i <- i + 1
+        blocked
+
+    /// True iff subscriber is stalled, over watermark, has a blocked queued object, OR cannot fit
+    /// `incomingPayloadLen` inside its remaining congestion window (CwndBytes - InflightBytes).
+    let isCongestedForPayload (st: SubscriberEgressState) (incomingPayloadLen: int) : bool =
+        let pLen = nonNegInt incomingPayloadLen
+        let cwnd = readEm st EM_CWND_BYTES
+        let ifBytes = readEm st EM_INFLIGHT_BYTES
+        let qCnt = readEm st EM_QUEUED_CNT
+        let stalled = readEm st EM_STALLED = 1
+        stalled
+        || ifBytes >= cwnd
+        || not (canTransmitUnderCwnd cwnd ifBytes pLen stalled)
+        || qCnt >= st.HighWatermark
+        || hasBlockedQueuedObject st
+
+    /// Pure preflight count of older-group shares (queued AND in-flight, B7) that shedOlderGroupsForNewGop
+    /// will release (ZERO mutation).
+    let countReclaimableOlderGroupShares
+        (st: SubscriberEgressState)
+        (incomingGroupId: int)
+        (incomingPayloadLen: int) : int =
+        ensure (fun r -> 0 <= r)
+        let qCnt = readEm st EM_QUEUED_CNT
+        let ifCnt = readEm st EM_INFLIGHT_CNT
+        if readEm st EM_DISCONNECTED = 1 || (qCnt = 0 && ifCnt = 0) then
+            0
+        elif not (isCongestedForPayload st incomingPayloadLen) then
+            0
+        else
+            let latG = readEm st EM_LATEST_GROUP
+            let targetG = if incomingGroupId > latG then incomingGroupId else latG
+            let cap = st.QueueCap
+            let mutable cnt = 0
+            let mutable i = 0
+            while i < cap && i < st.Buf.QActive.Length && i < st.Buf.QGroupId.Length do
+                invariant (0 <= i && i <= cap)
+                decreases (cap - i)
+                if st.Buf.QActive.[i] = QSLOT_OCCUPIED && st.Buf.QGroupId.[i] < targetG then
+                    cnt <- cnt + 1
+                i <- i + 1
+            let mutable j = 0
+            while j < EGRESS_MAX_INFLIGHT && j < st.Inflight.IFActive.Length && j < st.Inflight.IFGroupId.Length do
+                invariant (0 <= j && j <= EGRESS_MAX_INFLIGHT)
+                decreases (EGRESS_MAX_INFLIGHT - j)
+                if st.Inflight.IFActive.[j] = QSLOT_OCCUPIED && st.Inflight.IFGroupId.[j] < targetG then
+                    cnt <- cnt + 1
+                j <- j + 1
+            nonNegInt cnt
+
+    /// Pure zero-alloc preflight per-slab accumulation of older-group shares (queued AND in-flight, B5 + B7)
+    /// that shedOlderGroupsForNewGop will release from `arena` for this subscriber.
+    let accumulateReclaimableSharesBySlab
+        (st: SubscriberEgressState)
+        (arena: SharedObjectArenaState)
+        (incomingGroupId: int)
+        (incomingPayloadLen: int)
+        (reclaimBySlab: int array) : int =
+        ensure (fun r -> 0 <= r)
+        let qCnt = readEm st EM_QUEUED_CNT
+        let ifCnt = readEm st EM_INFLIGHT_CNT
+        if readEm st EM_DISCONNECTED = 1 || (qCnt = 0 && ifCnt = 0) then
+            0
+        elif not (isCongestedForPayload st incomingPayloadLen) then
+            0
+        else
+            let latG = readEm st EM_LATEST_GROUP
+            let targetG = if incomingGroupId > latG then incomingGroupId else latG
+            let cap = st.QueueCap
+            let mutable cnt = 0
+            let mutable i = 0
+            while i < cap && i < st.Buf.QActive.Length && i < st.Buf.QGroupId.Length do
+                invariant (0 <= i && i <= cap)
+                decreases (cap - i)
+                if st.Buf.QActive.[i] = QSLOT_OCCUPIED && st.Buf.QGroupId.[i] < targetG then
+                    if SharedObjectArena.isShareSlotLiveForSlab arena st.Buf.QShareTbl i then
+                        let sIdx = SharedObjectArena.shareSlotSlabIdx st.Buf.QShareTbl i
+                        if sIdx >= 0 && sIdx < reclaimBySlab.Length then
+                            reclaimBySlab.[sIdx] <- reclaimBySlab.[sIdx] + 1
+                        cnt <- cnt + 1
+                i <- i + 1
+            let mutable j = 0
+            while j < EGRESS_MAX_INFLIGHT && j < st.Inflight.IFActive.Length && j < st.Inflight.IFGroupId.Length do
+                invariant (0 <= j && j <= EGRESS_MAX_INFLIGHT)
+                decreases (EGRESS_MAX_INFLIGHT - j)
+                if st.Inflight.IFActive.[j] = QSLOT_OCCUPIED && st.Inflight.IFGroupId.[j] < targetG then
+                    if SharedObjectArena.isShareSlotLiveForSlab arena st.Inflight.IFShareTbl j then
+                        let sIdx = SharedObjectArena.shareSlotSlabIdx st.Inflight.IFShareTbl j
+                        if sIdx >= 0 && sIdx < reclaimBySlab.Length then
+                            reclaimBySlab.[sIdx] <- reclaimBySlab.[sIdx] + 1
+                        cnt <- cnt + 1
+                j <- j + 1
+            nonNegInt cnt
+
+    /// Records `sendTokenId` in the lossless O(1) cancelled-token bitset (B7: zero eviction
+    /// across the entire permitted token lifetime [1 .. EGRESS_MAX_SEND_TOKEN]).
+    let markCancelledSendToken (st: SubscriberEgressState) (sendTokenId: int) : unit =
+        if sendTokenId >= 1 && sendTokenId <= EGRESS_MAX_SEND_TOKEN then
+            let zeroIdx = sendTokenId - 1
+            let wordIdx = zeroIdx / EGRESS_CANCEL_BITS_PER_WORD
+            let bitIdx = zeroIdx % EGRESS_CANCEL_BITS_PER_WORD
+            if wordIdx >= 0 && wordIdx < st.Inflight.IFCancelledBits.Length && bitIdx >= 0 && bitIdx < EGRESS_CANCEL_BITS_PER_WORD then
+                let mask = 1 <<< bitIdx
+                st.Inflight.IFCancelledBits.[wordIdx] <- st.Inflight.IFCancelledBits.[wordIdx] ||| mask
+
+    /// True iff `sendTokenId` was previously cancelled/expired due to stall or disconnect (B7).
+    let isCancelledSendToken (st: SubscriberEgressState) (sendTokenId: int) : bool =
+        if sendTokenId < 1 || sendTokenId > EGRESS_MAX_SEND_TOKEN then
+            false
+        else
+            let zeroIdx = sendTokenId - 1
+            let wordIdx = zeroIdx / EGRESS_CANCEL_BITS_PER_WORD
+            let bitIdx = zeroIdx % EGRESS_CANCEL_BITS_PER_WORD
+            if wordIdx >= 0 && wordIdx < st.Inflight.IFCancelledBits.Length && bitIdx >= 0 && bitIdx < EGRESS_CANCEL_BITS_PER_WORD then
+                let mask = 1 <<< bitIdx
+                (st.Inflight.IFCancelledBits.[wordIdx] &&& mask) <> 0
+            else
+                false
+
+    /// Zero-alloc in-place drop of a single occupied queue slot.
+    /// Returns 1 (slab reclaimed), 0 (not reclaimed), or < 0 error code.
+    let dropSingleSlotInPlace (st: SubscriberEgressState) (arena: SharedObjectArenaState) (slotIdx: int) : int =
+        let qCnt = readEm st EM_QUEUED_CNT
+        if slotIdx < 0 || slotIdx >= st.QueueCap || slotIdx >= st.Buf.QActive.Length || qCnt <= 0 then
+            RC_ERR_QUEUE_FULL
+        elif st.Buf.QActive.[slotIdx] <> QSLOT_OCCUPIED then
+            RC_ERR_INVALID_SHARE_TOKEN
+        else
+            let rc = SharedObjectArena.releaseShareSlot arena st.Buf.QShareTbl slotIdx
+            if rc < 0 then
+                rc
+            else
+                st.Buf.QActive.[slotIdx] <- QSLOT_EMPTY
+                SharedObjectArena.clearShareSlot st.Buf.QShareTbl slotIdx
+                if slotIdx < st.Buf.QPayloadLen.Length then
+                    st.Buf.QPayloadLen.[slotIdx] <- 0
+                writeEm st EM_QUEUED_CNT (qCnt - 1)
+                writeEm st EM_DROPPED_OBJS (readEm st EM_DROPPED_OBJS + 1)
+                writeEm st EM_RELEASED_SHARES (readEm st EM_RELEASED_SHARES + 1)
+                rc
+
+    /// Zero-alloc in-place cancellation/expiry of a single occupied in-flight transmission slot (B7):
+    /// immediately releases its BoylandShare back to SharedObjectArena, decrements InflightCount and
+    /// InflightBytes, records its SendTokenId in the lossless IFCancelledBits bitset so late
+    /// onTransmitComplete fails cleanly with SendCancelled (zero eviction, zero double-release),
+    /// and increments CancelledInflightCount + DroppedObjects.
+    let cancelSingleInflightSlotInPlace (st: SubscriberEgressState) (arena: SharedObjectArenaState) (ifSlot: int) : int =
+        let ifCnt = readEm st EM_INFLIGHT_CNT
+        if ifSlot < 0 || ifSlot >= EGRESS_MAX_INFLIGHT
+            || ifSlot >= st.Inflight.IFActive.Length
+            || ifSlot >= st.Inflight.IFTokenId.Length
+            || ifSlot >= st.Inflight.IFPayloadLen.Length
+            || ifSlot >= st.Inflight.IFSlabIdx.Length
+            || ifCnt <= 0 then
+            RC_ERR_INVALID_SEND_TOKEN
+        elif st.Inflight.IFActive.[ifSlot] <> QSLOT_OCCUPIED then
+            RC_ERR_INVALID_SEND_TOKEN
+        else
+            let tokId = st.Inflight.IFTokenId.[ifSlot]
+            let payLen = nonNegInt st.Inflight.IFPayloadLen.[ifSlot]
+            let rc = SharedObjectArena.releaseShareSlot arena st.Inflight.IFShareTbl ifSlot
+            if rc < 0 then
+                rc
+            else
+                let cancelCnt = readEm st EM_CANCELLED_IF
+                markCancelledSendToken st tokId
+                st.Inflight.IFActive.[ifSlot] <- QSLOT_EMPTY
+                st.Inflight.IFTokenId.[ifSlot] <- 0
+                st.Inflight.IFPayloadLen.[ifSlot] <- 0
+                st.Inflight.IFSlabIdx.[ifSlot] <- 0
+                SharedObjectArena.clearShareSlot st.Inflight.IFShareTbl ifSlot
+                let curIfBytes = readEm st EM_INFLIGHT_BYTES
+                let nextIfBytes = if payLen >= curIfBytes then 0 else curIfBytes - payLen
+                writeEm st EM_INFLIGHT_CNT (ifCnt - 1)
+                writeEm st EM_INFLIGHT_BYTES nextIfBytes
+                writeEm st EM_DROPPED_OBJS (readEm st EM_DROPPED_OBJS + 1)
+                writeEm st EM_RELEASED_SHARES (readEm st EM_RELEASED_SHARES + 1)
+                writeEm st EM_CANCELLED_IF (cancelCnt + 1)
+                rc
+
+    /// Finds the worst queued victim slot according to isHigherShedPriority.
+    /// Returns -1 if the queue is empty.
+    let findWorstQueuedVictim (st: SubscriberEgressState) (newestG: int) : int =
+        let cap = st.QueueCap
+        let curLatestG = nonNegInt newestG
+        let mutable victim = -1
+        let mutable vGroup = 0
+        let mutable vPrio = 0
+        let mutable vSubgroup = 0
+        let mutable vEnqMs = 0
+        let mutable vObjId = 0
+        let mutable k = 0
+        while k < cap
+            && k < st.Buf.QActive.Length
+            && k < st.Buf.QGroupId.Length
+            && k < st.Buf.QPubPriority.Length
+            && k < st.Buf.QSubgroupId.Length
+            && k < st.Buf.QEnqueuedAtMs.Length
+            && k < st.Buf.QObjectId.Length do
+            invariant (0 <= k && k <= cap && 0 <= vGroup && 0 <= vPrio && vPrio <= 255)
+            decreases (cap - k)
+            if st.Buf.QActive.[k] = QSLOT_OCCUPIED then
+                let cg = st.Buf.QGroupId.[k]
+                let cp = st.Buf.QPubPriority.[k]
+                let csg = st.Buf.QSubgroupId.[k]
+                let cms = st.Buf.QEnqueuedAtMs.[k]
+                let coid = st.Buf.QObjectId.[k]
+                if cg >= 0 && cp >= 0 && cp <= 255 then
+                    if victim = -1 then
+                        victim <- k
+                        vGroup <- cg
+                        vPrio <- cp
+                        vSubgroup <- csg
+                        vEnqMs <- cms
+                        vObjId <- coid
+                    elif isHigherShedPriority cg cp csg cms coid vGroup vPrio vSubgroup vEnqMs vObjId curLatestG then
+                        victim <- k
+                        vGroup <- cg
+                        vPrio <- cp
+                        vSubgroup <- csg
+                        vEnqMs <- cms
+                        vObjId <- coid
+            k <- k + 1
+        victim
+
+    /// Zero-alloc internal Phase 1 helper (B7): sheds EVERY queued AND in-flight group strictly older than
+    /// `newestG`, one full group at a time (oldest group first), releasing every BoylandShare immediately.
+    /// Stores reclaimed slab count in EM_LAST_RECLAIMED and shed group count in EM_LAST_SHED_GRPS.
+    /// Returns shed object count >= 0, or < 0 error code.
+    let shedAllOlderGroupsInPlace
+        (st: SubscriberEgressState)
+        (arena: SharedObjectArenaState)
+        (newestG: int) : int =
+        let cap = st.QueueCap
+        let maxPass = cap + EGRESS_MAX_INFLIGHT
+        let mutable shedObjs = 0
+        let mutable shedGrps = 0
+        let mutable reclaimed = 0
+        let mutable errCode = 0
+        let mutable pass = 0
+        let mutable keepSheddingGroups = true
+        while pass < maxPass && keepSheddingGroups && (readEm st EM_QUEUED_CNT > 0 || readEm st EM_INFLIGHT_CNT > 0) && errCode = 0 do
+            invariant (0 <= pass && pass <= maxPass)
+            decreases (maxPass - pass)
+            let mutable foundOlder = false
+            let mutable oldestG = newestG
+            let mutable i = 0
+            while i < cap && i < st.Buf.QActive.Length && i < st.Buf.QGroupId.Length do
+                invariant (0 <= i && i <= cap)
+                decreases (cap - i)
+                if st.Buf.QActive.[i] = QSLOT_OCCUPIED then
+                    let g = st.Buf.QGroupId.[i]
+                    if g < newestG then
+                        if not foundOlder || g < oldestG then
+                            foundOlder <- true
+                            oldestG <- g
+                i <- i + 1
+            let mutable fi = 0
+            while fi < EGRESS_MAX_INFLIGHT && fi < st.Inflight.IFActive.Length && fi < st.Inflight.IFGroupId.Length do
+                invariant (0 <= fi && fi <= EGRESS_MAX_INFLIGHT)
+                decreases (EGRESS_MAX_INFLIGHT - fi)
+                if st.Inflight.IFActive.[fi] = QSLOT_OCCUPIED then
+                    let g = st.Inflight.IFGroupId.[fi]
+                    if g < newestG then
+                        if not foundOlder || g < oldestG then
+                            foundOlder <- true
+                            oldestG <- g
+                fi <- fi + 1
+            if not foundOlder then
+                keepSheddingGroups <- false
+            else
+                let mutable droppedInThisGroup = 0
+                let mutable j = 0
+                while j < cap && j < st.Buf.QActive.Length && j < st.Buf.QGroupId.Length && errCode = 0 do
+                    invariant (0 <= j && j <= cap)
+                    decreases (cap - j)
+                    if st.Buf.QActive.[j] = QSLOT_OCCUPIED && st.Buf.QGroupId.[j] = oldestG then
+                        let rc = dropSingleSlotInPlace st arena j
+                        if rc < 0 then
+                            errCode <- rc
+                        else
+                            shedObjs <- shedObjs + 1
+                            droppedInThisGroup <- droppedInThisGroup + 1
+                            if rc = 1 then reclaimed <- reclaimed + 1
+                    j <- j + 1
+                let mutable fj = 0
+                while fj < EGRESS_MAX_INFLIGHT && fj < st.Inflight.IFActive.Length && fj < st.Inflight.IFGroupId.Length && errCode = 0 do
+                    invariant (0 <= fj && fj <= EGRESS_MAX_INFLIGHT)
+                    decreases (EGRESS_MAX_INFLIGHT - fj)
+                    if st.Inflight.IFActive.[fj] = QSLOT_OCCUPIED && st.Inflight.IFGroupId.[fj] = oldestG then
+                        let rc = cancelSingleInflightSlotInPlace st arena fj
+                        if rc < 0 then
+                            errCode <- rc
+                        else
+                            shedObjs <- shedObjs + 1
+                            droppedInThisGroup <- droppedInThisGroup + 1
+                            if rc = 1 then reclaimed <- reclaimed + 1
+                    fj <- fj + 1
+                if droppedInThisGroup > 0 && errCode = 0 then
+                    shedGrps <- shedGrps + 1
+                    writeEm st EM_DROPPED_GRPS (readEm st EM_DROPPED_GRPS + 1)
+            pass <- pass + 1
+        writeEm st EM_LAST_RECLAIMED reclaimed
+        writeEm st EM_LAST_SHED_GRPS shedGrps
+        if errCode < 0 then errCode else nonNegInt shedObjs
+
+    /// Zero-alloc pre-allocation GOP shedding (B7): sheds queued AND cancels stalled in-flight
+    /// older groups (< incomingGroupId) BEFORE slab allocation. Returns shed object count >= 0 or < 0 error.
+    let shedOlderGroupsInPlace
+        (st: SubscriberEgressState)
+        (arena: SharedObjectArenaState)
+        (incomingGroupId: int)
+        (incomingPayloadLen: int) : int =
+        writeEm st EM_LAST_RECLAIMED 0
+        writeEm st EM_LAST_SHED_GRPS 0
+        if readEm st EM_DISCONNECTED = 1 then
+            0
+        else
+            let curLat = readEm st EM_LATEST_GROUP
+            let nextLatest = if incomingGroupId > curLat then incomingGroupId else curLat
+            writeEm st EM_LATEST_GROUP nextLatest
+            if (readEm st EM_QUEUED_CNT > 0 || readEm st EM_INFLIGHT_CNT > 0) && isCongestedForPayload st incomingPayloadLen then
+                shedAllOlderGroupsInPlace st arena (nonNegInt nextLatest)
+            else
+                0
+
+    /// Pre-allocation GOP shedding (Result wrapper).
+    let shedOlderGroupsForNewGop
+        (st: SubscriberEgressState)
+        (arena: SharedObjectArenaState)
+        (incomingGroupId: int)
+        (incomingPayloadLen: int) : Result<EgressStepOutcome * SubscriberEgressState * SharedObjectArenaState, RelayError> =
+        let rc = shedOlderGroupsInPlace st arena incomingGroupId incomingPayloadLen
+        if rc < 0 then
+            Error (SharedObjectArena.relayErrorFromCode rc)
+        else
+            let out : EgressStepOutcome = {
+                DeliveredCount = 0
+                DeliveredBytes = 0
+                ShedObjects = nonNegInt rc
+                ShedGroups = readEm st EM_LAST_SHED_GRPS
+                ReturnedShares = nonNegInt rc
+                ReclaimedSlabs = readEm st EM_LAST_RECLAIMED
+                LastGroupId = readEm st EM_LATEST_GROUP
+                LastObjectId = 0
+            }
+            Ok (out, st, arena)
+
+    /// Deterministically sheds older groups (GroupId < LatestGroupSeen, queued and in-flight) when congested
+    /// and, if still above HighWatermark, sheds lowest-priority queued objects down to HighWatermark.
+    let shedForCongestion
+        (st: SubscriberEgressState)
+        (arena: SharedObjectArenaState) : Result<EgressStepOutcome * SubscriberEgressState * SharedObjectArenaState, RelayError> =
+        let cap = st.QueueCap
+        let newestG = readEm st EM_LATEST_GROUP
+        let congested = isCongestedForPayload st 0
+        let p1Rc =
+            if congested && (readEm st EM_QUEUED_CNT > 0 || readEm st EM_INFLIGHT_CNT > 0) then
+                shedAllOlderGroupsInPlace st arena newestG
+            else
+                writeEm st EM_LAST_RECLAIMED 0
+                writeEm st EM_LAST_SHED_GRPS 0
+                0
+        if p1Rc < 0 then
+            Error (SharedObjectArena.relayErrorFromCode p1Rc)
+        else
+            let mutable shedObjs = nonNegInt p1Rc
+            let mutable reclaimed = readEm st EM_LAST_RECLAIMED
+            let shedGrps = readEm st EM_LAST_SHED_GRPS
+            let mutable errCode = 0
+            if readEm st EM_QUEUED_CNT > st.HighWatermark then
+                let mutable iter = 0
+                let mutable keepTrim = true
+                while iter < cap && keepTrim && readEm st EM_QUEUED_CNT > st.HighWatermark && readEm st EM_QUEUED_CNT > 0 && errCode = 0 do
+                    invariant (0 <= iter && iter <= cap)
+                    decreases (cap - iter)
+                    let victim = findWorstQueuedVictim st (readEm st EM_LATEST_GROUP)
+                    if victim = -1 then
+                        keepTrim <- false
+                    else
+                        let rc = dropSingleSlotInPlace st arena victim
+                        if rc < 0 then errCode <- rc
+                        else
+                            shedObjs <- shedObjs + 1
+                            if rc = 1 then reclaimed <- reclaimed + 1
+                    iter <- iter + 1
+            if errCode < 0 then
+                Error (SharedObjectArena.relayErrorFromCode errCode)
+            else
+                let out : EgressStepOutcome = {
+                    DeliveredCount = 0
+                    DeliveredBytes = 0
+                    ShedObjects = nonNegInt shedObjs
+                    ShedGroups = nonNegInt shedGrps
+                    ReturnedShares = nonNegInt shedObjs
+                    ReclaimedSlabs = nonNegInt reclaimed
+                    LastGroupId = readEm st EM_LATEST_GROUP
+                    LastObjectId = 0
+                }
+                Ok (out, st, arena)
+
+    /// Core zero-alloc enqueue implementation taking an incoming share already staged in `st.ScratchShare.[0]`.
+    /// Sets EM_LAST_RECLAIMED and EM_LAST_SHED_GRPS; returns total shed objects >= 0 or < 0 error code.
+    let enqueueStagedShareInPlace
+        (st: SubscriberEgressState)
+        (arena: SharedObjectArenaState)
+        (trackAlias: int)
+        (groupId: int)
+        (subgroupId: int)
+        (objectId: int)
+        (pubPriority: int)
+        (payloadLen: int)
+        (enqMs: int)
+        (slabIdx: int) : int =
+        writeEm st EM_LAST_RECLAIMED 0
+        writeEm st EM_LAST_SHED_GRPS 0
+        let safeG = nonNegInt groupId
+        let safePrio = clampPrio pubPriority
+        let safePayLen = nonNegInt payloadLen
+        if readEm st EM_DISCONNECTED = 1 then
+            let rc = SharedObjectArena.releaseShareSlot arena st.ScratchShare 0
+            SharedObjectArena.clearShareSlot st.ScratchShare 0
+            if rc < 0 then rc
+            else
+                writeEm st EM_DROPPED_OBJS (readEm st EM_DROPPED_OBJS + 1)
+                writeEm st EM_RELEASED_SHARES (readEm st EM_RELEASED_SHARES + 1)
+                writeEm st EM_LAST_RECLAIMED (if rc = 1 then 1 else 0)
+                1
+        else
+            let curLat = readEm st EM_LATEST_GROUP
+            let nextLatest = if safeG > curLat then safeG else curLat
+            writeEm st EM_LATEST_GROUP nextLatest
+            let congested = isCongestedForPayload st safePayLen || readEm st EM_QUEUED_CNT >= st.QueueCap
+            if congested && safeG < nextLatest then
+                let rc = SharedObjectArena.releaseShareSlot arena st.ScratchShare 0
+                SharedObjectArena.clearShareSlot st.ScratchShare 0
+                if rc < 0 then rc
+                else
+                    writeEm st EM_DROPPED_OBJS (readEm st EM_DROPPED_OBJS + 1)
+                    writeEm st EM_RELEASED_SHARES (readEm st EM_RELEASED_SHARES + 1)
+                    writeEm st EM_LAST_RECLAIMED (if rc = 1 then 1 else 0)
+                    1
+            else
+                let p1Rc =
+                    if congested && (readEm st EM_QUEUED_CNT > 0 || readEm st EM_INFLIGHT_CNT > 0) then
+                        shedAllOlderGroupsInPlace st arena (nonNegInt nextLatest)
+                    else
+                        0
+                if p1Rc < 0 then
+                    p1Rc
+                else
+                    let mutable shedObjs = nonNegInt p1Rc
+                    let mutable reclaimed = readEm st EM_LAST_RECLAIMED
+                    let shedGrps = readEm st EM_LAST_SHED_GRPS
+                    let mutable errCode = 0
+                    let mutable shedIncoming = false
+                    let cap = st.QueueCap
+
+                    if readEm st EM_QUEUED_CNT > st.HighWatermark then
+                        let mutable trimIter = 0
+                        let mutable keepTrim = true
+                        while trimIter < cap && keepTrim && readEm st EM_QUEUED_CNT > st.HighWatermark && readEm st EM_QUEUED_CNT > 0 && errCode = 0 do
+                            invariant (0 <= trimIter && trimIter <= cap)
+                            decreases (cap - trimIter)
+                            let v = findWorstQueuedVictim st (readEm st EM_LATEST_GROUP)
+                            if v = -1 then
+                                keepTrim <- false
+                            else
+                                let rc = dropSingleSlotInPlace st arena v
+                                if rc < 0 then errCode <- rc
+                                else
+                                    shedObjs <- shedObjs + 1
+                                    if rc = 1 then reclaimed <- reclaimed + 1
+                            trimIter <- trimIter + 1
+
+                    // Phase 2 (B6): At HighWatermark or QueueCap, compare incoming candidate against worst queued victim!
+                    if errCode = 0 && (readEm st EM_QUEUED_CNT >= st.HighWatermark || readEm st EM_QUEUED_CNT >= cap) then
+                        let victim = findWorstQueuedVictim st (readEm st EM_LATEST_GROUP)
+                        if victim = -1
+                            || victim >= st.Buf.QGroupId.Length
+                            || victim >= st.Buf.QPubPriority.Length
+                            || victim >= st.Buf.QSubgroupId.Length
+                            || victim >= st.Buf.QEnqueuedAtMs.Length
+                            || victim >= st.Buf.QObjectId.Length then
+                            shedIncoming <- true
+                        else
+                            let vGroup = nonNegInt st.Buf.QGroupId.[victim]
+                            let vPrio = clampPrio st.Buf.QPubPriority.[victim]
+                            let vSub = st.Buf.QSubgroupId.[victim]
+                            let vEnq = st.Buf.QEnqueuedAtMs.[victim]
+                            let vObj = st.Buf.QObjectId.[victim]
+                            let curLatNow = readEm st EM_LATEST_GROUP
+                            let victimWorseThanIncoming =
+                                isHigherShedPriority
+                                    vGroup vPrio vSub vEnq vObj
+                                    safeG safePrio subgroupId enqMs objectId
+                                    curLatNow
+                            if victimWorseThanIncoming then
+                                let rc = dropSingleSlotInPlace st arena victim
+                                if rc < 0 then errCode <- rc
+                                else
+                                    shedObjs <- shedObjs + 1
+                                    if rc = 1 then reclaimed <- reclaimed + 1
+                            else
+                                shedIncoming <- true
+
+                    if errCode < 0 then
+                        errCode
+                    elif shedIncoming then
+                        let rc = SharedObjectArena.releaseShareSlot arena st.ScratchShare 0
+                        SharedObjectArena.clearShareSlot st.ScratchShare 0
+                        if rc < 0 then rc
+                        else
+                            writeEm st EM_DROPPED_OBJS (readEm st EM_DROPPED_OBJS + 1)
+                            writeEm st EM_RELEASED_SHARES (readEm st EM_RELEASED_SHARES + 1)
+                            if rc = 1 then reclaimed <- reclaimed + 1
+                            writeEm st EM_LAST_RECLAIMED reclaimed
+                            writeEm st EM_LAST_SHED_GRPS shedGrps
+                            shedObjs + 1
+                    else
+                        let mutable freeSlot = -1
+                        let mutable i = 0
+                        while i < cap && i < st.Buf.QActive.Length && freeSlot = -1 do
+                            invariant (0 <= i && i <= cap)
+                            decreases (cap - i)
+                            if st.Buf.QActive.[i] = QSLOT_EMPTY then
+                                freeSlot <- i
+                            i <- i + 1
+                        if freeSlot = -1 || readEm st EM_QUEUED_CNT >= cap then
+                            let rc = SharedObjectArena.releaseShareSlot arena st.ScratchShare 0
+                            SharedObjectArena.clearShareSlot st.ScratchShare 0
+                            if rc < 0 then rc
+                            else
+                                writeEm st EM_DROPPED_OBJS (readEm st EM_DROPPED_OBJS + 1)
+                                writeEm st EM_RELEASED_SHARES (readEm st EM_RELEASED_SHARES + 1)
+                                if rc = 1 then reclaimed <- reclaimed + 1
+                                writeEm st EM_LAST_RECLAIMED reclaimed
+                                writeEm st EM_LAST_SHED_GRPS shedGrps
+                                shedObjs + 1
+                        elif freeSlot < st.Buf.QTrackAlias.Length
+                            && freeSlot < st.Buf.QGroupId.Length
+                            && freeSlot < st.Buf.QSubgroupId.Length
+                            && freeSlot < st.Buf.QObjectId.Length
+                            && freeSlot < st.Buf.QPubPriority.Length
+                            && freeSlot < st.Buf.QPayloadLen.Length
+                            && freeSlot < st.Buf.QEnqueuedAtMs.Length
+                            && freeSlot < st.Buf.QSlabIdx.Length then
+                            st.Buf.QActive.[freeSlot] <- QSLOT_OCCUPIED
+                            st.Buf.QTrackAlias.[freeSlot] <- trackAlias
+                            st.Buf.QGroupId.[freeSlot] <- safeG
+                            st.Buf.QSubgroupId.[freeSlot] <- subgroupId
+                            st.Buf.QObjectId.[freeSlot] <- objectId
+                            st.Buf.QPubPriority.[freeSlot] <- safePrio
+                            st.Buf.QPayloadLen.[freeSlot] <- safePayLen
+                            st.Buf.QEnqueuedAtMs.[freeSlot] <- enqMs
+                            st.Buf.QSlabIdx.[freeSlot] <- slabIdx
+                            SharedObjectArena.moveShareSlot st.ScratchShare 0 st.Buf.QShareTbl freeSlot
+                            writeEm st EM_QUEUED_CNT (readEm st EM_QUEUED_CNT + 1)
+                            writeEm st EM_LAST_RECLAIMED reclaimed
+                            writeEm st EM_LAST_SHED_GRPS shedGrps
+                            nonNegInt shedObjs
+                        else
+                            RC_ERR_QUEUE_FULL
+
+    /// Zero-alloc split + enqueue directly from a sealed HandleSlotTable entry into this subscriber's queue.
+    /// Returns shed count >= 0, or < 0 error code.
+    let enqueueFromHandleSlotInPlace
+        (st: SubscriberEgressState)
+        (arena: SharedObjectArenaState)
+        (handles: HandleSlotTable)
+        (hIdx: int)
+        (trackAlias: int)
+        (groupId: int)
+        (subgroupId: int)
+        (objectId: int)
+        (pubPriority: int)
+        (payloadLen: int)
+        (enqMs: int) : int =
+        let splitRc = SharedObjectArena.splitHandleSlotToShareSlot arena handles hIdx DEFAULT_SHARE_FRAC st.ScratchShare 0
+        if splitRc < 0 then
+            splitRc
+        else
+            let sIdx = SharedObjectArena.handleSlotSlabIdx handles hIdx
+            enqueueStagedShareInPlace st arena trackAlias groupId subgroupId objectId pubPriority payloadLen enqMs sIdx
+
+    /// Enqueues a zero-copy BoylandShare into a subscriber's egress queue under MOQT draft-10 section 6 (B6, B7).
+    let enqueueShare
+        (st: SubscriberEgressState)
+        (arena: SharedObjectArenaState)
+        (meta: EgressQueuedMeta)
+        (share: BoylandShare) : Result<EgressStepOutcome * SubscriberEgressState * SharedObjectArenaState, RelayError> =
+        SharedObjectArena.storeShareIntoSlot st.ScratchShare 0 share
+        let rc = enqueueStagedShareInPlace st arena meta.TrackAlias meta.GroupId meta.SubgroupId meta.ObjectId meta.PublisherPriority meta.PayloadLen meta.EnqueuedAtMs meta.SlabIdx
+        if rc < 0 then
+            SharedObjectArena.clearShareSlot st.ScratchShare 0
+            Error (SharedObjectArena.relayErrorFromCode rc)
+        else
+            let out : EgressStepOutcome = {
+                DeliveredCount = 0
+                DeliveredBytes = 0
+                ShedObjects = nonNegInt rc
+                ShedGroups = readEm st EM_LAST_SHED_GRPS
+                ReturnedShares = nonNegInt rc
+                ReclaimedSlabs = readEm st EM_LAST_RECLAIMED
+                LastGroupId = meta.GroupId
+                LastObjectId = meta.ObjectId
+            }
+            Ok (out, st, arena)
+
+    /// Zero-alloc Stage 1 of explicit sans-IO transport ownership (B4):
+    /// Moves the highest send-priority queued BoylandShare that fits inside the subscriber's QUIC
+    /// congestion window into the actor's in-flight transport table WITHOUT releasing the share.
+    /// Returns `ifSlot` (0 .. EGRESS_MAX_INFLIGHT - 1) on transmit handoff, `-1` if nothing ready,
+    /// or `<= -2` on error.
+    let pollNextTransmitSlotInPlace
+        (st: SubscriberEgressState)
+        (arena: SharedObjectArenaState) : int =
+        let qCnt = readEm st EM_QUEUED_CNT
+        let ifCnt = readEm st EM_INFLIGHT_CNT
+        let stalled = readEm st EM_STALLED = 1
+        if readEm st EM_DISCONNECTED = 1 || stalled || qCnt = 0 || ifCnt >= EGRESS_MAX_INFLIGHT then
+            -1
+        else
+            let cap = st.QueueCap
+            let mutable bestIdx = -1
+            let mutable bPrio = 255
+            let mutable bGroup = 0
+            let mutable bSub = 0
+            let mutable bObj = 0
+            let mutable k = 0
+            while k < cap
+                && k < st.Buf.QActive.Length
+                && k < st.Buf.QPubPriority.Length
+                && k < st.Buf.QGroupId.Length
+                && k < st.Buf.QSubgroupId.Length
+                && k < st.Buf.QObjectId.Length do
+                invariant (0 <= k && k <= cap && 0 <= bPrio && bPrio <= 255 && 0 <= bGroup)
+                decreases (cap - k)
+                if st.Buf.QActive.[k] = QSLOT_OCCUPIED then
+                    let cp = st.Buf.QPubPriority.[k]
+                    let cg = st.Buf.QGroupId.[k]
+                    let csg = st.Buf.QSubgroupId.[k]
+                    let coid = st.Buf.QObjectId.[k]
+                    if cp >= 0 && cp <= 255 && cg >= 0 then
+                        if bestIdx = -1 then
+                            bestIdx <- k
+                            bPrio <- cp
+                            bGroup <- cg
+                            bSub <- csg
+                            bObj <- coid
+                        elif isHigherSendPriority cp cg csg coid bPrio bGroup bSub bObj then
+                            bestIdx <- k
+                            bPrio <- cp
+                            bGroup <- cg
+                            bSub <- csg
+                            bObj <- coid
+                k <- k + 1
+            if bestIdx = -1
+                || bestIdx >= st.Buf.QTrackAlias.Length
+                || bestIdx >= st.Buf.QPayloadLen.Length
+                || bestIdx >= st.Buf.QSlabIdx.Length then
+                -1
+            else
+                let payLen = nonNegInt st.Buf.QPayloadLen.[bestIdx]
+                let cwnd = readEm st EM_CWND_BYTES
+                let ifBytes = readEm st EM_INFLIGHT_BYTES
+                if not (canTransmitUnderCwnd cwnd ifBytes payLen stalled) then
+                    -1
+                else
+                    let mutable ifSlot = -1
+                    let mutable f = 0
+                    while f < EGRESS_MAX_INFLIGHT && f < st.Inflight.IFActive.Length && ifSlot = -1 do
+                        invariant (0 <= f && f <= EGRESS_MAX_INFLIGHT)
+                        decreases (EGRESS_MAX_INFLIGHT - f)
+                        if st.Inflight.IFActive.[f] = QSLOT_EMPTY then
+                            ifSlot <- f
+                        f <- f + 1
+                    if ifSlot = -1
+                        || ifSlot >= st.Inflight.IFTokenId.Length
+                        || ifSlot >= st.Inflight.IFTrackAlias.Length
+                        || ifSlot >= st.Inflight.IFGroupId.Length
+                        || ifSlot >= st.Inflight.IFSubgroupId.Length
+                        || ifSlot >= st.Inflight.IFObjectId.Length
+                        || ifSlot >= st.Inflight.IFPubPriority.Length
+                        || ifSlot >= st.Inflight.IFPayloadLen.Length
+                        || ifSlot >= st.Inflight.IFSlabIdx.Length then
+                        -1
+                    elif not (SharedObjectArena.isShareSlotLiveForSlab arena st.Buf.QShareTbl bestIdx) then
+                        RC_ERR_INVALID_SHARE_TOKEN
+                    else
+                        let rawTok = readEm st EM_NEXT_SEND_TOK
+                        if rawTok < 1 || rawTok > EGRESS_MAX_SEND_TOKEN then
+                            RC_ERR_INVALID_SEND_TOKEN
+                        else
+                            let tokId = rawTok
+                            let nextTok = tokId + 1
+                            let spAlias = nonNegInt st.Buf.QTrackAlias.[bestIdx]
+                            let spG = nonNegInt st.Buf.QGroupId.[bestIdx]
+                            let spSub = nonNegInt st.Buf.QSubgroupId.[bestIdx]
+                            let spObj = nonNegInt st.Buf.QObjectId.[bestIdx]
+                            let spPrio = clampPrio st.Buf.QPubPriority.[bestIdx]
+                            let spSlab = nonNegInt st.Buf.QSlabIdx.[bestIdx]
+
+                            st.Buf.QActive.[bestIdx] <- QSLOT_EMPTY
+                            st.Buf.QPayloadLen.[bestIdx] <- 0
+
+                            st.Inflight.IFActive.[ifSlot] <- QSLOT_OCCUPIED
+                            st.Inflight.IFTokenId.[ifSlot] <- tokId
+                            st.Inflight.IFTrackAlias.[ifSlot] <- spAlias
+                            st.Inflight.IFGroupId.[ifSlot] <- spG
+                            st.Inflight.IFSubgroupId.[ifSlot] <- spSub
+                            st.Inflight.IFObjectId.[ifSlot] <- spObj
+                            st.Inflight.IFPubPriority.[ifSlot] <- spPrio
+                            st.Inflight.IFPayloadLen.[ifSlot] <- payLen
+                            st.Inflight.IFSlabIdx.[ifSlot] <- spSlab
+                            SharedObjectArena.moveShareSlot st.Buf.QShareTbl bestIdx st.Inflight.IFShareTbl ifSlot
+
+                            writeEm st EM_QUEUED_CNT (qCnt - 1)
+                            writeEm st EM_INFLIGHT_CNT (ifCnt + 1)
+                            writeEm st EM_INFLIGHT_BYTES (ifBytes + payLen)
+                            writeEm st EM_NEXT_SEND_TOK nextTok
+                            ifSlot
+
+    let inflightSendTokenAt (st: SubscriberEgressState) (ifSlot: int) : int =
+        if ifSlot >= 0 && ifSlot < st.Inflight.IFTokenId.Length then st.Inflight.IFTokenId.[ifSlot] else 0
+
+    let inflightGroupIdAt (st: SubscriberEgressState) (ifSlot: int) : int =
+        if ifSlot >= 0 && ifSlot < st.Inflight.IFGroupId.Length then nonNegInt st.Inflight.IFGroupId.[ifSlot] else 0
+
+    let inflightObjectIdAt (st: SubscriberEgressState) (ifSlot: int) : int =
+        if ifSlot >= 0 && ifSlot < st.Inflight.IFObjectId.Length then nonNegInt st.Inflight.IFObjectId.[ifSlot] else 0
+
+    let inflightPayloadLenAt (st: SubscriberEgressState) (ifSlot: int) : int =
+        if ifSlot >= 0 && ifSlot < st.Inflight.IFPayloadLen.Length then nonNegInt st.Inflight.IFPayloadLen.[ifSlot] else 0
+
+    /// Zero-alloc in-flight byte-for-byte payload verification against `expected`, returning `backingOffset >= 0` or `< 0` on error.
+    let verifyInflightPayloadExact
+        (st: SubscriberEgressState)
+        (arena: SharedObjectArenaState)
+        (ifSlot: int)
+        (expected: ReadOnlyView<int>)
+        (expectedLen: int) : int =
+        if ifSlot < 0 || ifSlot >= EGRESS_MAX_INFLIGHT || ifSlot >= st.Inflight.IFActive.Length then
+            RC_ERR_INVALID_SEND_TOKEN
+        elif st.Inflight.IFActive.[ifSlot] <> QSLOT_OCCUPIED then
+            RC_ERR_INVALID_SEND_TOKEN
+        else
+            SharedObjectArena.verifyShareSlotPayloadExact arena st.Inflight.IFShareTbl ifSlot expected expectedLen
+
+    /// Stage 1 of explicit sans-IO transport ownership (Result wrapper).
+    let pollNextTransmit
+        (st: SubscriberEgressState)
+        (arena: SharedObjectArenaState) : Result<Option<EgressSendAction> * SubscriberEgressState, RelayError> =
+        let ifSlot = pollNextTransmitSlotInPlace st arena
+        if ifSlot = -1 then
+            Ok (None, st)
+        elif ifSlot < -1 then
+            Error (SharedObjectArena.relayErrorFromCode ifSlot)
+        elif ifSlot < st.Inflight.IFTokenId.Length
+            && ifSlot < st.Inflight.IFTrackAlias.Length
+            && ifSlot < st.Inflight.IFGroupId.Length
+            && ifSlot < st.Inflight.IFSubgroupId.Length
+            && ifSlot < st.Inflight.IFObjectId.Length
+            && ifSlot < st.Inflight.IFPubPriority.Length
+            && ifSlot < st.Inflight.IFPayloadLen.Length then
+            let tokId = st.Inflight.IFTokenId.[ifSlot]
+            if tokId < 1 then
+                Error InvalidSendToken
+            else
+                let share = SharedObjectArena.loadShareFromSlot st.Inflight.IFShareTbl ifSlot
+                let action : EgressSendAction = {
+                    SendTokenId = tokId
+                    TrackAlias = nonNegInt st.Inflight.IFTrackAlias.[ifSlot]
+                    GroupId = nonNegInt st.Inflight.IFGroupId.[ifSlot]
+                    SubgroupId = nonNegInt st.Inflight.IFSubgroupId.[ifSlot]
+                    ObjectId = nonNegInt st.Inflight.IFObjectId.[ifSlot]
+                    PublisherPriority = clampPrio st.Inflight.IFPubPriority.[ifSlot]
+                    PayloadLen = nonNegInt st.Inflight.IFPayloadLen.[ifSlot]
+                    Share = share
+                }
+                Ok (Some action, st)
+        else
+            Error InvalidSendToken
+
+    /// Zero-alloc Stage 2 of explicit sans-IO transport ownership (B4, B7):
+    /// Rejects previously stall-cancelled tokens with RC_ERR_SEND_CANCELLED (-13) (zero double-release),
+    /// unknown/duplicate tokens with RC_ERR_INVALID_SEND_TOKEN (-12), and otherwise releases the share,
+    /// returning 1 (slab reclaimed), 0 (not reclaimed), or < 0 error code.
+    let completeTransmitInPlace
+        (st: SubscriberEgressState)
+        (arena: SharedObjectArenaState)
+        (sendTokenId: int) : int =
+        if sendTokenId <= 0 then
+            RC_ERR_INVALID_SEND_TOKEN
+        else
+            let ifCnt = readEm st EM_INFLIGHT_CNT
+            let mutable found = -1
+            if ifCnt > 0 then
+                let mutable i = 0
+                while i < EGRESS_MAX_INFLIGHT && i < st.Inflight.IFActive.Length && i < st.Inflight.IFTokenId.Length && found = -1 do
+                    invariant (0 <= i && i <= EGRESS_MAX_INFLIGHT)
+                    decreases (EGRESS_MAX_INFLIGHT - i)
+                    if st.Inflight.IFActive.[i] = QSLOT_OCCUPIED && st.Inflight.IFTokenId.[i] = sendTokenId then
+                        found <- i
+                    i <- i + 1
+            if found = -1 then
+                if isCancelledSendToken st sendTokenId then RC_ERR_SEND_CANCELLED
+                else RC_ERR_INVALID_SEND_TOKEN
+            elif ifCnt <= 0
+                || found >= st.Inflight.IFPayloadLen.Length
+                || found >= st.Inflight.IFGroupId.Length
+                || found >= st.Inflight.IFObjectId.Length
+                || found >= st.Inflight.IFSlabIdx.Length then
+                RC_ERR_INVALID_SEND_TOKEN
+            else
+                let payLen = nonNegInt st.Inflight.IFPayloadLen.[found]
+                let rc = SharedObjectArena.releaseShareSlot arena st.Inflight.IFShareTbl found
+                if rc < 0 then
+                    rc
+                else
+                    st.Inflight.IFActive.[found] <- QSLOT_EMPTY
+                    st.Inflight.IFTokenId.[found] <- 0
+                    st.Inflight.IFPayloadLen.[found] <- 0
+                    st.Inflight.IFSlabIdx.[found] <- 0
+                    SharedObjectArena.clearShareSlot st.Inflight.IFShareTbl found
+                    let curIfBytes = readEm st EM_INFLIGHT_BYTES
+                    let nextIfBytes = if payLen >= curIfBytes then 0 else curIfBytes - payLen
+                    writeEm st EM_INFLIGHT_CNT (ifCnt - 1)
+                    writeEm st EM_INFLIGHT_BYTES nextIfBytes
+                    writeEm st EM_DELIVERED_OBJS (readEm st EM_DELIVERED_OBJS + 1)
+                    writeEm st EM_DELIVERED_BYTES (readEm st EM_DELIVERED_BYTES + payLen)
+                    writeEm st EM_RELEASED_SHARES (readEm st EM_RELEASED_SHARES + 1)
+                    rc
+
+    /// Stage 2 of explicit sans-IO transport ownership (Result wrapper).
+    let onTransmitComplete
+        (st: SubscriberEgressState)
+        (arena: SharedObjectArenaState)
+        (sendTokenId: int) : Result<EgressStepOutcome * SubscriberEgressState * SharedObjectArenaState, RelayError> =
+        if sendTokenId <= 0 then
+            Error InvalidSendToken
+        else
+            // Capture metadata for outcome before completion clears the slot
+            let mutable prePayLen = 0
+            let mutable preGid = 0
+            let mutable preOid = 0
+            let mutable i = 0
+            while i < EGRESS_MAX_INFLIGHT && i < st.Inflight.IFActive.Length && i < st.Inflight.IFTokenId.Length do
+                invariant (0 <= i && i <= EGRESS_MAX_INFLIGHT)
+                decreases (EGRESS_MAX_INFLIGHT - i)
+                if st.Inflight.IFActive.[i] = QSLOT_OCCUPIED && st.Inflight.IFTokenId.[i] = sendTokenId then
+                    if i < st.Inflight.IFPayloadLen.Length then prePayLen <- nonNegInt st.Inflight.IFPayloadLen.[i]
+                    if i < st.Inflight.IFGroupId.Length then preGid <- nonNegInt st.Inflight.IFGroupId.[i]
+                    if i < st.Inflight.IFObjectId.Length then preOid <- nonNegInt st.Inflight.IFObjectId.[i]
+                i <- i + 1
+            let rc = completeTransmitInPlace st arena sendTokenId
+            if rc < 0 then
+                Error (SharedObjectArena.relayErrorFromCode rc)
+            else
+                let out : EgressStepOutcome = {
+                    DeliveredCount = 1
+                    DeliveredBytes = nonNegInt prePayLen
+                    ShedObjects = 0
+                    ShedGroups = 0
+                    ReturnedShares = 1
+                    ReclaimedSlabs = if rc = 1 then 1 else 0
+                    LastGroupId = nonNegInt preGid
+                    LastObjectId = nonNegInt preOid
+                }
+                Ok (out, st, arena)
+
+    /// Updates subscriber's QUIC congestion window and stall state in-place.
+    let updateCongestion (st: SubscriberEgressState) (newCwndBytes: int) (isStalled: bool) : SubscriberEgressState =
+        let safeCwnd = if newCwndBytes < 0 then 0 else newCwndBytes
+        writeEm st EM_CWND_BYTES safeCwnd
+        writeEm st EM_STALLED (if isStalled then 1 else 0)
+        st
+
+    /// Deterministically drains 100% of BOTH queued BoylandShares AND outstanding in-flight
+    /// transport-owned BoylandShares back to SharedObjectArena upon subscriber disconnect (B4),
+    /// guaranteeing zero leaked shares and zero leaked slabs.
+    let disconnectSubscriber
+        (st: SubscriberEgressState)
+        (arena: SharedObjectArenaState) : Result<EgressStepOutcome * SubscriberEgressState * SharedObjectArenaState, RelayError> =
+        let cap = st.QueueCap
+        let mutable returned = 0
+        let mutable reclaimed = 0
+        let mutable errCode = 0
+
+        // 1) Drain all queued BoylandShares
+        let mutable i = 0
+        while i < cap && i < st.Buf.QActive.Length && errCode = 0 do
+            invariant (0 <= i && i <= cap)
+            decreases (cap - i)
+            if st.Buf.QActive.[i] = QSLOT_OCCUPIED then
+                let rc = dropSingleSlotInPlace st arena i
+                if rc < 0 then errCode <- rc
+                else
+                    returned <- returned + 1
+                    if rc = 1 then reclaimed <- reclaimed + 1
+            i <- i + 1
+
+        // 2) Drain all outstanding in-flight transport-owned BoylandShares (B4)
+        let mutable j = 0
+        while j < EGRESS_MAX_INFLIGHT && j < st.Inflight.IFActive.Length && errCode = 0 do
+            invariant (0 <= j && j <= EGRESS_MAX_INFLIGHT)
+            decreases (EGRESS_MAX_INFLIGHT - j)
+            if st.Inflight.IFActive.[j] = QSLOT_OCCUPIED then
+                let rc = SharedObjectArena.releaseShareSlot arena st.Inflight.IFShareTbl j
+                if rc < 0 then errCode <- rc
+                else
+                    if j < st.Inflight.IFTokenId.Length then
+                        markCancelledSendToken st st.Inflight.IFTokenId.[j]
+                        st.Inflight.IFTokenId.[j] <- 0
+                    st.Inflight.IFActive.[j] <- QSLOT_EMPTY
+                    if j < st.Inflight.IFPayloadLen.Length then st.Inflight.IFPayloadLen.[j] <- 0
+                    if j < st.Inflight.IFSlabIdx.Length then st.Inflight.IFSlabIdx.[j] <- 0
+                    SharedObjectArena.clearShareSlot st.Inflight.IFShareTbl j
+                    returned <- returned + 1
+                    if rc = 1 then reclaimed <- reclaimed + 1
+                    let curIf = readEm st EM_INFLIGHT_CNT
+                    writeEm st EM_INFLIGHT_CNT (if curIf > 0 then curIf - 1 else 0)
+                    writeEm st EM_DROPPED_OBJS (readEm st EM_DROPPED_OBJS + 1)
+                    writeEm st EM_RELEASED_SHARES (readEm st EM_RELEASED_SHARES + 1)
+            j <- j + 1
+
+        if errCode < 0 then
+            Error (SharedObjectArena.relayErrorFromCode errCode)
+        else
+            writeEm st EM_QUEUED_CNT 0
+            writeEm st EM_INFLIGHT_CNT 0
+            writeEm st EM_INFLIGHT_BYTES 0
+            writeEm st EM_STALLED 1
+            writeEm st EM_DISCONNECTED 1
+            let safeRet = nonNegInt returned
+            let safeRec = nonNegInt reclaimed
+            let out : EgressStepOutcome = {
+                DeliveredCount = 0
+                DeliveredBytes = 0
+                ShedObjects = safeRet
+                ShedGroups = 0
+                ReturnedShares = safeRet
+                ReclaimedSlabs = safeRec
+                LastGroupId = readEm st EM_LATEST_GROUP
+                LastObjectId = 0
+            }
+            Ok (out, st, arena)
+
+    /// Olivier-style mailbox command step for SubscriberEgressActor.
+    let stepActor
+        (st: SubscriberEgressState)
+        (arena: SharedObjectArenaState)
+        (cmd: EgressCommand) : Result<EgressStepOutcome * SubscriberEgressState * SharedObjectArenaState, RelayError> =
+        match cmd with
+        | CmdEnqueueShare (meta, share) -> enqueueShare st arena meta share
+        | CmdCompleteTransmit tokenId -> onTransmitComplete st arena tokenId
+        | CmdUpdateCongestion (newCwnd, stalled) ->
+            let nxt = updateCongestion st newCwnd stalled
+            if stalled || isCongestedForPayload nxt 0 then shedForCongestion nxt arena
+            else Ok (emptyOutcome (), nxt, arena)
+        | CmdShedOverBudget -> shedForCongestion st arena
+        | CmdDisconnect -> disconnectSubscriber st arena
+
+    let telemetry (st: SubscriberEgressState) : EgressTelemetry =
+        let t : EgressTelemetry = {
+            SubscriberId = st.SubscriberId
+            QueuedCount = clampQueue (readEm st EM_QUEUED_CNT)
+            InflightCount = clampQueue (readEm st EM_INFLIGHT_CNT)
+            CwndBytes = readEm st EM_CWND_BYTES
+            InflightBytes = readEm st EM_INFLIGHT_BYTES
+            IsStalled = readEm st EM_STALLED = 1
+            Disconnected = readEm st EM_DISCONNECTED = 1
+            DeliveredObjects = readEm st EM_DELIVERED_OBJS
+            DeliveredBytes = readEm st EM_DELIVERED_BYTES
+            DroppedObjects = readEm st EM_DROPPED_OBJS
+            DroppedGroups = readEm st EM_DROPPED_GRPS
+            ReleasedShares = readEm st EM_RELEASED_SHARES
+            CancelledInflightCount = readEm st EM_CANCELLED_IF
+            LatestGroupSeen = readEm st EM_LATEST_GROUP
+        }
+        t
+
+    let subscriberId (st: SubscriberEgressState) : int = st.SubscriberId
+    let queuedCount (st: SubscriberEgressState) : int = readEm st EM_QUEUED_CNT
+    let inflightCount (st: SubscriberEgressState) : int = readEm st EM_INFLIGHT_CNT
+    let isStalled (st: SubscriberEgressState) : bool = readEm st EM_STALLED = 1
+    let isDisconnected (st: SubscriberEgressState) : bool = readEm st EM_DISCONNECTED = 1
+
+    let oldestQueuedGroup (st: SubscriberEgressState) : int =
+        let cap = st.QueueCap
+        let mutable found = false
+        let mutable minG = 0
+        let mutable i = 0
+        while i < cap && i < st.Buf.QActive.Length && i < st.Buf.QGroupId.Length do
+            invariant (0 <= i && i <= cap)
+            decreases (cap - i)
+            if st.Buf.QActive.[i] = QSLOT_OCCUPIED then
+                let g = st.Buf.QGroupId.[i]
+                if not found || g < minG then
+                    found <- true
+                    minG <- g
+            i <- i + 1
+        if found then minG else -1

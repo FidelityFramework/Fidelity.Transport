@@ -1,0 +1,1731 @@
+///{ Discriminating test suite for Fidelity.Transport.Protocols.Moq.Relay
+     (Issue #37, Cycle 2 remediation of B1-B10 and Minors M1-M2; TR-002, TR-004, TR-017, TR-023, TR-025).
+     Covers:
+     - T1 (B1, B2, B3): Unique arena incarnation ID rejecting cross-arena SlabHandle & BoylandShare
+       substitution with zero mutation; exact-length bounded ReadOnlyView<int> only on Ok (no
+       unrestricted pool view); strict 0 < shareFrac < FRAC_FULL (forbidding FRAC_FULL shares and
+       preserving OwnerRemaining >= 1); Boyland exact conservation, O(1) reclaim, monotonic generations.
+     - T2 (B2, B4, B10, M2): 1 publisher streaming 4 GOPs x 4 objects (1024B each) to 256 exact +
+       1 wildcard + 1 late-join LatestGroup subscriber via two-stage sans-IO pollNextTransmit +
+       onTransmitComplete with full byte-for-byte payload verification across EVERY live and fast-join
+       object, measured IngressBytesCopied vs FanOutBytesCopied = 0, constant BackingPoolElements,
+       and 100% O(1) reclamation.
+     - T3 (B9, B10, M1): Exact-reason negative controls (NamespaceNotAnnounced, TrackDoesNotExist
+       including mismatched track name, MaxSubscribersExceeded, DuplicateSubscriber, PayloadTooLarge,
+       ArenaExhausted with independent unaliased buffers, InvalidShareToken, DoubleRelease,
+       StaleGeneration) with clean M1 teardown asserting LiveSlabs = 0 and LiveShares = 0.
+     - T4 (B4): Explicit sans-IO send/completion ownership lifecycle, duplicate SendTokenId rejection,
+       and abrupt subscriber disconnect draining BOTH in-flight transport-owned and queued shares.
+     - T5 (B5, B8): Atomic preflight on fan-out (2 subs, 1 free share -> 0 partial enqueues/slabs)
+       and fast-join LatestGroup (3 cached objs, 2 free shares -> 0 leaks/bindings); mixed exact +
+       wildcard MaxSubscribersPerTrack = 1 enforcement in both registration orders.
+     - T6 (B6, B7): MOQT draft-10 section 6 incoming-vs-victim shedding (10,20,30,40 + incoming 255
+       sheds 255 and preserves 10,20,30,40); pre-allocation GOP shedding in a 2-slab arena (cache cap
+       1 and 2) with stalled subscriber; positive-but-insufficient cwnd (500 < 1024) shedding.
+     - T7 (B9): Byte-exact MOQT section 2.4.1 namespace & track-name matching and monotonic live-edge
+       GOP cache (cap 1: out-of-order GOP 3 never evicts GOP 5; fast-join delivers GOP 5 byte-for-byte).
+     - T8 (B10, M2): 25% stalled-subscriber (64 stalled / 192 healthy of 256) fault-injection control
+       across 36 GOPs (> 32-slab Arena capacity in GOP count and object count) with full byte-for-byte
+       healthy delivery, flat backing pool (ArenaReallocations = 0), and 100% reclamation.
+}///
+module ProtocolsMoqRelayTests
+
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Quic.Contracts.QuicVarInt
+open Fidelity.Transport.Protocols.Moq.MoqTypes
+open Fidelity.Transport.Protocols.Moq.MoqWireCodec
+open Fidelity.Transport.Protocols.Moq.Relay.SharedObjectArena
+open Fidelity.Transport.Protocols.Moq.Relay.SubscriberEgressActor
+open Fidelity.Transport.Protocols.Moq.Relay.TrackRouterActor
+open SharedObjectArena
+open SubscriberEgressActor
+open TrackRouterActor
+
+let assertTrue (fails: int array) (cond: bool) (name: string) : unit =
+    if not cond then
+        fails.[0] <- fails.[0] + 1
+        Console.writeln ("FAIL: " + name)
+
+let allocTestArena (allocBox: ArenaIdAllocator array) (slabCap: int) (slotStride: int) (shareCap: int) : Result<SharedObjectArenaState, RelayError> =
+    if allocBox.Length < 1 then
+        Error InvalidConfig
+    else
+        match SharedObjectArena.createArenaFromAllocator allocBox.[0] slabCap slotStride shareCap with
+        | Error e -> Error e
+        | Ok (arena, nextAlloc) ->
+            allocBox.[0] <- nextAlloc
+            Ok arena
+
+let makeBytes (vals: int array) : ReadOnlyView<int> =
+    View.asReadOnly (View.ofArray vals)
+
+let fillPatternInto (buf: int array) (len: int) (seedA: int) (seedB: int) : ReadOnlyView<int> =
+    require (0 <= len)
+    let n = if len > buf.Length then buf.Length else len
+    if n > 0 then
+        let mutable i = 0
+        while i < n do
+            invariant (0 <= i && i <= n)
+            decreases (n - i)
+            buf.[i] <- ((i * 13) + (seedA * 37) + (seedB * 7) + 19) &&& 0xFF
+            i <- i + 1
+    View.asReadOnly (View.ofArray buf)
+
+let makeFreshPattern (len: int) (seedA: int) (seedB: int) : ReadOnlyView<int> =
+    require (1 <= len)
+    let buf = Array.zeroCreate len
+    fillPatternInto buf len seedA seedB
+
+let viewsEqualExact (a: ReadOnlyView<int>) (b: ReadOnlyView<int>) (expectedLen: int) : bool =
+    if expectedLen < 0 || View.length a <> expectedLen || View.length b < expectedLen then
+        false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while i < expectedLen && ok do
+            invariant (0 <= i && i <= expectedLen)
+            decreases (expectedLen - i)
+            if a.[i] <> b.[i] then ok <- false
+            i <- i + 1
+        ok
+
+let unwrapNs (fails: int array) (label: string) (res: Result<RelayNamespace, RelayError>) : RelayNamespace =
+    match res with
+    | Ok ns -> ns
+    | Error _ ->
+        assertTrue fails false ("unwrapNs: " + label)
+        match TrackRouterActor.makeNamespace1 (makeBytes [ 120 ]) 0 1 with
+        | Ok fallback -> fallback
+        | Error _ -> { TupleCount = 1; TupleLens = Array.zeroCreate 8; TupleBytes = Array.zeroCreate 256 }
+
+let unwrapTrackName (fails: int array) (label: string) (vals: int array) : RelayTrackName =
+    match TrackRouterActor.makeTrackName (makeBytes vals) 0 vals.Length with
+    | Ok tn -> tn
+    | Error _ ->
+        assertTrue fails false ("unwrapTrackName: " + label)
+        TrackRouterActor.emptyTrackName ()
+
+let buildThreePartWireNs (fails: int array) (dst: View<int>) (p0: int array) (p1: int array) (p2: int array) : MoqNamespaceSpan =
+    let c0 = Faults.create (View.length dst)
+    let v0 = makeBytes p0
+    let v1 = makeBytes p1
+    let v2 = makeBytes p2
+    let sp0 : MoqByteSpan = { Offset = 0; Len = p0.Length }
+    let sp1 : MoqByteSpan = { Offset = 0; Len = p1.Length }
+    let sp2 : MoqByteSpan = { Offset = 0; Len = p2.Length }
+    match MoqWireCodec.encodeNamespaceTuple dst c0 v0 sp0 with
+    | (Ok c1, _) ->
+        match MoqWireCodec.encodeNamespaceTuple dst c1 v1 sp1 with
+        | (Ok c2, _) ->
+            match MoqWireCodec.encodeNamespaceTuple dst c2 v2 sp2 with
+            | (Ok c3, _) ->
+                match MoqWireCodec.buildNamespaceSpan (View.asReadOnly dst) 3 0 c3.Offset with
+                | Ok ns -> ns
+                | Error _ ->
+                    assertTrue fails false "buildThreePartWireNs buildNamespaceSpan"
+                    { TupleCount = 1; WireOffset = 0; WireLen = 0; KeyHash = 0 }
+            | (Error _, _) ->
+                assertTrue fails false "buildThreePartWireNs p2"
+                { TupleCount = 1; WireOffset = 0; WireLen = 0; KeyHash = 0 }
+        | (Error _, _) ->
+            assertTrue fails false "buildThreePartWireNs p1"
+            { TupleCount = 1; WireOffset = 0; WireLen = 0; KeyHash = 0 }
+    | (Error _, _) ->
+        assertTrue fails false "buildThreePartWireNs p0"
+        { TupleCount = 1; WireOffset = 0; WireLen = 0; KeyHash = 0 }
+
+/// Helper: performs real two-stage sans-IO transport poll, checks shareBackingOffset = span.SlabOffset,
+/// verifies full byte-for-byte payload equality against `expectedPayload`, and completes transmit.
+/// Returns (backingOffset, nextSub, nextArena).
+let pollVerifyOffsetAndCompleteOne
+    (fails: int array)
+    (label: string)
+    (st: SubscriberEgressState)
+    (arena: SharedObjectArenaState)
+    (expectedPayload: ReadOnlyView<int>)
+    (expectedLen: int)
+    (expectedGop: int)
+    (expectedObj: int) : Result<int * SubscriberEgressState * SharedObjectArenaState, RelayError> =
+    match SubscriberEgressActor.pollNextTransmit st arena with
+    | Error e ->
+        assertTrue fails false (label + ": pollNextTransmit error")
+        Error e
+    | Ok (None, _) ->
+        assertTrue fails false (label + ": pollNextTransmit returned None")
+        Error InvalidSendToken
+    | Ok (Some act, stInflight) ->
+        let okMeta = act.GroupId = expectedGop && act.ObjectId = expectedObj && act.PayloadLen = expectedLen
+        assertTrue fails okMeta (label + ": action metadata mismatch")
+        let offRes = SharedObjectArena.shareBackingOffset arena act.Share
+        // Verify share is STILL live while in-flight and bounded view matches byte-for-byte!
+        match SharedObjectArena.readSharedPayload arena act.Share with
+        | Error e ->
+            assertTrue fails false (label + ": readSharedPayload in-flight failed")
+            Error e
+        | Ok (span, boundedRo) ->
+            let okOff = match offRes with | Ok off -> off = span.SlabOffset | Error _ -> false
+            let okSpan = span.Len = expectedLen && View.length boundedRo = expectedLen && okOff
+            let okBytes = viewsEqualExact boundedRo expectedPayload expectedLen
+            assertTrue fails (okSpan && okBytes) (label + ": exact byte-for-byte bounded view & backing offset verification")
+            match SubscriberEgressActor.onTransmitComplete stInflight arena act.SendTokenId with
+            | Error e ->
+                assertTrue fails false (label + ": onTransmitComplete failed")
+                Error e
+            | Ok (out, stDone, arenaDone) ->
+                assertTrue fails (out.DeliveredCount = 1 && out.DeliveredBytes = expectedLen && out.ReturnedShares = 1) (label + ": onTransmitComplete outcome")
+                Ok (span.SlabOffset, stDone, arenaDone)
+
+let pollVerifyAndCompleteOne
+    (fails: int array)
+    (label: string)
+    (st: SubscriberEgressState)
+    (arena: SharedObjectArenaState)
+    (expectedPayload: ReadOnlyView<int>)
+    (expectedLen: int)
+    (expectedGop: int)
+    (expectedObj: int) : Result<SubscriberEgressState * SharedObjectArenaState, RelayError> =
+    match pollVerifyOffsetAndCompleteOne fails label st arena expectedPayload expectedLen expectedGop expectedObj with
+    | Ok (_, sDone, aDone) -> Ok (sDone, aDone)
+    | Error e -> Error e
+
+/// Test 1 (B1, B2, B3, B10): Serialized monotonic ArenaIdAllocator (no global wrap, fails closed at
+/// MAX_ARENA_INCARNATION), invalid arenaId rejection, cross-arena isolation, bounded payload views
+/// only on Ok, forbidding FRAC_FULL read shares, Boyland exact conservation, backing offset equality,
+/// and O(1) reclamation.
+let testSharedObjectArenaBoylandAndIsolation (fails: int array) (allocBox: ArenaIdAllocator array) : unit =
+    // B1a: Invalid arenaId bounds rejected cleanly + ArenaIdAllocator fails closed at MAX_ARENA_INCARNATION (never wraps to 1!)
+    assertTrue fails (match SharedObjectArena.createArenaWithId 0 4 256 32 with | Error InvalidConfig -> true | _ -> false) "T1-B1: createArenaWithId 0 -> InvalidConfig"
+    assertTrue fails (match SharedObjectArena.createArenaWithId (-5) 4 256 32 with | Error InvalidConfig -> true | _ -> false) "T1-B1: createArenaWithId -5 -> InvalidConfig"
+    assertTrue fails (match SharedObjectArena.createArenaWithId (MAX_ARENA_INCARNATION + 1) 4 256 32 with | Error InvalidConfig -> true | _ -> false) "T1-B1: createArenaWithId > MAX_ARENA_INCARNATION -> InvalidConfig"
+    assertTrue fails (match SharedObjectArena.createArenaIdAllocatorAt 0 with | Error InvalidConfig -> true | _ -> false) "T1-B1: allocatorAt 0 -> InvalidConfig"
+    assertTrue fails (match SharedObjectArena.createArenaIdAllocatorAt (MAX_ARENA_INCARNATION + 1) with | Error InvalidConfig -> true | _ -> false) "T1-B1: allocatorAt > ceiling -> InvalidConfig"
+    match SharedObjectArena.createArenaIdAllocatorAt MAX_ARENA_INCARNATION with
+    | Error _ -> assertTrue fails false "T1-B1: createArenaIdAllocatorAt MAX_ARENA_INCARNATION failed"
+    | Ok maxAlloc ->
+        match SharedObjectArena.createArenaFromAllocator maxAlloc 2 128 8 with
+        | Error _ -> assertTrue fails false "T1-B1: allocating ceiling arenaId failed"
+        | Ok (aCeil, exhAlloc) ->
+            assertTrue fails (SharedObjectArena.arenaId aCeil = MAX_ARENA_INCARNATION) "T1-B1: ceiling arena got exact MAX_ARENA_INCARNATION"
+            let nextIdRes = SharedObjectArena.allocArenaId exhAlloc
+            let nextArenaRes = SharedObjectArena.createArenaFromAllocator exhAlloc 2 128 8
+            assertTrue fails (match nextIdRes with | Error ArenaExhausted -> true | _ -> false) "T1-B1: allocArenaId past ceiling fails closed with ArenaExhausted (no wrap)"
+            assertTrue fails (match nextArenaRes with | Error ArenaExhausted -> true | _ -> false) "T1-B1: createArenaFromAllocator past ceiling fails closed with ArenaExhausted"
+
+    // B1b: Serialized ArenaIdAllocator cross-arena token substitution rejection with ZERO mutation
+    let alloc0 = SharedObjectArena.createArenaIdAllocator ()
+    match SharedObjectArena.createArenaFromAllocator alloc0 4 256 32 with
+    | Error _ -> assertTrue fails false "T1-B1: createArenaFromAllocator A failed"
+    | Ok (aA0, alloc1) ->
+        match SharedObjectArena.createArenaFromAllocator alloc1 4 256 32 with
+        | Error _ -> assertTrue fails false "T1-B1: createArenaFromAllocator B failed"
+        | Ok (aB0, alloc2) ->
+            assertTrue fails (SharedObjectArena.arenaId aA0 = 1 && SharedObjectArena.arenaId aB0 = 2 && SharedObjectArena.arenaId aA0 <> SharedObjectArena.arenaId aB0) "T1-B1: distinct monotonic ArenaId via serialized allocator"
+            let payA = makeFreshPattern 128 11 1
+            let payB = makeFreshPattern 128 22 2
+            let meta : RelayObjectMeta = { TrackAlias = 1; GroupId = 1; SubgroupId = 0; ObjectId = 0; PublisherPriority = 16; TimestampMs = 10 }
+            match (SharedObjectArena.publishObjectOnce aA0 meta payA 0 128, SharedObjectArena.publishObjectOnce aB0 meta payB 0 128) with
+            | (Ok (hA, aA1), Ok (hB, aB1)) ->
+                assertTrue fails (SharedObjectArena.handleSlabIdx hA = SharedObjectArena.handleSlabIdx hB && SharedObjectArena.handleGeneration hA = SharedObjectArena.handleGeneration hB && SharedObjectArena.handleArenaId hA <> SharedObjectArena.handleArenaId hB) "T1-B1: matching slot/gen distinguished by ArenaId"
+                match (SharedObjectArena.splitReadShare aA1 hA DEFAULT_SHARE_FRAC, SharedObjectArena.splitReadShare aB1 hB DEFAULT_SHARE_FRAC) with
+                | (Ok (shA, aA2), Ok (shB, aB2)) ->
+                    // Cross-arena read, release, split, unpin, queries MUST all reject with StaleArena / false and ZERO mutation to B!
+                    let xRead = SharedObjectArena.readSharedPayload aB2 shA
+                    let xRel = SharedObjectArena.releaseReadShare aB2 shA
+                    let xSplit = SharedObjectArena.splitReadShare aB2 hA DEFAULT_SHARE_FRAC
+                    let xUnpin = SharedObjectArena.unpinPublisher aB2 hA
+                    let xOwner = SharedObjectArena.slabOwnerRemaining aB2 hA
+                    let xOff = SharedObjectArena.shareBackingOffset aB2 shA
+                    assertTrue fails (match xRead with | Error StaleArena -> true | _ -> false) "T1-B1: cross-arena readSharedPayload -> StaleArena"
+                    assertTrue fails (match xRel with | Error StaleArena -> true | _ -> false) "T1-B1: cross-arena releaseReadShare -> StaleArena"
+                    assertTrue fails (match xSplit with | Error StaleArena -> true | _ -> false) "T1-B1: cross-arena splitReadShare -> StaleArena"
+                    assertTrue fails (match xUnpin with | Error StaleArena -> true | _ -> false) "T1-B1: cross-arena unpinPublisher -> StaleArena"
+                    assertTrue fails (match xOwner with | Error StaleArena -> true | _ -> false) "T1-B1: cross-arena slabOwnerRemaining -> StaleArena"
+                    assertTrue fails (match xOff with | Error StaleArena -> true | _ -> false) "T1-B1: cross-arena shareBackingOffset -> StaleArena"
+                    assertTrue fails (not (SharedObjectArena.isSlabLive aB2 hA) && not (SharedObjectArena.isPublisherUnpinned aB2 hA)) "T1-B1: cross-arena live/unpinned predicates return false"
+
+                    // Arena B state is 100% untouched: shB still reads exact payB bytes and releases cleanly!
+                    let telB = SharedObjectArena.telemetry aB2
+                    assertTrue fails (telB.LiveSlabs = 1 && telB.LiveShares = 1 && not (SharedObjectArena.isPublisherUnpinned aB2 hB)) "T1-B1: Arena B untouched after cross-arena attacks"
+                    match SharedObjectArena.readSharedPayload aB2 shB with
+                    | Ok (spB, roB) ->
+                        assertTrue fails (spB.Len = 128 && View.length roB = 128 && viewsEqualExact roB payB 128) "T1-B1: Arena B payload intact byte-for-byte"
+                    | Error _ -> assertTrue fails false "T1-B1: Arena B read failed"
+                    // Clean up A and B
+                    match (SharedObjectArena.releaseReadShare aA2 shA, SharedObjectArena.releaseReadShare aB2 shB) with
+                    | (Ok (_, aA3), Ok (_, aB3)) ->
+                        match (SharedObjectArena.unpinPublisher aA3 hA, SharedObjectArena.unpinPublisher aB3 hB) with
+                        | (Ok (rA, aA4), Ok (rB, aB4)) ->
+                            let tA = SharedObjectArena.telemetry aA4
+                            let tB = SharedObjectArena.telemetry aB4
+                            assertTrue fails (rA && rB && tA.LiveSlabs = 0 && tA.LiveShares = 0 && tB.LiveSlabs = 0 && tB.LiveShares = 0) "T1-B1: clean reclaim of both arenas"
+                        | _ -> assertTrue fails false "T1-B1: unpin cleanup failed"
+                    | _ -> assertTrue fails false "T1-B1: release cleanup failed"
+
+                    // B1c: Replacement-arena stale-token control — recreate an arena with identical
+                    // capacities/stride/shareCap/fraction via the serialized allocator and verify a
+                    // retained share/handle from the superseded arena (aA1) cannot read, release,
+                    // split, or unpin the replacement arena's live object (identical slot 0 / gen 1).
+                    match SharedObjectArena.createArenaFromAllocator alloc2 4 256 32 with
+                    | Error _ -> assertTrue fails false "T1-B1c: replacement createArenaFromAllocator failed"
+                    | Ok (aRepl0, _) ->
+                        assertTrue fails (SharedObjectArena.arenaId aRepl0 = 3 && SharedObjectArena.arenaId aRepl0 <> SharedObjectArena.arenaId aA0) "T1-B1c: replacement arena gets strictly greater unique incarnation ID"
+                        let payRepl = makeFreshPattern 128 33 3
+                        match SharedObjectArena.publishObjectOnce aRepl0 meta payRepl 0 128 with
+                        | Error _ -> assertTrue fails false "T1-B1c: replacement publish failed"
+                        | Ok (hRepl, aRepl1) ->
+                            assertTrue fails (SharedObjectArena.handleSlabIdx hRepl = SharedObjectArena.handleSlabIdx hA && SharedObjectArena.handleGeneration hRepl = SharedObjectArena.handleGeneration hA) "T1-B1c: replacement arena reuses slot 0 / gen 1"
+                            match SharedObjectArena.splitReadShare aRepl1 hRepl DEFAULT_SHARE_FRAC with
+                            | Error _ -> assertTrue fails false "T1-B1c: replacement split failed"
+                            | Ok (shRepl, aRepl2) ->
+                                assertTrue fails (SharedObjectArena.shareSlot shRepl = SharedObjectArena.shareSlot shA && SharedObjectArena.shareSlabGen shRepl = SharedObjectArena.shareSlabGen shA && SharedObjectArena.shareFrac shRepl = SharedObjectArena.shareFrac shA) "T1-B1c: replacement share matches slot/gen/frac of superseded token"
+                                assertTrue fails (match SharedObjectArena.readSharedPayload aRepl2 shA with | Error StaleArena -> true | _ -> false) "T1-B1c: superseded share read on replacement arena -> StaleArena"
+                                assertTrue fails (match SharedObjectArena.releaseReadShare aRepl2 shA with | Error StaleArena -> true | _ -> false) "T1-B1c: superseded share release on replacement arena -> StaleArena"
+                                assertTrue fails (match SharedObjectArena.splitReadShare aRepl2 hA DEFAULT_SHARE_FRAC with | Error StaleArena -> true | _ -> false) "T1-B1c: superseded handle split on replacement arena -> StaleArena"
+                                assertTrue fails (match SharedObjectArena.unpinPublisher aRepl2 hA with | Error StaleArena -> true | _ -> false) "T1-B1c: superseded handle unpin on replacement arena -> StaleArena"
+                                let tRepl = SharedObjectArena.telemetry aRepl2
+                                assertTrue fails (tRepl.LiveSlabs = 1 && tRepl.LiveShares = 1 && not (SharedObjectArena.isPublisherUnpinned aRepl2 hRepl)) "T1-B1c: replacement arena untouched after stale-token attacks"
+                                match SharedObjectArena.readSharedPayload aRepl2 shRepl with
+                                | Ok (spR, roR) ->
+                                    assertTrue fails (spR.Len = 128 && View.length roR = 128 && viewsEqualExact roR payRepl 128) "T1-B1c: replacement payload intact byte-for-byte"
+                                | Error _ -> assertTrue fails false "T1-B1c: replacement read failed"
+                                match SharedObjectArena.releaseReadShare aRepl2 shRepl with
+                                | Ok (_, aRepl3) ->
+                                    match SharedObjectArena.unpinPublisher aRepl3 hRepl with
+                                    | Ok (recR, aRepl4) ->
+                                        let tEnd = SharedObjectArena.telemetry aRepl4
+                                        assertTrue fails (recR && tEnd.LiveSlabs = 0 && tEnd.LiveShares = 0) "T1-B1c: replacement arena clean reclaim"
+                                    | Error _ -> assertTrue fails false "T1-B1c: replacement unpin failed"
+                                | Error _ -> assertTrue fails false "T1-B1c: replacement release failed"
+                | _ -> assertTrue fails false "T1-B1: split failed"
+            | _ -> assertTrue fails false "T1-B1: publish failed"
+
+    // B2 + B3 + B10: Bounded views, forbid FRAC_FULL read share, exact conservation, single copy counter & O(1) reclaim
+    match allocTestArena allocBox 8 512 256 with
+    | Error _ -> assertTrue fails false "T1: allocTestArena failed"
+    | Ok a0 ->
+        let payRo = makeFreshPattern 384 1 7
+        let meta1 : RelayObjectMeta = {
+            TrackAlias = 10; GroupId = 1; SubgroupId = 0; ObjectId = 0; PublisherPriority = 16; TimestampMs = 100
+        }
+        match SharedObjectArena.publishObjectOnce a0 meta1 payRo 0 384 with
+        | Error _ -> assertTrue fails false "T1: publishObjectOnce 1 failed"
+        | Ok (h1, a1) ->
+            let t1 = SharedObjectArena.telemetry a1
+            assertTrue fails (t1.IngressWrites = 1 && t1.TotalPayloadBytesCopied = 384 && t1.LiveSlabs = 1 && t1.LiveShares = 0 && t1.TotalPublished = 1 && t1.TotalReclaimed = 0) "T1: post-publish telemetry"
+
+            // B3: FRAC_FULL read share, 0, and negative frac MUST be rejected with zero mutation!
+            let fullRes = SharedObjectArena.splitReadShare a1 h1 FRAC_FULL
+            let zeroRes = SharedObjectArena.splitReadShare a1 h1 0
+            let negRes = SharedObjectArena.splitReadShare a1 h1 (-1)
+            assertTrue fails (match fullRes with | Error InvalidShareToken -> true | _ -> false) "T1-B3: FRAC_FULL read share rejected"
+            assertTrue fails (match zeroRes with | Error InvalidShareToken -> true | _ -> false) "T1-B3: 0 read share rejected"
+            assertTrue fails (match negRes with | Error InvalidShareToken -> true | _ -> false) "T1-B3: negative read share rejected"
+            let o1 = SharedObjectArena.slabOwnerRemaining a1 h1
+            let s1 = SharedObjectArena.slabActiveShareSum a1 h1
+            let c1 = SharedObjectArena.slabActiveShareCount a1 h1
+            assertTrue fails ((match o1 with | Ok v -> v = FRAC_FULL | Error _ -> false) && (match s1 with | Ok v -> v = 0 | Error _ -> false) && (match c1 with | Ok v -> v = 0 | Error _ -> false)) "T1-B3: initial Boyland 1.0 ownership intact"
+
+            // Split 3 distinct fractional shares: 1024, 2048, 4096 (sum = 7168)
+            match SharedObjectArena.splitReadShare a1 h1 1024 with
+            | Error _ -> assertTrue fails false "T1: split 1 failed"
+            | Ok (sh1, a2) ->
+                match SharedObjectArena.splitReadShare a2 h1 2048 with
+                | Error _ -> assertTrue fails false "T1: split 2 failed"
+                | Ok (sh2, a3) ->
+                    match SharedObjectArena.splitReadShare a3 h1 4096 with
+                    | Error _ -> assertTrue fails false "T1: split 3 failed"
+                    | Ok (sh3, a4) ->
+                        // Attempting to split the remaining ownerRem (dropping OwnerRemaining to 0) MUST fail!
+                        let drainOwnerRes = SharedObjectArena.splitReadShare a4 h1 (FRAC_FULL - 7168)
+                        assertTrue fails (match drainOwnerRes with | Error ShareConservationViolation -> true | _ -> false) "T1-B3: splitting down to OwnerRemaining=0 rejected"
+
+                        let t4 = SharedObjectArena.telemetry a4
+                        assertTrue fails (t4.IngressWrites = 1 && t4.TotalPayloadBytesCopied = 384 && t4.LiveSlabs = 1 && t4.LiveShares = 3) "T1-B10: TotalPayloadBytesCopied stays exactly 384 (1x ingress) after 3 splits"
+                        let o4 = SharedObjectArena.slabOwnerRemaining a4 h1
+                        let s4 = SharedObjectArena.slabActiveShareSum a4 h1
+                        let c4 = SharedObjectArena.slabActiveShareCount a4 h1
+                        assertTrue fails ((match o4 with | Ok v -> v = FRAC_FULL - 7168 | Error _ -> false) && (match s4 with | Ok v -> v = 7168 | Error _ -> false) && (match c4 with | Ok v -> v = 3 | Error _ -> false)) "T1: Boyland exact conservation after 3 splits"
+
+                        // B2 + B10: Bounded zero-copy ReadOnlyView<int> + identical backing pool offset across all 3 shares
+                        let hOffRes = SharedObjectArena.slabBackingOffset a4 h1
+                        let sh1OffRes = SharedObjectArena.shareBackingOffset a4 sh1
+                        let sh2OffRes = SharedObjectArena.shareBackingOffset a4 sh2
+                        let sh3OffRes = SharedObjectArena.shareBackingOffset a4 sh3
+                        match (SharedObjectArena.readSharedPayload a4 sh1, SharedObjectArena.readSharedPayload a4 sh2, SharedObjectArena.readSharedPayload a4 sh3) with
+                        | (Ok (sp1, ro1), Ok (sp2, ro2), Ok (sp3, ro3)) ->
+                            let sameOff =
+                                (match hOffRes with | Ok o -> o = sp1.SlabOffset | Error _ -> false)
+                                && (match sh1OffRes with | Ok o -> o = sp1.SlabOffset | Error _ -> false)
+                                && (match sh2OffRes with | Ok o -> o = sp1.SlabOffset | Error _ -> false)
+                                && (match sh3OffRes with | Ok o -> o = sp1.SlabOffset | Error _ -> false)
+                                && sp1.SlabOffset = sp2.SlabOffset && sp2.SlabOffset = sp3.SlabOffset
+                            assertTrue fails (sameOff && sp1.Len = 384 && View.length ro1 = 384 && View.length ro2 = 384 && View.length ro3 = 384 && sp1.SlabIdx = SharedObjectArena.handleSlabIdx h1 && sp1.Generation = SharedObjectArena.handleGeneration h1) "T1-B2-B10: all 3 shares reference identical backing offset and exact bounded 384-byte slice"
+                            assertTrue fails (viewsEqualExact ro1 payRo 384 && viewsEqualExact ro2 payRo 384 && viewsEqualExact ro3 payRo 384) "T1-B2: exact byte-for-byte integrity via bounded ReadOnlyView"
+                        | _ -> assertTrue fails false "T1-B2: readSharedPayload failed"
+
+                        match SharedObjectArena.releaseReadShare a4 sh1 with
+                        | Error _ -> assertTrue fails false "T1: release sh1 failed"
+                        | Ok (rec1, a5) ->
+                            assertTrue fails (not rec1 && SharedObjectArena.isSlabLive a5 h1) "T1: slab stays live after sh1 release"
+                            match SharedObjectArena.releaseReadShare a5 sh2 with
+                            | Error _ -> assertTrue fails false "T1: release sh2 failed"
+                            | Ok (rec2, a6) ->
+                                assertTrue fails (not rec2 && SharedObjectArena.isSlabLive a6 h1) "T1: slab stays live after sh2 release"
+                                match SharedObjectArena.unpinPublisher a6 h1 with
+                                | Error _ -> assertTrue fails false "T1: unpinPublisher failed"
+                                | Ok (recU, a7) ->
+                                    assertTrue fails (not recU && SharedObjectArena.isSlabLive a7 h1 && SharedObjectArena.isPublisherUnpinned a7 h1) "T1: unpinPublisher defers reclaim while sh3 held"
+                                    let dupUnpin = SharedObjectArena.unpinPublisher a7 h1
+                                    let splitAfterUnpin = SharedObjectArena.splitReadShare a7 h1 DEFAULT_SHARE_FRAC
+                                    assertTrue fails ((match dupUnpin with | Error PublisherAlreadyUnpinned -> true | _ -> false) && (match splitAfterUnpin with | Error PublisherAlreadyUnpinned -> true | _ -> false)) "T1: double unpin and split-after-unpin rejected"
+                                    match SharedObjectArena.releaseReadShare a7 sh3 with
+                                    | Error _ -> assertTrue fails false "T1: release final sh3 failed"
+                                    | Ok (rec3, a8) ->
+                                        let t8 = SharedObjectArena.telemetry a8
+                                        assertTrue fails (rec3 && not (SharedObjectArena.isSlabLive a8 h1) && t8.LiveSlabs = 0 && t8.LiveShares = 0 && t8.TotalReclaimed = 1 && t8.TotalPayloadBytesCopied = 384) "T1: final share release reclaims slab in O(1)"
+
+                                        // Symmetric order: release last share first, then unpinPublisher reclaims immediately in O(1)
+                                        let payRo2 = makeFreshPattern 256 2 9
+                                        match SharedObjectArena.publishObjectOnce a8 meta1 payRo2 0 256 with
+                                        | Error _ -> assertTrue fails false "T1: publishObjectOnce 2 failed"
+                                        | Ok (h2, a9) ->
+                                            assertTrue fails (SharedObjectArena.handleSlabIdx h2 = SharedObjectArena.handleSlabIdx h1 && SharedObjectArena.handleGeneration h2 > SharedObjectArena.handleGeneration h1) "T1: O(1) slab reuse with strictly monotonic generation"
+                                            match SharedObjectArena.splitReadShare a9 h2 DEFAULT_SHARE_FRAC with
+                                            | Error _ -> assertTrue fails false "T1: split h2 failed"
+                                            | Ok (sh4, a10) ->
+                                                match SharedObjectArena.releaseReadShare a10 sh4 with
+                                                | Error _ -> assertTrue fails false "T1: release sh4 failed"
+                                                | Ok (rec4, a11) ->
+                                                    assertTrue fails (not rec4 && SharedObjectArena.isSlabLive a11 h2) "T1: pinned slab stays live when shares hit 0"
+                                                    match SharedObjectArena.unpinPublisher a11 h2 with
+                                                    | Error _ -> assertTrue fails false "T1: unpin h2 failed"
+                                                    | Ok (rec5, a12) ->
+                                                        let t12 = SharedObjectArena.telemetry a12
+                                                        assertTrue fails (rec5 && t12.LiveSlabs = 0 && t12.LiveShares = 0 && t12.TotalPublished = 2 && t12.TotalReclaimed = 2 && t12.TotalPayloadBytesCopied = 640) "T1: unpinPublisher reclaims immediately when ActiveShareCount=0"
+
+/// Test 2 (B2, B4, B10, M2): Positive control — 1 publisher fanning out 4 GOPs x 4 objects (1024 bytes each)
+/// to 256 exact + 1 wildcard prefix + 1 late-join LatestGroup subscriber via two-stage sans-IO delivery,
+/// verifying EVERY live and fast-join object byte-for-byte with measured copy & flat pool telemetry.
+let testPositive256SubscriberZeroCopyFanOut (fails: int array) (allocBox: ArenaIdAllocator array) : unit =
+    match (allocTestArena allocBox 64 1024 16384, TrackRouterActor.createRouter 512 8, SubscriberEgressActor.createSubscriberPool 260 16 12 65536) with
+    | (Ok a0, Ok r0, Ok subs) ->
+        let mutable arena = a0
+        let mutable router = r0
+        let initialPoolElems = (SharedObjectArena.telemetry arena).BackingPoolElements
+
+        let nsWireArr = Array.zeroCreate 64
+        let nsWireView = View.ofArray nsWireArr
+        let pLive = [ 108; 105; 118; 101 ]
+        let pStage1 = [ 115; 116; 97; 103; 101; 49 ]
+        let p1080p = [ 49; 48; 56; 48; 112 ]
+        let wireSpan = buildThreePartWireNs fails nsWireView pLive pStage1 p1080p
+        let pubNs = unwrapNs fails "T2 wireNs" (TrackRouterActor.namespaceFromWire (View.asReadOnly nsWireView) wireSpan)
+        let wildcardPrefixNs = unwrapNs fails "T2 wildcardNs" (TrackRouterActor.makeNamespace2 (makeBytes pLive) 0 4 (makeBytes pStage1) 0 6)
+        assertTrue fails (TrackRouterActor.isNamespacePrefix wildcardPrefixNs pubNs && not (TrackRouterActor.isNamespaceExact wildcardPrefixNs pubNs)) "T2: byte-exact prefix wildcard relation verified"
+
+        let videoTrackName = unwrapTrackName fails "T2 video" [ 118; 105; 100; 101; 111 ]
+        let emptyTn = TrackRouterActor.emptyTrackName ()
+        let emptyPay = makeBytes [ 0 ]
+
+        match TrackRouterActor.stepRouter router arena subs emptyPay (CmdAnnounce (pubNs, 1)) with
+        | Ok (_, r1, a1) -> router <- r1; arena <- a1
+        | Error _ -> assertTrue fails false "T2: CmdAnnounce failed"
+
+        match TrackRouterActor.stepRouter router arena subs emptyPay (CmdRegisterTrack (100, pubNs, videoTrackName)) with
+        | Ok (_, r2, a2) -> router <- r2; arena <- a2
+        | Error _ -> assertTrue fails false "T2: CmdRegisterTrack failed"
+
+        let mutable sid = 0
+        while sid < 256 do
+            invariant (0 <= sid && sid <= 256)
+            decreases (256 - sid)
+            match TrackRouterActor.stepRouter router arena subs emptyPay (CmdSubscribe (sid, 100, pubNs, videoTrackName, RelayMatchMode.MatchExact, RelayJoinMode.JoinLiveOnly)) with
+            | Ok (_, rN, aN) -> router <- rN; arena <- aN
+            | Error _ -> assertTrue fails false "T2: exact subscribe failed"
+            sid <- sid + 1
+
+        match TrackRouterActor.stepRouter router arena subs emptyPay (CmdSubscribe (256, 0, wildcardPrefixNs, emptyTn, RelayMatchMode.MatchPrefixWildcard, RelayJoinMode.JoinLiveOnly)) with
+        | Ok (_, rW, aW) -> router <- rW; arena <- aW
+        | Error _ -> assertTrue fails false "T2: wildcard subscribe failed"
+
+        // B8: trackSubscriberCount reflects total distinct matching subscribers (256 exact + 1 wildcard = 257)
+        let subCntRes = TrackRouterActor.trackSubscriberCount router 100
+        assertTrue fails (match subCntRes with | Ok n -> n = 257 | Error _ -> false) "T2: distinct track subscriber count = 257"
+
+        // Keep independent buffers for all 4 GOP 4 objects so fast-join verifies EVERY GOP 4 object byte-for-byte!
+        let gop4Obj0 = makeFreshPattern 1024 4 0
+        let gop4Obj1 = makeFreshPattern 1024 4 1
+        let gop4Obj2 = makeFreshPattern 1024 4 2
+        let gop4Obj3 = makeFreshPattern 1024 4 3
+
+        let mutable g = 1
+        while g <= 4 do
+            invariant (1 <= g && g <= 5)
+            decreases (5 - g)
+            let mutable o = 0
+            while o < 4 do
+                invariant (0 <= o && o <= 4)
+                decreases (4 - o)
+                let payRo =
+                    if g = 4 then
+                        if o = 0 then gop4Obj0
+                        elif o = 1 then gop4Obj1
+                        elif o = 2 then gop4Obj2
+                        else gop4Obj3
+                    else
+                        makeFreshPattern 1024 g o
+                let prio = if o = 0 then 16 elif o = 1 then 64 elif o = 2 then 128 else 192
+                let meta : RelayObjectMeta = {
+                    TrackAlias = 100; GroupId = g; SubgroupId = o; ObjectId = o; PublisherPriority = prio; TimestampMs = (g * 1000) + (o * 33)
+                }
+                match TrackRouterActor.stepRouter router arena subs payRo (CmdPublishObject (meta, 0, 1024)) with
+                | Error _ -> assertTrue fails false "T2: CmdPublishObject failed"
+                | Ok (fOut, rN, aN) ->
+                    router <- rN
+                    arena <- aN
+                    assertTrue fails (fOut.MatchedSubscribers = 257 && fOut.DeliveredShares = 257) "T2: fan-out matched 257"
+                    // Two-stage sans-IO delivery + exact byte-for-byte + identical BackingOffset verification across all 257 subscribers (B10)
+                    let mutable expectedOff = -1
+                    let mutable s = 0
+                    while s < 257 do
+                        invariant (0 <= s && s <= 257)
+                        decreases (257 - s)
+                        match pollVerifyOffsetAndCompleteOne fails "T2 live" subs.[s] arena payRo 1024 g o with
+                        | Ok (off, sNext, aNext) ->
+                            if expectedOff = -1 then expectedOff <- off
+                            else assertTrue fails (off = expectedOff) "T2-B10: all 257 subscribers read identical BackingOffset in-place"
+                            subs.[s] <- sNext
+                            arena <- aNext
+                        | Error _ -> ()
+                        s <- s + 1
+                o <- o + 1
+            g <- g + 1
+
+        let telMid = SharedObjectArena.telemetry arena
+        assertTrue fails (telMid.IngressWrites = 16 && telMid.TotalPayloadBytesCopied = 16384 && telMid.BackingPoolElements = initialPoolElems && telMid.TotalPublished = 16 && telMid.LiveSlabs = 4 && telMid.LiveShares = 0 && telMid.PeakLiveSlabs <= 8) "T2-B10: TotalPayloadBytesCopied = exact 1x ingress (16384B) across 4112 deliveries, flat backing pool, 4 cached GOP 4 slabs"
+
+        // Late-join LatestGroup test: verify ALL 4 GOP 4 objects byte-for-byte (B10)!
+        match TrackRouterActor.stepRouter router arena subs emptyPay (CmdSubscribe (257, 100, pubNs, videoTrackName, RelayMatchMode.MatchExact, RelayJoinMode.JoinLatestGroup)) with
+        | Error _ -> assertTrue fails false "T2: late-join LatestGroup subscribe failed"
+        | Ok (fjOut, rFJ, aFJ) ->
+            router <- rFJ
+            arena <- aFJ
+            assertTrue fails (fjOut.FastJoinShares = 4 && SubscriberEgressActor.queuedCount subs.[257] = 4) "T2: late-join queued all 4 GOP 4 shares"
+            let telFJ = SharedObjectArena.telemetry arena
+            assertTrue fails (telFJ.TotalPayloadBytesCopied = 16384 && telFJ.IngressWrites = 16 && telFJ.LiveShares = 4) "T2-B10: fast-join incurs 0 additional payload bytes copied"
+            // Poll and verify EVERY SINGLE fast-join object byte-for-byte in priority order (prio 16, 64, 128, 192 -> obj 0, 1, 2, 3)!
+            match pollVerifyAndCompleteOne fails "T2 FJ obj0" subs.[257] arena gop4Obj0 1024 4 0 with
+            | Ok (s0, a0n) ->
+                subs.[257] <- s0; arena <- a0n
+                match pollVerifyAndCompleteOne fails "T2 FJ obj1" subs.[257] arena gop4Obj1 1024 4 1 with
+                | Ok (s1, a1n) ->
+                    subs.[257] <- s1; arena <- a1n
+                    match pollVerifyAndCompleteOne fails "T2 FJ obj2" subs.[257] arena gop4Obj2 1024 4 2 with
+                    | Ok (s2, a2n) ->
+                        subs.[257] <- s2; arena <- a2n
+                        match pollVerifyAndCompleteOne fails "T2 FJ obj3" subs.[257] arena gop4Obj3 1024 4 3 with
+                        | Ok (s3, a3n) ->
+                            subs.[257] <- s3; arena <- a3n
+                        | Error _ -> ()
+                    | Error _ -> ()
+                | Error _ -> ()
+            | Error _ -> ()
+
+        let fjTel = SubscriberEgressActor.telemetry subs.[257]
+        assertTrue fails (fjTel.DeliveredObjects = 4 && fjTel.DeliveredBytes = 4096 && fjTel.QueuedCount = 0 && fjTel.InflightCount = 0) "T2: late-join delivered all 4 GOP 4 objects byte-for-byte"
+
+        let mutable v = 0
+        while v < 257 do
+            invariant (0 <= v && v <= 257)
+            decreases (257 - v)
+            let stTel = SubscriberEgressActor.telemetry subs.[v]
+            assertTrue fails (stTel.DeliveredObjects = 16 && stTel.DeliveredBytes = 16384 && stTel.DroppedObjects = 0 && stTel.QueuedCount = 0 && stTel.InflightCount = 0) "T2: subscriber received 100% of objects"
+            v <- v + 1
+
+        match TrackRouterActor.stepRouter router arena subs emptyPay CmdDrainAll with
+        | Error _ -> assertTrue fails false "T2: CmdDrainAll failed"
+        | Ok (dOut, rD, aD) ->
+            router <- rD
+            arena <- aD
+            assertTrue fails (dOut.ReclaimedSlabs = 4) "T2: CmdDrainAll reclaimed all 4 cached GOP slabs"
+
+        let mutable ds = 0
+        while ds < 258 do
+            invariant (0 <= ds && ds <= 258)
+            decreases (258 - ds)
+            match SubscriberEgressActor.stepActor subs.[ds] arena CmdDisconnect with
+            | Ok (_, sDisc, aDisc) ->
+                subs.[ds] <- sDisc
+                arena <- aDisc
+            | Error _ -> assertTrue fails false "T2: CmdDisconnect failed"
+            ds <- ds + 1
+
+        let telEnd = SharedObjectArena.telemetry arena
+        let rTel = TrackRouterActor.telemetry router
+        assertTrue fails (telEnd.LiveSlabs = 0 && telEnd.LiveShares = 0 && telEnd.TotalPublished = 16 && telEnd.TotalReclaimed = 16 && telEnd.TotalPayloadBytesCopied = 16384 && telEnd.BackingPoolElements = initialPoolElems) "T2: 100% deterministic reclamation and flat pool footprint"
+        assertTrue fails (rTel.TotalFanOutObjects = 16 && rTel.TotalFanOutShares = 4116 && rTel.TotalFastJoinShares = 4) "T2: router fan-out counters exact"
+    | _ -> assertTrue fails false "T2: setup failed"
+
+/// Test 3 (B9, B10, M1): Exact-reason negative controls with independent exhaustion buffers and clean M1 teardown.
+let testExactReasonNegativeControls (fails: int array) (allocBox: ArenaIdAllocator array) : unit =
+    // 3a. NamespaceNotAnnounced, TrackDoesNotExist (incl. mismatched track name), MaxSubscribersExceeded, DuplicateSubscriber + M1 teardown
+    match (allocTestArena allocBox 8 256 64, TrackRouterActor.createRouter 4 4, SubscriberEgressActor.createSubscriberPool 8 8 6 16384) with
+    | (Ok a0, Ok r0, Ok subs) ->
+        let mutable arena = a0
+        let mutable router = r0
+        let nsA = unwrapNs fails "T3 nsA" (TrackRouterActor.makeNamespace2 (makeBytes [ 97; 112; 112 ]) 0 3 (makeBytes [ 99; 49 ]) 0 2)
+        let nsUnann = unwrapNs fails "T3 nsUnann" (TrackRouterActor.makeNamespace2 (makeBytes [ 117; 110; 107 ]) 0 3 (makeBytes [ 120 ]) 0 1)
+        let tnVideo = unwrapTrackName fails "T3 video" [ 118; 105; 100; 101; 111 ]
+        let tnAudio = unwrapTrackName fails "T3 audio" [ 97; 117; 100; 105; 111 ]
+        let emptyPay = makeBytes [ 0 ]
+
+        let regUnann = TrackRouterActor.registerTrack router 1 nsUnann tnVideo
+        assertTrue fails (match regUnann with | Error NamespaceNotAnnounced -> true | _ -> false) "T3a: registerTrack on unannounced ns -> NamespaceNotAnnounced"
+        let subUnann = TrackRouterActor.subscribe router arena subs 0 1 nsUnann tnVideo RelayMatchMode.MatchExact RelayJoinMode.JoinLiveOnly
+        assertTrue fails (match subUnann with | Error NamespaceNotAnnounced -> true | _ -> false) "T3a: subscribe on unannounced ns -> NamespaceNotAnnounced"
+
+        match TrackRouterActor.announceNamespace router nsA 1 with
+        | Ok r1 -> router <- r1
+        | Error _ -> assertTrue fails false "T3a: announce nsA failed"
+
+        let subMissingTrk = TrackRouterActor.subscribe router arena subs 0 999 nsA tnVideo RelayMatchMode.MatchExact RelayJoinMode.JoinLiveOnly
+        assertTrue fails (match subMissingTrk with | Error TrackDoesNotExist -> true | _ -> false) "T3a: subscribe unknown trackAlias -> TrackDoesNotExist"
+        let pubMissingTrk = TrackRouterActor.publishAndFanOut router arena subs { TrackAlias = 999; GroupId = 1; SubgroupId = 0; ObjectId = 0; PublisherPriority = 10; TimestampMs = 1 } emptyPay 0 1
+        assertTrue fails (match pubMissingTrk with | Error TrackDoesNotExist -> true | _ -> false) "T3a: publish unknown trackAlias -> TrackDoesNotExist"
+
+        match TrackRouterActor.registerTrack router 50 nsA tnVideo with
+        | Ok r2 -> router <- r2
+        | Error _ -> assertTrue fails false "T3a: registerTrack 50 failed"
+
+        // B9: Exact subscription with mismatched track name ("audio" vs registered "video") MUST be rejected!
+        let subWrongName = TrackRouterActor.subscribe router arena subs 0 50 nsA tnAudio RelayMatchMode.MatchExact RelayJoinMode.JoinLiveOnly
+        assertTrue fails (match subWrongName with | Error TrackDoesNotExist -> true | _ -> false) "T3a-B9: mismatched track name rejected with TrackDoesNotExist"
+
+        let mutable i = 0
+        while i < 4 do
+            invariant (0 <= i && i <= 4)
+            decreases (4 - i)
+            match TrackRouterActor.subscribe router arena subs i 50 nsA tnVideo RelayMatchMode.MatchExact RelayJoinMode.JoinLiveOnly with
+            | Ok (_, rN, aN) -> router <- rN; arena <- aN
+            | Error _ -> assertTrue fails false "T3a: subscribe within limit failed"
+            i <- i + 1
+
+        let overSub = TrackRouterActor.subscribe router arena subs 4 50 nsA tnVideo RelayMatchMode.MatchExact RelayJoinMode.JoinLiveOnly
+        assertTrue fails (match overSub with | Error MaxSubscribersExceeded -> true | _ -> false) "T3a: 5th subscriber -> MaxSubscribersExceeded"
+
+        match TrackRouterActor.unsubscribe router 3 50 with
+        | Ok rU -> router <- rU
+        | Error _ -> assertTrue fails false "T3a: unsubscribe 3 failed"
+        let dupSub = TrackRouterActor.subscribe router arena subs 0 50 nsA tnVideo RelayMatchMode.MatchExact RelayJoinMode.JoinLiveOnly
+        assertTrue fails (match dupSub with | Error DuplicateSubscriber -> true | _ -> false) "T3a: duplicate subscriber -> DuplicateSubscriber"
+
+        let payRo = makeFreshPattern 64 5 5
+        let meta : RelayObjectMeta = { TrackAlias = 50; GroupId = 1; SubgroupId = 0; ObjectId = 0; PublisherPriority = 32; TimestampMs = 10 }
+        match TrackRouterActor.publishAndFanOut router arena subs meta payRo 0 64 with
+        | Ok (out, rP, aP) ->
+            router <- rP; arena <- aP
+            assertTrue fails (out.MatchedSubscribers = 3 && out.DeliveredShares = 3) "T3a: active subscribers uninterrupted after rejections"
+        | Error _ -> assertTrue fails false "T3a: active publish after rejections failed"
+
+        // M1: Explicit disconnect, drain, and full reclamation assertions at end of T3a!
+        let mutable d = 0
+        while d < 4 do
+            invariant (0 <= d && d <= 4)
+            decreases (4 - d)
+            match SubscriberEgressActor.disconnectSubscriber subs.[d] arena with
+            | Ok (_, sD, aD) -> subs.[d] <- sD; arena <- aD
+            | Error _ -> assertTrue fails false "T3a-M1: disconnect failed"
+            d <- d + 1
+        match TrackRouterActor.drainRouter router arena with
+        | Ok (_, rEnd, aEnd) ->
+            router <- rEnd; arena <- aEnd
+            let telEnd = SharedObjectArena.telemetry arena
+            assertTrue fails (telEnd.LiveSlabs = 0 && telEnd.LiveShares = 0 && telEnd.TotalPublished = 1 && telEnd.TotalReclaimed = 1) "T3a-M1: clean teardown LiveSlabs=0 LiveShares=0"
+        | Error _ -> assertTrue fails false "T3a-M1: drainRouter failed"
+    | _ -> assertTrue fails false "T3a: setup failed"
+
+    // 3b (B10): ArenaExhausted with 3 INDEPENDENT unaliased input buffers + PayloadTooLarge
+    match allocTestArena allocBox 3 128 16 with
+    | Error _ -> assertTrue fails false "T3b: createArena failed"
+    | Ok a0 ->
+        let roBig = makeFreshPattern 200 1 1
+        let meta : RelayObjectMeta = { TrackAlias = 1; GroupId = 1; SubgroupId = 0; ObjectId = 0; PublisherPriority = 10; TimestampMs = 1 }
+        let tooBig = SharedObjectArena.publishObjectOnce a0 meta roBig 0 200
+        assertTrue fails (match tooBig with | Error PayloadTooLarge -> true | _ -> false) "T3b: oversized payload -> PayloadTooLarge"
+
+        let ro0 = makeFreshPattern 64 10 0
+        let ro1 = makeFreshPattern 64 10 1
+        let ro2 = makeFreshPattern 64 10 2
+        match SharedObjectArena.publishObjectOnce a0 meta ro0 0 64 with
+        | Error _ -> assertTrue fails false "T3b: pub 0 failed"
+        | Ok (h0, a1) ->
+            match SharedObjectArena.publishObjectOnce a1 meta ro1 0 64 with
+            | Error _ -> assertTrue fails false "T3b: pub 1 failed"
+            | Ok (h1, a2) ->
+                match SharedObjectArena.publishObjectOnce a2 meta ro2 0 64 with
+                | Error _ -> assertTrue fails false "T3b: pub 2 failed"
+                | Ok (h2, a3) ->
+                    let exh = SharedObjectArena.publishObjectOnce a3 meta ro0 0 64
+                    assertTrue fails (match exh with | Error ArenaExhausted -> true | _ -> false) "T3b: 4th slab on 3-slab arena -> ArenaExhausted"
+                    let telExh = SharedObjectArena.telemetry a3
+                    assertTrue fails (telExh.LiveSlabs = 3 && telExh.TotalPublished = 3 && telExh.TotalPayloadBytesCopied = 192) "T3b: ArenaExhausted leaves live slabs intact"
+
+                    // Verify ALL THREE live slabs match their distinct original buffers byte-for-byte!
+                    match SharedObjectArena.splitReadShare a3 h0 DEFAULT_SHARE_FRAC with
+                    | Ok (sh0, a3b) ->
+                        match SharedObjectArena.splitReadShare a3b h1 DEFAULT_SHARE_FRAC with
+                        | Ok (sh1, a3c) ->
+                            match SharedObjectArena.splitReadShare a3c h2 DEFAULT_SHARE_FRAC with
+                            | Ok (sh2, a4) ->
+                                match (SharedObjectArena.readSharedPayload a4 sh0, SharedObjectArena.readSharedPayload a4 sh1, SharedObjectArena.readSharedPayload a4 sh2) with
+                                | (Ok (_, v0), Ok (_, v1), Ok (_, v2)) ->
+                                    assertTrue fails (viewsEqualExact v0 ro0 64 && viewsEqualExact v1 ro1 64 && viewsEqualExact v2 ro2 64) "T3b-B10: all 3 independent slabs intact byte-for-byte after ArenaExhausted"
+                                | _ -> assertTrue fails false "T3b: read live slabs failed"
+
+                                // 3c. InvalidShareToken, DoubleRelease, StaleGeneration (reclaimed & recycled)
+                                let invRead = SharedObjectArena.readSharedPayload a4 (SharedObjectArena.emptyShare ())
+                                let invRel = SharedObjectArena.releaseReadShare a4 (SharedObjectArena.emptyShare ())
+                                assertTrue fails ((match invRead with | Error InvalidShareToken -> true | _ -> false) && (match invRel with | Error InvalidShareToken -> true | _ -> false)) "T3c: emptyShare -> InvalidShareToken"
+
+                                match (SharedObjectArena.releaseReadShare a4 sh0) with
+                                | Ok (_, a4b) ->
+                                    match SharedObjectArena.releaseReadShare a4b sh1 with
+                                    | Ok (_, a4c) ->
+                                        match SharedObjectArena.releaseReadShare a4c sh2 with
+                                        | Ok (_, a5) ->
+                                            let dbl1 = SharedObjectArena.releaseReadShare a5 sh2
+                                            assertTrue fails (match dbl1 with | Error DoubleRelease -> true | _ -> false) "T3c: double release while slab live -> DoubleRelease"
+                                            match SharedObjectArena.unpinPublisher a5 h2 with
+                                            | Ok (recH2, a6) ->
+                                                assertTrue fails recH2 "T3c: h2 reclaimed"
+                                                let dbl2 = SharedObjectArena.releaseReadShare a6 sh2
+                                                assertTrue fails (match dbl2 with | Error DoubleRelease -> true | _ -> false) "T3c: double release after reclaim -> DoubleRelease"
+                                                let staleRd1 = SharedObjectArena.readSharedPayload a6 sh2
+                                                assertTrue fails (match staleRd1 with | Error StaleGeneration -> true | _ -> false) "T3c: read reclaimed slab -> StaleGeneration"
+                                                let staleUnpin = SharedObjectArena.unpinPublisher a6 h2
+                                                assertTrue fails (match staleUnpin with | Error StaleGeneration -> true | _ -> false) "T3c: unpin stale handle -> StaleGeneration"
+                                                let roNew = makeFreshPattern 64 99 99
+                                                match SharedObjectArena.publishObjectOnce a6 meta roNew 0 64 with
+                                                | Ok (hRecycled, a7) ->
+                                                    assertTrue fails (SharedObjectArena.handleSlabIdx hRecycled = SharedObjectArena.handleSlabIdx h2 && SharedObjectArena.handleGeneration hRecycled > SharedObjectArena.handleGeneration h2) "T3c: recycled slab has newer generation"
+                                                    let staleRd2 = SharedObjectArena.readSharedPayload a7 sh2
+                                                    assertTrue fails (match staleRd2 with | Error StaleGeneration -> true | _ -> false) "T3c: read recycled slab via old share -> StaleGeneration"
+                                                    let staleSplit = SharedObjectArena.splitReadShare a7 h2 DEFAULT_SHARE_FRAC
+                                                    assertTrue fails (match staleSplit with | Error StaleGeneration -> true | _ -> false) "T3c: split via stale handle -> StaleGeneration"
+                                                    match SharedObjectArena.unpinPublisher a7 h0 with
+                                                    | Ok (_, a8) ->
+                                                        match SharedObjectArena.unpinPublisher a8 h1 with
+                                                        | Ok (_, a9) ->
+                                                            match SharedObjectArena.unpinPublisher a9 hRecycled with
+                                                            | Ok (_, a10) ->
+                                                                let tClean = SharedObjectArena.telemetry a10
+                                                                assertTrue fails (tClean.LiveSlabs = 0 && tClean.LiveShares = 0) "T3c: full cleanup LiveSlabs=0 LiveShares=0"
+                                                            | Error _ -> assertTrue fails false "T3c: cleanup hRecycled failed"
+                                                        | Error _ -> assertTrue fails false "T3c: cleanup h1 failed"
+                                                    | Error _ -> assertTrue fails false "T3c: cleanup h0 failed"
+                                                | Error _ -> assertTrue fails false "T3c: recycle publish failed"
+                                            | Error _ -> assertTrue fails false "T3c: unpin h2 failed"
+                                        | Error _ -> assertTrue fails false "T3c: release sh2 failed"
+                                    | Error _ -> assertTrue fails false "T3c: release sh1 failed"
+                                | Error _ -> assertTrue fails false "T3c: release sh0 failed"
+                            | Error _ -> assertTrue fails false "T3b: split h2 failed"
+                        | Error _ -> assertTrue fails false "T3b: split h1 failed"
+                    | Error _ -> assertTrue fails false "T3b: split h0 failed"
+
+/// Test 4 (B4): Explicit two-stage sans-IO transport ownership (pollNextTransmit -> in-flight read
+/// -> onTransmitComplete) AND abrupt subscriber disconnect draining BOTH in-flight and queued shares.
+let testSansIoTransportOwnershipAndInflightDisconnect (fails: int array) (allocBox: ArenaIdAllocator array) : unit =
+    match (allocTestArena allocBox 8 256 32, SubscriberEgressActor.createSubscriberEgress 0 8 6 4096) with
+    | (Ok a0, Ok s0) ->
+        let mutable arena = a0
+        let mutable sub = s0
+        let p0 = makeFreshPattern 256 31 0
+        let p1 = makeFreshPattern 256 31 1
+        let p2 = makeFreshPattern 256 31 2
+        let p3 = makeFreshPattern 256 31 3
+
+        // Stage A: Normal two-stage sans-IO lifecycle
+        let m0 : RelayObjectMeta = { TrackAlias = 1; GroupId = 1; SubgroupId = 0; ObjectId = 0; PublisherPriority = 10; TimestampMs = 1 }
+        match SharedObjectArena.publishObjectOnce arena m0 p0 0 256 with
+        | Ok (h0, a1) ->
+            match SharedObjectArena.splitReadShare a1 h0 DEFAULT_SHARE_FRAC with
+            | Ok (sh0, a2) ->
+                let q0 : EgressQueuedMeta = { TrackAlias = 1; GroupId = 1; SubgroupId = 0; ObjectId = 0; PublisherPriority = 10; PayloadLen = 256; EnqueuedAtMs = 1; SlabIdx = SharedObjectArena.handleSlabIdx h0 }
+                match SubscriberEgressActor.enqueueShare sub a2 q0 sh0 with
+                | Ok (_, s1, a3) ->
+                    // Unpin publisher while queued
+                    match SharedObjectArena.unpinPublisher a3 h0 with
+                    | Ok (recEarly, a4) ->
+                        assertTrue fails (not recEarly) "T4-B4: slab stays pinned by queued share"
+                        // Stage 1: pollNextTransmit hands out EgressSendAction WITHOUT releasing BoylandShare!
+                        match SubscriberEgressActor.pollNextTransmit s1 a4 with
+                        | Ok (Some act, s2) ->
+                            let tInflight = SubscriberEgressActor.telemetry s2
+                            let aInflight = SharedObjectArena.telemetry a4
+                            assertTrue fails (tInflight.QueuedCount = 0 && tInflight.InflightCount = 1 && tInflight.InflightBytes = 256 && tInflight.DeliveredObjects = 0 && aInflight.LiveShares = 1 && aInflight.LiveSlabs = 1) "T4-B4: pollNextTransmit retains BoylandShare in-flight (not prematurely released)"
+                            // QUIC consumer reads exact payload bytes while in-flight
+                            match SharedObjectArena.readSharedPayload a4 act.Share with
+                            | Ok (sp, ro) ->
+                                assertTrue fails (sp.Len = 256 && viewsEqualExact ro p0 256) "T4-B4: consumer reads exact byte-for-byte payload while in-flight"
+                            | Error _ -> assertTrue fails false "T4-B4: in-flight readSharedPayload failed"
+                            // Stage 2: onTransmitComplete releases share, clears inflight, reclaims slab!
+                            match SubscriberEgressActor.onTransmitComplete s2 a4 act.SendTokenId with
+                            | Ok (cOut, s3, a5) ->
+                                let tDone = SubscriberEgressActor.telemetry s3
+                                let aDone = SharedObjectArena.telemetry a5
+                                assertTrue fails (cOut.DeliveredCount = 1 && cOut.ReturnedShares = 1 && cOut.ReclaimedSlabs = 1 && tDone.InflightCount = 0 && tDone.InflightBytes = 0 && tDone.DeliveredObjects = 1 && aDone.LiveShares = 0 && aDone.LiveSlabs = 0) "T4-B4: onTransmitComplete releases share and reclaims slab"
+                                // Duplicate onTransmitComplete MUST fail cleanly with InvalidSendToken!
+                                let dupAck = SubscriberEgressActor.onTransmitComplete s3 a5 act.SendTokenId
+                                assertTrue fails (match dupAck with | Error InvalidSendToken -> true | _ -> false) "T4-B4: duplicate SendTokenId -> InvalidSendToken"
+                                sub <- s3; arena <- a5
+                            | Error _ -> assertTrue fails false "T4-B4: onTransmitComplete failed"
+                        | _ -> assertTrue fails false "T4-B4: pollNextTransmit failed"
+                    | Error _ -> assertTrue fails false "T4-B4: unpin h0 failed"
+                | Error _ -> assertTrue fails false "T4-B4: enqueue 0 failed"
+            | Error _ -> assertTrue fails false "T4-B4: split 0 failed"
+        | Error _ -> assertTrue fails false "T4-B4: publish 0 failed"
+
+        // Stage B: Abrupt disconnect while 2 shares are IN-FLIGHT and 1 share is QUEUED!
+        let payloads = [ p1; p2; p3 ]
+        let mutable k = 0
+        while k < 3 do
+            invariant (0 <= k && k <= 3)
+            decreases (3 - k)
+            let mk : RelayObjectMeta = { TrackAlias = 1; GroupId = 2; SubgroupId = 0; ObjectId = k; PublisherPriority = 10 + k; TimestampMs = 20 + k }
+            match SharedObjectArena.publishObjectOnce arena mk payloads.[k] 0 256 with
+            | Ok (hk, a1) ->
+                match SharedObjectArena.splitReadShare a1 hk DEFAULT_SHARE_FRAC with
+                | Ok (shk, a2) ->
+                    let qk : EgressQueuedMeta = { TrackAlias = 1; GroupId = 2; SubgroupId = 0; ObjectId = k; PublisherPriority = 10 + k; PayloadLen = 256; EnqueuedAtMs = 20 + k; SlabIdx = SharedObjectArena.handleSlabIdx hk }
+                    match SubscriberEgressActor.enqueueShare sub a2 qk shk with
+                    | Ok (_, sN, a3) ->
+                        match SharedObjectArena.unpinPublisher a3 hk with
+                        | Ok (recK, a4) ->
+                            assertTrue fails (not recK) "T4-B4: slab pinned until share released"
+                            sub <- sN; arena <- a4
+                        | Error _ -> assertTrue fails false "T4-B4: unpin k failed"
+                    | Error _ -> assertTrue fails false "T4-B4: enqueue k failed"
+                | Error _ -> assertTrue fails false "T4-B4: split k failed"
+            | Error _ -> assertTrue fails false "T4-B4: publish k failed"
+            k <- k + 1
+
+        // Move 2 of the 3 shares into IN-FLIGHT transport ownership, leaving 1 QUEUED
+        match SubscriberEgressActor.pollNextTransmit sub arena with
+        | Ok (Some _, sA) ->
+            match SubscriberEgressActor.pollNextTransmit sA arena with
+            | Ok (Some _, sB) ->
+                sub <- sB
+                let tPre = SubscriberEgressActor.telemetry sub
+                let aPre = SharedObjectArena.telemetry arena
+                assertTrue fails (tPre.InflightCount = 2 && tPre.QueuedCount = 1 && tPre.InflightBytes = 512 && aPre.LiveShares = 3 && aPre.LiveSlabs = 3) "T4-B4: 2 shares in-flight + 1 queued pinning 3 slabs"
+                // Abrupt disconnect MUST drain ALL 3 shares (2 in-flight + 1 queued) and reclaim ALL 3 slabs!
+                match SubscriberEgressActor.disconnectSubscriber sub arena with
+                | Ok (dOut, sDisc, aDisc) ->
+                    let tPost = SubscriberEgressActor.telemetry sDisc
+                    let aPost = SharedObjectArena.telemetry aDisc
+                    assertTrue fails (dOut.ReturnedShares = 3 && dOut.ReclaimedSlabs = 3 && tPost.InflightCount = 0 && tPost.QueuedCount = 0 && tPost.InflightBytes = 0 && tPost.Disconnected && aPost.LiveShares = 0 && aPost.LiveSlabs = 0) "T4-B4: abrupt disconnect reclaimed 100% of in-flight + queued shares and slabs"
+                | Error _ -> assertTrue fails false "T4-B4: disconnectSubscriber failed"
+            | _ -> assertTrue fails false "T4-B4: poll 2 failed"
+        | _ -> assertTrue fails false "T4-B4: poll 1 failed"
+    | _ -> assertTrue fails false "T4-B4: setup failed"
+
+/// Test 5 (B5, B8): Atomic preflight rollback on fan-out & fast-join failures + mixed exact/wildcard capacity cap.
+let testAtomicPreflightRollbackAndMixedWildcardCap (fails: int array) (allocBox: ArenaIdAllocator array) : unit =
+    // B5a: 2 active subscribers with ShareCap = 1 -> publishAndFanOut fails atomically with ZERO partial mutations!
+    match (allocTestArena allocBox 4 128 1, TrackRouterActor.createRouter 4 4, SubscriberEgressActor.createSubscriberPool 4 8 6 4096) with
+    | (Ok a0, Ok r0, Ok subs) ->
+        let ns = unwrapNs fails "T5a ns" (TrackRouterActor.makeNamespace2 (makeBytes [ 101; 118 ]) 0 2 (makeBytes [ 49 ]) 0 1)
+        let tn = unwrapTrackName fails "T5a v" [ 118 ]
+        match TrackRouterActor.announceNamespace r0 ns 1 with
+        | Ok r1 ->
+            match TrackRouterActor.registerTrack r1 10 ns tn with
+            | Ok r2 ->
+                match TrackRouterActor.subscribe r2 a0 subs 0 10 ns tn RelayMatchMode.MatchExact RelayJoinMode.JoinLiveOnly with
+                | Ok (_, r3, a1) ->
+                    match TrackRouterActor.subscribe r3 a1 subs 1 10 ns tn RelayMatchMode.MatchExact RelayJoinMode.JoinLiveOnly with
+                    | Ok (_, r4, a2) ->
+                        let pay = makeFreshPattern 64 7 7
+                        let meta : RelayObjectMeta = { TrackAlias = 10; GroupId = 1; SubgroupId = 0; ObjectId = 0; PublisherPriority = 16; TimestampMs = 1 }
+                        let fanRes = TrackRouterActor.publishAndFanOut r4 a2 subs meta pay 0 64
+                        assertTrue fails (match fanRes with | Error ShareTableExhausted -> true | _ -> false) "T5-B5a: 2 subs + 1 free share -> ShareTableExhausted"
+                        let tel = SharedObjectArena.telemetry a2
+                        assertTrue fails (tel.LiveSlabs = 0 && tel.LiveShares = 0 && tel.TotalPublished = 0 && SubscriberEgressActor.queuedCount subs.[0] = 0 && SubscriberEgressActor.queuedCount subs.[1] = 0) "T5-B5a: ZERO partial slabs, shares, or subscriber enqueues on failure"
+                    | Error _ -> assertTrue fails false "T5-B5a: sub 1 failed"
+                | Error _ -> assertTrue fails false "T5-B5a: sub 0 failed"
+            | Error _ -> assertTrue fails false "T5-B5a: register failed"
+        | Error _ -> assertTrue fails false "T5-B5a: announce failed"
+    | _ -> assertTrue fails false "T5-B5a: setup failed"
+
+    // B5b: Fast-join LatestGroup with 3 cached objects and only 2 free shares -> atomic failure with ZERO leaks or binding!
+    match (allocTestArena allocBox 8 128 2, TrackRouterActor.createRouter 4 4, SubscriberEgressActor.createSubscriberPool 4 8 6 4096) with
+    | (Ok a0, Ok r0, Ok subs) ->
+        let mutable arena = a0
+        let mutable router = r0
+        let ns = unwrapNs fails "T5b ns" (TrackRouterActor.makeNamespace1 (makeBytes [ 102; 106 ]) 0 2)
+        let tn = unwrapTrackName fails "T5b v" [ 118 ]
+        match TrackRouterActor.announceNamespace router ns 1 with
+        | Ok r1 -> router <- r1
+        | Error _ -> assertTrue fails false "T5-B5b: announce failed"
+        match TrackRouterActor.registerTrack router 20 ns tn with
+        | Ok r2 -> router <- r2
+        | Error _ -> assertTrue fails false "T5-B5b: register failed"
+        // Publish 3 objects into GOP 1 with 0 subscribers -> 3 cached slabs in live-edge GOP cache, 2 free shares!
+        let mutable o = 0
+        while o < 3 do
+            invariant (0 <= o && o <= 3)
+            decreases (3 - o)
+            let p = makeFreshPattern 64 8 o
+            let m : RelayObjectMeta = { TrackAlias = 20; GroupId = 1; SubgroupId = o; ObjectId = o; PublisherPriority = 20; TimestampMs = o }
+            match TrackRouterActor.publishAndFanOut router arena subs m p 0 64 with
+            | Ok (_, rN, aN) -> router <- rN; arena <- aN
+            | Error _ -> assertTrue fails false "T5-B5b: seed publish failed"
+            o <- o + 1
+        // Late-join subscriber 0 needs 3 shares, arena has only 2 -> MUST fail atomically!
+        let fjRes = TrackRouterActor.subscribe router arena subs 0 20 ns tn RelayMatchMode.MatchExact RelayJoinMode.JoinLatestGroup
+        assertTrue fails (match fjRes with | Error ShareTableExhausted -> true | _ -> false) "T5-B5b: fast-join 3 cached objs with 2 free shares -> ShareTableExhausted"
+        let telAfter = SharedObjectArena.telemetry arena
+        let subCnt = TrackRouterActor.trackSubscriberCount router 20
+        assertTrue fails (telAfter.LiveShares = 0 && SubscriberEgressActor.queuedCount subs.[0] = 0 && (match subCnt with | Ok 0 -> true | _ -> false)) "T5-B5b: ZERO leaked shares, ZERO enqueues, ZERO orphaned binding"
+        // Clean drain
+        match TrackRouterActor.drainRouter router arena with
+        | Ok (_, _, aEnd) ->
+            let te = SharedObjectArena.telemetry aEnd
+            assertTrue fails (te.LiveSlabs = 0 && te.LiveShares = 0) "T5-B5b: clean drain"
+        | Error _ -> assertTrue fails false "T5-B5b: drain failed"
+    | _ -> assertTrue fails false "T5-B5b: setup failed"
+
+    // B8: Exact Codex counterexample — MaxSubscribersPerTrack = 1 enforced across exact + wildcard combined!
+    match (allocTestArena allocBox 4 128 16, TrackRouterActor.createRouter 1 4, SubscriberEgressActor.createSubscriberPool 4 8 6 4096) with
+    | (Ok a0, Ok r0, Ok subs) ->
+        let pLive = [ 108; 105; 118; 101 ]
+        let pStage = [ 115; 49 ]
+        let nsFull = unwrapNs fails "T5-B8 full" (TrackRouterActor.makeNamespace2 (makeBytes pLive) 0 4 (makeBytes pStage) 0 2)
+        let nsPrefix = unwrapNs fails "T5-B8 prefix" (TrackRouterActor.makeNamespace1 (makeBytes pLive) 0 4)
+        let tn = unwrapTrackName fails "T5-B8 v" [ 118; 105; 100 ]
+        let emptyTn = TrackRouterActor.emptyTrackName ()
+        match TrackRouterActor.announceNamespace r0 nsFull 1 with
+        | Ok r1 ->
+            match TrackRouterActor.registerTrack r1 30 nsFull tn with
+            | Ok r2 ->
+                // 1 exact subscriber (sub 0) admitted
+                match TrackRouterActor.subscribe r2 a0 subs 0 30 nsFull tn RelayMatchMode.MatchExact RelayJoinMode.JoinLiveOnly with
+                | Ok (_, r3, a1) ->
+                    // Distinct matching wildcard subscriber (sub 1) MUST be rejected with MaxSubscribersExceeded!
+                    let wcOver = TrackRouterActor.subscribe r3 a1 subs 1 0 nsPrefix emptyTn RelayMatchMode.MatchPrefixWildcard RelayJoinMode.JoinLiveOnly
+                    assertTrue fails (match wcOver with | Error MaxSubscribersExceeded -> true | _ -> false) "T5-B8: exact(1) + distinct wildcard -> MaxSubscribersExceeded"
+                    // Unsubscribe exact sub 0 -> wildcard sub 1 now succeeds
+                    match TrackRouterActor.unsubscribe r3 0 30 with
+                    | Ok r4 ->
+                        match TrackRouterActor.subscribe r4 a1 subs 1 0 nsPrefix emptyTn RelayMatchMode.MatchPrefixWildcard RelayJoinMode.JoinLiveOnly with
+                        | Ok (_, r5, a2) ->
+                            assertTrue fails (match TrackRouterActor.trackSubscriberCount r5 30 with | Ok 1 -> true | _ -> false) "T5-B8: wildcard counted in trackSubscriberCount = 1"
+                            // Now distinct exact subscriber (sub 0) MUST be rejected with MaxSubscribersExceeded!
+                            let exOver = TrackRouterActor.subscribe r5 a2 subs 0 30 nsFull tn RelayMatchMode.MatchExact RelayJoinMode.JoinLiveOnly
+                            assertTrue fails (match exOver with | Error MaxSubscribersExceeded -> true | _ -> false) "T5-B8: wildcard(1) + distinct exact -> MaxSubscribersExceeded"
+                        | Error _ -> assertTrue fails false "T5-B8: wildcard subscribe after unsub failed"
+                    | Error _ -> assertTrue fails false "T5-B8: unsubscribe failed"
+                | Error _ -> assertTrue fails false "T5-B8: exact sub 0 failed"
+            | Error _ -> assertTrue fails false "T5-B8: registerTrack failed"
+        | Error _ -> assertTrue fails false "T5-B8: announce failed"
+    | _ -> assertTrue fails false "T5-B8: setup failed"
+
+    // B5c: Exact Codex Cycle-2 counterexample — 1 cached slab, 4 share slots, 1 stalled + 1 healthy subscriber
+    // holding shares on slab 0 -> publishing next GOP fails with ArenaExhausted BEFORE destructive shedding
+    // leaving BOTH subscribers' queues and LiveShares 100% UNCHANGED!
+    match (allocTestArena allocBox 1 128 4, TrackRouterActor.createRouter 4 1, SubscriberEgressActor.createSubscriberPool 2 8 6 4096) with
+    | (Ok a0, Ok r0, Ok subs) ->
+        let ns = unwrapNs fails "T5-B5c ns" (TrackRouterActor.makeNamespace1 (makeBytes [ 98; 53; 99 ]) 0 3)
+        let tn = unwrapTrackName fails "T5-B5c v" [ 118 ]
+        match TrackRouterActor.announceNamespace r0 ns 1 with
+        | Ok r1 ->
+            match TrackRouterActor.registerTrack r1 31 ns tn with
+            | Ok r2 ->
+                match TrackRouterActor.subscribe r2 a0 subs 0 31 ns tn RelayMatchMode.MatchExact RelayJoinMode.JoinLiveOnly with
+                | Ok (_, r3, a1) ->
+                    match TrackRouterActor.subscribe r3 a1 subs 1 31 ns tn RelayMatchMode.MatchExact RelayJoinMode.JoinLiveOnly with
+                    | Ok (_, r4, a2) ->
+                        let pay0 = makeFreshPattern 64 51 0
+                        let pay1 = makeFreshPattern 64 51 1
+                        let m0 : RelayObjectMeta = { TrackAlias = 31; GroupId = 0; SubgroupId = 0; ObjectId = 0; PublisherPriority = 16; TimestampMs = 1 }
+                        match TrackRouterActor.publishAndFanOut r4 a2 subs m0 pay0 0 64 with
+                        | Ok (_, r5, a3) ->
+                            // Stall sub 0 while healthy sub 1 retains its share on slab 0
+                            subs.[0] <- SubscriberEgressActor.updateCongestion subs.[0] 0 true
+                            let m1 : RelayObjectMeta = { TrackAlias = 31; GroupId = 1; SubgroupId = 0; ObjectId = 0; PublisherPriority = 16; TimestampMs = 2 }
+                            let res1 = TrackRouterActor.publishAndFanOut r5 a3 subs m1 pay1 0 64
+                            assertTrue fails (match res1 with | Error ArenaExhausted -> true | _ -> false) "T5-B5c: un-reclaimable 1-slab arena -> ArenaExhausted"
+                            let telAfter = SharedObjectArena.telemetry a3
+                            let s0Tel = SubscriberEgressActor.telemetry subs.[0]
+                            let s1Tel = SubscriberEgressActor.telemetry subs.[1]
+                            assertTrue fails (telAfter.LiveSlabs = 1 && telAfter.LiveShares = 2 && telAfter.TotalPublished = 1 && telAfter.TotalReclaimed = 0) "T5-B5c: arena state 100% unchanged after ArenaExhausted"
+                            assertTrue fails (s0Tel.QueuedCount = 1 && s0Tel.DroppedObjects = 0 && s0Tel.ReleasedShares = 0 && s1Tel.QueuedCount = 1 && s1Tel.DroppedObjects = 0 && s1Tel.ReleasedShares = 0) "T5-B5c: BOTH stalled and healthy subscriber queues 100% untouched (no destructive shedding)"
+                            match SubscriberEgressActor.disconnectSubscriber subs.[0] a3 with
+                            | Ok (_, _, a4) ->
+                                match SubscriberEgressActor.disconnectSubscriber subs.[1] a4 with
+                                | Ok (_, _, a5) ->
+                                    match TrackRouterActor.drainRouter r5 a5 with
+                                    | Ok (_, _, a6) ->
+                                        let te = SharedObjectArena.telemetry a6
+                                        assertTrue fails (te.LiveSlabs = 0 && te.LiveShares = 0) "T5-B5c: clean teardown"
+                                    | Error _ -> assertTrue fails false "T5-B5c: drain failed"
+                                | Error _ -> assertTrue fails false "T5-B5c: disconnect 1 failed"
+                            | Error _ -> assertTrue fails false "T5-B5c: disconnect 0 failed"
+                        | Error _ -> assertTrue fails false "T5-B5c: GOP 0 publish failed"
+                    | Error _ -> assertTrue fails false "T5-B5c: sub 1 failed"
+                | Error _ -> assertTrue fails false "T5-B5c: sub 0 failed"
+            | Error _ -> assertTrue fails false "T5-B5c: registerTrack failed"
+        | Error _ -> assertTrue fails false "T5-B5c: announce failed"
+    | _ -> assertTrue fails false "T5-B5c: setup failed"
+
+    // B8b: Passing subIdx = 512 (even with a 513-element subs array!) MUST be rejected cleanly by
+    // subscribe, unsubscribe, and unsubscribePrefix so no subscriber can ever bypass the 512-element mark table!
+    match (allocTestArena allocBox 4 128 16, TrackRouterActor.createRouter 512 4, SubscriberEgressActor.createSubscriberEgress 512 8 6 4096) with
+    | (Ok a0, Ok r0, Ok sub512) ->
+        let oversizedSubs = Array.create 513 sub512
+        let ns = unwrapNs fails "T5-B8b ns" (TrackRouterActor.makeNamespace1 (makeBytes [ 98; 56; 98 ]) 0 3)
+        let tn = unwrapTrackName fails "T5-B8b v" [ 118 ]
+        match TrackRouterActor.announceNamespace r0 ns 1 with
+        | Ok r1 ->
+            match TrackRouterActor.registerTrack r1 32 ns tn with
+            | Ok r2 ->
+                let subExact512 = TrackRouterActor.subscribe r2 a0 oversizedSubs 512 32 ns tn RelayMatchMode.MatchExact RelayJoinMode.JoinLiveOnly
+                let subWc512 = TrackRouterActor.subscribe r2 a0 oversizedSubs 512 0 ns (TrackRouterActor.emptyTrackName ()) RelayMatchMode.MatchPrefixWildcard RelayJoinMode.JoinLiveOnly
+                let unsub512 = TrackRouterActor.unsubscribe r2 512 32
+                let unsubPref512 = TrackRouterActor.unsubscribePrefix r2 512 ns
+                assertTrue fails (match subExact512 with | Error MaxSubscribersExceeded -> true | _ -> false) "T5-B8b: exact subscribe subIdx=512 -> MaxSubscribersExceeded"
+                assertTrue fails (match subWc512 with | Error MaxSubscribersExceeded -> true | _ -> false) "T5-B8b: wildcard subscribe subIdx=512 -> MaxSubscribersExceeded"
+                assertTrue fails (match unsub512 with | Error MaxSubscribersExceeded -> true | _ -> false) "T5-B8b: unsubscribe subIdx=512 -> MaxSubscribersExceeded"
+                assertTrue fails (match unsubPref512 with | Error MaxSubscribersExceeded -> true | _ -> false) "T5-B8b: unsubscribePrefix subIdx=512 -> MaxSubscribersExceeded"
+                assertTrue fails ((TrackRouterActor.telemetry r2).TotalSubscriptions = 0) "T5-B8b: zero subscriptions mutated"
+            | Error _ -> assertTrue fails false "T5-B8b: registerTrack failed"
+        | Error _ -> assertTrue fails false "T5-B8b: announce failed"
+    | _ -> assertTrue fails false "T5-B8b: setup failed"
+
+/// Test 6 (B6, B7): Incoming-vs-victim MOQT draft-10 section 6 priority shedding AND
+/// pre-allocation GOP shedding (2-slab arena + positive-but-insufficient cwnd).
+let testPrioritySheddingIncomingLowestAndPreAllocGop (fails: int array) (allocBox: ArenaIdAllocator array) : unit =
+    // B6 exact Codex counterexample: queued priorities 10, 20, 30, 40 + incoming 255 -> 255 shed, 10,20,30,40 preserved!
+    match (allocTestArena allocBox 16 128 64, SubscriberEgressActor.createSubscriberEgress 0 8 4 0) with
+    | (Ok a0, Ok s0) ->
+        let mutable arena = a0
+        let mutable sub = SubscriberEgressActor.updateCongestion s0 0 true
+        let handles = SharedObjectArena.createHandleBuffer 5
+        let p0 = makeFreshPattern 64 60 0
+        let p1 = makeFreshPattern 64 60 1
+        let p2 = makeFreshPattern 64 60 2
+        let p3 = makeFreshPattern 64 60 3
+        let p4 = makeFreshPattern 64 60 4
+        let pays = [ p0; p1; p2; p3; p4 ]
+        let mutable i = 0
+        while i < 5 do
+            invariant (0 <= i && i <= 5)
+            decreases (5 - i)
+            let pr =
+                if i = 0 then 10
+                elif i = 1 then 20
+                elif i = 2 then 30
+                elif i = 3 then 40
+                else 255
+            let meta : RelayObjectMeta = { TrackAlias = 1; GroupId = 1; SubgroupId = i; ObjectId = i; PublisherPriority = pr; TimestampMs = 100 + i }
+            match SharedObjectArena.publishObjectOnce arena meta pays.[i] 0 64 with
+            | Ok (h, a1) ->
+                handles.[i] <- h
+                match SharedObjectArena.splitReadShare a1 h DEFAULT_SHARE_FRAC with
+                | Ok (sh, a2) ->
+                    let qm : EgressQueuedMeta = { TrackAlias = 1; GroupId = 1; SubgroupId = i; ObjectId = i; PublisherPriority = pr; PayloadLen = 64; EnqueuedAtMs = 100 + i; SlabIdx = SharedObjectArena.handleSlabIdx h }
+                    match SubscriberEgressActor.enqueueShare sub a2 qm sh with
+                    | Ok (_, sNext, a3) -> sub <- sNext; arena <- a3
+                    | Error _ -> assertTrue fails false "T6-B6: enqueueShare failed"
+                | Error _ -> assertTrue fails false "T6-B6: split failed"
+            | Error _ -> assertTrue fails false "T6-B6: publish failed"
+            i <- i + 1
+
+        let telMid = SubscriberEgressActor.telemetry sub
+        assertTrue fails (telMid.DroppedObjects = 1 && telMid.ReleasedShares = 1 && telMid.QueuedCount = 4) "T6-B6: incoming prio=255 shed immediately"
+        assertTrue fails (match SharedObjectArena.slabActiveShareCount arena handles.[4] with | Ok 0 -> true | _ -> false) "T6-B6: incoming prio=255 share returned immediately"
+        assertTrue fails (match SharedObjectArena.slabActiveShareCount arena handles.[0] with | Ok 1 -> true | _ -> false) "T6-B6: prio=10 preserved"
+        assertTrue fails (match SharedObjectArena.slabActiveShareCount arena handles.[1] with | Ok 1 -> true | _ -> false) "T6-B6: prio=20 preserved"
+        assertTrue fails (match SharedObjectArena.slabActiveShareCount arena handles.[2] with | Ok 1 -> true | _ -> false) "T6-B6: prio=30 preserved"
+        assertTrue fails (match SharedObjectArena.slabActiveShareCount arena handles.[3] with | Ok 1 -> true | _ -> false) "T6-B6: prio=40 preserved"
+
+        // Unstall and verify exact delivery order 10, 20, 30, 40 byte-for-byte!
+        sub <- SubscriberEgressActor.updateCongestion sub 4096 false
+        let mutable d = 0
+        while d < 4 do
+            invariant (0 <= d && d <= 4)
+            decreases (4 - d)
+            match pollVerifyAndCompleteOne fails "T6-B6 deliver" sub arena pays.[d] 64 1 d with
+            | Ok (sN, aN) -> sub <- sN; arena <- aN
+            | Error _ -> ()
+            d <- d + 1
+        let mutable u = 0
+        while u < 5 do
+            invariant (0 <= u && u <= 5)
+            decreases (5 - u)
+            match SharedObjectArena.unpinPublisher arena handles.[u] with
+            | Ok (recOk, aN) -> assertTrue fails recOk "T6-B6: unpin reclaims"; arena <- aN
+            | Error _ -> assertTrue fails false "T6-B6: unpin failed"
+            u <- u + 1
+        let tEnd = SharedObjectArena.telemetry arena
+        assertTrue fails (tEnd.LiveSlabs = 0 && tEnd.LiveShares = 0) "T6-B6: clean reclaim"
+    | _ -> assertTrue fails false "T6-B6: setup failed"
+
+    // B6b: Queued priorities 10, 128, 220, 240 + incoming 20 -> victim 240 evicted, incoming 20 admitted!
+    match (allocTestArena allocBox 16 128 64, SubscriberEgressActor.createSubscriberEgress 0 8 4 0) with
+    | (Ok a0, Ok s0) ->
+        let mutable arena = a0
+        let mutable sub = SubscriberEgressActor.updateCongestion s0 0 true
+        let handles = SharedObjectArena.createHandleBuffer 5
+        let q0 = makeFreshPattern 64 61 0
+        let q1 = makeFreshPattern 64 61 1
+        let q2 = makeFreshPattern 64 61 2
+        let q3 = makeFreshPattern 64 61 3
+        let q4 = makeFreshPattern 64 61 4
+        let pays = [ q0; q1; q2; q3; q4 ]
+        let mutable i = 0
+        while i < 5 do
+            invariant (0 <= i && i <= 5)
+            decreases (5 - i)
+            let pr =
+                if i = 0 then 10
+                elif i = 1 then 128
+                elif i = 2 then 220
+                elif i = 3 then 240
+                else 20
+            let meta : RelayObjectMeta = { TrackAlias = 1; GroupId = 1; SubgroupId = i; ObjectId = i; PublisherPriority = pr; TimestampMs = 100 + i }
+            match SharedObjectArena.publishObjectOnce arena meta pays.[i] 0 64 with
+            | Ok (h, a1) ->
+                handles.[i] <- h
+                match SharedObjectArena.splitReadShare a1 h DEFAULT_SHARE_FRAC with
+                | Ok (sh, a2) ->
+                    let qm : EgressQueuedMeta = { TrackAlias = 1; GroupId = 1; SubgroupId = i; ObjectId = i; PublisherPriority = pr; PayloadLen = 64; EnqueuedAtMs = 100 + i; SlabIdx = SharedObjectArena.handleSlabIdx h }
+                    match SubscriberEgressActor.enqueueShare sub a2 qm sh with
+                    | Ok (_, sNext, a3) -> sub <- sNext; arena <- a3
+                    | Error _ -> assertTrue fails false "T6-B6b: enqueue failed"
+                | Error _ -> assertTrue fails false "T6-B6b: split failed"
+            | Error _ -> assertTrue fails false "T6-B6b: publish failed"
+            i <- i + 1
+        assertTrue fails (match SharedObjectArena.slabActiveShareCount arena handles.[3] with | Ok 0 -> true | _ -> false) "T6-B6b: prio=240 victim shed"
+        assertTrue fails (match SharedObjectArena.slabActiveShareCount arena handles.[4] with | Ok 1 -> true | _ -> false) "T6-B6b: higher-priority incoming prio=20 admitted"
+        sub <- SubscriberEgressActor.updateCongestion sub 4096 false
+        // Must deliver obj 0 (prio 10) then obj 4 (prio 20) first!
+        match pollVerifyAndCompleteOne fails "T6-B6b prio10" sub arena q0 64 1 0 with
+        | Ok (s1, a1) ->
+            match pollVerifyAndCompleteOne fails "T6-B6b prio20" s1 a1 q4 64 1 4 with
+            | Ok (s2, a2) ->
+                match pollVerifyAndCompleteOne fails "T6-B6b prio128" s2 a2 q1 64 1 1 with
+                | Ok (s3, a3) ->
+                    match pollVerifyAndCompleteOne fails "T6-B6b prio220" s3 a3 q2 64 1 2 with
+                    | Ok (s4, a4) -> sub <- s4; arena <- a4
+                    | Error _ -> ()
+                | Error _ -> ()
+            | Error _ -> ()
+        | Error _ -> ()
+        let mutable u = 0
+        while u < 5 do
+            invariant (0 <= u && u <= 5)
+            decreases (5 - u)
+            match SharedObjectArena.unpinPublisher arena handles.[u] with
+            | Ok (recOk, aN) -> assertTrue fails recOk "T6-B6b: unpin reclaims"; arena <- aN
+            | Error _ -> assertTrue fails false "T6-B6b: unpin failed"
+            u <- u + 1
+    | _ -> assertTrue fails false "T6-B6b: setup failed"
+
+    // B7a exact Codex counterexample: 2-slab arena, cache cap 1, stalled subscriber holding 2 objects in GOP 0
+    // -> publishing GOP 1 sheds GOP 0 BEFORE allocation and succeeds with ZERO ArenaExhausted!
+    match (allocTestArena allocBox 2 256 16, TrackRouterActor.createRouter 4 1, SubscriberEgressActor.createSubscriberPool 2 8 6 0) with
+    | (Ok a0, Ok r0, Ok subs) ->
+        let mutable arena = a0
+        let mutable router = r0
+        let ns = unwrapNs fails "T6-B7a ns" (TrackRouterActor.makeNamespace1 (makeBytes [ 98; 55 ]) 0 2)
+        let tn = unwrapTrackName fails "T6-B7a v" [ 118 ]
+        subs.[0] <- SubscriberEgressActor.updateCongestion subs.[0] 0 true
+        match TrackRouterActor.announceNamespace router ns 1 with
+        | Ok r1 -> router <- r1
+        | Error _ -> assertTrue fails false "T6-B7a: announce failed"
+        match TrackRouterActor.registerTrack router 1 ns tn with
+        | Ok r2 -> router <- r2
+        | Error _ -> assertTrue fails false "T6-B7a: register failed"
+        match TrackRouterActor.subscribe router arena subs 0 1 ns tn RelayMatchMode.MatchExact RelayJoinMode.JoinLiveOnly with
+        | Ok (_, r3, a1) -> router <- r3; arena <- a1
+        | Error _ -> assertTrue fails false "T6-B7a: subscribe failed"
+
+        let g0o0 = makeFreshPattern 128 70 0
+        let g0o1 = makeFreshPattern 128 70 1
+        let g1o0 = makeFreshPattern 128 71 0
+        match TrackRouterActor.publishAndFanOut router arena subs { TrackAlias = 1; GroupId = 0; SubgroupId = 0; ObjectId = 0; PublisherPriority = 10; TimestampMs = 1 } g0o0 0 128 with
+        | Ok (_, r4, a2) ->
+            match TrackRouterActor.publishAndFanOut r4 a2 subs { TrackAlias = 1; GroupId = 0; SubgroupId = 1; ObjectId = 1; PublisherPriority = 10; TimestampMs = 2 } g0o1 0 128 with
+            | Ok (_, r5, a3) ->
+                // Both 2 slabs are now occupied (0 free slabs!) while stalled sub 0 holds both GOP 0 objects!
+                assertTrue fails ((SharedObjectArena.telemetry a3).LiveSlabs = 2 && SharedObjectArena.freeSlabCount a3 = 0 && SubscriberEgressActor.queuedCount subs.[0] = 2) "T6-B7a: 2/2 slabs pinned in GOP 0 before GOP 1"
+                // Publishing GOP 1 MUST shed GOP 0 BEFORE allocation and succeed with zero ArenaExhausted!
+                match TrackRouterActor.publishAndFanOut r5 a3 subs { TrackAlias = 1; GroupId = 1; SubgroupId = 0; ObjectId = 0; PublisherPriority = 10; TimestampMs = 3 } g1o0 0 128 with
+                | Ok (out1, r6, a4) ->
+                    assertTrue fails (out1.DeliveredShares = 1 && SubscriberEgressActor.oldestQueuedGroup subs.[0] = 1 && SubscriberEgressActor.queuedCount subs.[0] = 1 && (SharedObjectArena.telemetry a4).LiveSlabs = 1) "T6-B7a: GOP 1 pre-allocation shedding succeeded cleanly with 0 ArenaExhausted"
+                    match SubscriberEgressActor.disconnectSubscriber subs.[0] a4 with
+                    | Ok (_, _, a5) ->
+                        match TrackRouterActor.drainRouter r6 a5 with
+                        | Ok (_, _, a6) ->
+                            let te = SharedObjectArena.telemetry a6
+                            assertTrue fails (te.LiveSlabs = 0 && te.LiveShares = 0) "T6-B7a: clean teardown"
+                        | Error _ -> assertTrue fails false "T6-B7a: drain failed"
+                    | Error _ -> assertTrue fails false "T6-B7a: disconnect failed"
+                | Error _ -> assertTrue fails false "T6-B7a: GOP 1 publish unexpectedly failed (ArenaExhausted!)"
+            | Error _ -> assertTrue fails false "T6-B7a: GOP 0 obj 1 failed"
+        | Error _ -> assertTrue fails false "T6-B7a: GOP 0 obj 0 failed"
+    | _ -> assertTrue fails false "T6-B7a: setup failed"
+
+    // B7b: Positive-but-insufficient cwnd (CwndBytes = 500 < 1024 payload, IsStalled = false) triggers GOP shedding!
+    match (allocTestArena allocBox 2 1024 16, TrackRouterActor.createRouter 4 2, SubscriberEgressActor.createSubscriberPool 2 8 6 500) with
+    | (Ok a0, Ok r0, Ok subs) ->
+        let ns = unwrapNs fails "T6-B7b ns" (TrackRouterActor.makeNamespace1 (makeBytes [ 99; 119 ]) 0 2)
+        let tn = unwrapTrackName fails "T6-B7b v" [ 118 ]
+        match TrackRouterActor.announceNamespace r0 ns 1 with
+        | Ok r1 ->
+            match TrackRouterActor.registerTrack r1 2 ns tn with
+            | Ok r2 ->
+                match TrackRouterActor.subscribe r2 a0 subs 0 2 ns tn RelayMatchMode.MatchExact RelayJoinMode.JoinLiveOnly with
+                | Ok (_, r3, a1) ->
+                    let big0 = makeFreshPattern 1024 72 0
+                    let big1 = makeFreshPattern 1024 72 1
+                    match TrackRouterActor.publishAndFanOut r3 a1 subs { TrackAlias = 2; GroupId = 0; SubgroupId = 0; ObjectId = 0; PublisherPriority = 10; TimestampMs = 1 } big0 0 1024 with
+                    | Ok (_, r4, a2) ->
+                        // Confirm positive-but-insufficient cwnd prevents transmission (pollNextTransmit -> None)
+                        match SubscriberEgressActor.pollNextTransmit subs.[0] a2 with
+                        | Ok (None, _) ->
+                            // Publishing GOP 1 (1024B) MUST detect positive-but-insufficient cwnd (500 < 1024) and shed GOP 0!
+                            match TrackRouterActor.publishAndFanOut r4 a2 subs { TrackAlias = 2; GroupId = 1; SubgroupId = 0; ObjectId = 0; PublisherPriority = 10; TimestampMs = 2 } big1 0 1024 with
+                            | Ok (_, r5, a3) ->
+                                let stTel = SubscriberEgressActor.telemetry subs.[0]
+                                assertTrue fails (not stTel.IsStalled && stTel.CwndBytes = 500 && stTel.DroppedGroups = 1 && stTel.DroppedObjects = 1 && SubscriberEgressActor.oldestQueuedGroup subs.[0] = 1) "T6-B7b: positive-but-insufficient cwnd (500 < 1024) shed GOP 0 cleanly"
+                                match SubscriberEgressActor.disconnectSubscriber subs.[0] a3 with
+                                | Ok (_, _, a4) ->
+                                    match TrackRouterActor.drainRouter r5 a4 with
+                                    | Ok (_, _, a5) ->
+                                        let te = SharedObjectArena.telemetry a5
+                                        assertTrue fails (te.LiveSlabs = 0 && te.LiveShares = 0) "T6-B7b: clean teardown"
+                                    | Error _ -> assertTrue fails false "T6-B7b: drain failed"
+                                | Error _ -> assertTrue fails false "T6-B7b: disconnect failed"
+                            | Error _ -> assertTrue fails false "T6-B7b: GOP 1 publish failed"
+                        | _ -> assertTrue fails false "T6-B7b: expected pollNextTransmit = None under cwnd 500 < 1024"
+                    | Error _ -> assertTrue fails false "T6-B7b: GOP 0 publish failed"
+                | Error _ -> assertTrue fails false "T6-B7b: subscribe failed"
+            | Error _ -> assertTrue fails false "T6-B7b: register failed"
+        | Error _ -> assertTrue fails false "T6-B7b: announce failed"
+    | _ -> assertTrue fails false "T6-B7b: setup failed"
+
+    // B7c: Exact Codex Cycle-2 counterexample — 2-slab arena, cache cap 1, poll BOTH GOP-0 objects into flight,
+    // freeze subscriber cwnd BEFORE onTransmitComplete -> publishing GOP-1 cancels/releases BOTH in-flight
+    // GOP-0 shares BEFORE allocation, reclaims both slabs, succeeds with zero ArenaExhausted, and rejects
+    // late onTransmitComplete on both cancelled tokens cleanly with SendCancelled (zero double-release)!
+    match (allocTestArena allocBox 2 256 16, TrackRouterActor.createRouter 4 1, SubscriberEgressActor.createSubscriberPool 2 8 6 4096) with
+    | (Ok a0, Ok r0, Ok subs) ->
+        let ns = unwrapNs fails "T6-B7c ns" (TrackRouterActor.makeNamespace1 (makeBytes [ 98; 55; 99 ]) 0 3)
+        let tn = unwrapTrackName fails "T6-B7c v" [ 118 ]
+        match TrackRouterActor.announceNamespace r0 ns 1 with
+        | Ok r1 ->
+            match TrackRouterActor.registerTrack r1 3 ns tn with
+            | Ok r2 ->
+                match TrackRouterActor.subscribe r2 a0 subs 0 3 ns tn RelayMatchMode.MatchExact RelayJoinMode.JoinLiveOnly with
+                | Ok (_, r3, a1) ->
+                    let g0o0 = makeFreshPattern 128 73 0
+                    let g0o1 = makeFreshPattern 128 73 1
+                    let g1o0 = makeFreshPattern 128 74 0
+                    match TrackRouterActor.publishAndFanOut r3 a1 subs { TrackAlias = 3; GroupId = 0; SubgroupId = 0; ObjectId = 0; PublisherPriority = 10; TimestampMs = 1 } g0o0 0 128 with
+                    | Ok (_, r4, a2) ->
+                        match TrackRouterActor.publishAndFanOut r4 a2 subs { TrackAlias = 3; GroupId = 0; SubgroupId = 1; ObjectId = 1; PublisherPriority = 10; TimestampMs = 2 } g0o1 0 128 with
+                        | Ok (_, r5, a3) ->
+                            // Poll BOTH GOP-0 objects into flight before freezing cwnd!
+                            match SubscriberEgressActor.pollNextTransmit subs.[0] a3 with
+                            | Ok (Some act0, sIf1) ->
+                                match SubscriberEgressActor.pollNextTransmit sIf1 a3 with
+                                | Ok (Some act1, sIf2) ->
+                                    // Freeze subscriber's congestion window while BOTH shares are IN-FLIGHT!
+                                    subs.[0] <- SubscriberEgressActor.updateCongestion sIf2 0 true
+                                    let tPre = SubscriberEgressActor.telemetry subs.[0]
+                                    assertTrue fails (tPre.QueuedCount = 0 && tPre.InflightCount = 2 && tPre.InflightBytes = 256 && SharedObjectArena.freeSlabCount a3 = 0 && (SharedObjectArena.telemetry a3).LiveSlabs = 2) "T6-B7c: both slabs pinned in-flight before GOP 1"
+                                    // Publishing GOP 1 MUST cancel both in-flight GOP 0 shares, reclaim both slabs, and succeed!
+                                    match TrackRouterActor.publishAndFanOut r5 a3 subs { TrackAlias = 3; GroupId = 1; SubgroupId = 0; ObjectId = 0; PublisherPriority = 10; TimestampMs = 3 } g1o0 0 128 with
+                                    | Ok (out1, r6, a4) ->
+                                        let tPost = SubscriberEgressActor.telemetry subs.[0]
+                                        let aPost = SharedObjectArena.telemetry a4
+                                        assertTrue fails (out1.DeliveredShares = 1 && tPost.InflightCount = 0 && tPost.InflightBytes = 0 && tPost.CancelledInflightCount = 2 && tPost.DroppedObjects = 2 && tPost.QueuedCount = 1 && aPost.LiveSlabs = 1 && aPost.LiveShares = 1) "T6-B7c: GOP 1 cancelled both stalled in-flight GOP 0 shares, reclaimed both slabs, succeeded cleanly"
+                                        // Late onTransmitComplete on cancelled tokens MUST fail cleanly with SendCancelled and ZERO double-release!
+                                        let late0 = SubscriberEgressActor.onTransmitComplete subs.[0] a4 act0.SendTokenId
+                                        let late1 = SubscriberEgressActor.onTransmitComplete subs.[0] a4 act1.SendTokenId
+                                        assertTrue fails (match late0 with | Error SendCancelled -> true | _ -> false) "T6-B7c: late onTransmitComplete token 0 -> SendCancelled"
+                                        assertTrue fails (match late1 with | Error SendCancelled -> true | _ -> false) "T6-B7c: late onTransmitComplete token 1 -> SendCancelled"
+                                        let aAfterLate = SharedObjectArena.telemetry a4
+                                        assertTrue fails (aAfterLate.LiveSlabs = 1 && aAfterLate.LiveShares = 1) "T6-B7c: zero double-release after late completions"
+                                        match SubscriberEgressActor.disconnectSubscriber subs.[0] a4 with
+                                        | Ok (_, _, a5) ->
+                                            match TrackRouterActor.drainRouter r6 a5 with
+                                            | Ok (_, _, a6) ->
+                                                let te = SharedObjectArena.telemetry a6
+                                                assertTrue fails (te.LiveSlabs = 0 && te.LiveShares = 0) "T6-B7c: clean teardown"
+                                            | Error _ -> assertTrue fails false "T6-B7c: drain failed"
+                                        | Error _ -> assertTrue fails false "T6-B7c: disconnect failed"
+                                    | Error _ -> assertTrue fails false "T6-B7c: GOP 1 publish unexpectedly failed while GOP 0 was stalled in-flight"
+                                | _ -> assertTrue fails false "T6-B7c: poll 2 failed"
+                            | _ -> assertTrue fails false "T6-B7c: poll 1 failed"
+                        | Error _ -> assertTrue fails false "T6-B7c: GOP 0 obj 1 failed"
+                    | Error _ -> assertTrue fails false "T6-B7c: GOP 0 obj 0 failed"
+                | Error _ -> assertTrue fails false "T6-B7c: subscribe failed"
+            | Error _ -> assertTrue fails false "T6-B7c: register failed"
+        | Error _ -> assertTrue fails false "T6-B7c: announce failed"
+    | _ -> assertTrue fails false "T6-B7c: setup failed"
+
+    // B7d: Exact Codex Cycle-3 cancellation-rollover control — cancel one polled in-flight transmission
+    // per GOP across 70 successive congestion cycles (> 64!), restoring cwnd between cycles to poll each
+    // next transmission, and delay onTransmitComplete of the 1st, 2nd, and 65th cancelled tokens until
+    // AFTER all 70 cancellations. Lossless IFCancelledBits MUST classify all three as Error SendCancelled
+    // (never InvalidSendToken!) with zero double-release, while completed/unissued tokens still return
+    // Error InvalidSendToken.
+    match (allocTestArena allocBox 2 256 16, TrackRouterActor.createRouter 4 1, SubscriberEgressActor.createSubscriberPool 1 8 6 4096) with
+    | (Ok aInit, Ok rInit, Ok subs) ->
+        let ns = unwrapNs fails "T6-B7d ns" (TrackRouterActor.makeNamespace1 (makeBytes [ 98; 55; 100 ]) 0 3)
+        let tn = unwrapTrackName fails "T6-B7d v" [ 118 ]
+        match TrackRouterActor.announceNamespace rInit ns 1 with
+        | Ok r1 ->
+            match TrackRouterActor.registerTrack r1 4 ns tn with
+            | Ok r2 ->
+                match TrackRouterActor.subscribe r2 aInit subs 0 4 ns tn RelayMatchMode.MatchExact RelayJoinMode.JoinLiveOnly with
+                | Ok (_, r3, a1) ->
+                    let mutable curR = r3
+                    let mutable curA = a1
+                    let mutable tok1 = 0
+                    let mutable tok2 = 0
+                    let mutable tok65 = 0
+                    let mutable okLoop = true
+                    let p0 = makeFreshPattern 128 90 0
+                    match TrackRouterActor.publishAndFanOut curR curA subs { TrackAlias = 4; GroupId = 0; SubgroupId = 0; ObjectId = 0; PublisherPriority = 10; TimestampMs = 1 } p0 0 128 with
+                    | Ok (_, rP0, aP0) ->
+                        curR <- rP0
+                        curA <- aP0
+                        let mutable g = 0
+                        while g < 70 && okLoop do
+                            invariant (0 <= g && g <= 70)
+                            decreases (70 - g)
+                            subs.[0] <- SubscriberEgressActor.updateCongestion subs.[0] 4096 false
+                            match SubscriberEgressActor.pollNextTransmit subs.[0] curA with
+                            | Ok (Some act, sPolled) ->
+                                if g = 0 then tok1 <- act.SendTokenId
+                                if g = 1 then tok2 <- act.SendTokenId
+                                if g = 64 then tok65 <- act.SendTokenId
+                                subs.[0] <- SubscriberEgressActor.updateCongestion sPolled 0 true
+                                let pNext = makeFreshPattern 128 91 (g + 1)
+                                match TrackRouterActor.publishAndFanOut curR curA subs { TrackAlias = 4; GroupId = g + 1; SubgroupId = 0; ObjectId = 0; PublisherPriority = 10; TimestampMs = g + 2 } pNext 0 128 with
+                                | Ok (_, rN, aN) ->
+                                    curR <- rN
+                                    curA <- aN
+                                | Error _ ->
+                                    okLoop <- false
+                                    assertTrue fails false "T6-B7d: GOP publish failed during 70-cycle rollover"
+                            | _ ->
+                                okLoop <- false
+                                assertTrue fails false "T6-B7d: pollNextTransmit failed during 70-cycle rollover"
+                            g <- g + 1
+                        if okLoop then
+                            let t70 = SubscriberEgressActor.telemetry subs.[0]
+                            let a70 = SharedObjectArena.telemetry curA
+                            assertTrue fails (tok1 = 1 && tok2 = 2 && tok65 = 65 && t70.CancelledInflightCount = 70 && t70.InflightCount = 0 && t70.QueuedCount = 1 && a70.LiveSlabs = 1 && a70.LiveShares = 1) "T6-B7d: 70 successive cancellations completed cleanly with 1 live GOP-70 slab"
+                            assertTrue fails (match SubscriberEgressActor.onTransmitComplete subs.[0] curA tok1 with | Error SendCancelled -> true | _ -> false) "T6-B7d: delayed completion of 1st cancelled token after 70 cycles -> SendCancelled"
+                            assertTrue fails (match SubscriberEgressActor.onTransmitComplete subs.[0] curA tok2 with | Error SendCancelled -> true | _ -> false) "T6-B7d: delayed completion of 2nd cancelled token after 70 cycles -> SendCancelled"
+                            assertTrue fails (match SubscriberEgressActor.onTransmitComplete subs.[0] curA tok65 with | Error SendCancelled -> true | _ -> false) "T6-B7d: delayed completion of 65th cancelled token after 70 cycles -> SendCancelled"
+                            assertTrue fails (match SubscriberEgressActor.onTransmitComplete subs.[0] curA 9999 with | Error InvalidSendToken -> true | _ -> false) "T6-B7d: unissued token -> InvalidSendToken"
+                            let aAfterLate = SharedObjectArena.telemetry curA
+                            assertTrue fails (aAfterLate.LiveSlabs = 1 && aAfterLate.LiveShares = 1) "T6-B7d: zero double-release after delayed completions"
+                            subs.[0] <- SubscriberEgressActor.updateCongestion subs.[0] 4096 false
+                            match SubscriberEgressActor.pollNextTransmit subs.[0] curA with
+                            | Ok (Some act71, s71) ->
+                                subs.[0] <- s71
+                                match SubscriberEgressActor.onTransmitComplete subs.[0] curA act71.SendTokenId with
+                                | Ok (_, sDone, aDone) ->
+                                    subs.[0] <- sDone
+                                    curA <- aDone
+                                    assertTrue fails (match SubscriberEgressActor.onTransmitComplete subs.[0] curA act71.SendTokenId with | Error InvalidSendToken -> true | _ -> false) "T6-B7d: duplicate completion of normal token -> InvalidSendToken"
+                                    match SubscriberEgressActor.disconnectSubscriber subs.[0] curA with
+                                    | Ok (_, _, aDisc) ->
+                                        match TrackRouterActor.drainRouter curR aDisc with
+                                        | Ok (_, _, aEnd) ->
+                                            let te = SharedObjectArena.telemetry aEnd
+                                            assertTrue fails (te.LiveSlabs = 0 && te.LiveShares = 0) "T6-B7d: clean teardown after 70-cycle rollover"
+                                        | Error _ -> assertTrue fails false "T6-B7d: drain failed"
+                                    | Error _ -> assertTrue fails false "T6-B7d: disconnect failed"
+                                | Error _ -> assertTrue fails false "T6-B7d: normal completion of GOP-70 token failed"
+                            | _ -> assertTrue fails false "T6-B7d: poll of GOP-70 failed"
+                    | Error _ -> assertTrue fails false "T6-B7d: initial GOP 0 publish failed"
+                | Error _ -> assertTrue fails false "T6-B7d: subscribe failed"
+            | Error _ -> assertTrue fails false "T6-B7d: register failed"
+        | Error _ -> assertTrue fails false "T6-B7d: announce failed"
+    | _ -> assertTrue fails false "T6-B7d: setup failed"
+
+/// Test 7 (B9): Byte-exact MOQT section 2.4.1 namespace/track matching & monotonic live-edge GOP cache
+/// (out-of-order older GOP never evicts LatestGroupId on cache cap 1).
+let testByteExactTrackIdentityAndOutOfOrderGopCache (fails: int array) (allocBox: ArenaIdAllocator array) : unit =
+    let ns1 = unwrapNs fails "T7 ns1" (TrackRouterActor.makeNamespace2 (makeBytes [ 97; 98; 99 ]) 0 3 (makeBytes [ 49 ]) 0 1)
+    let ns2 = unwrapNs fails "T7 ns2" (TrackRouterActor.makeNamespace2 (makeBytes [ 97; 98; 99 ]) 0 3 (makeBytes [ 50 ]) 0 1)
+    let ns1Copy = unwrapNs fails "T7 ns1c" (TrackRouterActor.makeNamespace2 (makeBytes [ 97; 98; 99 ]) 0 3 (makeBytes [ 49 ]) 0 1)
+    let nsPref = unwrapNs fails "T7 pref" (TrackRouterActor.makeNamespace1 (makeBytes [ 97; 98; 99 ]) 0 3)
+    assertTrue fails (TrackRouterActor.isNamespaceExact ns1 ns1Copy && not (TrackRouterActor.isNamespaceExact ns1 ns2) && TrackRouterActor.isNamespacePrefix nsPref ns1 && TrackRouterActor.isNamespacePrefix nsPref ns2) "T7-B9: byte-exact namespace equality & prefix"
+
+    // B9b: Announce ["live"], attempt registerTrack / MatchExact subscribe on unannounced ["live", "cam1"]
+    // -> MUST reject with NamespaceNotAnnounced! MatchPrefixWildcard on ["live"] matches once ["live", "cam1"] is announced.
+    match (allocTestArena allocBox 4 128 16, TrackRouterActor.createRouter 4 2, SubscriberEgressActor.createSubscriberPool 4 8 6 4096) with
+    | (Ok a0, Ok r0, Ok subs) ->
+        let nsLive = unwrapNs fails "T7-B9b live" (TrackRouterActor.makeNamespace1 (makeBytes [ 108; 105; 118; 101 ]) 0 4)
+        let nsLiveCam1 = unwrapNs fails "T7-B9b live/cam1" (TrackRouterActor.makeNamespace2 (makeBytes [ 108; 105; 118; 101 ]) 0 4 (makeBytes [ 99; 97; 109; 49 ]) 0 4)
+        let tn = unwrapTrackName fails "T7-B9b v" [ 118 ]
+        match TrackRouterActor.announceNamespace r0 nsLive 1 with
+        | Ok r1 ->
+            let regStrict = TrackRouterActor.registerTrack r1 71 nsLiveCam1 tn
+            let subStrict = TrackRouterActor.subscribe r1 a0 subs 0 71 nsLiveCam1 tn RelayMatchMode.MatchExact RelayJoinMode.JoinLiveOnly
+            assertTrue fails (match regStrict with | Error NamespaceNotAnnounced -> true | _ -> false) "T7-B9b: registerTrack on unannounced child [live, cam1] when only [live] announced -> NamespaceNotAnnounced"
+            assertTrue fails (match subStrict with | Error NamespaceNotAnnounced -> true | _ -> false) "T7-B9b: MatchExact subscribe on unannounced child [live, cam1] -> NamespaceNotAnnounced"
+            // Explicitly announce ["live", "cam1"] -> now exact registration/subscription AND prefix wildcard ["live"] work!
+            match TrackRouterActor.announceNamespace r1 nsLiveCam1 1 with
+            | Ok r2 ->
+                match TrackRouterActor.registerTrack r2 71 nsLiveCam1 tn with
+                | Ok r3 ->
+                    match TrackRouterActor.subscribe r3 a0 subs 0 71 nsLiveCam1 tn RelayMatchMode.MatchExact RelayJoinMode.JoinLiveOnly with
+                    | Ok (_, r4, a1) ->
+                        match TrackRouterActor.subscribe r4 a1 subs 1 0 nsLive (TrackRouterActor.emptyTrackName ()) RelayMatchMode.MatchPrefixWildcard RelayJoinMode.JoinLiveOnly with
+                        | Ok (_, r5, _) ->
+                            assertTrue fails (match TrackRouterActor.trackSubscriberCount r5 71 with | Ok 2 -> true | _ -> false) "T7-B9b: exact [live, cam1] + wildcard [live] both match once [live, cam1] announced"
+                        | Error _ -> assertTrue fails false "T7-B9b: wildcard subscribe on [live] failed"
+                    | Error _ -> assertTrue fails false "T7-B9b: exact subscribe on announced [live, cam1] failed"
+                | Error _ -> assertTrue fails false "T7-B9b: registerTrack on announced [live, cam1] failed"
+            | Error _ -> assertTrue fails false "T7-B9b: announce [live, cam1] failed"
+        | Error _ -> assertTrue fails false "T7-B9b: announce [live] failed"
+    | _ -> assertTrue fails false "T7-B9b: setup failed"
+
+    // Out-of-order older GOP 3 after GOP 5 on GopCacheCap = 1 MUST NOT evict GOP 5!
+    match (allocTestArena allocBox 8 256 32, TrackRouterActor.createRouter 4 1, SubscriberEgressActor.createSubscriberPool 4 8 6 4096) with
+    | (Ok a0, Ok r0, Ok subs) ->
+        let tn = unwrapTrackName fails "T7 tn" [ 109; 97; 105; 110 ]
+        let p5 = makeFreshPattern 128 55 5
+        let p3 = makeFreshPattern 128 33 3
+        match TrackRouterActor.announceNamespace r0 ns1 1 with
+        | Ok r1 ->
+            match TrackRouterActor.registerTrack r1 70 ns1 tn with
+            | Ok r2 ->
+                match TrackRouterActor.subscribe r2 a0 subs 0 70 ns1 tn RelayMatchMode.MatchExact RelayJoinMode.JoinLiveOnly with
+                | Ok (_, r3, a1) ->
+                    // Publish GOP 5 first (cached in GopCacheCap = 1)
+                    match TrackRouterActor.publishAndFanOut r3 a1 subs { TrackAlias = 70; GroupId = 5; SubgroupId = 0; ObjectId = 0; PublisherPriority = 16; TimestampMs = 500 } p5 0 128 with
+                    | Ok (_, r4, a2) ->
+                        // Publish out-of-order older GOP 3 next
+                        match TrackRouterActor.publishAndFanOut r4 a2 subs { TrackAlias = 70; GroupId = 3; SubgroupId = 0; ObjectId = 0; PublisherPriority = 16; TimestampMs = 300 } p3 0 128 with
+                        | Ok (_, r5, a3) ->
+                            let latG = TrackRouterActor.trackLatestGroupId r5 70
+                            let gCnt = TrackRouterActor.trackGopCacheCount r5 70
+                            assertTrue fails ((match latG with | Ok 5 -> true | _ -> false) && (match gCnt with | Ok 1 -> true | _ -> false)) "T7-B9: LatestGroupId stays 5 and cache count stays 1 after older GOP 3"
+                            // Active subscriber 0 receives BOTH GOP 3 (older group sent first at equal prio) and GOP 5 byte-for-byte!
+                            match pollVerifyAndCompleteOne fails "T7 sub0 GOP3" subs.[0] a3 p3 128 3 0 with
+                            | Ok (s0a, a4) ->
+                                subs.[0] <- s0a
+                                match pollVerifyAndCompleteOne fails "T7 sub0 GOP5" subs.[0] a4 p5 128 5 0 with
+                                | Ok (s0b, a5) ->
+                                    subs.[0] <- s0b
+                                    // Late-joining subscriber 1 joins with JoinLatestGroup -> MUST receive GOP 5 (NOT empty, NOT GOP 3)!
+                                    match TrackRouterActor.subscribe r5 a5 subs 1 70 ns1 tn RelayMatchMode.MatchExact RelayJoinMode.JoinLatestGroup with
+                                    | Ok (fjOut, r6, a6) ->
+                                        assertTrue fails (fjOut.FastJoinShares = 1 && SubscriberEgressActor.queuedCount subs.[1] = 1) "T7-B9: fast-join receives non-empty GOP 5 share"
+                                        match pollVerifyAndCompleteOne fails "T7 sub1 FJ GOP5" subs.[1] a6 p5 128 5 0 with
+                                        | Ok (s1Done, a7) ->
+                                            subs.[1] <- s1Done
+                                            match TrackRouterActor.drainRouter r6 a7 with
+                                            | Ok (_, _, a8) ->
+                                                let te = SharedObjectArena.telemetry a8
+                                                assertTrue fails (te.LiveSlabs = 0 && te.LiveShares = 0 && te.TotalPublished = 2 && te.TotalReclaimed = 2) "T7-B9: full reclamation after OOO + fast-join"
+                                            | Error _ -> assertTrue fails false "T7-B9: drain failed"
+                                        | Error _ -> ()
+                                    | Error _ -> assertTrue fails false "T7-B9: late-join subscribe failed"
+                                | Error _ -> ()
+                            | Error _ -> ()
+                        | Error _ -> assertTrue fails false "T7-B9: publish GOP 3 failed"
+                    | Error _ -> assertTrue fails false "T7-B9: publish GOP 5 failed"
+                | Error _ -> assertTrue fails false "T7-B9: subscribe 0 failed"
+            | Error _ -> assertTrue fails false "T7-B9: registerTrack failed"
+        | Error _ -> assertTrue fails false "T7-B9: announce failed"
+    | _ -> assertTrue fails false "T7-B9: setup failed"
+
+/// Test 8 (B10, M2): Fault-injection control — 25% stalled subscribers (64 stalled / 192 healthy of 256)
+/// across 36 GOPs (> 32-slab Arena capacity in BOTH GOP count AND object count = 72 objects!)
+/// using real two-stage sans-IO delivery, full byte-for-byte verification, flat backing pool, and 100% reclaim.
+let testFaultInjectionStalled25PercentAcross36Gops (fails: int array) (allocBox: ArenaIdAllocator array) : unit =
+    match (allocTestArena allocBox 32 512 16384, TrackRouterActor.createRouter 512 4, SubscriberEgressActor.createSubscriberPool 256 16 8 65536) with
+    | (Ok a0, Ok r0, Ok subs) ->
+        let mutable arena = a0
+        let mutable router = r0
+        let fixedPoolElems = (SharedObjectArena.telemetry arena).BackingPoolElements
+        let nsSports = unwrapNs fails "T8 ns" (TrackRouterActor.makeNamespace3 (makeBytes [ 108; 105; 118; 101 ]) 0 4 (makeBytes [ 115; 112; 111; 114; 116; 115 ]) 0 6 (makeBytes [ 104; 100 ]) 0 2)
+        let tnSports = unwrapTrackName fails "T8 tn" [ 118; 105; 100; 101; 111 ]
+        let emptyPay = makeBytes [ 0 ]
+
+        match TrackRouterActor.announceNamespace router nsSports 2 with
+        | Ok r1 -> router <- r1
+        | Error _ -> assertTrue fails false "T8: announce failed"
+        match TrackRouterActor.registerTrack router 200 nsSports tnSports with
+        | Ok r2 -> router <- r2
+        | Error _ -> assertTrue fails false "T8: registerTrack failed"
+
+        let mutable sid = 0
+        while sid < 256 do
+            invariant (0 <= sid && sid <= 256)
+            decreases (256 - sid)
+            match TrackRouterActor.subscribe router arena subs sid 200 nsSports tnSports RelayMatchMode.MatchExact RelayJoinMode.JoinLiveOnly with
+            | Ok (_, rN, aN) -> router <- rN; arena <- aN
+            | Error _ -> assertTrue fails false "T8: subscribe failed"
+            sid <- sid + 1
+
+        // Stall exact 25% of subscribers (0..63 = 64 stalled, frozen QUIC cwnd = 0)
+        let mutable stIdx = 0
+        while stIdx < 64 do
+            invariant (0 <= stIdx && stIdx <= 64)
+            decreases (64 - stIdx)
+            match SubscriberEgressActor.stepActor subs.[stIdx] arena (CmdUpdateCongestion (0, true)) with
+            | Ok (_, sStalled, aNext) ->
+                subs.[stIdx] <- sStalled
+                arena <- aNext
+            | Error _ -> assertTrue fails false "T8: stall update failed"
+            stIdx <- stIdx + 1
+
+        // Stream 36 GOPs x 2 objects = 72 objects (36 GOPs > 32-slab Arena capacity!)
+        let mutable g = 1
+        while g <= 36 do
+            invariant (1 <= g && g <= 37)
+            decreases (37 - g)
+            let mutable o = 0
+            while o < 2 do
+                invariant (0 <= o && o <= 2)
+                decreases (2 - o)
+                let payRo = makeFreshPattern 512 g o
+                let prio = if o = 0 then 10 else 180
+                let meta : RelayObjectMeta = {
+                    TrackAlias = 200; GroupId = g; SubgroupId = o; ObjectId = o; PublisherPriority = prio; TimestampMs = (g * 1000) + (o * 33)
+                }
+                match TrackRouterActor.publishAndFanOut router arena subs meta payRo 0 512 with
+                | Error _ -> assertTrue fails false "T8: publishAndFanOut failed across 36 GOPs"
+                | Ok (fOut, rN, aN) ->
+                    router <- rN
+                    arena <- aN
+                    assertTrue fails (fOut.MatchedSubscribers = 256 && fOut.DeliveredShares = 256) "T8: fan-out matched 256"
+
+                    // Healthy 192 subscribers (64..255) run full two-stage sans-IO delivery + identical BackingOffset + byte-for-byte check (B10)
+                    let mutable expectedOff = -1
+                    let mutable h = 64
+                    while h < 256 do
+                        invariant (64 <= h && h <= 256)
+                        decreases (256 - h)
+                        match pollVerifyOffsetAndCompleteOne fails "T8 healthy" subs.[h] arena payRo 512 g o with
+                        | Ok (off, sH, aNext) ->
+                            if expectedOff = -1 then expectedOff <- off
+                            else assertTrue fails (off = expectedOff) "T8-B10: all 192 healthy subscribers share identical BackingOffset in-place"
+                            subs.[h] <- sH
+                            arena <- aNext
+                        | Error _ -> ()
+                        h <- h + 1
+                o <- o + 1
+
+            let telG = SharedObjectArena.telemetry arena
+            assertTrue fails (telG.LiveSlabs <= 2 && telG.TotalPayloadBytesCopied = g * 2 * 512 && telG.BackingPoolElements = fixedPoolElems) "T8: flat 1-GOP slab residency, exact 1x ingress bytes copied, and constant backing pool across all 36 GOPs"
+            if g >= 2 then
+                let mutable ch = 0
+                while ch < 64 do
+                    invariant (0 <= ch && ch <= 64)
+                    decreases (64 - ch)
+                    let oldG = SubscriberEgressActor.oldestQueuedGroup subs.[ch]
+                    assertTrue fails (oldG >= g) "T8: stalled subscriber never pins slabs older than 1 GOP window"
+                    ch <- ch + 1
+            g <- g + 1
+
+        // Verify all 192 healthy subscribers received 100% (72/72 objects = 36,864 bytes) uninterrupted
+        let mutable hv = 64
+        while hv < 256 do
+            invariant (64 <= hv && hv <= 256)
+            decreases (256 - hv)
+            let hTel = SubscriberEgressActor.telemetry subs.[hv]
+            assertTrue fails (hTel.DeliveredObjects = 72 && hTel.DeliveredBytes = 36864 && hTel.DroppedObjects = 0 && hTel.QueuedCount = 0 && hTel.InflightCount = 0) "T8: healthy subscriber 72/72 uninterrupted across 36 GOPs"
+            hv <- hv + 1
+
+        // Verify all 64 stalled subscribers shed all 35 earlier GOPs (70 objects) and hold only GOP 36 (2 objects)
+        let mutable sv = 0
+        while sv < 64 do
+            invariant (0 <= sv && sv <= 64)
+            decreases (64 - sv)
+            let sTel = SubscriberEgressActor.telemetry subs.[sv]
+            assertTrue fails (sTel.IsStalled && sTel.DeliveredObjects = 0 && sTel.DroppedGroups = 35 && sTel.DroppedObjects = 70 && sTel.ReleasedShares = 70 && sTel.QueuedCount = 2 && sTel.InflightCount = 0) "T8: stalled subscriber shed 35 older GOPs (70 shares)"
+            sv <- sv + 1
+
+        // Disconnect all 64 stalled subscribers -> returns exact 64 * 2 = 128 remaining shares!
+        let mutable totalDiscShares = 0
+        let mutable sd = 0
+        while sd < 64 do
+            invariant (0 <= sd && sd <= 64)
+            decreases (64 - sd)
+            match SubscriberEgressActor.stepActor subs.[sd] arena CmdDisconnect with
+            | Error _ -> assertTrue fails false "T8: disconnect stalled subscriber failed"
+            | Ok (dOut, sDisc, aNext) ->
+                subs.[sd] <- sDisc
+                arena <- aNext
+                totalDiscShares <- totalDiscShares + dOut.ReturnedShares
+                assertTrue fails (dOut.ReturnedShares = 2 && SubscriberEgressActor.queuedCount sDisc = 0 && SubscriberEgressActor.inflightCount sDisc = 0 && SubscriberEgressActor.isDisconnected sDisc) "T8: stalled disconnect returned all 2 shares"
+            sd <- sd + 1
+        assertTrue fails (totalDiscShares = 128) "T8: 64 stalled disconnects returned exact 128 shares"
+
+        // Drain router GOP cache -> reclaims final 2 GOP-36 slabs -> LiveSlabs = 0, LiveShares = 0!
+        match TrackRouterActor.stepRouter router arena subs emptyPay CmdDrainAll with
+        | Error _ -> assertTrue fails false "T8: CmdDrainAll failed"
+        | Ok (drOut, rEnd, aEnd) ->
+            router <- rEnd
+            arena <- aEnd
+            let telEnd = SharedObjectArena.telemetry arena
+            assertTrue fails (drOut.ReclaimedSlabs = 2 && telEnd.LiveSlabs = 0 && telEnd.LiveShares = 0 && telEnd.TotalPublished = 72 && telEnd.TotalReclaimed = 72 && telEnd.IngressWrites = 72 && telEnd.TotalPayloadBytesCopied = 36864 && telEnd.BackingPoolElements = fixedPoolElems) "T8: 100% deterministic reclamation across 36 GOPs (LiveSlabs=0, LiveShares=0, TotalPayloadBytesCopied=36864 = exact 1x ingress, flat pool)"
+            Console.writeln $"T8 summary: 36 GOPs (72 objs x 512B), 192 healthy x 72 = 13824 zero-copy deliveries (7077888B served, TotalPayloadBytesCopied={telEnd.TotalPayloadBytesCopied}, BackingPoolElems={telEnd.BackingPoolElements})"
+    | _ -> assertTrue fails false "T8: setup failed"
+
+/// M2 benchmark mode: streams `gops` GOPs (2 objects x 512B per GOP) across 256 subscribers
+/// (64 stalled / 192 healthy) reusing a single preallocated payload buffer and zero-alloc
+/// in-place relay operations so external wall-clock timing and process maxrss verify BOTH
+/// real measured MiB/s delivery rate AND flat Linux process RSS (identical maxrss between 36 and 144 GOPs).
+let runBenchStalled25Percent (gops: int) : int =
+    if gops < 1 || gops > 1000000 then
+        Console.writeln "BENCH FAIL: gops must be in 1..1000000"
+        1
+    else
+        let fails : int array = Array.zeroCreate 1
+        let benchAlloc = SharedObjectArena.createArenaIdAllocator ()
+        match (SharedObjectArena.createArenaFromAllocator benchAlloc 32 512 16384, TrackRouterActor.createRouter 512 4, SubscriberEgressActor.createSubscriberPool 256 16 8 65536) with
+        | (Ok (arena, _), Ok router, Ok subs) ->
+            let fixedPoolElems = (SharedObjectArena.telemetry arena).BackingPoolElements
+            let slabCap = SharedObjectArena.slabCapacity arena
+            let nsSports = unwrapNs fails "Bench ns" (TrackRouterActor.makeNamespace3 (makeBytes [ 108; 105; 118; 101 ]) 0 4 (makeBytes [ 115; 112; 111; 114; 116; 115 ]) 0 6 (makeBytes [ 104; 100 ]) 0 2)
+            let tnSports = unwrapTrackName fails "Bench tn" [ 118; 105; 100; 101; 111 ]
+            let emptyPay = makeBytes [ 0 ]
+            let reuseBuf : int array = Array.zeroCreate 512
+            let reuseRo = View.asReadOnly (View.ofArray reuseBuf)
+
+            match TrackRouterActor.announceNamespace router nsSports 2 with
+            | Ok _ -> ()
+            | Error _ -> assertTrue fails false "Bench: announce failed"
+            match TrackRouterActor.registerTrack router 200 nsSports tnSports with
+            | Ok _ -> ()
+            | Error _ -> assertTrue fails false "Bench: registerTrack failed"
+
+            let mutable sid = 0
+            while sid < 256 do
+                invariant (0 <= sid && sid <= 256)
+                decreases (256 - sid)
+                match TrackRouterActor.subscribe router arena subs sid 200 nsSports tnSports RelayMatchMode.MatchExact RelayJoinMode.JoinLiveOnly with
+                | Ok _ -> ()
+                | Error _ -> assertTrue fails false "Bench: subscribe failed"
+                sid <- sid + 1
+
+            let mutable stIdx = 0
+            while stIdx < 64 do
+                invariant (0 <= stIdx && stIdx <= 64)
+                decreases (64 - stIdx)
+                let _ = SubscriberEgressActor.updateCongestion subs.[stIdx] 0 true
+                stIdx <- stIdx + 1
+
+            let mutable totalDeliveries = 0
+            let mutable totalBytesServed = 0
+            let mutable g = 1
+            while g <= gops do
+                invariant (1 <= g && g <= gops + 1)
+                decreases (gops + 1 - g)
+                let mutable o = 0
+                while o < 2 do
+                    invariant (0 <= o && o <= 2)
+                    decreases (2 - o)
+                    let mutable bi = 0
+                    while bi < 512 do
+                        invariant (0 <= bi && bi <= 512)
+                        decreases (512 - bi)
+                        reuseBuf.[bi] <- ((bi * 13) + (g * 37) + (o * 7) + 19) &&& 0xFF
+                        bi <- bi + 1
+                    let prio = if o = 0 then 10 else 180
+                    let pubDel =
+                        TrackRouterActor.publishAndFanOutInPlace
+                            router arena subs 200 g o o prio ((g * 1000) + (o * 33)) reuseRo 0 512
+                    if pubDel <> 256 then
+                        fails.[0] <- fails.[0] + 1
+                    else
+                        let mutable expectedOff = -1
+                        let mutable h = 64
+                        while h < 256 do
+                            invariant (64 <= h && h <= 256)
+                            decreases (256 - h)
+                            let ifSlot = SubscriberEgressActor.pollNextTransmitSlotInPlace subs.[h] arena
+                            if ifSlot < 0 then
+                                fails.[0] <- fails.[0] + 1
+                            else
+                                let off = SubscriberEgressActor.verifyInflightPayloadExact subs.[h] arena ifSlot reuseRo 512
+                                if off < 0 then
+                                    fails.[0] <- fails.[0] + 1
+                                else
+                                    if expectedOff = -1 then expectedOff <- off
+                                    elif off <> expectedOff then fails.[0] <- fails.[0] + 1
+                                    let tokId = SubscriberEgressActor.inflightSendTokenAt subs.[h] ifSlot
+                                    let cRc = SubscriberEgressActor.completeTransmitInPlace subs.[h] arena tokId
+                                    if cRc < 0 then
+                                        fails.[0] <- fails.[0] + 1
+                                    else
+                                        totalDeliveries <- totalDeliveries + 1
+                                        totalBytesServed <- totalBytesServed + 512
+                            h <- h + 1
+                    o <- o + 1
+                let liveNow = slabCap - SharedObjectArena.freeSlabCount arena
+                if liveNow > 2 then fails.[0] <- fails.[0] + 1
+                g <- g + 1
+
+            let mutable sd = 0
+            while sd < 64 do
+                invariant (0 <= sd && sd <= 64)
+                decreases (64 - sd)
+                match SubscriberEgressActor.disconnectSubscriber subs.[sd] arena with
+                | Ok _ -> ()
+                | Error _ -> assertTrue fails false "Bench: disconnect stalled failed"
+                sd <- sd + 1
+
+            match TrackRouterActor.stepRouter router arena subs emptyPay CmdDrainAll with
+            | Error _ -> assertTrue fails false "Bench: CmdDrainAll failed"
+            | Ok _ ->
+                let telEnd = SharedObjectArena.telemetry arena
+                let expectedObjs = gops * 2
+                let expectedIngressBytes = expectedObjs * 512
+                let expectedDeliveries = expectedObjs * 192
+                assertTrue fails (telEnd.LiveSlabs = 0 && telEnd.LiveShares = 0 && telEnd.TotalPublished = expectedObjs && telEnd.TotalReclaimed = expectedObjs && telEnd.TotalPayloadBytesCopied = expectedIngressBytes && totalDeliveries = expectedDeliveries && telEnd.BackingPoolElements = fixedPoolElems) "Bench: exact conservation & 1x ingress copy"
+                Console.writeln $"BENCH PASS: gops={gops} objs={expectedObjs} deliveries={totalDeliveries} bytes_served={totalBytesServed} total_payload_bytes_copied={telEnd.TotalPayloadBytesCopied} backing_pool_elems={telEnd.BackingPoolElements} live_slabs={telEnd.LiveSlabs} live_shares={telEnd.LiveShares}"
+            if fails.[0] = 0 then 0 else 1
+        | _ ->
+            Console.writeln "BENCH FAIL: setup failed"
+            1
+
+[<EntryPoint>]
+let main (argv: string array) : int =
+    if argv.Length >= 2 && argv.[0] = "--bench" then
+        match Int.parse argv.[1] with
+        | Ok gops when gops >= 1 -> runBenchStalled25Percent gops
+        | _ ->
+            Console.writeln "FAIL: expected --bench <gops> with gops >= 1"
+            2
+    else
+        let fails : int array = Array.zeroCreate 1
+        let allocBox = Array.create 1 (SharedObjectArena.createArenaIdAllocator ())
+        testSharedObjectArenaBoylandAndIsolation fails allocBox
+        testPositive256SubscriberZeroCopyFanOut fails allocBox
+        testExactReasonNegativeControls fails allocBox
+        testSansIoTransportOwnershipAndInflightDisconnect fails allocBox
+        testAtomicPreflightRollbackAndMixedWildcardCap fails allocBox
+        testPrioritySheddingIncomingLowestAndPreAllocGop fails allocBox
+        testByteExactTrackIdentityAndOutOfOrderGopCache fails allocBox
+        testFaultInjectionStalled25PercentAcross36Gops fails allocBox
+        if fails.[0] = 0 then
+            Console.writeln "ProtocolsMoqRelayTests: ALL PASSED"
+            0
+        else
+            Console.writeln "ProtocolsMoqRelayTests: FAILED"
+            1

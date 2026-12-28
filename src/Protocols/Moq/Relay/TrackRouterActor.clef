@@ -1,0 +1,1823 @@
+///{ Stratum 5: Olivier-style TrackRouterActor for zero-copy MoQ relay fan-out
+     (Fidelity.Transport #37, TR-002, TR-004, TR-017, TR-023, TR-025).
+     - Pure actor-message-driven track-namespace registry supporting ANNOUNCE / UNANNOUNCE,
+       MOQT draft-10 section 2.4.1 byte-exact namespace tuple and track-name matching (B9),
+       exact and prefix/wildcard subscriptions, and bounded capacities (>= 256 subscribers;
+       up to 512 distinct subscribers per track across exact + wildcard bindings combined, B8).
+     - Monotonic live-edge GOP cache: older out-of-order groups (GroupId < LatestGroupId)
+       are delivered to active subscribers without ever evicting or emptying the cached
+       LatestGroupId live edge (B9).
+     - Atomic preflight on publishAndFanOut and fast-join LatestGroup subscribe guarantees
+       zero partial mutations or leaked shares on failure (B5).
+     - Pre-allocation GOP shedding runs BEFORE slab allocation on congested/stalled subscribers
+       (including positive-but-insufficient cwnd) so stalled viewers never exhaust or stall
+       publisher ingress (B7).
+     - Pure-NTU Zone A core: signature-sealed, zero FFI, zero exceptions, inline ProofKernel contracts.
+}///
+module Fidelity.Transport.Protocols.Moq.Relay.TrackRouterActor
+
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Quic.Contracts.QuicVarInt
+open Fidelity.Transport.Protocols.Moq.MoqTypes
+open Fidelity.Transport.Protocols.Moq.MoqWireCodec
+open Fidelity.Transport.Protocols.Moq.Relay.SharedObjectArena
+open Fidelity.Transport.Protocols.Moq.Relay.SubscriberEgressActor
+open SharedObjectArena
+open SubscriberEgressActor
+
+/// Structural router limits (flat bounded SoA tables, zero unbounded heap growth).
+let literal RELAY_MAX_NS_TUPLES = 8
+let literal RELAY_MAX_NS_ELEM_BYTES = 32
+let literal RELAY_NS_BYTES_STRIDE = 256
+let literal RELAY_MAX_TRACK_NAME_BYTES = 64
+let literal RELAY_MAX_ANNOUNCED_NS = 64
+let literal RELAY_MAX_TRACKS = 32
+let literal RELAY_MAX_SUBSCRIBERS = 512
+let literal RELAY_MAX_SUBSCRIBERS_PER_TRACK = 512
+let literal RELAY_MAX_WILDCARD_SUBS = 512
+let literal RELAY_GOP_CACHE_CAP = 16
+
+/// Namespace subscription matching mode.
+type RelayMatchMode =
+    | MatchExact = 0
+    | MatchPrefixWildcard = 1
+
+/// Late-join delivery policy on SUBSCRIBE.
+type RelayJoinMode =
+    | JoinLiveOnly = 0
+    | JoinLatestGroup = 1
+
+/// Byte-exact MOQT section 2.4.1 TrackNamespace tuple (1..8 elements, each 0..32 exact bytes).
+type RelayNamespace = {
+    TupleCount: int
+    TupleLens: int array
+    TupleBytes: int array
+}
+    invariant (1 <= TupleCount && TupleCount <= 8)
+
+/// Byte-exact MOQT section 2.4.1 Track Name (0..64 exact bytes).
+type RelayTrackName = {
+    Len: int
+    Bytes: int array
+}
+    invariant (0 <= Len && Len <= 64)
+
+/// Olivier-style actor command union for TrackRouterActor.
+type RouterCommand =
+    | CmdAnnounce of RelayNamespace * int
+    | CmdUnannounce of RelayNamespace
+    | CmdRegisterTrack of int * RelayNamespace * RelayTrackName
+    | CmdSubscribe of int * int * RelayNamespace * RelayTrackName * RelayMatchMode * RelayJoinMode
+    | CmdUnsubscribe of int * int
+    | CmdUnsubscribePrefix of int * RelayNamespace
+    | CmdPublishObject of RelayObjectMeta * int * int
+    | CmdFlushTrackCache of int
+    | CmdDrainAll
+
+/// Outcome summary of a TrackRouterActor command step.
+type RouterStepOutcome : struct = {
+    MatchedSubscribers: int
+    DeliveredShares: int
+    FastJoinShares: int
+    ShedObjects: int
+    ReclaimedSlabs: int
+    SlabIdx: int
+    Generation: int
+}
+    invariant (
+        0 <= MatchedSubscribers
+        && 0 <= DeliveredShares
+        && 0 <= FastJoinShares
+        && 0 <= ShedObjects
+        && 0 <= ReclaimedSlabs
+        && 0 <= SlabIdx
+        && 0 <= Generation)
+
+/// Read-only router telemetry snapshot.
+type RouterTelemetry : struct = {
+    AnnouncedCount: int
+    TrackCount: int
+    TotalSubscriptions: int
+    MaxSubscribersPerTrack: int
+    TotalFanOutObjects: int
+    TotalFanOutShares: int
+    TotalFastJoinShares: int
+}
+    invariant (
+        0 <= AnnouncedCount && AnnouncedCount <= 64
+        && 0 <= TrackCount && TrackCount <= 32
+        && 0 <= TotalSubscriptions
+        && 1 <= MaxSubscribersPerTrack && MaxSubscribersPerTrack <= 512
+        && 0 <= TotalFanOutObjects
+        && 0 <= TotalFanOutShares
+        && 0 <= TotalFastJoinShares)
+
+signature
+    type TrackRouterState
+
+    val emptyTrackName () : RelayTrackName
+    val makeTrackName (src: ReadOnlyView<int>) (off: int) (len: int) : Result<RelayTrackName, RelayError>
+    val isTrackNameExact (a: RelayTrackName) (b: RelayTrackName) : bool
+
+    val isNamespacePrefix (prefix: RelayNamespace) (target: RelayNamespace) : bool
+    val isNamespaceExact (a: RelayNamespace) (b: RelayNamespace) : bool
+    val makeNamespace1 (p0: ReadOnlyView<int>) (off0: int) (len0: int) : Result<RelayNamespace, RelayError>
+    val makeNamespace2 (p0: ReadOnlyView<int>) (off0: int) (len0: int) (p1: ReadOnlyView<int>) (off1: int) (len1: int) : Result<RelayNamespace, RelayError>
+    val makeNamespace3 (p0: ReadOnlyView<int>) (off0: int) (len0: int) (p1: ReadOnlyView<int>) (off1: int) (len1: int) (p2: ReadOnlyView<int>) (off2: int) (len2: int) : Result<RelayNamespace, RelayError>
+    val namespaceFromWire (buf: ReadOnlyView<int>) (nsSpan: MoqNamespaceSpan) : Result<RelayNamespace, RelayError>
+
+    val createRouter (maxSubscribersPerTrack: int) (gopCacheCap: int) : Result<TrackRouterState, RelayError>
+    val announceNamespace (router: TrackRouterState) (ns: RelayNamespace) (publisherId: int) : Result<TrackRouterState, RelayError>
+    val unannounceNamespace (router: TrackRouterState) (arena: SharedObjectArenaState) (ns: RelayNamespace) : Result<int * TrackRouterState * SharedObjectArenaState, RelayError>
+    val registerTrack (router: TrackRouterState) (trackAlias: int) (ns: RelayNamespace) (trackName: RelayTrackName) : Result<TrackRouterState, RelayError>
+    val subscribe (router: TrackRouterState) (arena: SharedObjectArenaState) (subs: SubscriberEgressState array) (subscriberId: int) (trackAlias: int) (ns: RelayNamespace) (trackName: RelayTrackName) (matchMode: RelayMatchMode) (joinMode: RelayJoinMode) : Result<RouterStepOutcome * TrackRouterState * SharedObjectArenaState, RelayError>
+    val unsubscribe (router: TrackRouterState) (subscriberId: int) (trackAlias: int) : Result<TrackRouterState, RelayError>
+    val unsubscribePrefix (router: TrackRouterState) (subscriberId: int) (ns: RelayNamespace) : Result<TrackRouterState, RelayError>
+    val publishAndFanOutInPlace (router: TrackRouterState) (arena: SharedObjectArenaState) (subs: SubscriberEgressState array) (trackAlias: int) (groupId: int) (subgroupId: int) (objectId: int) (pubPriority: int) (timestampMs: int) (src: ReadOnlyView<int>) (srcOff: int) (srcLen: int) : int
+    val publishAndFanOut (router: TrackRouterState) (arena: SharedObjectArenaState) (subs: SubscriberEgressState array) (meta: RelayObjectMeta) (src: ReadOnlyView<int>) (srcOff: int) (srcLen: int) : Result<RouterStepOutcome * TrackRouterState * SharedObjectArenaState, RelayError>
+    val flushTrackGopCache (router: TrackRouterState) (arena: SharedObjectArenaState) (trackAlias: int) : Result<int * TrackRouterState * SharedObjectArenaState, RelayError>
+    val drainRouter (router: TrackRouterState) (arena: SharedObjectArenaState) : Result<int * TrackRouterState * SharedObjectArenaState, RelayError>
+    val stepRouter (router: TrackRouterState) (arena: SharedObjectArenaState) (subs: SubscriberEgressState array) (payloadSrc: ReadOnlyView<int>) (cmd: RouterCommand) : Result<RouterStepOutcome * TrackRouterState * SharedObjectArenaState, RelayError>
+
+    val telemetry (router: TrackRouterState) : RouterTelemetry
+    val trackSubscriberCount (router: TrackRouterState) (trackAlias: int) : Result<int, RelayError>
+    val trackLatestGroupId (router: TrackRouterState) (trackAlias: int) : Result<int, RelayError>
+    val trackGopCacheCount (router: TrackRouterState) (trackAlias: int) : Result<int, RelayError>
+end
+
+module TrackRouterActor : gradeZero =
+    let literal SLOT_FREE = 0
+    let literal SLOT_LIVE = 1
+
+    let literal RM_ANNOUNCED_CNT = 0
+    let literal RM_TRACK_CNT = 1
+    let literal RM_TOTAL_SUBS = 2
+    let literal RM_TOTAL_FANOUT_OBJS = 3
+    let literal RM_TOTAL_FANOUT_SHARES = 4
+    let literal RM_TOTAL_FASTJOIN_SHARES = 5
+    let literal RM_NEXT_GOP_SEQ = 6
+    let literal RM_LAST_MATCHED = 7
+    let literal RM_LAST_SHED = 8
+    let literal RM_LAST_RECLAIMED = 9
+    let literal RM_LAST_SLAB_IDX = 10
+    let literal RM_LAST_GEN = 11
+    let literal RM_LEN = 12
+
+    let literal RC_ERR_ARENA_EXHAUSTED = -1
+    let literal RC_ERR_SHARE_TABLE_EXHAUSTED = -2
+    let literal RC_ERR_SHARE_CONSERVATION = -7
+    let literal RC_ERR_PAYLOAD_TOO_LARGE = -8
+    let literal RC_ERR_TRACK_MISSING = -14
+    let literal RC_ERR_NS_NOT_ANNOUNCED = -15
+    let literal RC_ERR_BOUNDS = -17
+
+    /// Byte-exact announced namespace table (5 fields).
+    type AnnounceTable = {
+        AnnActive: int array
+        AnnPublisherId: int array
+        AnnTupleCount: int array
+        AnnTupleLens: int array
+        AnnTupleBytes: int array
+    }
+
+    /// Byte-exact track registry table (10 fields).
+    type TrackTable = {
+        TrkActive: int array
+        TrkAlias: int array
+        TrkNameLen: int array
+        TrkNameBytes: int array
+        TrkTupleCount: int array
+        TrkNsLens: int array
+        TrkNsBytes: int array
+        TrkHasLatestGroup: int array
+        TrkLatestGroupId: int array
+        TrkGopCount: int array
+    }
+
+    /// Per-track exact and byte-exact prefix/wildcard subscription binding table (12 fields).
+    type SubBindingTable = {
+        SubActive: int array
+        SubTrackSlot: int array
+        SubSubscriberId: int array
+        SubMatchMode: int array
+        SubAlias: int array
+        SubWildcardNsIdx: int array
+        WildcardNsUsed: int array
+        WildcardNsTupleCount: int array
+        WildcardNsLens: int array
+        WildcardNsBytes: int array
+        SubMark: int array
+        SlabReclaimCounts: int array
+    }
+
+    /// Live-edge GOP cache ring table across tracks (10 fields, single sealed HandleSlotTable).
+    type GopCacheTable = {
+        GopActive: int array
+        GopGroupId: int array
+        GopSubgroupId: int array
+        GopObjectId: int array
+        GopPubPriority: int array
+        GopPayloadLen: int array
+        GopTimestampMs: int array
+        GopSeq: int array
+        GopHandleTbl: HandleSlotTable
+        ScratchHandleTbl: HandleSlotTable
+    }
+
+    /// Sealed Olivier TrackRouterActor state with preallocated Meta cells (zero per-publish heap alloc).
+    type TrackRouterState = {
+        MaxSubscribersPerTrack: int
+        GopCacheCap: int
+        SubTableCap: int
+        Meta: int array
+        Ann: AnnounceTable
+        Trk: TrackTable
+        Subs: SubBindingTable
+        Gop: GopCacheTable
+    }
+        invariant (
+            1 <= MaxSubscribersPerTrack && MaxSubscribersPerTrack <= 512
+            && 1 <= GopCacheCap && GopCacheCap <= 16
+            && 1 <= SubTableCap && SubTableCap <= 16384)
+
+    let emptyOutcome () : RouterStepOutcome =
+        let o : RouterStepOutcome = {
+            MatchedSubscribers = 0
+            DeliveredShares = 0
+            FastJoinShares = 0
+            ShedObjects = 0
+            ReclaimedSlabs = 0
+            SlabIdx = 0
+            Generation = 0
+        }
+        o
+
+    let nonNegInt (v: int) : int =
+        ensure (fun r -> 0 <= r)
+        if v < 0 then 0 else v
+
+    let readRm (router: TrackRouterState) (idx: int) : int =
+        ensure (fun r -> 0 <= r)
+        if idx >= 0 && idx < router.Meta.Length && router.Meta.[idx] >= 0 then router.Meta.[idx] else 0
+
+    let writeRm (router: TrackRouterState) (idx: int) (v: int) : unit =
+        if idx >= 0 && idx < router.Meta.Length then
+            router.Meta.[idx] <- if v < 0 then 0 else v
+
+    let clampAnnounced (v: int) : int =
+        ensure (fun r -> 0 <= r && r <= 64)
+        if v < 0 then 0 elif v > 64 then 64 else v
+
+    let clampTracks (v: int) : int =
+        ensure (fun r -> 0 <= r && r <= 32)
+        if v < 0 then 0 elif v > 32 then 32 else v
+
+    let clampPrio (v: int) : int =
+        ensure (fun r -> 0 <= r && r <= 255)
+        if v < 0 then 0
+        elif v > 255 then 255
+        else v
+
+    let clampTupleCount (v: int) : int =
+        ensure (fun r -> 1 <= r && r <= RELAY_MAX_NS_TUPLES)
+        if v < 1 then 1
+        elif v > RELAY_MAX_NS_TUPLES then RELAY_MAX_NS_TUPLES
+        else v
+
+    let clampNsElemLen (v: int) : int =
+        ensure (fun r -> 0 <= r && r <= RELAY_MAX_NS_ELEM_BYTES)
+        if v < 0 then 0
+        elif v > RELAY_MAX_NS_ELEM_BYTES then RELAY_MAX_NS_ELEM_BYTES
+        else v
+
+    let clampTrackNameLen (v: int) : int =
+        ensure (fun r -> 0 <= r && r <= RELAY_MAX_TRACK_NAME_BYTES)
+        if v < 0 then 0
+        elif v > RELAY_MAX_TRACK_NAME_BYTES then RELAY_MAX_TRACK_NAME_BYTES
+        else v
+
+    let emptyTrackName () : RelayTrackName =
+        let tn : RelayTrackName = { Len = 0; Bytes = Array.zeroCreate RELAY_MAX_TRACK_NAME_BYTES }
+        tn
+
+    /// Constructs a byte-exact RelayTrackName (0..64 bytes) from a caller ReadOnlyView<int>.
+    let makeTrackName (src: ReadOnlyView<int>) (off: int) (len: int) : Result<RelayTrackName, RelayError> =
+        let total = View.length src
+        if off < 0 || len < 0 || off > total || len > total - off then
+            Error (RelayMoqError (MoqCursorFaulted FaultKind.FaultBoundsExceeded))
+        elif len > RELAY_MAX_TRACK_NAME_BYTES then
+            Error (RelayMoqError MoqNamespaceLimitExceeded)
+        else
+            let buf = Array.zeroCreate RELAY_MAX_TRACK_NAME_BYTES
+            let mutable i = 0
+            while i < len do
+                invariant (0 <= i && i <= len)
+                decreases (len - i)
+                buf.[i] <- src.[off + i] &&& 0xFF
+                i <- i + 1
+            let tn : RelayTrackName = { Len = len; Bytes = buf }
+            Ok tn
+
+    /// Byte-exact equality on RelayTrackName (MOQT section 2.4.1).
+    let isTrackNameExact (a: RelayTrackName) (b: RelayTrackName) : bool =
+        if a.Len <> b.Len then
+            false
+        elif a.Len > a.Bytes.Length || b.Len > b.Bytes.Length then
+            false
+        else
+            let mutable eq = true
+            let mutable i = 0
+            while i < a.Len && eq do
+                invariant (0 <= i && i <= a.Len)
+                decreases (a.Len - i)
+                if a.Bytes.[i] <> b.Bytes.[i] then eq <- false
+                i <- i + 1
+            eq
+
+    /// Copies one namespace tuple element into a flat (8 x 32) namespace buffer.
+    let copyTupleElemInto
+        (lens: int array)
+        (bytes: int array)
+        (elemIdx: int)
+        (src: ReadOnlyView<int>)
+        (off: int)
+        (len: int) : Result<unit, RelayError> =
+        let total = View.length src
+        if elemIdx < 0 || elemIdx >= RELAY_MAX_NS_TUPLES || elemIdx >= lens.Length then
+            Error (RelayMoqError MoqNamespaceLimitExceeded)
+        elif off < 0 || len < 0 || off > total || len > total - off then
+            Error (RelayMoqError (MoqCursorFaulted FaultKind.FaultBoundsExceeded))
+        elif len > RELAY_MAX_NS_ELEM_BYTES then
+            Error (RelayMoqError MoqNamespaceLimitExceeded)
+        else
+            let baseOff = elemIdx * RELAY_MAX_NS_ELEM_BYTES
+            if baseOff + len > bytes.Length then
+                Error (RelayMoqError MoqNamespaceLimitExceeded)
+            else
+                lens.[elemIdx] <- len
+                let mutable i = 0
+                while i < len do
+                    invariant (0 <= i && i <= len)
+                    decreases (len - i)
+                    bytes.[baseOff + i] <- src.[off + i] &&& 0xFF
+                    i <- i + 1
+                Ok ()
+
+    let makeNamespace1 (p0: ReadOnlyView<int>) (off0: int) (len0: int) : Result<RelayNamespace, RelayError> =
+        let lens = Array.zeroCreate RELAY_MAX_NS_TUPLES
+        let bytes = Array.zeroCreate RELAY_NS_BYTES_STRIDE
+        match copyTupleElemInto lens bytes 0 p0 off0 len0 with
+        | Error e -> Error e
+        | Ok () ->
+            let ns : RelayNamespace = { TupleCount = 1; TupleLens = lens; TupleBytes = bytes }
+            Ok ns
+
+    let makeNamespace2
+        (p0: ReadOnlyView<int>) (off0: int) (len0: int)
+        (p1: ReadOnlyView<int>) (off1: int) (len1: int) : Result<RelayNamespace, RelayError> =
+        let lens = Array.zeroCreate RELAY_MAX_NS_TUPLES
+        let bytes = Array.zeroCreate RELAY_NS_BYTES_STRIDE
+        match copyTupleElemInto lens bytes 0 p0 off0 len0 with
+        | Error e -> Error e
+        | Ok () ->
+            match copyTupleElemInto lens bytes 1 p1 off1 len1 with
+            | Error e -> Error e
+            | Ok () ->
+                let ns : RelayNamespace = { TupleCount = 2; TupleLens = lens; TupleBytes = bytes }
+                Ok ns
+
+    let makeNamespace3
+        (p0: ReadOnlyView<int>) (off0: int) (len0: int)
+        (p1: ReadOnlyView<int>) (off1: int) (len1: int)
+        (p2: ReadOnlyView<int>) (off2: int) (len2: int) : Result<RelayNamespace, RelayError> =
+        let lens = Array.zeroCreate RELAY_MAX_NS_TUPLES
+        let bytes = Array.zeroCreate RELAY_NS_BYTES_STRIDE
+        match copyTupleElemInto lens bytes 0 p0 off0 len0 with
+        | Error e -> Error e
+        | Ok () ->
+            match copyTupleElemInto lens bytes 1 p1 off1 len1 with
+            | Error e -> Error e
+            | Ok () ->
+                match copyTupleElemInto lens bytes 2 p2 off2 len2 with
+                | Error e -> Error e
+                | Ok () ->
+                    let ns : RelayNamespace = { TupleCount = 3; TupleLens = lens; TupleBytes = bytes }
+                    Ok ns
+
+    /// Decodes a wire-encoded MoqNamespaceSpan into a byte-exact RelayNamespace tuple (MOQT section 2.4.1).
+    let namespaceFromWire (buf: ReadOnlyView<int>) (nsSpan: MoqNamespaceSpan) : Result<RelayNamespace, RelayError> =
+        let tc = nsSpan.TupleCount
+        if tc < 1 || tc > RELAY_MAX_NS_TUPLES then
+            Error (RelayMoqError MoqNamespaceLimitExceeded)
+        elif not (MoqTypes.isSliceInBounds nsSpan.WireOffset nsSpan.WireLen (View.length buf)) then
+            Error (RelayMoqError (MoqCursorFaulted FaultKind.FaultBoundsExceeded))
+        else
+            let lens = Array.zeroCreate RELAY_MAX_NS_TUPLES
+            let bytes = Array.zeroCreate RELAY_NS_BYTES_STRIDE
+            let mutable c = Faults.createAt nsSpan.WireOffset (nsSpan.WireOffset + nsSpan.WireLen)
+            let mutable i = 0
+            let mutable failed = false
+            let mutable errVal = RelayMoqError MoqProtocolViolation
+            while i < tc && not failed do
+                invariant (0 <= i && i <= tc)
+                decreases (tc - i)
+                match MoqWireCodec.decodeLenPrefixedSpan buf c RELAY_MAX_NS_ELEM_BYTES with
+                | (Ok sp, cNext) ->
+                    match copyTupleElemInto lens bytes i buf sp.Offset sp.Len with
+                    | Ok () -> c <- cNext
+                    | Error e ->
+                        failed <- true
+                        errVal <- e
+                | (Error e, _) ->
+                    failed <- true
+                    errVal <- RelayMoqError e
+                i <- i + 1
+            if failed then
+                Error errVal
+            elif Faults.remaining c <> 0 then
+                Error (RelayMoqError MoqProtocolViolation)
+            else
+                let ns : RelayNamespace = { TupleCount = tc; TupleLens = lens; TupleBytes = bytes }
+                Ok ns
+
+    /// ProofKernel-verified byte-exact namespace tuple prefix predicate (MOQT section 2.4.1):
+    /// true iff prefix.TupleCount <= target.TupleCount and every prefix tuple element matches byte-for-byte.
+    let isNamespacePrefix (prefix: RelayNamespace) (target: RelayNamespace) : bool =
+        ensure (fun ok -> ok = false || prefix.TupleCount <= target.TupleCount)
+        if prefix.TupleCount > target.TupleCount then
+            false
+        elif prefix.TupleLens.Length < prefix.TupleCount
+            || target.TupleLens.Length < prefix.TupleCount
+            || prefix.TupleBytes.Length < RELAY_NS_BYTES_STRIDE
+            || target.TupleBytes.Length < RELAY_NS_BYTES_STRIDE then
+            false
+        else
+            let mutable eq = true
+            let mutable i = 0
+            while i < prefix.TupleCount && eq do
+                invariant (0 <= i && i <= prefix.TupleCount)
+                decreases (prefix.TupleCount - i)
+                let pLen = prefix.TupleLens.[i]
+                let tLen = target.TupleLens.[i]
+                if pLen <> tLen || pLen < 0 || pLen > RELAY_MAX_NS_ELEM_BYTES then
+                    eq <- false
+                else
+                    let baseOff = i * RELAY_MAX_NS_ELEM_BYTES
+                    let mutable b = 0
+                    while b < pLen && eq do
+                        invariant (0 <= b && b <= pLen)
+                        decreases (pLen - b)
+                        if prefix.TupleBytes.[baseOff + b] <> target.TupleBytes.[baseOff + b] then
+                            eq <- false
+                        b <- b + 1
+                i <- i + 1
+            eq
+
+    /// ProofKernel-verified byte-exact namespace equality predicate (MOQT section 2.4.1).
+    let isNamespaceExact (a: RelayNamespace) (b: RelayNamespace) : bool =
+        ensure (fun ok -> ok = false || a.TupleCount = b.TupleCount)
+        if a.TupleCount <> b.TupleCount then false
+        else isNamespacePrefix a b
+
+    let readNsFromTable
+        (countArr: int array)
+        (lensArr: int array)
+        (bytesArr: int array)
+        (slot: int) : RelayNamespace =
+        let rawTc = if slot >= 0 && slot < countArr.Length then countArr.[slot] else 1
+        let tc = clampTupleCount rawTc
+        let lens = Array.zeroCreate RELAY_MAX_NS_TUPLES
+        let bytes = Array.zeroCreate RELAY_NS_BYTES_STRIDE
+        let lenBase = slot * RELAY_MAX_NS_TUPLES
+        let byteBase = slot * RELAY_NS_BYTES_STRIDE
+        let mutable i = 0
+        while i < tc do
+            invariant (0 <= i && i <= tc)
+            decreases (tc - i)
+            let rawLen = if lenBase + i >= 0 && lenBase + i < lensArr.Length then lensArr.[lenBase + i] else 0
+            let safeLen = if rawLen < 0 then 0 elif rawLen > RELAY_MAX_NS_ELEM_BYTES then RELAY_MAX_NS_ELEM_BYTES else rawLen
+            lens.[i] <- safeLen
+            let srcOff = byteBase + (i * RELAY_MAX_NS_ELEM_BYTES)
+            let dstOff = i * RELAY_MAX_NS_ELEM_BYTES
+            let mutable b = 0
+            while b < safeLen do
+                invariant (0 <= b && b <= safeLen)
+                decreases (safeLen - b)
+                if srcOff + b >= 0 && srcOff + b < bytesArr.Length then
+                    bytes.[dstOff + b] <- bytesArr.[srcOff + b]
+                b <- b + 1
+            i <- i + 1
+        let ns : RelayNamespace = { TupleCount = tc; TupleLens = lens; TupleBytes = bytes }
+        ns
+
+    let writeNsToTable
+        (countArr: int array)
+        (lensArr: int array)
+        (bytesArr: int array)
+        (slot: int)
+        (ns: RelayNamespace) : unit =
+        if slot >= 0 && slot < countArr.Length then
+            countArr.[slot] <- ns.TupleCount
+            let lenBase = slot * RELAY_MAX_NS_TUPLES
+            let byteBase = slot * RELAY_NS_BYTES_STRIDE
+            let mutable i = 0
+            while i < RELAY_MAX_NS_TUPLES do
+                invariant (0 <= i && i <= RELAY_MAX_NS_TUPLES)
+                decreases (RELAY_MAX_NS_TUPLES - i)
+                let rawElLen =
+                    if i < ns.TupleCount && i < ns.TupleLens.Length then ns.TupleLens.[i]
+                    else 0
+                let elLen = clampNsElemLen rawElLen
+                if lenBase + i >= 0 && lenBase + i < lensArr.Length then
+                    lensArr.[lenBase + i] <- elLen
+                let dstOff = byteBase + (i * RELAY_MAX_NS_ELEM_BYTES)
+                let srcOff = i * RELAY_MAX_NS_ELEM_BYTES
+                let mutable b = 0
+                while b < elLen do
+                    invariant (0 <= b && b <= elLen)
+                    decreases (elLen - b)
+                    if dstOff + b >= 0 && dstOff + b < bytesArr.Length && srcOff + b < ns.TupleBytes.Length then
+                        bytesArr.[dstOff + b] <- ns.TupleBytes.[srcOff + b]
+                    b <- b + 1
+                i <- i + 1
+
+    let readTrackNameFromTable (lenArr: int array) (bytesArr: int array) (slot: int) : RelayTrackName =
+        let rawLen = if slot >= 0 && slot < lenArr.Length then lenArr.[slot] else 0
+        let safeLen = clampTrackNameLen rawLen
+        let buf = Array.zeroCreate RELAY_MAX_TRACK_NAME_BYTES
+        let baseOff = slot * RELAY_MAX_TRACK_NAME_BYTES
+        let mutable i = 0
+        while i < safeLen do
+            invariant (0 <= i && i <= safeLen)
+            decreases (safeLen - i)
+            if baseOff + i >= 0 && baseOff + i < bytesArr.Length then
+                buf.[i] <- bytesArr.[baseOff + i]
+            i <- i + 1
+        let tn : RelayTrackName = { Len = safeLen; Bytes = buf }
+        tn
+
+    let writeTrackNameToTable (lenArr: int array) (bytesArr: int array) (slot: int) (tn: RelayTrackName) : unit =
+        if slot >= 0 && slot < lenArr.Length then
+            lenArr.[slot] <- tn.Len
+            let baseOff = slot * RELAY_MAX_TRACK_NAME_BYTES
+            let mutable i = 0
+            while i < tn.Len do
+                invariant (0 <= i && i <= tn.Len)
+                decreases (tn.Len - i)
+                if baseOff + i >= 0 && baseOff + i < bytesArr.Length && i < tn.Bytes.Length then
+                    bytesArr.[baseOff + i] <- tn.Bytes.[i]
+                i <- i + 1
+
+    let createRouter (maxSubscribersPerTrack: int) (gopCacheCap: int) : Result<TrackRouterState, RelayError> =
+        if maxSubscribersPerTrack < 1 || maxSubscribersPerTrack > RELAY_MAX_SUBSCRIBERS_PER_TRACK then
+            Error InvalidConfig
+        elif gopCacheCap < 1 || gopCacheCap > RELAY_GOP_CACHE_CAP then
+            Error InvalidConfig
+        else
+            let subCap = RELAY_MAX_TRACKS * maxSubscribersPerTrack
+            let gopTotal = RELAY_MAX_TRACKS * gopCacheCap
+            let ann : AnnounceTable = {
+                AnnActive = Array.zeroCreate RELAY_MAX_ANNOUNCED_NS
+                AnnPublisherId = Array.zeroCreate RELAY_MAX_ANNOUNCED_NS
+                AnnTupleCount = Array.zeroCreate RELAY_MAX_ANNOUNCED_NS
+                AnnTupleLens = Array.zeroCreate (RELAY_MAX_ANNOUNCED_NS * RELAY_MAX_NS_TUPLES)
+                AnnTupleBytes = Array.zeroCreate (RELAY_MAX_ANNOUNCED_NS * RELAY_NS_BYTES_STRIDE)
+            }
+            let trk : TrackTable = {
+                TrkActive = Array.zeroCreate RELAY_MAX_TRACKS
+                TrkAlias = Array.zeroCreate RELAY_MAX_TRACKS
+                TrkNameLen = Array.zeroCreate RELAY_MAX_TRACKS
+                TrkNameBytes = Array.zeroCreate (RELAY_MAX_TRACKS * RELAY_MAX_TRACK_NAME_BYTES)
+                TrkTupleCount = Array.zeroCreate RELAY_MAX_TRACKS
+                TrkNsLens = Array.zeroCreate (RELAY_MAX_TRACKS * RELAY_MAX_NS_TUPLES)
+                TrkNsBytes = Array.zeroCreate (RELAY_MAX_TRACKS * RELAY_NS_BYTES_STRIDE)
+                TrkHasLatestGroup = Array.zeroCreate RELAY_MAX_TRACKS
+                TrkLatestGroupId = Array.zeroCreate RELAY_MAX_TRACKS
+                TrkGopCount = Array.zeroCreate RELAY_MAX_TRACKS
+            }
+            let subs : SubBindingTable = {
+                SubActive = Array.zeroCreate subCap
+                SubTrackSlot = Array.zeroCreate subCap
+                SubSubscriberId = Array.zeroCreate subCap
+                SubMatchMode = Array.zeroCreate subCap
+                SubAlias = Array.zeroCreate subCap
+                SubWildcardNsIdx = Array.create subCap (-1)
+                WildcardNsUsed = Array.zeroCreate RELAY_MAX_WILDCARD_SUBS
+                WildcardNsTupleCount = Array.zeroCreate RELAY_MAX_WILDCARD_SUBS
+                WildcardNsLens = Array.zeroCreate (RELAY_MAX_WILDCARD_SUBS * RELAY_MAX_NS_TUPLES)
+                WildcardNsBytes = Array.zeroCreate (RELAY_MAX_WILDCARD_SUBS * RELAY_NS_BYTES_STRIDE)
+                SubMark = Array.zeroCreate RELAY_MAX_SUBSCRIBERS
+                SlabReclaimCounts = Array.zeroCreate RELAY_MAX_SLABS
+            }
+            let gop : GopCacheTable = {
+                GopActive = Array.zeroCreate gopTotal
+                GopGroupId = Array.zeroCreate gopTotal
+                GopSubgroupId = Array.zeroCreate gopTotal
+                GopObjectId = Array.zeroCreate gopTotal
+                GopPubPriority = Array.zeroCreate gopTotal
+                GopPayloadLen = Array.zeroCreate gopTotal
+                GopTimestampMs = Array.zeroCreate gopTotal
+                GopSeq = Array.zeroCreate gopTotal
+                GopHandleTbl = SharedObjectArena.createHandleSlotTable gopTotal
+                ScratchHandleTbl = SharedObjectArena.createHandleSlotTable 1
+            }
+            let meta = Array.zeroCreate RM_LEN
+            meta.[RM_NEXT_GOP_SEQ] <- 1
+            let st : TrackRouterState = {
+                MaxSubscribersPerTrack = maxSubscribersPerTrack
+                GopCacheCap = gopCacheCap
+                SubTableCap = subCap
+                Meta = meta
+                Ann = ann
+                Trk = trk
+                Subs = subs
+                Gop = gop
+            }
+            Ok st
+
+    /// Zero-alloc byte-exact tuple prefix comparison directly between two flat SoA namespace tables.
+    let isTableNsPrefix
+        (pCntArr: int array) (pLenArr: int array) (pByteArr: int array) (pSlot: int)
+        (tCntArr: int array) (tLenArr: int array) (tByteArr: int array) (tSlot: int) : bool =
+        if pSlot < 0 || pSlot >= pCntArr.Length || tSlot < 0 || tSlot >= tCntArr.Length then
+            false
+        else
+            let pTc = pCntArr.[pSlot]
+            let tTc = tCntArr.[tSlot]
+            if pTc < 1 || pTc > RELAY_MAX_NS_TUPLES || tTc < 1 || tTc > RELAY_MAX_NS_TUPLES || pTc > tTc then
+                false
+            else
+                let pLenBase = pSlot * RELAY_MAX_NS_TUPLES
+                let tLenBase = tSlot * RELAY_MAX_NS_TUPLES
+                let pByteBase = pSlot * RELAY_NS_BYTES_STRIDE
+                let tByteBase = tSlot * RELAY_NS_BYTES_STRIDE
+                let mutable eq = true
+                let mutable i = 0
+                while i < pTc && eq do
+                    invariant (0 <= i && i <= pTc)
+                    decreases (pTc - i)
+                    if pLenBase + i >= pLenArr.Length || tLenBase + i >= tLenArr.Length then
+                        eq <- false
+                    else
+                        let pLen = pLenArr.[pLenBase + i]
+                        let tLen = tLenArr.[tLenBase + i]
+                        if pLen <> tLen || pLen < 0 || pLen > RELAY_MAX_NS_ELEM_BYTES then
+                            eq <- false
+                        else
+                            let pOff = pByteBase + (i * RELAY_MAX_NS_ELEM_BYTES)
+                            let tOff = tByteBase + (i * RELAY_MAX_NS_ELEM_BYTES)
+                            if pOff + pLen > pByteArr.Length || tOff + pLen > tByteArr.Length then
+                                eq <- false
+                            else
+                                let mutable b = 0
+                                while b < pLen && eq do
+                                    invariant (0 <= b && b <= pLen)
+                                    decreases (pLen - b)
+                                    if pByteArr.[pOff + b] <> tByteArr.[tOff + b] then
+                                        eq <- false
+                                    b <- b + 1
+                    i <- i + 1
+                eq
+
+    /// Zero-alloc byte-exact tuple equality directly between two flat SoA namespace tables.
+    let isTableNsExact
+        (aCntArr: int array) (aLenArr: int array) (aByteArr: int array) (aSlot: int)
+        (bCntArr: int array) (bLenArr: int array) (bByteArr: int array) (bSlot: int) : bool =
+        if aSlot < 0 || aSlot >= aCntArr.Length || bSlot < 0 || bSlot >= bCntArr.Length then
+            false
+        elif aCntArr.[aSlot] <> bCntArr.[bSlot] then
+            false
+        else
+            isTableNsPrefix aCntArr aLenArr aByteArr aSlot bCntArr bLenArr bByteArr bSlot
+
+    /// Zero-alloc check confirming track slot `tSlot`'s full namespace is currently announced (exact match, B9).
+    let isTrackSlotAnnouncedExact (router: TrackRouterState) (tSlot: int) : bool =
+        let mutable found = false
+        let mutable i = 0
+        while i < RELAY_MAX_ANNOUNCED_NS && not found do
+            invariant (0 <= i && i <= RELAY_MAX_ANNOUNCED_NS)
+            decreases (RELAY_MAX_ANNOUNCED_NS - i)
+            if i < router.Ann.AnnActive.Length && router.Ann.AnnActive.[i] = SLOT_LIVE then
+                if isTableNsExact
+                    router.Ann.AnnTupleCount router.Ann.AnnTupleLens router.Ann.AnnTupleBytes i
+                    router.Trk.TrkTupleCount router.Trk.TrkNsLens router.Trk.TrkNsBytes tSlot then
+                    found <- true
+            i <- i + 1
+        found
+
+    let clearSubMarks (router: TrackRouterState) : unit =
+        let n = router.Subs.SubMark.Length
+        let mutable i = 0
+        while i < n do
+            invariant (0 <= i && i <= n)
+            decreases (n - i)
+            router.Subs.SubMark.[i] <- 0
+            i <- i + 1
+
+    let clearSlabReclaimCounts (router: TrackRouterState) (slabCap: int) : unit =
+        let limit = if slabCap < router.Subs.SlabReclaimCounts.Length then slabCap else router.Subs.SlabReclaimCounts.Length
+        if limit > 0 then
+            let mutable i = 0
+            while i < limit do
+                invariant (0 <= i && i <= limit)
+                decreases (limit - i)
+                router.Subs.SlabReclaimCounts.[i] <- 0
+                i <- i + 1
+
+    /// Announcement validation (B9):
+    /// - MatchExact requires EXACT full tuple length + byte-for-byte equality against an announced namespace.
+    /// - MatchPrefixWildcard requires `ns` to be a valid tuple prefix of an announced namespace.
+    let isNamespaceAnnouncedFor (router: TrackRouterState) (ns: RelayNamespace) (matchMode: RelayMatchMode) : bool =
+        let mutable found = false
+        let mutable i = 0
+        while i < RELAY_MAX_ANNOUNCED_NS && not found do
+            invariant (0 <= i && i <= RELAY_MAX_ANNOUNCED_NS)
+            decreases (RELAY_MAX_ANNOUNCED_NS - i)
+            if i < router.Ann.AnnActive.Length && router.Ann.AnnActive.[i] = SLOT_LIVE then
+                let annNs = readNsFromTable router.Ann.AnnTupleCount router.Ann.AnnTupleLens router.Ann.AnnTupleBytes i
+                if matchMode = RelayMatchMode.MatchExact then
+                    if isNamespaceExact annNs ns then found <- true
+                else
+                    if isNamespacePrefix ns annNs then found <- true
+            i <- i + 1
+        found
+
+    let findTrackSlotByAlias (router: TrackRouterState) (trackAlias: int) : int =
+        let mutable found = -1
+        let mutable i = 0
+        while i < RELAY_MAX_TRACKS && found = -1 do
+            invariant (0 <= i && i <= RELAY_MAX_TRACKS)
+            decreases (RELAY_MAX_TRACKS - i)
+            if i < router.Trk.TrkActive.Length && i < router.Trk.TrkAlias.Length then
+                if router.Trk.TrkActive.[i] = SLOT_LIVE && router.Trk.TrkAlias.[i] = trackAlias then
+                    found <- i
+            i <- i + 1
+        found
+
+    /// Counts distinct matching subscribers (exact + matching wildcards combined) for live track `tSlot` (B8).
+    /// Also reports whether `candidateSubId` already matches `tSlot`.
+    let countDistinctMatchingForTrack (router: TrackRouterState) (tSlot: int) (candidateSubId: int) : int * bool =
+        clearSubMarks router
+        let tNs = readNsFromTable router.Trk.TrkTupleCount router.Trk.TrkNsLens router.Trk.TrkNsBytes tSlot
+        let subCap = router.SubTableCap
+        let markLen = router.Subs.SubMark.Length
+        let mutable cnt = 0
+        let mutable i = 0
+        while i < subCap do
+            invariant (0 <= i && i <= subCap)
+            decreases (subCap - i)
+            if i < router.Subs.SubActive.Length && router.Subs.SubActive.[i] = SLOT_LIVE then
+                let modeCode = router.Subs.SubMatchMode.[i]
+                let isMatch =
+                    if modeCode = int RelayMatchMode.MatchExact then
+                        router.Subs.SubTrackSlot.[i] = tSlot
+                    else
+                        let wcIdx = router.Subs.SubWildcardNsIdx.[i]
+                        if wcIdx >= 0 && wcIdx < RELAY_MAX_WILDCARD_SUBS then
+                            let subNs = readNsFromTable router.Subs.WildcardNsTupleCount router.Subs.WildcardNsLens router.Subs.WildcardNsBytes wcIdx
+                            isNamespacePrefix subNs tNs
+                        else false
+                if isMatch then
+                    let sid = router.Subs.SubSubscriberId.[i]
+                    if sid >= 0 && sid < markLen && router.Subs.SubMark.[sid] = 0 then
+                        router.Subs.SubMark.[sid] <- 1
+                        cnt <- cnt + 1
+            i <- i + 1
+        let candMatched =
+            candidateSubId >= 0 && candidateSubId < markLen && router.Subs.SubMark.[candidateSubId] = 1
+        (nonNegInt cnt, candMatched)
+
+    /// Counts distinct wildcard subscribers whose prefix matches target namespace `ns` (B8).
+    let countDistinctWildcardsForNs (router: TrackRouterState) (ns: RelayNamespace) (candidateSubId: int) : int * bool =
+        clearSubMarks router
+        let subCap = router.SubTableCap
+        let markLen = router.Subs.SubMark.Length
+        let mutable cnt = 0
+        let mutable i = 0
+        while i < subCap do
+            invariant (0 <= i && i <= subCap)
+            decreases (subCap - i)
+            if i < router.Subs.SubActive.Length
+                && router.Subs.SubActive.[i] = SLOT_LIVE
+                && router.Subs.SubMatchMode.[i] = int RelayMatchMode.MatchPrefixWildcard then
+                let wcIdx = router.Subs.SubWildcardNsIdx.[i]
+                if wcIdx >= 0 && wcIdx < RELAY_MAX_WILDCARD_SUBS then
+                    let subNs = readNsFromTable router.Subs.WildcardNsTupleCount router.Subs.WildcardNsLens router.Subs.WildcardNsBytes wcIdx
+                    if isNamespacePrefix subNs ns then
+                        let sid = router.Subs.SubSubscriberId.[i]
+                        if sid >= 0 && sid < markLen && router.Subs.SubMark.[sid] = 0 then
+                            router.Subs.SubMark.[sid] <- 1
+                            cnt <- cnt + 1
+            i <- i + 1
+        let candMatched =
+            candidateSubId >= 0 && candidateSubId < markLen && router.Subs.SubMark.[candidateSubId] = 1
+        (nonNegInt cnt, candMatched)
+
+    /// Unpins and clears all live-edge GOP cache entries belonging to track slot `tSlot`.
+    let flushTrackSlotCache
+        (router: TrackRouterState)
+        (arena: SharedObjectArenaState)
+        (tSlot: int) : Result<int * SharedObjectArenaState, RelayError> =
+        if tSlot < 0 || tSlot >= RELAY_MAX_TRACKS then
+            Error TrackDoesNotExist
+        else
+            let cap = router.GopCacheCap
+            let baseSlot = tSlot * cap
+            let mutable reclaimed = 0
+            let mutable errCode = 0
+            let mutable k = 0
+            while k < cap && errCode = 0 do
+                invariant (0 <= k && k <= cap)
+                decreases (cap - k)
+                let idx = baseSlot + k
+                if idx >= 0 && idx < router.Gop.GopActive.Length then
+                    if router.Gop.GopActive.[idx] = SLOT_LIVE then
+                        let rc = SharedObjectArena.unpinHandleSlot arena router.Gop.GopHandleTbl idx
+                        if rc < 0 then
+                            errCode <- rc
+                        else
+                            if rc = 1 then reclaimed <- reclaimed + 1
+                            router.Gop.GopActive.[idx] <- SLOT_FREE
+                            SharedObjectArena.clearHandleSlot router.Gop.GopHandleTbl idx
+                k <- k + 1
+            if errCode < 0 then
+                Error (SharedObjectArena.relayErrorFromCode errCode)
+            else
+                if tSlot < router.Trk.TrkGopCount.Length then
+                    router.Trk.TrkGopCount.[tSlot] <- 0
+                Ok (reclaimed, arena)
+
+    let announceNamespace (router: TrackRouterState) (ns: RelayNamespace) (publisherId: int) : Result<TrackRouterState, RelayError> =
+        if publisherId < 0 then
+            Error InvalidConfig
+        else
+            let mutable dup = false
+            let mutable freeSlot = -1
+            let mutable i = 0
+            while i < RELAY_MAX_ANNOUNCED_NS && not dup do
+                invariant (0 <= i && i <= RELAY_MAX_ANNOUNCED_NS)
+                decreases (RELAY_MAX_ANNOUNCED_NS - i)
+                if i < router.Ann.AnnActive.Length then
+                    if router.Ann.AnnActive.[i] = SLOT_LIVE then
+                        let existing = readNsFromTable router.Ann.AnnTupleCount router.Ann.AnnTupleLens router.Ann.AnnTupleBytes i
+                        if isNamespaceExact existing ns then dup <- true
+                    elif freeSlot = -1 then
+                        freeSlot <- i
+                i <- i + 1
+            let annCnt = readRm router RM_ANNOUNCED_CNT
+            if dup then
+                Error NamespaceAlreadyAnnounced
+            elif freeSlot = -1 || annCnt >= RELAY_MAX_ANNOUNCED_NS then
+                Error MaxTracksExceeded
+            elif freeSlot < router.Ann.AnnActive.Length && freeSlot < router.Ann.AnnPublisherId.Length then
+                router.Ann.AnnActive.[freeSlot] <- SLOT_LIVE
+                router.Ann.AnnPublisherId.[freeSlot] <- publisherId
+                writeNsToTable router.Ann.AnnTupleCount router.Ann.AnnTupleLens router.Ann.AnnTupleBytes freeSlot ns
+                writeRm router RM_ANNOUNCED_CNT (annCnt + 1)
+                Ok router
+            else
+                Error MaxTracksExceeded
+
+    let unannounceNamespace
+        (router: TrackRouterState)
+        (arena: SharedObjectArenaState)
+        (ns: RelayNamespace) : Result<int * TrackRouterState * SharedObjectArenaState, RelayError> =
+        let mutable foundSlot = -1
+        let mutable i = 0
+        while i < RELAY_MAX_ANNOUNCED_NS && foundSlot = -1 do
+            invariant (0 <= i && i <= RELAY_MAX_ANNOUNCED_NS)
+            decreases (RELAY_MAX_ANNOUNCED_NS - i)
+            if i < router.Ann.AnnActive.Length && router.Ann.AnnActive.[i] = SLOT_LIVE then
+                let existing = readNsFromTable router.Ann.AnnTupleCount router.Ann.AnnTupleLens router.Ann.AnnTupleBytes i
+                if isNamespaceExact existing ns then foundSlot <- i
+            i <- i + 1
+        let annCnt = readRm router RM_ANNOUNCED_CNT
+        if foundSlot = -1 || annCnt <= 0 then
+            Error NamespaceNotAnnounced
+        else
+            router.Ann.AnnActive.[foundSlot] <- SLOT_FREE
+            let mutable curArena = arena
+            let mutable reclaimed = 0
+            let mutable hadErr = false
+            let mutable firstErr = InvalidSlabHandle
+            let mutable t = 0
+            while t < RELAY_MAX_TRACKS && not hadErr do
+                invariant (0 <= t && t <= RELAY_MAX_TRACKS)
+                decreases (RELAY_MAX_TRACKS - t)
+                if t < router.Trk.TrkActive.Length && router.Trk.TrkActive.[t] = SLOT_LIVE then
+                    let tNs = readNsFromTable router.Trk.TrkTupleCount router.Trk.TrkNsLens router.Trk.TrkNsBytes t
+                    if isNamespaceExact ns tNs then
+                        match flushTrackSlotCache router curArena t with
+                        | Ok (recCnt, nxtA) ->
+                            curArena <- nxtA
+                            reclaimed <- reclaimed + recCnt
+                        | Error e ->
+                            hadErr <- true
+                            firstErr <- e
+                t <- t + 1
+            if hadErr then
+                Error firstErr
+            else
+                writeRm router RM_ANNOUNCED_CNT (annCnt - 1)
+                Ok (reclaimed, router, curArena)
+
+    /// Registers a track with byte-exact MOQT section 2.4.1 (TrackNamespace, TrackName) identity (B9).
+    let registerTrack
+        (router: TrackRouterState)
+        (trackAlias: int)
+        (ns: RelayNamespace)
+        (trackName: RelayTrackName) : Result<TrackRouterState, RelayError> =
+        let trkCnt = readRm router RM_TRACK_CNT
+        if trackAlias < 0 then
+            Error InvalidConfig
+        elif not (isNamespaceAnnouncedFor router ns RelayMatchMode.MatchExact) then
+            Error NamespaceNotAnnounced
+        elif findTrackSlotByAlias router trackAlias <> -1 then
+            Error (RelayMoqError MoqDuplicateTrackAlias)
+        elif trkCnt >= RELAY_MAX_TRACKS then
+            Error MaxTracksExceeded
+        else
+            let (wcCount, _) = countDistinctWildcardsForNs router ns (-1)
+            if wcCount > router.MaxSubscribersPerTrack then
+                Error MaxSubscribersExceeded
+            else
+                // Reject duplicate (TrackNamespace, TrackName) full track identity
+                let mutable dupFullName = false
+                let mutable freeSlot = -1
+                let mutable i = 0
+                while i < RELAY_MAX_TRACKS && not dupFullName do
+                    invariant (0 <= i && i <= RELAY_MAX_TRACKS)
+                    decreases (RELAY_MAX_TRACKS - i)
+                    if i < router.Trk.TrkActive.Length then
+                        if router.Trk.TrkActive.[i] = SLOT_LIVE then
+                            let exNs = readNsFromTable router.Trk.TrkTupleCount router.Trk.TrkNsLens router.Trk.TrkNsBytes i
+                            let exTn = readTrackNameFromTable router.Trk.TrkNameLen router.Trk.TrkNameBytes i
+                            if isNamespaceExact exNs ns && isTrackNameExact exTn trackName then
+                                dupFullName <- true
+                        elif freeSlot = -1 then
+                            freeSlot <- i
+                    i <- i + 1
+                if dupFullName then
+                    Error (RelayMoqError MoqDuplicateTrackAlias)
+                elif freeSlot = -1 then
+                    Error MaxTracksExceeded
+                elif freeSlot < router.Trk.TrkActive.Length
+                    && freeSlot < router.Trk.TrkAlias.Length
+                    && freeSlot < router.Trk.TrkHasLatestGroup.Length
+                    && freeSlot < router.Trk.TrkLatestGroupId.Length
+                    && freeSlot < router.Trk.TrkGopCount.Length then
+                    router.Trk.TrkActive.[freeSlot] <- SLOT_LIVE
+                    router.Trk.TrkAlias.[freeSlot] <- trackAlias
+                    writeTrackNameToTable router.Trk.TrkNameLen router.Trk.TrkNameBytes freeSlot trackName
+                    writeNsToTable router.Trk.TrkTupleCount router.Trk.TrkNsLens router.Trk.TrkNsBytes freeSlot ns
+                    router.Trk.TrkHasLatestGroup.[freeSlot] <- 0
+                    router.Trk.TrkLatestGroupId.[freeSlot] <- 0
+                    router.Trk.TrkGopCount.[freeSlot] <- 0
+                    writeRm router RM_TRACK_CNT (trkCnt + 1)
+                    Ok router
+                else
+                    Error MaxTracksExceeded
+
+    /// Pure preflight for JoinLatestGroup fast-join (B5): counts exact shares needed across
+    /// all matching live-edge GOP objects and verifies every cached handle can be split cleanly.
+    let preflightFastJoinTrack
+        (router: TrackRouterState)
+        (arena: SharedObjectArenaState)
+        (tSlot: int) : Result<int, RelayError> =
+        if tSlot < 0 || tSlot >= RELAY_MAX_TRACKS then
+            Ok 0
+        elif router.Trk.TrkHasLatestGroup.[tSlot] = 0 then
+            Ok 0
+        else
+            let latestG = router.Trk.TrkLatestGroupId.[tSlot]
+            let cap = router.GopCacheCap
+            let baseSlot = tSlot * cap
+            let mutable needed = 0
+            let mutable okAll = true
+            let mutable k = 0
+            while k < cap && okAll do
+                invariant (0 <= k && k <= cap)
+                decreases (cap - k)
+                let idx = baseSlot + k
+                if idx >= 0 && idx < router.Gop.GopActive.Length && idx < router.Gop.GopGroupId.Length then
+                    if router.Gop.GopActive.[idx] = SLOT_LIVE && router.Gop.GopGroupId.[idx] = latestG then
+                        if not (SharedObjectArena.canSplitFromHandleSlot arena router.Gop.GopHandleTbl idx DEFAULT_SHARE_FRAC) then
+                            okAll <- false
+                        else
+                            needed <- needed + 1
+                k <- k + 1
+            if not okAll then
+                Error ShareConservationViolation
+            else
+                Ok (nonNegInt needed)
+
+    /// Delivers all live-edge GOP cache objects of track slot `tSlot`'s latest GroupId to subscriber `subId`
+    /// using zero-copy BoylandShare splits.
+    let deliverFastJoinLatestGroup
+        (router: TrackRouterState)
+        (arena: SharedObjectArenaState)
+        (subs: SubscriberEgressState array)
+        (tSlot: int)
+        (subId: int) : Result<int * int * int * SharedObjectArenaState, RelayError> =
+        if tSlot < 0 || tSlot >= RELAY_MAX_TRACKS || subId < 0 || subId >= subs.Length then
+            Ok (0, 0, 0, arena)
+        elif router.Trk.TrkHasLatestGroup.[tSlot] = 0 then
+            Ok (0, 0, 0, arena)
+        else
+            let latestG = router.Trk.TrkLatestGroupId.[tSlot]
+            let alias = nonNegInt router.Trk.TrkAlias.[tSlot]
+            let cap = router.GopCacheCap
+            let baseSlot = tSlot * cap
+            let mutable sent = 0
+            let mutable shed = 0
+            let mutable errCode = 0
+            let mutable k = 0
+            while k < cap && errCode = 0 do
+                invariant (0 <= k && k <= cap)
+                decreases (cap - k)
+                let idx = baseSlot + k
+                if idx >= 0
+                    && idx < router.Gop.GopActive.Length
+                    && idx < router.Gop.GopGroupId.Length
+                    && idx < router.Gop.GopSubgroupId.Length
+                    && idx < router.Gop.GopObjectId.Length
+                    && idx < router.Gop.GopPubPriority.Length
+                    && idx < router.Gop.GopPayloadLen.Length
+                    && idx < router.Gop.GopTimestampMs.Length then
+                    if router.Gop.GopActive.[idx] = SLOT_LIVE && router.Gop.GopGroupId.[idx] = latestG then
+                        let rc =
+                            SubscriberEgressActor.enqueueFromHandleSlotInPlace
+                                subs.[subId] arena router.Gop.GopHandleTbl idx
+                                alias
+                                (nonNegInt router.Gop.GopGroupId.[idx])
+                                (nonNegInt router.Gop.GopSubgroupId.[idx])
+                                (nonNegInt router.Gop.GopObjectId.[idx])
+                                (clampPrio router.Gop.GopPubPriority.[idx])
+                                (nonNegInt router.Gop.GopPayloadLen.[idx])
+                                (nonNegInt router.Gop.GopTimestampMs.[idx])
+                        if rc < 0 then
+                            errCode <- rc
+                        else
+                            sent <- sent + 1
+                            shed <- shed + rc
+                k <- k + 1
+            if errCode < 0 then Error (SharedObjectArena.relayErrorFromCode errCode)
+            else Ok (sent, shed, 0, arena)
+
+    /// Bounded SUBSCRIBE registration with byte-exact MOQT section 2.4.1 namespace & track-name matching (B9),
+    /// unified MaxSubscribersPerTrack enforcement across exact + wildcard bindings (B8),
+    /// and atomic preflight before JoinLatestGroup fast-join delivery (B5).
+    let subscribe
+        (router: TrackRouterState)
+        (arena: SharedObjectArenaState)
+        (subs: SubscriberEgressState array)
+        (subscriberId: int)
+        (trackAlias: int)
+        (ns: RelayNamespace)
+        (trackName: RelayTrackName)
+        (matchMode: RelayMatchMode)
+        (joinMode: RelayJoinMode) : Result<RouterStepOutcome * TrackRouterState * SharedObjectArenaState, RelayError> =
+        if subscriberId < 0 || trackAlias < 0 then
+            Error InvalidConfig
+        elif subscriberId >= RELAY_MAX_SUBSCRIBERS || subscriberId >= router.Subs.SubMark.Length then
+            Error MaxSubscribersExceeded
+        elif subscriberId >= subs.Length then
+            Error InvalidConfig
+        elif SubscriberEgressActor.isDisconnected subs.[subscriberId] then
+            Error SubscriberNotFound
+        elif not (isNamespaceAnnouncedFor router ns matchMode) then
+            Error NamespaceNotAnnounced
+        else
+            let tSlot =
+                if matchMode = RelayMatchMode.MatchExact then findTrackSlotByAlias router trackAlias
+                else -1
+            if matchMode = RelayMatchMode.MatchExact && tSlot = -1 then
+                Error TrackDoesNotExist
+            elif matchMode = RelayMatchMode.MatchExact
+                && (not (isNamespaceExact (readNsFromTable router.Trk.TrkTupleCount router.Trk.TrkNsLens router.Trk.TrkNsBytes tSlot) ns)
+                    || not (isTrackNameExact (readTrackNameFromTable router.Trk.TrkNameLen router.Trk.TrkNameBytes tSlot) trackName)) then
+                Error TrackDoesNotExist
+            else
+                // Duplicate detection + free binding slot scan
+                let subCap = router.SubTableCap
+                let mutable isDup = false
+                let mutable freeSlot = -1
+                let mutable i = 0
+                while i < subCap && not isDup do
+                    invariant (0 <= i && i <= subCap)
+                    decreases (subCap - i)
+                    if i < router.Subs.SubActive.Length then
+                        if router.Subs.SubActive.[i] = SLOT_LIVE then
+                            let sameSub = router.Subs.SubSubscriberId.[i] = subscriberId
+                            let sameMode = router.Subs.SubMatchMode.[i] = int matchMode
+                            if sameSub && sameMode then
+                                if matchMode = RelayMatchMode.MatchExact then
+                                    if router.Subs.SubAlias.[i] = trackAlias then isDup <- true
+                                else
+                                    let wcIdx = router.Subs.SubWildcardNsIdx.[i]
+                                    if wcIdx >= 0 && wcIdx < RELAY_MAX_WILDCARD_SUBS then
+                                        let existingNs = readNsFromTable router.Subs.WildcardNsTupleCount router.Subs.WildcardNsLens router.Subs.WildcardNsBytes wcIdx
+                                        if isNamespaceExact existingNs ns then isDup <- true
+                        elif freeSlot = -1 then
+                            freeSlot <- i
+                    i <- i + 1
+                if isDup then
+                    Error DuplicateSubscriber
+                elif freeSlot = -1 then
+                    Error MaxSubscribersExceeded
+                else
+                    // B8: Enforce MaxSubscribersPerTrack over ALL distinct matching exact + wildcard subscribers!
+                    let mutable capExceeded = false
+                    let mutable freeWcSlot = -1
+                    if matchMode = RelayMatchMode.MatchExact then
+                        let (curDist, alreadyMatches) = countDistinctMatchingForTrack router tSlot subscriberId
+                        if not alreadyMatches && curDist >= router.MaxSubscribersPerTrack then
+                            capExceeded <- true
+                    else
+                        let mutable w = 0
+                        while w < RELAY_MAX_WILDCARD_SUBS && freeWcSlot = -1 do
+                            invariant (0 <= w && w <= RELAY_MAX_WILDCARD_SUBS)
+                            decreases (RELAY_MAX_WILDCARD_SUBS - w)
+                            if w < router.Subs.WildcardNsUsed.Length && router.Subs.WildcardNsUsed.[w] = SLOT_FREE then
+                                freeWcSlot <- w
+                            w <- w + 1
+                        if freeWcSlot = -1 then
+                            capExceeded <- true
+                        else
+                            let (wcDist, wcAlready) = countDistinctWildcardsForNs router ns subscriberId
+                            if not wcAlready && wcDist >= router.MaxSubscribersPerTrack then
+                                capExceeded <- true
+                            else
+                                let mutable ti = 0
+                                while ti < RELAY_MAX_TRACKS && not capExceeded do
+                                    invariant (0 <= ti && ti <= RELAY_MAX_TRACKS)
+                                    decreases (RELAY_MAX_TRACKS - ti)
+                                    if ti < router.Trk.TrkActive.Length && router.Trk.TrkActive.[ti] = SLOT_LIVE then
+                                        let tNs = readNsFromTable router.Trk.TrkTupleCount router.Trk.TrkNsLens router.Trk.TrkNsBytes ti
+                                        if isNamespacePrefix ns tNs then
+                                            let (curDist, alreadyMatches) = countDistinctMatchingForTrack router ti subscriberId
+                                            if not alreadyMatches && curDist >= router.MaxSubscribersPerTrack then
+                                                capExceeded <- true
+                                    ti <- ti + 1
+                    if capExceeded then
+                        Error MaxSubscribersExceeded
+                    else
+                        // B5: Atomic preflight BEFORE mutating router bindings or subscriber egress!
+                        let mutable preErr = false
+                        let mutable preErrVal = ShareTableExhausted
+                        let mutable neededShares = 0
+                        if joinMode = RelayJoinMode.JoinLatestGroup then
+                            if matchMode = RelayMatchMode.MatchExact then
+                                match preflightFastJoinTrack router arena tSlot with
+                                | Ok n -> neededShares <- n
+                                | Error e ->
+                                    preErr <- true
+                                    preErrVal <- e
+                            else
+                                let mutable ti = 0
+                                while ti < RELAY_MAX_TRACKS && not preErr do
+                                    invariant (0 <= ti && ti <= RELAY_MAX_TRACKS)
+                                    decreases (RELAY_MAX_TRACKS - ti)
+                                    if ti < router.Trk.TrkActive.Length && router.Trk.TrkActive.[ti] = SLOT_LIVE then
+                                        let tNs = readNsFromTable router.Trk.TrkTupleCount router.Trk.TrkNsLens router.Trk.TrkNsBytes ti
+                                        if isNamespacePrefix ns tNs then
+                                            match preflightFastJoinTrack router arena ti with
+                                            | Ok n -> neededShares <- neededShares + n
+                                            | Error e ->
+                                                preErr <- true
+                                                preErrVal <- e
+                                    ti <- ti + 1
+                            if not preErr && SharedObjectArena.freeShareCount arena < neededShares then
+                                preErr <- true
+                                preErrVal <- ShareTableExhausted
+                        if preErr then
+                            Error preErrVal
+                        else
+                            // Preflight passed: commit binding and deliver fast-join shares
+                            router.Subs.SubActive.[freeSlot] <- SLOT_LIVE
+                            router.Subs.SubTrackSlot.[freeSlot] <- tSlot
+                            router.Subs.SubSubscriberId.[freeSlot] <- subscriberId
+                            router.Subs.SubMatchMode.[freeSlot] <- int matchMode
+                            router.Subs.SubAlias.[freeSlot] <- trackAlias
+                            if matchMode = RelayMatchMode.MatchPrefixWildcard && freeWcSlot >= 0 then
+                                router.Subs.WildcardNsUsed.[freeWcSlot] <- SLOT_LIVE
+                                writeNsToTable router.Subs.WildcardNsTupleCount router.Subs.WildcardNsLens router.Subs.WildcardNsBytes freeWcSlot ns
+                                router.Subs.SubWildcardNsIdx.[freeSlot] <- freeWcSlot
+                            else
+                                router.Subs.SubWildcardNsIdx.[freeSlot] <- -1
+
+                            let mutable curArena = arena
+                            let mutable fastSent = 0
+                            let mutable fastShed = 0
+                            let mutable fastReclaimed = 0
+                            let mutable hadErr = false
+                            let mutable firstErr = ArenaExhausted
+                            if joinMode = RelayJoinMode.JoinLatestGroup then
+                                if matchMode = RelayMatchMode.MatchExact then
+                                    match deliverFastJoinLatestGroup router curArena subs tSlot subscriberId with
+                                    | Ok (s, sh, rc, nxtA) ->
+                                        curArena <- nxtA
+                                        fastSent <- nonNegInt s
+                                        fastShed <- nonNegInt sh
+                                        fastReclaimed <- nonNegInt rc
+                                    | Error e ->
+                                        hadErr <- true
+                                        firstErr <- e
+                                else
+                                    let mutable ti = 0
+                                    while ti < RELAY_MAX_TRACKS && not hadErr do
+                                        invariant (0 <= ti && ti <= RELAY_MAX_TRACKS)
+                                        decreases (RELAY_MAX_TRACKS - ti)
+                                        if ti < router.Trk.TrkActive.Length && router.Trk.TrkActive.[ti] = SLOT_LIVE then
+                                            let tNs = readNsFromTable router.Trk.TrkTupleCount router.Trk.TrkNsLens router.Trk.TrkNsBytes ti
+                                            if isNamespacePrefix ns tNs then
+                                                match deliverFastJoinLatestGroup router curArena subs ti subscriberId with
+                                                | Ok (s, sh, rc, nxtA) ->
+                                                    curArena <- nxtA
+                                                    fastSent <- fastSent + nonNegInt s
+                                                    fastShed <- fastShed + nonNegInt sh
+                                                    fastReclaimed <- fastReclaimed + nonNegInt rc
+                                                | Error e ->
+                                                    hadErr <- true
+                                                    firstErr <- e
+                                        ti <- ti + 1
+
+                            if hadErr then
+                                router.Subs.SubActive.[freeSlot] <- SLOT_FREE
+                                if matchMode = RelayMatchMode.MatchPrefixWildcard && freeWcSlot >= 0 then
+                                    router.Subs.WildcardNsUsed.[freeWcSlot] <- SLOT_FREE
+                                router.Subs.SubWildcardNsIdx.[freeSlot] <- -1
+                                Error firstErr
+                            else
+                                let safeFastSent = nonNegInt fastSent
+                                let safeFastShed = nonNegInt fastShed
+                                let safeFastRec = nonNegInt fastReclaimed
+                                writeRm router RM_TOTAL_SUBS (readRm router RM_TOTAL_SUBS + 1)
+                                writeRm router RM_TOTAL_FANOUT_SHARES (readRm router RM_TOTAL_FANOUT_SHARES + safeFastSent)
+                                writeRm router RM_TOTAL_FASTJOIN_SHARES (readRm router RM_TOTAL_FASTJOIN_SHARES + safeFastSent)
+                                let out : RouterStepOutcome = {
+                                    MatchedSubscribers = 1
+                                    DeliveredShares = safeFastSent
+                                    FastJoinShares = safeFastSent
+                                    ShedObjects = safeFastShed
+                                    ReclaimedSlabs = safeFastRec
+                                    SlabIdx = 0
+                                    Generation = 0
+                                }
+                                Ok (out, router, curArena)
+
+    let unsubscribe (router: TrackRouterState) (subscriberId: int) (trackAlias: int) : Result<TrackRouterState, RelayError> =
+        if subscriberId < 0 || trackAlias < 0 then
+            Error InvalidConfig
+        elif subscriberId >= RELAY_MAX_SUBSCRIBERS || subscriberId >= router.Subs.SubMark.Length then
+            Error MaxSubscribersExceeded
+        else
+            let subCap = router.SubTableCap
+            let mutable foundSlot = -1
+            let mutable i = 0
+            while i < subCap && foundSlot = -1 do
+                invariant (0 <= i && i <= subCap)
+                decreases (subCap - i)
+                if i < router.Subs.SubActive.Length && router.Subs.SubActive.[i] = SLOT_LIVE then
+                    if router.Subs.SubSubscriberId.[i] = subscriberId && router.Subs.SubAlias.[i] = trackAlias then
+                        foundSlot <- i
+                i <- i + 1
+            let totalSubs = readRm router RM_TOTAL_SUBS
+            if foundSlot = -1 || totalSubs <= 0 then
+                Error SubscriberNotFound
+            else
+                let wcIdx = router.Subs.SubWildcardNsIdx.[foundSlot]
+                if wcIdx >= 0 && wcIdx < router.Subs.WildcardNsUsed.Length then
+                    router.Subs.WildcardNsUsed.[wcIdx] <- SLOT_FREE
+                router.Subs.SubWildcardNsIdx.[foundSlot] <- -1
+                router.Subs.SubActive.[foundSlot] <- SLOT_FREE
+                writeRm router RM_TOTAL_SUBS (totalSubs - 1)
+                Ok router
+
+    let unsubscribePrefix (router: TrackRouterState) (subscriberId: int) (ns: RelayNamespace) : Result<TrackRouterState, RelayError> =
+        if subscriberId < 0 then
+            Error InvalidConfig
+        elif subscriberId >= RELAY_MAX_SUBSCRIBERS || subscriberId >= router.Subs.SubMark.Length then
+            Error MaxSubscribersExceeded
+        else
+            let subCap = router.SubTableCap
+            let mutable foundSlot = -1
+            let mutable i = 0
+            while i < subCap && foundSlot = -1 do
+                invariant (0 <= i && i <= subCap)
+                decreases (subCap - i)
+                if i < router.Subs.SubActive.Length
+                    && router.Subs.SubActive.[i] = SLOT_LIVE
+                    && router.Subs.SubSubscriberId.[i] = subscriberId
+                    && router.Subs.SubMatchMode.[i] = int RelayMatchMode.MatchPrefixWildcard then
+                    let wcIdx = router.Subs.SubWildcardNsIdx.[i]
+                    if wcIdx >= 0 && wcIdx < RELAY_MAX_WILDCARD_SUBS then
+                        let existingNs = readNsFromTable router.Subs.WildcardNsTupleCount router.Subs.WildcardNsLens router.Subs.WildcardNsBytes wcIdx
+                        if isNamespaceExact existingNs ns then
+                            foundSlot <- i
+                i <- i + 1
+            let totalSubs = readRm router RM_TOTAL_SUBS
+            if foundSlot = -1 || totalSubs <= 0 then
+                Error SubscriberNotFound
+            else
+                let wcIdx = router.Subs.SubWildcardNsIdx.[foundSlot]
+                if wcIdx >= 0 && wcIdx < router.Subs.WildcardNsUsed.Length then
+                    router.Subs.WildcardNsUsed.[wcIdx] <- SLOT_FREE
+                router.Subs.SubWildcardNsIdx.[foundSlot] <- -1
+                router.Subs.SubActive.[foundSlot] <- SLOT_FREE
+                writeRm router RM_TOTAL_SUBS (totalSubs - 1)
+                Ok router
+
+    /// Zero-alloc pre-eviction of older-GOP cache entries (< incomingGroupId) ONLY when at least one
+    /// older-GOP cached slab has 0 active shares (B7 + B5 zero partial mutation).
+    /// Returns reclaimed slab count >= 0, or < 0 error code.
+    let preEvictReclaimableOlderGopCacheInPlace
+        (router: TrackRouterState)
+        (arena: SharedObjectArenaState)
+        (tSlot: int)
+        (incomingGroupId: int) : int =
+        if router.Trk.TrkHasLatestGroup.[tSlot] = 0 || incomingGroupId <= router.Trk.TrkLatestGroupId.[tSlot] then
+            0
+        else
+            let cap = router.GopCacheCap
+            let baseSlot = tSlot * cap
+            let mutable canReclaimAny = false
+            let mutable k = 0
+            while k < cap && not canReclaimAny do
+                invariant (0 <= k && k <= cap)
+                decreases (cap - k)
+                let idx = baseSlot + k
+                if idx >= 0 && idx < router.Gop.GopActive.Length && idx < router.Gop.GopGroupId.Length then
+                    if router.Gop.GopActive.[idx] = SLOT_LIVE && router.Gop.GopGroupId.[idx] < incomingGroupId then
+                        if SharedObjectArena.handleSlotActiveShareCount arena router.Gop.GopHandleTbl idx = 0 then
+                            canReclaimAny <- true
+                k <- k + 1
+            if not canReclaimAny then
+                0
+            else
+                let mutable reclaimed = 0
+                let mutable errCode = 0
+                let mutable m = 0
+                while m < cap && errCode = 0 do
+                    invariant (0 <= m && m <= cap)
+                    decreases (cap - m)
+                    let idx = baseSlot + m
+                    if idx >= 0 && idx < router.Gop.GopActive.Length && idx < router.Gop.GopGroupId.Length then
+                        if router.Gop.GopActive.[idx] = SLOT_LIVE && router.Gop.GopGroupId.[idx] < incomingGroupId then
+                            let rc = SharedObjectArena.unpinHandleSlot arena router.Gop.GopHandleTbl idx
+                            if rc < 0 then
+                                errCode <- rc
+                            else
+                                if rc = 1 then reclaimed <- reclaimed + 1
+                                router.Gop.GopActive.[idx] <- SLOT_FREE
+                                SharedObjectArena.clearHandleSlot router.Gop.GopHandleTbl idx
+                                if router.Trk.TrkGopCount.[tSlot] > 0 then
+                                    router.Trk.TrkGopCount.[tSlot] <- router.Trk.TrkGopCount.[tSlot] - 1
+                    m <- m + 1
+                if errCode < 0 then errCode else nonNegInt reclaimed
+
+    /// Zero-alloc monotonic live-edge GOP cache update from ScratchHandleTbl.[0] into GopHandleTbl (B9).
+    /// Returns reclaimed slab count >= 0, or < 0 error code.
+    let cacheLiveEdgeScratchHandleInPlace
+        (router: TrackRouterState)
+        (arena: SharedObjectArenaState)
+        (tSlot: int)
+        (groupId: int)
+        (subgroupId: int)
+        (objectId: int)
+        (pubPriority: int)
+        (timestampMs: int) : int =
+        let cap = router.GopCacheCap
+        let baseSlot = tSlot * cap
+        let mutable reclaimed = 0
+        let mutable errCode = 0
+
+        let prevHasLatest = router.Trk.TrkHasLatestGroup.[tSlot] = 1
+        let prevLatest = router.Trk.TrkLatestGroupId.[tSlot]
+        if not prevHasLatest || groupId > prevLatest then
+            router.Trk.TrkHasLatestGroup.[tSlot] <- 1
+            router.Trk.TrkLatestGroupId.[tSlot] <- groupId
+            let mutable k = 0
+            while k < cap && errCode = 0 do
+                invariant (0 <= k && k <= cap)
+                decreases (cap - k)
+                let idx = baseSlot + k
+                if idx >= 0 && idx < router.Gop.GopActive.Length && idx < router.Gop.GopGroupId.Length then
+                    if router.Gop.GopActive.[idx] = SLOT_LIVE && router.Gop.GopGroupId.[idx] < groupId then
+                        let rc = SharedObjectArena.unpinHandleSlot arena router.Gop.GopHandleTbl idx
+                        if rc < 0 then
+                            errCode <- rc
+                        else
+                            if rc = 1 then reclaimed <- reclaimed + 1
+                            router.Gop.GopActive.[idx] <- SLOT_FREE
+                            SharedObjectArena.clearHandleSlot router.Gop.GopHandleTbl idx
+                            if router.Trk.TrkGopCount.[tSlot] > 0 then
+                                router.Trk.TrkGopCount.[tSlot] <- router.Trk.TrkGopCount.[tSlot] - 1
+                k <- k + 1
+
+        if errCode < 0 then
+            errCode
+        else
+            let mutable targetSlot = -1
+            let mutable oldestSlot = baseSlot
+            let mutable oldestSeq = 4611686018427387903
+            let mutable m = 0
+            while m < cap do
+                invariant (0 <= m && m <= cap)
+                decreases (cap - m)
+                let idx = baseSlot + m
+                if idx >= 0 && idx < router.Gop.GopActive.Length && idx < router.Gop.GopSeq.Length then
+                    if router.Gop.GopActive.[idx] = SLOT_FREE then
+                        if targetSlot = -1 then targetSlot <- idx
+                    else
+                        let sq = router.Gop.GopSeq.[idx]
+                        if sq < oldestSeq then
+                            oldestSeq <- sq
+                            oldestSlot <- idx
+                m <- m + 1
+            if targetSlot = -1 then
+                let rc = SharedObjectArena.unpinHandleSlot arena router.Gop.GopHandleTbl oldestSlot
+                if rc < 0 then
+                    errCode <- rc
+                else
+                    if rc = 1 then reclaimed <- reclaimed + 1
+                    router.Gop.GopActive.[oldestSlot] <- SLOT_FREE
+                    SharedObjectArena.clearHandleSlot router.Gop.GopHandleTbl oldestSlot
+                    if router.Trk.TrkGopCount.[tSlot] > 0 then
+                        router.Trk.TrkGopCount.[tSlot] <- router.Trk.TrkGopCount.[tSlot] - 1
+                    targetSlot <- oldestSlot
+            if errCode < 0 then
+                errCode
+            elif targetSlot >= 0
+                && targetSlot < router.Gop.GopActive.Length
+                && targetSlot < router.Gop.GopGroupId.Length
+                && targetSlot < router.Gop.GopSubgroupId.Length
+                && targetSlot < router.Gop.GopObjectId.Length
+                && targetSlot < router.Gop.GopPubPriority.Length
+                && targetSlot < router.Gop.GopPayloadLen.Length
+                && targetSlot < router.Gop.GopTimestampMs.Length
+                && targetSlot < router.Gop.GopSeq.Length then
+                router.Gop.GopActive.[targetSlot] <- SLOT_LIVE
+                router.Gop.GopGroupId.[targetSlot] <- groupId
+                router.Gop.GopSubgroupId.[targetSlot] <- subgroupId
+                router.Gop.GopObjectId.[targetSlot] <- objectId
+                router.Gop.GopPubPriority.[targetSlot] <- pubPriority
+                router.Gop.GopPayloadLen.[targetSlot] <- SharedObjectArena.handleSlotPayloadLen router.Gop.ScratchHandleTbl 0
+                router.Gop.GopTimestampMs.[targetSlot] <- timestampMs
+                router.Gop.GopSeq.[targetSlot] <- readRm router RM_NEXT_GOP_SEQ
+                SharedObjectArena.copyHandleSlot router.Gop.ScratchHandleTbl 0 router.Gop.GopHandleTbl targetSlot
+                router.Trk.TrkGopCount.[tSlot] <- router.Trk.TrkGopCount.[tSlot] + 1
+                nonNegInt reclaimed
+            else
+                RC_ERR_ARENA_EXHAUSTED
+
+    /// Zero-alloc publisher ingress + fan-out with atomic preflight (B5), pre-allocation GOP shedding (B7),
+    /// and monotonic live-edge GOP caching (B9). Returns delivered share count >= 0, or < 0 error code.
+    /// Zero heap allocations per object and per subscriber delivery!
+    let publishAndFanOutInPlace
+        (router: TrackRouterState)
+        (arena: SharedObjectArenaState)
+        (subs: SubscriberEgressState array)
+        (trackAlias: int)
+        (groupId: int)
+        (subgroupId: int)
+        (objectId: int)
+        (pubPriority: int)
+        (timestampMs: int)
+        (src: ReadOnlyView<int>)
+        (srcOff: int)
+        (srcLen: int) : int =
+        let tSlot = findTrackSlotByAlias router trackAlias
+        let srcTotal = View.length src
+        if tSlot = -1 then
+            RC_ERR_TRACK_MISSING
+        elif srcOff < 0 || srcLen < 0 || srcOff > srcTotal || srcLen > srcTotal - srcOff then
+            RC_ERR_BOUNDS
+        elif srcLen > SharedObjectArena.slabSlotStride arena then
+            RC_ERR_PAYLOAD_TOO_LARGE
+        elif not (isTrackSlotAnnouncedExact router tSlot) then
+            RC_ERR_NS_NOT_ANNOUNCED
+        elif not (SharedObjectArena.canPublishNextSequence arena) then
+            RC_ERR_ARENA_EXHAUSTED
+        else
+            // Step 1 (B5): Pure zero-alloc read-only preflight BEFORE any destructive shedding!
+            clearSubMarks router
+            let slabCap = SharedObjectArena.slabCapacity arena
+            clearSlabReclaimCounts router slabCap
+            let subCap = router.SubTableCap
+            let markLen = router.Subs.SubMark.Length
+            let mutable matchCount = 0
+            let mutable reclaimableShares = 0
+            let mutable pi = 0
+            while pi < subCap do
+                invariant (0 <= pi && pi <= subCap)
+                decreases (subCap - pi)
+                if pi < router.Subs.SubActive.Length && router.Subs.SubActive.[pi] = SLOT_LIVE then
+                    let modeCode = router.Subs.SubMatchMode.[pi]
+                    let isMatch =
+                        if modeCode = int RelayMatchMode.MatchExact then
+                            router.Subs.SubTrackSlot.[pi] = tSlot
+                        else
+                            let wcIdx = router.Subs.SubWildcardNsIdx.[pi]
+                            if wcIdx >= 0 && wcIdx < RELAY_MAX_WILDCARD_SUBS then
+                                isTableNsPrefix
+                                    router.Subs.WildcardNsTupleCount router.Subs.WildcardNsLens router.Subs.WildcardNsBytes wcIdx
+                                    router.Trk.TrkTupleCount router.Trk.TrkNsLens router.Trk.TrkNsBytes tSlot
+                            else false
+                    if isMatch then
+                        let sid = router.Subs.SubSubscriberId.[pi]
+                        if sid >= 0 && sid < subs.Length && sid < markLen && router.Subs.SubMark.[sid] = 0 then
+                            router.Subs.SubMark.[sid] <- 1
+                            if not (SubscriberEgressActor.isDisconnected subs.[sid]) then
+                                matchCount <- matchCount + 1
+                                reclaimableShares <-
+                                    reclaimableShares
+                                    + SubscriberEgressActor.accumulateReclaimableSharesBySlab
+                                        subs.[sid] arena groupId srcLen router.Subs.SlabReclaimCounts
+                pi <- pi + 1
+
+            let mutable slabAvailable = SharedObjectArena.freeSlabCount arena > 0
+            if not slabAvailable then
+                let mutable sCheck = 0
+                while sCheck < slabCap && sCheck < router.Subs.SlabReclaimCounts.Length && not slabAvailable do
+                    invariant (0 <= sCheck && sCheck <= slabCap)
+                    decreases (slabCap - sCheck)
+                    if SharedObjectArena.isSlabUnpinnedReclaimable arena sCheck router.Subs.SlabReclaimCounts.[sCheck] then
+                        slabAvailable <- true
+                    sCheck <- sCheck + 1
+                if not slabAvailable && router.Trk.TrkHasLatestGroup.[tSlot] = 1 && groupId > router.Trk.TrkLatestGroupId.[tSlot] then
+                    let gCap = router.GopCacheCap
+                    let baseSlot = tSlot * gCap
+                    let mutable gk = 0
+                    while gk < gCap && not slabAvailable do
+                        invariant (0 <= gk && gk <= gCap)
+                        decreases (gCap - gk)
+                        let idx = baseSlot + gk
+                        if idx >= 0 && idx < router.Gop.GopActive.Length && idx < router.Gop.GopGroupId.Length then
+                            if router.Gop.GopActive.[idx] = SLOT_LIVE && router.Gop.GopGroupId.[idx] < groupId then
+                                let sIdx = SharedObjectArena.handleSlotSlabIdx router.Gop.GopHandleTbl idx
+                                let actCnt = SharedObjectArena.handleSlotActiveShareCount arena router.Gop.GopHandleTbl idx
+                                if actCnt >= 0 && sIdx >= 0 && sIdx < router.Subs.SlabReclaimCounts.Length && actCnt <= router.Subs.SlabReclaimCounts.[sIdx] then
+                                    slabAvailable <- true
+                        gk <- gk + 1
+
+            if matchCount > RELAY_MAX_SHARES_PER_SLAB then
+                RC_ERR_SHARE_CONSERVATION
+            elif SharedObjectArena.freeShareCount arena + reclaimableShares < matchCount then
+                RC_ERR_SHARE_TABLE_EXHAUSTED
+            elif not slabAvailable then
+                RC_ERR_ARENA_EXHAUSTED
+            else
+                // Step 2 (B7): Zero-alloc pre-allocation GOP shedding across all congested matching subscribers!
+                let mutable totalShed = 0
+                let mutable totalReclaimed = 0
+                let mutable errCode = 0
+                let mutable si = 0
+                while si < markLen && si < subs.Length && errCode = 0 do
+                    invariant (0 <= si && si <= markLen)
+                    decreases (markLen - si)
+                    if router.Subs.SubMark.[si] = 1 && not (SubscriberEgressActor.isDisconnected subs.[si]) then
+                        let shRc = SubscriberEgressActor.shedOlderGroupsInPlace subs.[si] arena groupId srcLen
+                        if shRc < 0 then errCode <- shRc
+                        else totalShed <- totalShed + shRc
+                    si <- si + 1
+
+                if errCode < 0 then
+                    errCode
+                elif SharedObjectArena.freeShareCount arena < matchCount then
+                    RC_ERR_SHARE_TABLE_EXHAUSTED
+                else
+                    let preCacheRec =
+                        if SharedObjectArena.freeSlabCount arena = 0 then
+                            preEvictReclaimableOlderGopCacheInPlace router arena tSlot groupId
+                        else 0
+                    if preCacheRec < 0 then
+                        preCacheRec
+                    else
+                        totalReclaimed <- totalReclaimed + preCacheRec
+                        if SharedObjectArena.freeSlabCount arena = 0 then
+                            RC_ERR_ARENA_EXHAUSTED
+                        else
+                            // Step 3: Copy object payload ONCE into SharedObjectArena -> ScratchHandleTbl.[0]
+                            let pubSlab =
+                                SharedObjectArena.publishIntoHandleSlot
+                                    arena router.Gop.ScratchHandleTbl 0
+                                    trackAlias groupId subgroupId objectId pubPriority
+                                    src srcOff srcLen
+                            if pubSlab < 0 then
+                                pubSlab
+                            else
+                                // Step 4 (B9): Monotonic live-edge GOP cache update
+                                let isOlderOutOfOrder =
+                                    router.Trk.TrkHasLatestGroup.[tSlot] = 1
+                                    && groupId < router.Trk.TrkLatestGroupId.[tSlot]
+                                let cacheRec =
+                                    if isOlderOutOfOrder then 0
+                                    else cacheLiveEdgeScratchHandleInPlace router arena tSlot groupId subgroupId objectId pubPriority timestampMs
+                                if cacheRec < 0 then
+                                    cacheRec
+                                else
+                                    totalReclaimed <- totalReclaimed + cacheRec
+                                    // Step 5: Zero-alloc zero-copy BoylandShare fan-out to all preflighted matching subscribers!
+                                    let mutable delivered = 0
+                                    let mutable fanErr = 0
+                                    let mutable fi = 0
+                                    while fi < markLen && fi < subs.Length && fanErr = 0 do
+                                        invariant (0 <= fi && fi <= markLen)
+                                        decreases (markLen - fi)
+                                        if router.Subs.SubMark.[fi] = 1 && not (SubscriberEgressActor.isDisconnected subs.[fi]) then
+                                            let eRc =
+                                                SubscriberEgressActor.enqueueFromHandleSlotInPlace
+                                                    subs.[fi] arena router.Gop.ScratchHandleTbl 0
+                                                    trackAlias groupId subgroupId objectId pubPriority (nonNegInt srcLen) timestampMs
+                                            if eRc < 0 then fanErr <- eRc
+                                            else
+                                                delivered <- delivered + 1
+                                                totalShed <- totalShed + eRc
+                                        fi <- fi + 1
+                                    if fanErr < 0 then
+                                        fanErr
+                                    else
+                                        let oooRec =
+                                            if isOlderOutOfOrder then
+                                                SharedObjectArena.unpinHandleSlot arena router.Gop.ScratchHandleTbl 0
+                                            else 0
+                                        if oooRec < 0 then
+                                            oooRec
+                                        else
+                                            let curSeq = readRm router RM_NEXT_GOP_SEQ
+                                            let nextSeq = if curSeq < RELAY_MAX_SEQ then curSeq + 1 else 1
+                                            let genVal = SharedObjectArena.handleSlotGeneration router.Gop.ScratchHandleTbl 0
+                                            SharedObjectArena.clearHandleSlot router.Gop.ScratchHandleTbl 0
+                                            writeRm router RM_TOTAL_FANOUT_OBJS (readRm router RM_TOTAL_FANOUT_OBJS + 1)
+                                            writeRm router RM_TOTAL_FANOUT_SHARES (readRm router RM_TOTAL_FANOUT_SHARES + delivered)
+                                            writeRm router RM_NEXT_GOP_SEQ nextSeq
+                                            writeRm router RM_LAST_MATCHED matchCount
+                                            writeRm router RM_LAST_SHED totalShed
+                                            writeRm router RM_LAST_RECLAIMED (totalReclaimed + oooRec)
+                                            writeRm router RM_LAST_SLAB_IDX pubSlab
+                                            writeRm router RM_LAST_GEN genVal
+                                            nonNegInt delivered
+
+    /// Zero-copy publisher ingress + fan-out (Result wrapper over publishAndFanOutInPlace).
+    let publishAndFanOut
+        (router: TrackRouterState)
+        (arena: SharedObjectArenaState)
+        (subs: SubscriberEgressState array)
+        (meta: RelayObjectMeta)
+        (src: ReadOnlyView<int>)
+        (srcOff: int)
+        (srcLen: int) : Result<RouterStepOutcome * TrackRouterState * SharedObjectArenaState, RelayError> =
+        let rc =
+            publishAndFanOutInPlace
+                router arena subs
+                meta.TrackAlias meta.GroupId meta.SubgroupId meta.ObjectId meta.PublisherPriority meta.TimestampMs
+                src srcOff srcLen
+        if rc < 0 then
+            Error (SharedObjectArena.relayErrorFromCode rc)
+        else
+            let out : RouterStepOutcome = {
+                MatchedSubscribers = readRm router RM_LAST_MATCHED
+                DeliveredShares = nonNegInt rc
+                FastJoinShares = 0
+                ShedObjects = readRm router RM_LAST_SHED
+                ReclaimedSlabs = readRm router RM_LAST_RECLAIMED
+                SlabIdx = readRm router RM_LAST_SLAB_IDX
+                Generation = readRm router RM_LAST_GEN
+            }
+            Ok (out, router, arena)
+
+    let flushTrackGopCache
+        (router: TrackRouterState)
+        (arena: SharedObjectArenaState)
+        (trackAlias: int) : Result<int * TrackRouterState * SharedObjectArenaState, RelayError> =
+        let tSlot = findTrackSlotByAlias router trackAlias
+        if tSlot = -1 then
+            Error TrackDoesNotExist
+        else
+            match flushTrackSlotCache router arena tSlot with
+            | Error e -> Error e
+            | Ok (reclaimed, nxtA) -> Ok (reclaimed, router, nxtA)
+
+    let drainRouter
+        (router: TrackRouterState)
+        (arena: SharedObjectArenaState) : Result<int * TrackRouterState * SharedObjectArenaState, RelayError> =
+        let mutable curArena = arena
+        let mutable reclaimed = 0
+        let mutable hadErr = false
+        let mutable firstErr = InvalidSlabHandle
+        let mutable t = 0
+        while t < RELAY_MAX_TRACKS && not hadErr do
+            invariant (0 <= t && t <= RELAY_MAX_TRACKS)
+            decreases (RELAY_MAX_TRACKS - t)
+            if t < router.Trk.TrkActive.Length && router.Trk.TrkActive.[t] = SLOT_LIVE then
+                match flushTrackSlotCache router curArena t with
+                | Ok (recCnt, nxtA) ->
+                    curArena <- nxtA
+                    reclaimed <- reclaimed + recCnt
+                | Error e ->
+                    hadErr <- true
+                    firstErr <- e
+            t <- t + 1
+        if hadErr then Error firstErr
+        else Ok (reclaimed, router, curArena)
+
+    /// Olivier-style mailbox command step for TrackRouterActor.
+    let stepRouter
+        (router: TrackRouterState)
+        (arena: SharedObjectArenaState)
+        (subs: SubscriberEgressState array)
+        (payloadSrc: ReadOnlyView<int>)
+        (cmd: RouterCommand) : Result<RouterStepOutcome * TrackRouterState * SharedObjectArenaState, RelayError> =
+        match cmd with
+        | CmdAnnounce (ns, pubId) ->
+            match announceNamespace router ns pubId with
+            | Ok r -> Ok (emptyOutcome (), r, arena)
+            | Error e -> Error e
+        | CmdUnannounce ns ->
+            match unannounceNamespace router arena ns with
+            | Ok (recCnt, r, nxtA) ->
+                let out : RouterStepOutcome = {
+                    MatchedSubscribers = 0
+                    DeliveredShares = 0
+                    FastJoinShares = 0
+                    ShedObjects = 0
+                    ReclaimedSlabs = nonNegInt recCnt
+                    SlabIdx = 0
+                    Generation = 0
+                }
+                Ok (out, r, nxtA)
+            | Error e -> Error e
+        | CmdRegisterTrack (alias, ns, trackName) ->
+            match registerTrack router alias ns trackName with
+            | Ok r -> Ok (emptyOutcome (), r, arena)
+            | Error e -> Error e
+        | CmdSubscribe (subId, alias, ns, trackName, matchMode, joinMode) ->
+            subscribe router arena subs subId alias ns trackName matchMode joinMode
+        | CmdUnsubscribe (subId, alias) ->
+            match unsubscribe router subId alias with
+            | Ok r -> Ok (emptyOutcome (), r, arena)
+            | Error e -> Error e
+        | CmdUnsubscribePrefix (subId, ns) ->
+            match unsubscribePrefix router subId ns with
+            | Ok r -> Ok (emptyOutcome (), r, arena)
+            | Error e -> Error e
+        | CmdPublishObject (meta, srcOff, srcLen) ->
+            publishAndFanOut router arena subs meta payloadSrc srcOff srcLen
+        | CmdFlushTrackCache alias ->
+            match flushTrackGopCache router arena alias with
+            | Ok (recCnt, r, nxtA) ->
+                let out : RouterStepOutcome = {
+                    MatchedSubscribers = 0
+                    DeliveredShares = 0
+                    FastJoinShares = 0
+                    ShedObjects = 0
+                    ReclaimedSlabs = nonNegInt recCnt
+                    SlabIdx = 0
+                    Generation = 0
+                }
+                Ok (out, r, nxtA)
+            | Error e -> Error e
+        | CmdDrainAll ->
+            match drainRouter router arena with
+            | Ok (recCnt, r, nxtA) ->
+                let out : RouterStepOutcome = {
+                    MatchedSubscribers = 0
+                    DeliveredShares = 0
+                    FastJoinShares = 0
+                    ShedObjects = 0
+                    ReclaimedSlabs = nonNegInt recCnt
+                    SlabIdx = 0
+                    Generation = 0
+                }
+                Ok (out, r, nxtA)
+            | Error e -> Error e
+
+    let telemetry (router: TrackRouterState) : RouterTelemetry =
+        let t : RouterTelemetry = {
+            AnnouncedCount = clampAnnounced (readRm router RM_ANNOUNCED_CNT)
+            TrackCount = clampTracks (readRm router RM_TRACK_CNT)
+            TotalSubscriptions = readRm router RM_TOTAL_SUBS
+            MaxSubscribersPerTrack = router.MaxSubscribersPerTrack
+            TotalFanOutObjects = readRm router RM_TOTAL_FANOUT_OBJS
+            TotalFanOutShares = readRm router RM_TOTAL_FANOUT_SHARES
+            TotalFastJoinShares = readRm router RM_TOTAL_FASTJOIN_SHARES
+        }
+        t
+
+    let trackSubscriberCount (router: TrackRouterState) (trackAlias: int) : Result<int, RelayError> =
+        let tSlot = findTrackSlotByAlias router trackAlias
+        if tSlot = -1 then Error TrackDoesNotExist
+        else Ok (fst (countDistinctMatchingForTrack router tSlot (-1)))
+
+    let trackLatestGroupId (router: TrackRouterState) (trackAlias: int) : Result<int, RelayError> =
+        let tSlot = findTrackSlotByAlias router trackAlias
+        if tSlot = -1 then Error TrackDoesNotExist
+        elif tSlot < router.Trk.TrkLatestGroupId.Length then Ok router.Trk.TrkLatestGroupId.[tSlot]
+        else Error TrackDoesNotExist
+
+    let trackGopCacheCount (router: TrackRouterState) (trackAlias: int) : Result<int, RelayError> =
+        let tSlot = findTrackSlotByAlias router trackAlias
+        if tSlot = -1 then Error TrackDoesNotExist
+        elif tSlot < router.Trk.TrkGopCount.Length then Ok router.Trk.TrkGopCount.[tSlot]
+        else Error TrackDoesNotExist

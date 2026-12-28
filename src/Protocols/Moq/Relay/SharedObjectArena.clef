@@ -1,0 +1,2254 @@
+///{ Stratum 5: Bounded ring-of-Arenas SharedObjectArena with exact Boyland fractional
+     ownership shares (FRAC_FULL = 1048576 = 2^20) for zero-copy MoQ relay fan-out
+     (Fidelity.Transport #37, TR-002, TR-004, TR-017, TR-023, TR-025).
+     - Each arena receives a unique monotonic incarnation ID stamped into every SlabHandle
+       and BoylandShare via serialized ArenaIdAllocator or createArenaWithId (ceiling
+       MAX_ARENA_INCARNATION = 2^62 - 1, failing closed with ArenaExhausted, never wrapping,
+       zero unsynchronized global state). Cross-arena substitution is rejected before mutation.
+     - Publisher writes payload bytes ONCE at ingress; TotalPayloadBytesCopied is incremented
+       exclusively inside the single ingress copy loop, and slabBackingOffset / shareBackingOffset
+       expose the read-only pool offset proving all subscribers read the exact same slab in-place.
+     - BoylandShare and SlabHandle tokens are sealed behind `signature ... end`; no unrestricted
+       pool view is exposed, and readSharedPayload returns a validated, exact-length ReadOnlyView<int>
+       strictly sliced to the live slab payload ONLY on Ok.
+     - Read shares strictly require 0 < shareFrac < FRAC_FULL and OwnerRemaining > 0 while the
+       publisher owns the slab; direct inline ProofKernel contracts bind postconditions directly
+       to the mutated SoA storage arrays and free-list stacks, proving exact fractional
+       conservation (OwnerRemaining + ActiveShareSum = FRAC_FULL), O(1) free-list conservation,
+       and deterministic O(1) slab reclamation iff publisher is unpinned AND
+       OwnerRemaining = FRAC_FULL && ActiveShareSum = 0 && ActiveShareCount = 0.
+     - Pure-NTU Zone A core: zero FFI, zero exceptions, zero runtime polymorphism.
+}///
+module Fidelity.Transport.Protocols.Moq.Relay.SharedObjectArena
+
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Quic.Contracts.QuicVarInt
+open Fidelity.Transport.Protocols.Moq.MoqTypes
+
+/// Exact Boyland full ownership denominator (2^20 = 1,048,576).
+let literal FRAC_FULL = 1048576
+
+/// Default per-subscriber fractional share (2^10 = 1,024; up to 1,023 concurrent read shares per slab,
+/// strictly preserving OwnerRemaining >= 1024 > 0 while the publisher owns the slab).
+let literal DEFAULT_SHARE_FRAC = 1024
+
+/// Structural capacity limits (bounded flat memory, zero unbounded heap growth).
+let literal RELAY_MAX_SLABS = 512
+let literal RELAY_MAX_SLAB_BYTES = 65536
+let literal RELAY_MAX_TOTAL_SHARES = 65536
+let literal RELAY_MAX_SHARES_PER_SLAB = 1023
+let literal RELAY_MAX_SEQ = 4611686018427387903
+let literal MAX_ARENA_INCARNATION = 4611686018427387903
+
+/// Closed error taxonomy for Protocols/Moq/Relay (zero native exceptions CCS8300).
+type RelayError =
+    | ArenaExhausted
+    | ShareTableExhausted
+    | InvalidShareToken
+    | StaleArena
+    | StaleGeneration
+    | DoubleRelease
+    | ShareConservationViolation
+    | PayloadTooLarge
+    | InvalidConfig
+    | InvalidSlabHandle
+    | PublisherAlreadyUnpinned
+    | InvalidSendToken
+    | SendCancelled
+    | MaxSubscribersExceeded
+    | MaxTracksExceeded
+    | TrackDoesNotExist
+    | NamespaceNotAnnounced
+    | NamespaceAlreadyAnnounced
+    | DuplicateSubscriber
+    | SubscriberNotFound
+    | SubscriberQueueFull
+    | RelayMoqError of MoqError
+
+/// Serialized monotonic Arena incarnation ID allocator (B1: zero unsynchronized global state,
+/// fails closed with ArenaExhausted at MAX_ARENA_INCARNATION = 2^62 - 1, never wraps to 1).
+type ArenaIdAllocator : struct = {
+    NextId: int
+    Exhausted: bool
+}
+    invariant (1 <= NextId && NextId <= 4611686018427387903)
+
+/// ProofKernel-verified Boyland fractional share split witness (strictly preserves OwnerRemaining >= 1
+/// and forbids FRAC_FULL read shares).
+type ShareSplitProof : struct = {
+    NextOwner: int
+    NextActiveSum: int
+}
+    invariant (1 <= NextOwner && NextOwner < 1048576 && 1 <= NextActiveSum && NextActiveSum < 1048576 && NextOwner + NextActiveSum = 1048576)
+
+/// ProofKernel-verified Boyland fractional share rejoin witness.
+type ShareJoinProof : struct = {
+    NextOwner: int
+    NextActiveSum: int
+}
+    invariant (1 <= NextOwner && NextOwner <= 1048576 && 0 <= NextActiveSum && NextActiveSum < 1048576 && NextOwner + NextActiveSum = 1048576)
+
+/// ProofKernel-verified runtime commit receipt for splitting a BoylandShare in the slab/share SoA tables.
+type SplitCommitReceipt : struct = {
+    NextOwner: int
+    NextActiveSum: int
+    NextActiveCount: int
+    ShareSlotActive: int
+    ShareSlotFrac: int
+    NextLiveShares: int
+    NextShareFreeTop: int
+}
+    invariant (
+        1 <= NextOwner && NextOwner < 1048576
+        && 1 <= NextActiveSum && NextActiveSum < 1048576
+        && NextOwner + NextActiveSum = 1048576
+        && 1 <= NextActiveCount
+        && ShareSlotActive = 1
+        && 1 <= ShareSlotFrac && ShareSlotFrac < 1048576
+        && 1 <= NextLiveShares
+        && 0 <= NextShareFreeTop)
+
+/// ProofKernel-verified runtime commit receipt for releasing a BoylandShare from the slab/share SoA tables.
+type ReleaseCommitReceipt : struct = {
+    NextOwner: int
+    NextActiveSum: int
+    NextActiveCount: int
+    ShareSlotActive: int
+    ShareSlotFrac: int
+    PushedFreeSlot: int
+    NextLiveShares: int
+    NextShareFreeTop: int
+    ShouldReclaim: bool
+}
+    invariant (
+        1 <= NextOwner && NextOwner <= 1048576
+        && 0 <= NextActiveSum && NextActiveSum < 1048576
+        && NextOwner + NextActiveSum = 1048576
+        && 0 <= NextActiveCount
+        && ShareSlotActive = 0
+        && ShareSlotFrac = 0
+        && 0 <= PushedFreeSlot
+        && 0 <= NextLiveShares
+        && 1 <= NextShareFreeTop)
+
+/// ProofKernel-verified runtime commit receipt for O(1) slab reclamation into the free stack.
+type ReclaimCommitReceipt : struct = {
+    NextSlabState: int
+    PushedFreeSlab: int
+    NextLiveSlabs: int
+    NextSlabFreeTop: int
+    NextTotalReclaimed: int
+}
+    invariant (
+        NextSlabState = 0
+        && 0 <= PushedFreeSlab
+        && 0 <= NextLiveSlabs
+        && 1 <= NextSlabFreeTop
+        && 1 <= NextTotalReclaimed)
+
+/// MoQ object metadata attached to an Arena slab at publisher ingress.
+type RelayObjectMeta : struct = {
+    TrackAlias: int
+    GroupId: int
+    SubgroupId: int
+    ObjectId: int
+    PublisherPriority: int
+    TimestampMs: int
+}
+    invariant (
+        0 <= TrackAlias && TrackAlias <= 4611686018427387903
+        && 0 <= GroupId && GroupId <= 4611686018427387903
+        && 0 <= SubgroupId && SubgroupId <= 4611686018427387903
+        && 0 <= ObjectId && ObjectId <= 4611686018427387903
+        && 0 <= PublisherPriority && PublisherPriority <= 255
+        && 0 <= TimestampMs)
+
+/// Zero-copy read descriptor paired with an exact-length bounded ReadOnlyView<int> of [0 .. Len - 1].
+type SharedPayloadSpan : struct = {
+    SlabOffset: int
+    Len: int
+    SlabIdx: int
+    Generation: int
+    ArenaId: int
+    TrackAlias: int
+    GroupId: int
+    SubgroupId: int
+    ObjectId: int
+    PublisherPriority: int
+}
+    invariant (
+        0 <= SlabOffset && 0 <= Len
+        && 0 <= SlabIdx && SlabIdx < 512
+        && 1 <= Generation
+        && 1 <= ArenaId
+        && 0 <= TrackAlias
+        && 0 <= GroupId
+        && 0 <= SubgroupId
+        && 0 <= ObjectId
+        && 0 <= PublisherPriority && PublisherPriority <= 255)
+
+/// Explicit Arena copy, pool size, and reclamation telemetry measured at the single copy loop.
+type ArenaTelemetry : struct = {
+    ArenaId: int
+    IngressWrites: int
+    TotalPayloadBytesCopied: int
+    BackingPoolElements: int
+    TotalPublished: int
+    TotalReclaimed: int
+    LiveSlabs: int
+    LiveShares: int
+    PeakLiveSlabs: int
+}
+    invariant (
+        1 <= ArenaId && ArenaId <= 4611686018427387903
+        && 0 <= IngressWrites
+        && 0 <= TotalPayloadBytesCopied
+        && 1 <= BackingPoolElements
+        && 0 <= TotalPublished
+        && 0 <= TotalReclaimed
+        && TotalReclaimed <= TotalPublished
+        && 0 <= LiveSlabs
+        && LiveSlabs = TotalPublished - TotalReclaimed
+        && 0 <= LiveShares
+        && 0 <= PeakLiveSlabs)
+
+signature
+    type SlabHandle
+    type BoylandShare
+    type HandleSlotTable
+    type ShareSlotTable
+    type SharedObjectArenaState
+
+    val createArenaIdAllocator () : ArenaIdAllocator
+    val createArenaIdAllocatorAt (startId: int) : Result<ArenaIdAllocator, RelayError>
+    val allocArenaId (alloc: ArenaIdAllocator) : Result<int * ArenaIdAllocator, RelayError>
+    val relayErrorFromCode (code: int) : RelayError
+
+    val splitDefaultShare (ownerRem: int) (activeSum: int) : ShareSplitProof
+    val rejoinDefaultShare (ownerRem: int) (activeSum: int) : ShareJoinProof
+    val splitShareConservation (ownerRem: int) (activeSum: int) (frac: int) : Result<ShareSplitProof, RelayError>
+    val rejoinShareConservation (ownerRem: int) (activeSum: int) (frac: int) : Result<ShareJoinProof, RelayError>
+    val shouldReclaimSlabFlag (pubUnpinnedFlag: int) (ownerRem: int) (activeSum: int) (activeCount: int) : bool
+    val shouldReclaimSlab (pubUnpinned: bool) (ownerRem: int) (activeSum: int) (activeCount: int) : bool
+
+    val emptyHandle () : SlabHandle
+    val emptyShare () : BoylandShare
+    val createHandleBuffer (cap: int) : SlabHandle array
+    val createShareBuffer (cap: int) : BoylandShare array
+    val createHandleSlotTable (cap: int) : HandleSlotTable
+    val createShareSlotTable (cap: int) : ShareSlotTable
+    val clearHandleSlot (tbl: HandleSlotTable) (idx: int) : unit
+    val clearShareSlot (tbl: ShareSlotTable) (idx: int) : unit
+    val copyHandleSlot (src: HandleSlotTable) (srcIdx: int) (dst: HandleSlotTable) (dstIdx: int) : unit
+    val moveShareSlot (src: ShareSlotTable) (srcIdx: int) (dst: ShareSlotTable) (dstIdx: int) : unit
+    val storeHandleIntoSlot (tbl: HandleSlotTable) (idx: int) (h: SlabHandle) : unit
+    val loadHandleFromSlot (tbl: HandleSlotTable) (idx: int) : SlabHandle
+    val storeShareIntoSlot (tbl: ShareSlotTable) (idx: int) (s: BoylandShare) : unit
+    val loadShareFromSlot (tbl: ShareSlotTable) (idx: int) : BoylandShare
+    val handleSlotSlabIdx (tbl: HandleSlotTable) (idx: int) : int
+    val handleSlotGeneration (tbl: HandleSlotTable) (idx: int) : int
+    val handleSlotPayloadLen (tbl: HandleSlotTable) (idx: int) : int
+    val shareSlotSlabIdx (tbl: ShareSlotTable) (idx: int) : int
+
+    val arenaId (arena: SharedObjectArenaState) : int
+    val slabCapacity (arena: SharedObjectArenaState) : int
+    val freeSlabCount (arena: SharedObjectArenaState) : int
+    val freeShareCount (arena: SharedObjectArenaState) : int
+    val slabSlotStride (arena: SharedObjectArenaState) : int
+    val canPublishNextSequence (arena: SharedObjectArenaState) : bool
+
+    val handleArenaId (h: SlabHandle) : int
+    val handleSlabIdx (h: SlabHandle) : int
+    val handleGeneration (h: SlabHandle) : int
+    val handlePayloadLen (h: SlabHandle) : int
+    val isValidHandleToken (h: SlabHandle) : bool
+
+    val shareArenaId (s: BoylandShare) : int
+    val shareSlabIdx (s: BoylandShare) : int
+    val shareSlabGen (s: BoylandShare) : int
+    val shareFrac (s: BoylandShare) : int
+    val shareSlot (s: BoylandShare) : int
+    val isValidShareToken (s: BoylandShare) : bool
+
+    val createArenaWithId (arenaId: int) (slabCap: int) (slotStride: int) (shareCap: int) : Result<SharedObjectArenaState, RelayError>
+    val createArenaFromAllocator (alloc: ArenaIdAllocator) (slabCap: int) (slotStride: int) (shareCap: int) : Result<SharedObjectArenaState * ArenaIdAllocator, RelayError>
+    val publishObjectOnce (arena: SharedObjectArenaState) (meta: RelayObjectMeta) (src: ReadOnlyView<int>) (srcOff: int) (srcLen: int) : Result<SlabHandle * SharedObjectArenaState, RelayError>
+    val splitReadShare (arena: SharedObjectArenaState) (handle: SlabHandle) (frac: int) : Result<BoylandShare * SharedObjectArenaState, RelayError>
+    val readSharedPayload (arena: SharedObjectArenaState) (share: BoylandShare) : Result<SharedPayloadSpan * ReadOnlyView<int>, RelayError>
+    val slabBackingOffset (arena: SharedObjectArenaState) (handle: SlabHandle) : Result<int, RelayError>
+    val shareBackingOffset (arena: SharedObjectArenaState) (share: BoylandShare) : Result<int, RelayError>
+    val releaseReadShare (arena: SharedObjectArenaState) (share: BoylandShare) : Result<bool * SharedObjectArenaState, RelayError>
+    val unpinPublisher (arena: SharedObjectArenaState) (handle: SlabHandle) : Result<bool * SharedObjectArenaState, RelayError>
+
+    val publishIntoHandleSlot (arena: SharedObjectArenaState) (dst: HandleSlotTable) (dstIdx: int) (trackAlias: int) (groupId: int) (subgroupId: int) (objectId: int) (pubPriority: int) (src: ReadOnlyView<int>) (srcOff: int) (srcLen: int) : int
+    val splitHandleSlotToShareSlot (arena: SharedObjectArenaState) (handles: HandleSlotTable) (hIdx: int) (frac: int) (dstShares: ShareSlotTable) (dstIdx: int) : int
+    val releaseShareSlot (arena: SharedObjectArenaState) (shares: ShareSlotTable) (idx: int) : int
+    val unpinHandleSlot (arena: SharedObjectArenaState) (handles: HandleSlotTable) (hIdx: int) : int
+    val verifyShareSlotPayloadExact (arena: SharedObjectArenaState) (shares: ShareSlotTable) (idx: int) (expected: ReadOnlyView<int>) (expectedLen: int) : int
+    val isShareSlotLiveForSlab (arena: SharedObjectArenaState) (shares: ShareSlotTable) (idx: int) : bool
+    val handleSlotActiveShareCount (arena: SharedObjectArenaState) (handles: HandleSlotTable) (hIdx: int) : int
+    val canSplitFromHandleSlot (arena: SharedObjectArenaState) (handles: HandleSlotTable) (hIdx: int) (frac: int) : bool
+
+    val telemetry (arena: SharedObjectArenaState) : ArenaTelemetry
+    val slabOwnerRemaining (arena: SharedObjectArenaState) (handle: SlabHandle) : Result<int, RelayError>
+    val slabActiveShareSum (arena: SharedObjectArenaState) (handle: SlabHandle) : Result<int, RelayError>
+    val slabActiveShareCount (arena: SharedObjectArenaState) (handle: SlabHandle) : Result<int, RelayError>
+    val isSlabLive (arena: SharedObjectArenaState) (handle: SlabHandle) : bool
+    val isPublisherUnpinned (arena: SharedObjectArenaState) (handle: SlabHandle) : bool
+    val isShareLiveForSlab (arena: SharedObjectArenaState) (share: BoylandShare) : bool
+    val isSlabUnpinnedReclaimable (arena: SharedObjectArenaState) (slabIdx: int) (reclaimableCount: int) : bool
+    val canSplitFromHandle (arena: SharedObjectArenaState) (handle: SlabHandle) (frac: int) : bool
+end
+
+module SharedObjectArena : gradeZero =
+    let literal SLAB_FREE = 0
+    let literal SLAB_LIVE = 1
+    let literal SHARE_INACTIVE = 0
+    let literal SHARE_ACTIVE = 1
+
+    let literal META_SLAB_FREE_TOP = 0
+    let literal META_SHARE_FREE_TOP = 1
+    let literal META_LIVE_SLABS = 2
+    let literal META_LIVE_SHARES = 3
+    let literal META_PEAK_LIVE_SLABS = 4
+    let literal META_INGRESS_WRITES = 5
+    let literal META_TOTAL_BYTES_COPIED = 6
+    let literal META_TOTAL_PUBLISHED = 7
+    let literal META_TOTAL_RECLAIMED = 8
+    let literal META_NEXT_GEN = 9
+    let literal ARENA_META_LEN = 10
+
+    let literal RC_ERR_ARENA_EXHAUSTED = -1
+    let literal RC_ERR_SHARE_TABLE_EXHAUSTED = -2
+    let literal RC_ERR_INVALID_SHARE_TOKEN = -3
+    let literal RC_ERR_STALE_ARENA = -4
+    let literal RC_ERR_STALE_GENERATION = -5
+    let literal RC_ERR_DOUBLE_RELEASE = -6
+    let literal RC_ERR_SHARE_CONSERVATION = -7
+    let literal RC_ERR_PAYLOAD_TOO_LARGE = -8
+    let literal RC_ERR_INVALID_CONFIG = -9
+    let literal RC_ERR_INVALID_SLAB_HANDLE = -10
+    let literal RC_ERR_PUBLISHER_UNPINNED = -11
+    let literal RC_ERR_INVALID_SEND_TOKEN = -12
+    let literal RC_ERR_SEND_CANCELLED = -13
+    let literal RC_ERR_TRACK_MISSING = -14
+    let literal RC_ERR_NS_NOT_ANNOUNCED = -15
+    let literal RC_ERR_QUEUE_FULL = -16
+    let literal RC_ERR_BOUNDS = -17
+
+    let relayErrorFromCode (code: int) : RelayError =
+        if code = RC_ERR_ARENA_EXHAUSTED then ArenaExhausted
+        elif code = RC_ERR_SHARE_TABLE_EXHAUSTED then ShareTableExhausted
+        elif code = RC_ERR_INVALID_SHARE_TOKEN then InvalidShareToken
+        elif code = RC_ERR_STALE_ARENA then StaleArena
+        elif code = RC_ERR_STALE_GENERATION then StaleGeneration
+        elif code = RC_ERR_DOUBLE_RELEASE then DoubleRelease
+        elif code = RC_ERR_SHARE_CONSERVATION then ShareConservationViolation
+        elif code = RC_ERR_PAYLOAD_TOO_LARGE then PayloadTooLarge
+        elif code = RC_ERR_INVALID_CONFIG then InvalidConfig
+        elif code = RC_ERR_INVALID_SLAB_HANDLE then InvalidSlabHandle
+        elif code = RC_ERR_PUBLISHER_UNPINNED then PublisherAlreadyUnpinned
+        elif code = RC_ERR_INVALID_SEND_TOKEN then InvalidSendToken
+        elif code = RC_ERR_SEND_CANCELLED then SendCancelled
+        elif code = RC_ERR_TRACK_MISSING then TrackDoesNotExist
+        elif code = RC_ERR_NS_NOT_ANNOUNCED then NamespaceNotAnnounced
+        elif code = RC_ERR_QUEUE_FULL then SubscriberQueueFull
+        elif code = RC_ERR_BOUNDS then RelayMoqError (MoqCursorFaulted FaultKind.FaultBoundsExceeded)
+        else ShareConservationViolation
+
+    /// Creates a fresh serialized monotonic Arena incarnation ID allocator starting at 1 (B1).
+    let createArenaIdAllocator () : ArenaIdAllocator =
+        let a : ArenaIdAllocator = { NextId = 1; Exhausted = false }
+        a
+
+    /// Creates a serialized Arena incarnation ID allocator positioned at `startId`
+    /// (`1 <= startId <= MAX_ARENA_INCARNATION`), rejecting invalid bounds cleanly.
+    let createArenaIdAllocatorAt (startId: int) : Result<ArenaIdAllocator, RelayError> =
+        if startId < 1 || startId > MAX_ARENA_INCARNATION then
+            Error InvalidConfig
+        else
+            let a : ArenaIdAllocator = { NextId = startId; Exhausted = false }
+            Ok a
+
+    /// Allocates the next unique 64-bit Arena incarnation ID, failing closed with Error ArenaExhausted
+    /// after MAX_ARENA_INCARNATION (2^62 - 1) has been issued (never wraps back to 1).
+    let allocArenaId (alloc: ArenaIdAllocator) : Result<int * ArenaIdAllocator, RelayError> =
+        if alloc.Exhausted || alloc.NextId < 1 || alloc.NextId > MAX_ARENA_INCARNATION then
+            Error ArenaExhausted
+        elif alloc.NextId = MAX_ARENA_INCARNATION then
+            let nextAlloc : ArenaIdAllocator = { NextId = MAX_ARENA_INCARNATION; Exhausted = true }
+            Ok (alloc.NextId, nextAlloc)
+        else
+            let nextAlloc : ArenaIdAllocator = { NextId = alloc.NextId + 1; Exhausted = false }
+            Ok (alloc.NextId, nextAlloc)
+
+    /// Sealed publisher/cache handle bound to a unique arena incarnation and live slab generation.
+    type SlabHandle : struct = {
+        ArenaId: int
+        SlabIdx: int
+        Generation: int
+        PayloadOffset: int
+        PayloadLen: int
+    }
+        invariant (0 <= ArenaId && 0 <= SlabIdx && 0 <= Generation && 0 <= PayloadOffset && 0 <= PayloadLen)
+
+    /// Sealed immutable Boyland fractional read share bound to a unique arena incarnation,
+    /// slab generation, and share slot.
+    type BoylandShare : struct = {
+        ArenaId: int
+        ShareSlot: int
+        TokenGen: int
+        SlabIdx: int
+        SlabGen: int
+        ShareFrac: int
+    }
+        invariant (0 <= ArenaId && 0 <= ShareSlot && 0 <= TokenGen && 0 <= SlabIdx && 0 <= SlabGen && 0 <= ShareFrac && ShareFrac < 1048576)
+
+    /// Single accounted payload copy statistics incremented exclusively inside the ingress byte-copy loop (B10).
+    type ArenaCopyStats : struct = {
+        IngressWrites: int
+        TotalPayloadBytesCopied: int
+    }
+        invariant (0 <= IngressWrites && 0 <= TotalPayloadBytesCopied)
+
+    /// SoA backing storage for Arena slabs (16 fields, compact for ProofKernel).
+    type SlabStore = {
+        SlabCapacity: int
+        SlotStride: int
+        PayloadPool: int array
+        SlabState: int array
+        SlabGen: int array
+        SlabOwnerRem: int array
+        SlabShareSum: int array
+        SlabShareCnt: int array
+        SlabPubUnpinned: int array
+        SlabPayloadLen: int array
+        SlabTrackAlias: int array
+        SlabGroupId: int array
+        SlabSubgroupId: int array
+        SlabObjectId: int array
+        SlabPubPriority: int array
+        SlabFreeStack: int array
+    }
+        invariant (1 <= SlabCapacity && SlabCapacity <= 512 && 1 <= SlotStride && SlotStride <= 65536)
+
+    /// SoA backing storage for active BoylandShare slots (7 fields, compact for ProofKernel).
+    type ShareStore = {
+        ShareCapacity: int
+        ShareActive: int array
+        ShareTokenGen: int array
+        ShareSlabIdx: int array
+        ShareSlabGen: int array
+        ShareFracCol: int array
+        ShareFreeStack: int array
+    }
+        invariant (1 <= ShareCapacity && ShareCapacity <= 65536)
+
+    /// Sealed SoA table of SlabHandle tokens owned by TrackRouterActor GOP caches (zero per-object heap alloc).
+    type HandleSlotTable = {
+        Cap: int
+        HArenaId: int array
+        HSlabIdx: int array
+        HGen: int array
+        HPayloadOff: int array
+        HPayloadLen: int array
+    }
+        invariant (1 <= Cap)
+
+    /// Sealed SoA table of BoylandShare tokens owned by SubscriberEgressActor queues/in-flight tables (zero per-delivery heap alloc).
+    type ShareSlotTable = {
+        Cap: int
+        SArenaId: int array
+        SShareSlot: int array
+        STokenGen: int array
+        SSlabIdx: int array
+        SSlabGen: int array
+        SShareFrac: int array
+    }
+        invariant (1 <= Cap)
+
+    /// Bounded SharedObjectArena state with unique incarnation ID and preallocated mutable Meta cells (zero per-op record alloc).
+    type SharedObjectArenaState = {
+        ArenaId: int
+        Slabs: SlabStore
+        Shares: ShareStore
+        SlabCap: int
+        ShareCap: int
+        Meta: int array
+    }
+        invariant (
+            1 <= ArenaId && ArenaId <= 4611686018427387903
+            && 1 <= SlabCap && SlabCap <= 512
+            && 1 <= ShareCap && ShareCap <= 65536)
+
+    /// ProofKernel-verified Boyland fractional share split for DEFAULT_SHARE_FRAC (1024 = 2^-10):
+    /// strictly enforces OwnerRemaining >= 1 (never admits FRAC_FULL read share) and exact conservation.
+    let splitDefaultShare (ownerRem: int) (activeSum: int) : ShareSplitProof =
+        require (1 <= ownerRem && 0 <= activeSum && ownerRem + activeSum = 1048576 && 1025 <= ownerRem)
+        ensure (fun r ->
+            1 <= r.NextOwner && r.NextOwner < 1048576
+            && 1 <= r.NextActiveSum && r.NextActiveSum < 1048576
+            && r.NextOwner + r.NextActiveSum = 1048576
+            && r.NextOwner = ownerRem - 1024
+            && r.NextActiveSum = activeSum + 1024)
+        let nextOwner = ownerRem - 1024
+        let nextActiveSum = activeSum + 1024
+        let r : ShareSplitProof = { NextOwner = nextOwner; NextActiveSum = nextActiveSum }
+        r
+
+    /// ProofKernel-verified Boyland fractional share rejoin for DEFAULT_SHARE_FRAC (1024 = 2^-10):
+    /// statically proves exact conservation NextOwner + NextActiveSum = FRAC_FULL (1048576).
+    let rejoinDefaultShare (ownerRem: int) (activeSum: int) : ShareJoinProof =
+        require (1 <= ownerRem && 0 <= activeSum && ownerRem + activeSum = 1048576 && 1024 <= activeSum)
+        ensure (fun r ->
+            1 <= r.NextOwner && r.NextOwner <= 1048576
+            && 0 <= r.NextActiveSum && r.NextActiveSum < 1048576
+            && r.NextOwner + r.NextActiveSum = 1048576
+            && r.NextOwner = ownerRem + 1024
+            && r.NextActiveSum = activeSum - 1024
+            && (r.NextActiveSum <> 0 || r.NextOwner = 1048576))
+        let nextOwner = ownerRem + 1024
+        let nextActiveSum = activeSum - 1024
+        let r : ShareJoinProof = { NextOwner = nextOwner; NextActiveSum = nextActiveSum }
+        r
+
+    let mkSplitProof (nextOwner: int) (nextActiveSum: int) : ShareSplitProof =
+        require (1 <= nextOwner && nextOwner < 1048576 && 1 <= nextActiveSum && nextActiveSum < 1048576 && nextOwner + nextActiveSum = 1048576)
+        ensure (fun r -> r.NextOwner = nextOwner && r.NextActiveSum = nextActiveSum && r.NextOwner + r.NextActiveSum = 1048576)
+        let r : ShareSplitProof = { NextOwner = nextOwner; NextActiveSum = nextActiveSum }
+        r
+
+    let mkJoinProof (nextOwner: int) (nextActiveSum: int) : ShareJoinProof =
+        require (1 <= nextOwner && nextOwner <= 1048576 && 0 <= nextActiveSum && nextActiveSum < 1048576 && nextOwner + nextActiveSum = 1048576)
+        ensure (fun r -> r.NextOwner = nextOwner && r.NextActiveSum = nextActiveSum && r.NextOwner + r.NextActiveSum = 1048576)
+        let r : ShareJoinProof = { NextOwner = nextOwner; NextActiveSum = nextActiveSum }
+        r
+
+    /// Boyland fractional share split for arbitrary frac (1 <= frac < FRAC_FULL and frac < ownerRem),
+    /// forbidding FRAC_FULL read shares and strictly preserving OwnerRemaining >= 1.
+    let splitShareConservation (ownerRem: int) (activeSum: int) (frac: int) : Result<ShareSplitProof, RelayError> =
+        if ownerRem < 1 || activeSum < 0 || ownerRem + activeSum <> 1048576 || frac < 1 || frac >= 1048576 || frac >= ownerRem then
+            Error ShareConservationViolation
+        elif frac = 1024 then
+            Ok (splitDefaultShare ownerRem activeSum)
+        else
+            let nextOwner = ownerRem - frac
+            let nextActiveSum = activeSum + frac
+            if 1 <= nextOwner && nextOwner < 1048576 && 1 <= nextActiveSum && nextActiveSum < 1048576 && nextOwner + nextActiveSum = 1048576 then
+                Ok (mkSplitProof nextOwner nextActiveSum)
+            else
+                Error ShareConservationViolation
+
+    /// Boyland fractional share rejoin for arbitrary frac (1 <= frac < FRAC_FULL and frac <= activeSum),
+    /// verifying exact conservation NextOwner + NextActiveSum = FRAC_FULL (1048576).
+    let rejoinShareConservation (ownerRem: int) (activeSum: int) (frac: int) : Result<ShareJoinProof, RelayError> =
+        if ownerRem < 1 || activeSum < 0 || ownerRem + activeSum <> 1048576 || frac < 1 || frac >= 1048576 || frac > activeSum then
+            Error ShareConservationViolation
+        elif frac = 1024 then
+            Ok (rejoinDefaultShare ownerRem activeSum)
+        else
+            let nextOwner = ownerRem + frac
+            let nextActiveSum = activeSum - frac
+            if 1 <= nextOwner && nextOwner <= 1048576 && 0 <= nextActiveSum && nextActiveSum < 1048576 && nextOwner + nextActiveSum = 1048576 then
+                Ok (mkJoinProof nextOwner nextActiveSum)
+            else
+                Error ShareConservationViolation
+
+    /// ProofKernel-verified O(1) reclamation guard (flag form: 0 = pinned, 1 = unpinned):
+    /// exact biconditional on publisher unpinned AND full 1.0 ownership reconverged.
+    let shouldReclaimSlabFlag (pubUnpinnedFlag: int) (ownerRem: int) (activeSum: int) (activeCount: int) : bool =
+        require ((pubUnpinnedFlag = 0 || pubUnpinnedFlag = 1) && 1 <= ownerRem && 0 <= activeSum && ownerRem + activeSum = FRAC_FULL && 0 <= activeCount)
+        ensure (fun ok ->
+            (ok = true && pubUnpinnedFlag = 1 && ownerRem = FRAC_FULL && activeSum = 0 && activeCount = 0)
+            || (ok = false && (pubUnpinnedFlag = 0 || ownerRem <> FRAC_FULL || activeSum <> 0 || activeCount <> 0)))
+        if pubUnpinnedFlag = 0 then false
+        elif ownerRem <> FRAC_FULL then false
+        elif activeSum <> 0 then false
+        elif activeCount <> 0 then false
+        else true
+
+    let shouldReclaimSlab (pubUnpinned: bool) (ownerRem: int) (activeSum: int) (activeCount: int) : bool =
+        require (1 <= ownerRem && 0 <= activeSum && ownerRem + activeSum = FRAC_FULL && 0 <= activeCount)
+        let flag = if pubUnpinned then 1 else 0
+        shouldReclaimSlabFlag flag ownerRem activeSum activeCount
+
+    /// Direct array-postcondition helper (B3): binds ShareActive.[slot] = activeVal statically
+    /// and returns the actual post-write array element. Removing the write fails ProofKernel statically!
+    let writeShareSlotActive (shareActive: int array) (slot: int) (activeVal: int) : int =
+        require (0 <= slot && slot < shareActive.Length && (activeVal = 0 || activeVal = 1))
+        ensure (fun r -> 0 <= slot && slot < shareActive.Length && shareActive.[slot] = activeVal && r = activeVal)
+        shareActive.[slot] <- activeVal
+        shareActive.[slot]
+
+    /// Direct array-postcondition helper (B3): binds ShareFracCol.[slot] = fracVal statically
+    /// and returns the actual post-write array element.
+    let writeShareSlotFrac (shareFracCol: int array) (slot: int) (fracVal: int) : int =
+        require (0 <= slot && slot < shareFracCol.Length && 0 <= fracVal && fracVal < 1048576)
+        ensure (fun r -> 0 <= slot && slot < shareFracCol.Length && shareFracCol.[slot] = fracVal && r = fracVal)
+        shareFracCol.[slot] <- fracVal
+        shareFracCol.[slot]
+
+    /// Direct array-postcondition helper (B3): binds ShareFreeStack.[top] = slot statically
+    /// and returns the actual post-write stack entry. Removing the write fails ProofKernel statically!
+    let pushFreeShareStack (shareFreeStack: int array) (top: int) (slot: int) : int =
+        require (0 <= top && top < shareFreeStack.Length && 0 <= slot)
+        ensure (fun r -> 0 <= top && top < shareFreeStack.Length && shareFreeStack.[top] = slot && r = slot)
+        shareFreeStack.[top] <- slot
+        shareFreeStack.[top]
+
+    /// Direct array-postcondition helper (B3): binds SlabFreeStack.[top] = slabIdx statically
+    /// and returns the actual post-write stack entry.
+    let pushFreeSlabStack (slabFreeStack: int array) (top: int) (slabIdx: int) : int =
+        require (0 <= top && top < slabFreeStack.Length && 0 <= slabIdx)
+        ensure (fun r -> 0 <= top && top < slabFreeStack.Length && slabFreeStack.[top] = slabIdx && r = slabIdx)
+        slabFreeStack.[top] <- slabIdx
+        slabFreeStack.[top]
+
+    /// Direct array-postcondition helper (B3): binds a slab SoA column cell to `v` statically
+    /// and returns the actual post-write array element.
+    let writeSlabCol (col: int array) (s: int) (v: int) : int =
+        require (0 <= s && s < col.Length)
+        ensure (fun r -> 0 <= s && s < col.Length && col.[s] = v && r = v)
+        col.[s] <- v
+        col.[s]
+
+    /// Direct ProofKernel-verified runtime slot-table mutation helper for splitting a read share (B3).
+    /// Commits both slab fractional accounting and share slot state directly via array-bound helpers
+    /// and builds SplitCommitReceipt from the actual post-write storage reads.
+    let commitSplitShare
+        (slabOwnerRem: int array)
+        (slabShareSum: int array)
+        (slabShareCnt: int array)
+        (shareActive: int array)
+        (shareFracCol: int array)
+        (s: int)
+        (slot: int)
+        (activeCnt: int)
+        (fracVal: int)
+        (nextOwner: int)
+        (nextActiveSum: int)
+        (prevLiveShares: int)
+        (prevShareFreeTop: int)
+        (shareCap: int) : SplitCommitReceipt =
+        require (
+            0 <= s && s < slabOwnerRem.Length && s < slabShareSum.Length && s < slabShareCnt.Length
+            && 0 <= slot && slot < shareActive.Length && slot < shareFracCol.Length
+            && 1 <= nextOwner && nextOwner < 1048576
+            && 1 <= nextActiveSum && nextActiveSum < 1048576
+            && nextOwner + nextActiveSum = 1048576
+            && 1 <= fracVal && fracVal < 1048576
+            && 0 <= activeCnt && activeCnt < RELAY_MAX_SHARES_PER_SLAB
+            && 0 <= prevLiveShares && prevLiveShares < RELAY_MAX_TOTAL_SHARES && 1 <= prevShareFreeTop
+            && prevShareFreeTop + prevLiveShares = shareCap)
+        ensure (fun r ->
+            r.NextOwner = nextOwner
+            && r.NextActiveSum = nextActiveSum
+            && r.NextOwner + r.NextActiveSum = 1048576
+            && r.NextActiveCount = activeCnt + 1
+            && r.ShareSlotActive = 1
+            && r.ShareSlotFrac = fracVal
+            && r.NextLiveShares = prevLiveShares + 1
+            && r.NextShareFreeTop = prevShareFreeTop - 1
+            && r.NextShareFreeTop + r.NextLiveShares = shareCap)
+        let nextCnt = activeCnt + 1
+        let nextLive = prevLiveShares + 1
+        let nextFreeTop = prevShareFreeTop - 1
+        let writtenOwner = writeSlabCol slabOwnerRem s nextOwner
+        let writtenSum = writeSlabCol slabShareSum s nextActiveSum
+        let writtenCnt = writeSlabCol slabShareCnt s nextCnt
+        let writtenActive = writeShareSlotActive shareActive slot SHARE_ACTIVE
+        let writtenFrac = writeShareSlotFrac shareFracCol slot fracVal
+        let rcpt : SplitCommitReceipt = {
+            NextOwner = writtenOwner
+            NextActiveSum = writtenSum
+            NextActiveCount = writtenCnt
+            ShareSlotActive = writtenActive
+            ShareSlotFrac = writtenFrac
+            NextLiveShares = nextLive
+            NextShareFreeTop = nextFreeTop
+        }
+        rcpt
+
+    /// Direct ProofKernel-verified runtime slot-table mutation helper for releasing a read share (B3).
+    /// Commits fractional rejoin, deactivates the share slot, pushes it onto ShareFreeStack via
+    /// array-bound helpers, builds ReleaseCommitReceipt from actual post-write storage reads
+    /// (including ShareFreeStack.[prevShareFreeTop]), and proves the exact reclamation biconditional.
+    let commitReleaseShare
+        (slabOwnerRem: int array)
+        (slabShareSum: int array)
+        (slabShareCnt: int array)
+        (shareActive: int array)
+        (shareFracCol: int array)
+        (shareFreeStack: int array)
+        (s: int)
+        (slot: int)
+        (pubUnpinnedFlag: int)
+        (activeCnt: int)
+        (nextOwner: int)
+        (nextActiveSum: int)
+        (prevLiveShares: int)
+        (prevShareFreeTop: int)
+        (shareCap: int) : ReleaseCommitReceipt =
+        require (
+            0 <= s && s < slabOwnerRem.Length && s < slabShareSum.Length && s < slabShareCnt.Length
+            && 0 <= slot && slot < shareActive.Length && slot < shareFracCol.Length
+            && (pubUnpinnedFlag = 0 || pubUnpinnedFlag = 1)
+            && 1 <= nextOwner && nextOwner <= 1048576
+            && 0 <= nextActiveSum && nextActiveSum < 1048576
+            && nextOwner + nextActiveSum = 1048576
+            && 1 <= activeCnt
+            && 1 <= prevLiveShares && 0 <= prevShareFreeTop && prevShareFreeTop < shareFreeStack.Length
+            && prevShareFreeTop + prevLiveShares = shareCap)
+        ensure (fun r ->
+            r.NextOwner = nextOwner
+            && r.NextActiveSum = nextActiveSum
+            && r.NextOwner + r.NextActiveSum = 1048576
+            && r.NextActiveCount = activeCnt - 1
+            && r.ShareSlotActive = 0
+            && r.ShareSlotFrac = 0
+            && r.PushedFreeSlot = slot
+            && r.NextLiveShares = prevLiveShares - 1
+            && r.NextShareFreeTop = prevShareFreeTop + 1
+            && ((r.ShouldReclaim = true && pubUnpinnedFlag = 1 && r.NextOwner = 1048576 && r.NextActiveSum = 0 && r.NextActiveCount = 0)
+                || (r.ShouldReclaim = false && (pubUnpinnedFlag = 0 || r.NextOwner <> 1048576 || r.NextActiveSum <> 0 || r.NextActiveCount <> 0))))
+        let nextCnt = activeCnt - 1
+        let nextLive = prevLiveShares - 1
+        let nextFreeTop = prevShareFreeTop + 1
+        let writtenOwner = writeSlabCol slabOwnerRem s nextOwner
+        let writtenSum = writeSlabCol slabShareSum s nextActiveSum
+        let writtenCnt = writeSlabCol slabShareCnt s nextCnt
+        let writtenActive = writeShareSlotActive shareActive slot SHARE_INACTIVE
+        let writtenFrac = writeShareSlotFrac shareFracCol slot 0
+        let pushedSlot = pushFreeShareStack shareFreeStack prevShareFreeTop slot
+        let reclaim = shouldReclaimSlabFlag pubUnpinnedFlag writtenOwner writtenSum writtenCnt
+        let rcpt : ReleaseCommitReceipt = {
+            NextOwner = writtenOwner
+            NextActiveSum = writtenSum
+            NextActiveCount = writtenCnt
+            ShareSlotActive = writtenActive
+            ShareSlotFrac = writtenFrac
+            PushedFreeSlot = pushedSlot
+            NextLiveShares = nextLive
+            NextShareFreeTop = nextFreeTop
+            ShouldReclaim = reclaim
+        }
+        rcpt
+
+    /// Direct ProofKernel-verified runtime slot-table mutation helper for O(1) slab reclamation (B3).
+    /// Requires publisher unpinned AND full 1.0 ownership reconverged (ActiveShareSum = 0 && ActiveShareCount = 0),
+    /// binding SlabState.[s] = SLAB_FREE and SlabFreeStack.[prevSlabFreeTop] = s directly to storage.
+    let commitSlabReclaim
+        (slabState: int array)
+        (slabOwnerRem: int array)
+        (slabShareSum: int array)
+        (slabShareCnt: int array)
+        (slabFreeStack: int array)
+        (s: int)
+        (pubUnpinnedFlag: int)
+        (ownerRem: int)
+        (activeSum: int)
+        (activeCnt: int)
+        (prevLiveSlabs: int)
+        (prevSlabFreeTop: int)
+        (slabCap: int)
+        (prevTotalReclaimed: int) : ReclaimCommitReceipt =
+        require (
+            0 <= s && s < slabState.Length && s < slabOwnerRem.Length
+            && s < slabShareSum.Length && s < slabShareCnt.Length
+            && pubUnpinnedFlag = 1 && ownerRem = FRAC_FULL && activeSum = 0 && activeCnt = 0
+            && 1 <= slabCap && slabCap <= RELAY_MAX_SLABS
+            && 1 <= prevLiveSlabs && prevLiveSlabs <= slabCap
+            && 0 <= prevSlabFreeTop && prevSlabFreeTop < slabCap && prevSlabFreeTop < slabFreeStack.Length
+            && prevSlabFreeTop + prevLiveSlabs = slabCap
+            && 0 <= prevTotalReclaimed)
+        ensure (fun r ->
+            r.NextSlabState = SLAB_FREE
+            && r.PushedFreeSlab = s
+            && r.NextLiveSlabs = prevLiveSlabs - 1
+            && r.NextSlabFreeTop = prevSlabFreeTop + 1
+            && r.NextSlabFreeTop + r.NextLiveSlabs = slabCap
+            && r.NextTotalReclaimed = prevTotalReclaimed + 1)
+        let writtenState = writeSlabCol slabState s SLAB_FREE
+        let _ = writeSlabCol slabOwnerRem s 0
+        let _ = writeSlabCol slabShareSum s 0
+        let _ = writeSlabCol slabShareCnt s 0
+        let pushedSlab = pushFreeSlabStack slabFreeStack prevSlabFreeTop s
+        let rcpt : ReclaimCommitReceipt = {
+            NextSlabState = writtenState
+            PushedFreeSlab = pushedSlab
+            NextLiveSlabs = prevLiveSlabs - 1
+            NextSlabFreeTop = prevSlabFreeTop + 1
+            NextTotalReclaimed = prevTotalReclaimed + 1
+        }
+        rcpt
+
+    let emptyHandle () : SlabHandle =
+        let h : SlabHandle = { ArenaId = 0; SlabIdx = 0; Generation = 0; PayloadOffset = 0; PayloadLen = 0 }
+        h
+
+    let emptyShare () : BoylandShare =
+        let s : BoylandShare = { ArenaId = 0; ShareSlot = 0; TokenGen = 0; SlabIdx = 0; SlabGen = 0; ShareFrac = 0 }
+        s
+
+    let createHandleBuffer (cap: int) : SlabHandle array =
+        let safeCap = if cap < 1 then 1 else cap
+        Array.create safeCap (emptyHandle ())
+
+    let createShareBuffer (cap: int) : BoylandShare array =
+        let safeCap = if cap < 1 then 1 else cap
+        Array.create safeCap (emptyShare ())
+
+    let createHandleSlotTable (cap: int) : HandleSlotTable =
+        let safeCap = if cap < 1 then 1 else cap
+        let t : HandleSlotTable = {
+            Cap = safeCap
+            HArenaId = Array.zeroCreate safeCap
+            HSlabIdx = Array.zeroCreate safeCap
+            HGen = Array.zeroCreate safeCap
+            HPayloadOff = Array.zeroCreate safeCap
+            HPayloadLen = Array.zeroCreate safeCap
+        }
+        t
+
+    let createShareSlotTable (cap: int) : ShareSlotTable =
+        let safeCap = if cap < 1 then 1 else cap
+        let t : ShareSlotTable = {
+            Cap = safeCap
+            SArenaId = Array.zeroCreate safeCap
+            SShareSlot = Array.zeroCreate safeCap
+            STokenGen = Array.zeroCreate safeCap
+            SSlabIdx = Array.zeroCreate safeCap
+            SSlabGen = Array.zeroCreate safeCap
+            SShareFrac = Array.zeroCreate safeCap
+        }
+        t
+
+    let clearHandleSlot (tbl: HandleSlotTable) (idx: int) : unit =
+        if idx >= 0 && idx < tbl.Cap
+            && idx < tbl.HArenaId.Length && idx < tbl.HSlabIdx.Length
+            && idx < tbl.HGen.Length && idx < tbl.HPayloadOff.Length && idx < tbl.HPayloadLen.Length then
+            tbl.HArenaId.[idx] <- 0
+            tbl.HSlabIdx.[idx] <- 0
+            tbl.HGen.[idx] <- 0
+            tbl.HPayloadOff.[idx] <- 0
+            tbl.HPayloadLen.[idx] <- 0
+
+    let clearShareSlot (tbl: ShareSlotTable) (idx: int) : unit =
+        if idx >= 0 && idx < tbl.Cap
+            && idx < tbl.SArenaId.Length && idx < tbl.SShareSlot.Length && idx < tbl.STokenGen.Length
+            && idx < tbl.SSlabIdx.Length && idx < tbl.SSlabGen.Length && idx < tbl.SShareFrac.Length then
+            tbl.SArenaId.[idx] <- 0
+            tbl.SShareSlot.[idx] <- 0
+            tbl.STokenGen.[idx] <- 0
+            tbl.SSlabIdx.[idx] <- 0
+            tbl.SSlabGen.[idx] <- 0
+            tbl.SShareFrac.[idx] <- 0
+
+    let copyHandleSlot (src: HandleSlotTable) (srcIdx: int) (dst: HandleSlotTable) (dstIdx: int) : unit =
+        if srcIdx >= 0 && srcIdx < src.Cap && dstIdx >= 0 && dstIdx < dst.Cap
+            && srcIdx < src.HArenaId.Length && srcIdx < src.HSlabIdx.Length
+            && srcIdx < src.HGen.Length && srcIdx < src.HPayloadOff.Length && srcIdx < src.HPayloadLen.Length
+            && dstIdx < dst.HArenaId.Length && dstIdx < dst.HSlabIdx.Length
+            && dstIdx < dst.HGen.Length && dstIdx < dst.HPayloadOff.Length && dstIdx < dst.HPayloadLen.Length then
+            dst.HArenaId.[dstIdx] <- src.HArenaId.[srcIdx]
+            dst.HSlabIdx.[dstIdx] <- src.HSlabIdx.[srcIdx]
+            dst.HGen.[dstIdx] <- src.HGen.[srcIdx]
+            dst.HPayloadOff.[dstIdx] <- src.HPayloadOff.[srcIdx]
+            dst.HPayloadLen.[dstIdx] <- src.HPayloadLen.[srcIdx]
+
+    let moveShareSlot (src: ShareSlotTable) (srcIdx: int) (dst: ShareSlotTable) (dstIdx: int) : unit =
+        if srcIdx >= 0 && srcIdx < src.Cap && dstIdx >= 0 && dstIdx < dst.Cap
+            && srcIdx < src.SArenaId.Length && srcIdx < src.SShareSlot.Length && srcIdx < src.STokenGen.Length
+            && srcIdx < src.SSlabIdx.Length && srcIdx < src.SSlabGen.Length && srcIdx < src.SShareFrac.Length
+            && dstIdx < dst.SArenaId.Length && dstIdx < dst.SShareSlot.Length && dstIdx < dst.STokenGen.Length
+            && dstIdx < dst.SSlabIdx.Length && dstIdx < dst.SSlabGen.Length && dstIdx < dst.SShareFrac.Length then
+            dst.SArenaId.[dstIdx] <- src.SArenaId.[srcIdx]
+            dst.SShareSlot.[dstIdx] <- src.SShareSlot.[srcIdx]
+            dst.STokenGen.[dstIdx] <- src.STokenGen.[srcIdx]
+            dst.SSlabIdx.[dstIdx] <- src.SSlabIdx.[srcIdx]
+            dst.SSlabGen.[dstIdx] <- src.SSlabGen.[srcIdx]
+            dst.SShareFrac.[dstIdx] <- src.SShareFrac.[srcIdx]
+            clearShareSlot src srcIdx
+
+    let storeHandleIntoSlot (tbl: HandleSlotTable) (idx: int) (h: SlabHandle) : unit =
+        if idx >= 0 && idx < tbl.Cap
+            && idx < tbl.HArenaId.Length && idx < tbl.HSlabIdx.Length
+            && idx < tbl.HGen.Length && idx < tbl.HPayloadOff.Length && idx < tbl.HPayloadLen.Length then
+            tbl.HArenaId.[idx] <- h.ArenaId
+            tbl.HSlabIdx.[idx] <- h.SlabIdx
+            tbl.HGen.[idx] <- h.Generation
+            tbl.HPayloadOff.[idx] <- h.PayloadOffset
+            tbl.HPayloadLen.[idx] <- h.PayloadLen
+
+    let loadHandleFromSlot (tbl: HandleSlotTable) (idx: int) : SlabHandle =
+        if idx >= 0 && idx < tbl.Cap
+            && idx < tbl.HArenaId.Length && idx < tbl.HSlabIdx.Length
+            && idx < tbl.HGen.Length && idx < tbl.HPayloadOff.Length && idx < tbl.HPayloadLen.Length then
+            let aid = if tbl.HArenaId.[idx] < 0 then 0 else tbl.HArenaId.[idx]
+            let sIdx = if tbl.HSlabIdx.[idx] < 0 then 0 else tbl.HSlabIdx.[idx]
+            let gen = if tbl.HGen.[idx] < 0 then 0 else tbl.HGen.[idx]
+            let pOff = if tbl.HPayloadOff.[idx] < 0 then 0 else tbl.HPayloadOff.[idx]
+            let pLen = if tbl.HPayloadLen.[idx] < 0 then 0 else tbl.HPayloadLen.[idx]
+            let h : SlabHandle = { ArenaId = aid; SlabIdx = sIdx; Generation = gen; PayloadOffset = pOff; PayloadLen = pLen }
+            h
+        else
+            emptyHandle ()
+
+    let storeShareIntoSlot (tbl: ShareSlotTable) (idx: int) (s: BoylandShare) : unit =
+        if idx >= 0 && idx < tbl.Cap
+            && idx < tbl.SArenaId.Length && idx < tbl.SShareSlot.Length && idx < tbl.STokenGen.Length
+            && idx < tbl.SSlabIdx.Length && idx < tbl.SSlabGen.Length && idx < tbl.SShareFrac.Length then
+            tbl.SArenaId.[idx] <- s.ArenaId
+            tbl.SShareSlot.[idx] <- s.ShareSlot
+            tbl.STokenGen.[idx] <- s.TokenGen
+            tbl.SSlabIdx.[idx] <- s.SlabIdx
+            tbl.SSlabGen.[idx] <- s.SlabGen
+            tbl.SShareFrac.[idx] <- s.ShareFrac
+
+    let loadShareFromSlot (tbl: ShareSlotTable) (idx: int) : BoylandShare =
+        if idx >= 0 && idx < tbl.Cap
+            && idx < tbl.SArenaId.Length && idx < tbl.SShareSlot.Length && idx < tbl.STokenGen.Length
+            && idx < tbl.SSlabIdx.Length && idx < tbl.SSlabGen.Length && idx < tbl.SShareFrac.Length then
+            let aid = if tbl.SArenaId.[idx] < 0 then 0 else tbl.SArenaId.[idx]
+            let slot = if tbl.SShareSlot.[idx] < 0 then 0 else tbl.SShareSlot.[idx]
+            let tgen = if tbl.STokenGen.[idx] < 0 then 0 else tbl.STokenGen.[idx]
+            let sIdx = if tbl.SSlabIdx.[idx] < 0 then 0 else tbl.SSlabIdx.[idx]
+            let sGen = if tbl.SSlabGen.[idx] < 0 then 0 else tbl.SSlabGen.[idx]
+            let rawF = tbl.SShareFrac.[idx]
+            let sf = if rawF < 0 || rawF >= FRAC_FULL then 0 else rawF
+            let sh : BoylandShare = { ArenaId = aid; ShareSlot = slot; TokenGen = tgen; SlabIdx = sIdx; SlabGen = sGen; ShareFrac = sf }
+            sh
+        else
+            emptyShare ()
+
+    let handleSlotSlabIdx (tbl: HandleSlotTable) (idx: int) : int =
+        ensure (fun r -> 0 <= r)
+        if idx >= 0 && idx < tbl.Cap && idx < tbl.HSlabIdx.Length && tbl.HSlabIdx.[idx] >= 0 then tbl.HSlabIdx.[idx] else 0
+
+    let handleSlotGeneration (tbl: HandleSlotTable) (idx: int) : int =
+        ensure (fun r -> 0 <= r)
+        if idx >= 0 && idx < tbl.Cap && idx < tbl.HGen.Length && tbl.HGen.[idx] >= 0 then tbl.HGen.[idx] else 0
+
+    let handleSlotPayloadLen (tbl: HandleSlotTable) (idx: int) : int =
+        ensure (fun r -> 0 <= r)
+        if idx >= 0 && idx < tbl.Cap && idx < tbl.HPayloadLen.Length && tbl.HPayloadLen.[idx] >= 0 then tbl.HPayloadLen.[idx] else 0
+
+    let shareSlotSlabIdx (tbl: ShareSlotTable) (idx: int) : int =
+        ensure (fun r -> 0 <= r)
+        if idx >= 0 && idx < tbl.Cap && idx < tbl.SSlabIdx.Length && tbl.SSlabIdx.[idx] >= 0 then tbl.SSlabIdx.[idx] else 0
+
+    let readMeta (arena: SharedObjectArenaState) (idx: int) : int =
+        ensure (fun r -> 0 <= r)
+        if idx >= 0 && idx < arena.Meta.Length && arena.Meta.[idx] >= 0 then arena.Meta.[idx] else 0
+
+    let arenaId (arena: SharedObjectArenaState) : int =
+        ensure (fun r -> 1 <= r)
+        arena.ArenaId
+
+    let slabCapacity (arena: SharedObjectArenaState) : int =
+        ensure (fun r -> 1 <= r && r <= RELAY_MAX_SLABS)
+        arena.SlabCap
+
+    let freeSlabCount (arena: SharedObjectArenaState) : int =
+        ensure (fun r -> 0 <= r)
+        readMeta arena META_SLAB_FREE_TOP
+
+    let freeShareCount (arena: SharedObjectArenaState) : int =
+        ensure (fun r -> 0 <= r)
+        readMeta arena META_SHARE_FREE_TOP
+
+    let slabSlotStride (arena: SharedObjectArenaState) : int =
+        ensure (fun r -> 1 <= r)
+        arena.Slabs.SlotStride
+
+    let canPublishNextSequence (arena: SharedObjectArenaState) : bool =
+        readMeta arena META_TOTAL_PUBLISHED < RELAY_MAX_SEQ && readMeta arena META_NEXT_GEN < RELAY_MAX_SEQ
+
+    let handleArenaId (h: SlabHandle) : int =
+        ensure (fun r -> 0 <= r)
+        h.ArenaId
+
+    let handleSlabIdx (h: SlabHandle) : int =
+        ensure (fun r -> 0 <= r)
+        h.SlabIdx
+
+    let handleGeneration (h: SlabHandle) : int =
+        ensure (fun r -> 0 <= r)
+        h.Generation
+
+    let handlePayloadLen (h: SlabHandle) : int =
+        ensure (fun r -> 0 <= r)
+        h.PayloadLen
+
+    let isValidHandleToken (h: SlabHandle) : bool = h.ArenaId > 0 && h.Generation > 0
+
+    let shareArenaId (s: BoylandShare) : int =
+        ensure (fun r -> 0 <= r)
+        s.ArenaId
+
+    let shareSlabIdx (s: BoylandShare) : int =
+        ensure (fun r -> 0 <= r)
+        s.SlabIdx
+
+    let shareSlabGen (s: BoylandShare) : int =
+        ensure (fun r -> 0 <= r)
+        s.SlabGen
+
+    let shareFrac (s: BoylandShare) : int =
+        ensure (fun r -> 0 <= r && r < FRAC_FULL)
+        s.ShareFrac
+
+    let shareSlot (s: BoylandShare) : int =
+        ensure (fun r -> 0 <= r)
+        s.ShareSlot
+
+    let isValidShareToken (s: BoylandShare) : bool =
+        s.ArenaId > 0 && s.TokenGen > 0 && s.SlabGen > 0 && s.ShareFrac > 0 && s.ShareFrac < FRAC_FULL
+
+    /// Creates a bounded ring-of-Arenas slab store stamped with an explicit validated incarnation ID
+    /// (`1 <= arenaId <= MAX_ARENA_INCARNATION`, rejecting out-of-range IDs cleanly with InvalidConfig)
+    /// and O(1) free-list stacks for slabs and shares (B1: zero unsynchronized global state).
+    let createArenaWithId (arenaIdVal: int) (slabCap: int) (slotStride: int) (shareCap: int) : Result<SharedObjectArenaState, RelayError> =
+        if arenaIdVal < 1 || arenaIdVal > MAX_ARENA_INCARNATION then
+            Error InvalidConfig
+        elif slabCap < 1 || slabCap > RELAY_MAX_SLABS then
+            Error InvalidConfig
+        elif slotStride < 1 || slotStride > RELAY_MAX_SLAB_BYTES then
+            Error InvalidConfig
+        elif shareCap < 1 || shareCap > RELAY_MAX_TOTAL_SHARES then
+            Error InvalidConfig
+        else
+            let poolLen = slabCap * slotStride
+            let slabFree = Array.zeroCreate slabCap
+            let mutable i = 0
+            while i < slabCap do
+                invariant (0 <= i && i <= slabCap)
+                decreases (slabCap - i)
+                slabFree.[i] <- slabCap - 1 - i
+                i <- i + 1
+            let shareFree = Array.zeroCreate shareCap
+            let mutable j = 0
+            while j < shareCap do
+                invariant (0 <= j && j <= shareCap)
+                decreases (shareCap - j)
+                shareFree.[j] <- shareCap - 1 - j
+                j <- j + 1
+            let slabs : SlabStore = {
+                SlabCapacity = slabCap
+                SlotStride = slotStride
+                PayloadPool = Array.zeroCreate poolLen
+                SlabState = Array.zeroCreate slabCap
+                SlabGen = Array.zeroCreate slabCap
+                SlabOwnerRem = Array.zeroCreate slabCap
+                SlabShareSum = Array.zeroCreate slabCap
+                SlabShareCnt = Array.zeroCreate slabCap
+                SlabPubUnpinned = Array.zeroCreate slabCap
+                SlabPayloadLen = Array.zeroCreate slabCap
+                SlabTrackAlias = Array.zeroCreate slabCap
+                SlabGroupId = Array.zeroCreate slabCap
+                SlabSubgroupId = Array.zeroCreate slabCap
+                SlabObjectId = Array.zeroCreate slabCap
+                SlabPubPriority = Array.zeroCreate slabCap
+                SlabFreeStack = slabFree
+            }
+            let shares : ShareStore = {
+                ShareCapacity = shareCap
+                ShareActive = Array.zeroCreate shareCap
+                ShareTokenGen = Array.zeroCreate shareCap
+                ShareSlabIdx = Array.zeroCreate shareCap
+                ShareSlabGen = Array.zeroCreate shareCap
+                ShareFracCol = Array.zeroCreate shareCap
+                ShareFreeStack = shareFree
+            }
+            let metaArr = Array.zeroCreate ARENA_META_LEN
+            metaArr.[META_SLAB_FREE_TOP] <- slabCap
+            metaArr.[META_SHARE_FREE_TOP] <- shareCap
+            metaArr.[META_LIVE_SLABS] <- 0
+            metaArr.[META_LIVE_SHARES] <- 0
+            metaArr.[META_PEAK_LIVE_SLABS] <- 0
+            metaArr.[META_INGRESS_WRITES] <- 0
+            metaArr.[META_TOTAL_BYTES_COPIED] <- 0
+            metaArr.[META_TOTAL_PUBLISHED] <- 0
+            metaArr.[META_TOTAL_RECLAIMED] <- 0
+            metaArr.[META_NEXT_GEN] <- 1
+            let st : SharedObjectArenaState = {
+                ArenaId = arenaIdVal
+                Slabs = slabs
+                Shares = shares
+                SlabCap = slabCap
+                ShareCap = shareCap
+                Meta = metaArr
+            }
+            Ok st
+
+    /// Creates a bounded SharedObjectArena using a serialized monotonic ArenaIdAllocator (B1).
+    /// Validates config before advancing the allocator and fails closed with ArenaExhausted at ceiling.
+    let createArenaFromAllocator
+        (alloc: ArenaIdAllocator)
+        (slabCap: int)
+        (slotStride: int)
+        (shareCap: int) : Result<SharedObjectArenaState * ArenaIdAllocator, RelayError> =
+        if slabCap < 1 || slabCap > RELAY_MAX_SLABS || slotStride < 1 || slotStride > RELAY_MAX_SLAB_BYTES || shareCap < 1 || shareCap > RELAY_MAX_TOTAL_SHARES then
+            Error InvalidConfig
+        else
+            match allocArenaId alloc with
+            | Error e -> Error e
+            | Ok (aid, nextAlloc) ->
+                match createArenaWithId aid slabCap slotStride shareCap with
+                | Error e -> Error e
+                | Ok st -> Ok (st, nextAlloc)
+
+    /// Zero-alloc in-place publisher ingress: copies object payload ONCE into a free Arena slab,
+    /// writes the sealed handle into `dst.[dstIdx]`, and returns `slabIdx >= 0` (or `< 0` error code).
+    let publishIntoHandleSlot
+        (arena: SharedObjectArenaState)
+        (dst: HandleSlotTable)
+        (dstIdx: int)
+        (trackAlias: int)
+        (groupId: int)
+        (subgroupId: int)
+        (objectId: int)
+        (pubPriority: int)
+        (src: ReadOnlyView<int>)
+        (srcOff: int)
+        (srcLen: int) : int =
+        let stride = arena.Slabs.SlotStride
+        let srcTotal = View.length src
+        if arena.Meta.Length < ARENA_META_LEN then
+            RC_ERR_ARENA_EXHAUSTED
+        elif dstIdx < 0 || dstIdx >= dst.Cap
+            || dstIdx >= dst.HArenaId.Length || dstIdx >= dst.HSlabIdx.Length
+            || dstIdx >= dst.HGen.Length || dstIdx >= dst.HPayloadOff.Length || dstIdx >= dst.HPayloadLen.Length then
+            RC_ERR_INVALID_SLAB_HANDLE
+        elif srcOff < 0 || srcLen < 0 || srcOff > srcTotal || srcLen > srcTotal - srcOff then
+            RC_ERR_BOUNDS
+        elif srcLen > stride then
+            RC_ERR_PAYLOAD_TOO_LARGE
+        else
+            let slabFreeTop = arena.Meta.[META_SLAB_FREE_TOP]
+            let liveSlabs = arena.Meta.[META_LIVE_SLABS]
+            let totalPub = arena.Meta.[META_TOTAL_PUBLISHED]
+            let curGen = arena.Meta.[META_NEXT_GEN]
+            if slabFreeTop <= 0 || liveSlabs >= arena.SlabCap || totalPub >= RELAY_MAX_SEQ || curGen >= RELAY_MAX_SEQ || curGen < 1 then
+                RC_ERR_ARENA_EXHAUSTED
+            else
+                let nextFreeTop = slabFreeTop - 1
+                if nextFreeTop < 0 || nextFreeTop >= arena.Slabs.SlabFreeStack.Length then
+                    RC_ERR_ARENA_EXHAUSTED
+                else
+                    let slabIdx = arena.Slabs.SlabFreeStack.[nextFreeTop]
+                    if slabIdx < 0 || slabIdx >= arena.SlabCap
+                        || slabIdx >= arena.Slabs.SlabState.Length
+                        || slabIdx >= arena.Slabs.SlabGen.Length
+                        || slabIdx >= arena.Slabs.SlabOwnerRem.Length
+                        || slabIdx >= arena.Slabs.SlabShareSum.Length
+                        || slabIdx >= arena.Slabs.SlabShareCnt.Length
+                        || slabIdx >= arena.Slabs.SlabPubUnpinned.Length
+                        || slabIdx >= arena.Slabs.SlabPayloadLen.Length
+                        || slabIdx >= arena.Slabs.SlabTrackAlias.Length
+                        || slabIdx >= arena.Slabs.SlabGroupId.Length
+                        || slabIdx >= arena.Slabs.SlabSubgroupId.Length
+                        || slabIdx >= arena.Slabs.SlabObjectId.Length
+                        || slabIdx >= arena.Slabs.SlabPubPriority.Length then
+                        RC_ERR_ARENA_EXHAUSTED
+                    elif arena.Slabs.SlabState.[slabIdx] <> SLAB_FREE then
+                        RC_ERR_ARENA_EXHAUSTED
+                    else
+                        let baseOff = slabIdx * stride
+                        if baseOff < 0 || baseOff > arena.Slabs.PayloadPool.Length || srcLen > arena.Slabs.PayloadPool.Length - baseOff then
+                            RC_ERR_PAYLOAD_TOO_LARGE
+                        else
+                            let mutable bi = 0
+                            while bi < srcLen do
+                                invariant (0 <= bi && bi <= srcLen)
+                                decreases (srcLen - bi)
+                                arena.Slabs.PayloadPool.[baseOff + bi] <- src.[srcOff + bi] &&& 0xFF
+                                bi <- bi + 1
+                            arena.Slabs.SlabState.[slabIdx] <- SLAB_LIVE
+                            arena.Slabs.SlabGen.[slabIdx] <- curGen
+                            arena.Slabs.SlabOwnerRem.[slabIdx] <- FRAC_FULL
+                            arena.Slabs.SlabShareSum.[slabIdx] <- 0
+                            arena.Slabs.SlabShareCnt.[slabIdx] <- 0
+                            arena.Slabs.SlabPubUnpinned.[slabIdx] <- 0
+                            arena.Slabs.SlabPayloadLen.[slabIdx] <- srcLen
+                            arena.Slabs.SlabTrackAlias.[slabIdx] <- trackAlias
+                            arena.Slabs.SlabGroupId.[slabIdx] <- groupId
+                            arena.Slabs.SlabSubgroupId.[slabIdx] <- subgroupId
+                            arena.Slabs.SlabObjectId.[slabIdx] <- objectId
+                            arena.Slabs.SlabPubPriority.[slabIdx] <- pubPriority
+                            let nextLive = liveSlabs + 1
+                            let curPeak = arena.Meta.[META_PEAK_LIVE_SLABS]
+                            let nextPeak = if nextLive > curPeak then nextLive else curPeak
+                            arena.Meta.[META_SLAB_FREE_TOP] <- nextFreeTop
+                            arena.Meta.[META_LIVE_SLABS] <- nextLive
+                            arena.Meta.[META_PEAK_LIVE_SLABS] <- nextPeak
+                            arena.Meta.[META_INGRESS_WRITES] <- arena.Meta.[META_INGRESS_WRITES] + 1
+                            arena.Meta.[META_TOTAL_BYTES_COPIED] <- arena.Meta.[META_TOTAL_BYTES_COPIED] + bi
+                            arena.Meta.[META_TOTAL_PUBLISHED] <- totalPub + 1
+                            arena.Meta.[META_NEXT_GEN] <- curGen + 1
+                            dst.HArenaId.[dstIdx] <- arena.ArenaId
+                            dst.HSlabIdx.[dstIdx] <- slabIdx
+                            dst.HGen.[dstIdx] <- curGen
+                            dst.HPayloadOff.[dstIdx] <- baseOff
+                            dst.HPayloadLen.[dstIdx] <- srcLen
+                            slabIdx
+
+    /// Publisher ingress: copies object payload ONCE into a free Arena slab (O(1) slab pop).
+    /// Measures exact bytes copied at the single copy loop; zero SharedObjectArenaState allocation.
+    let publishObjectOnce
+        (arena: SharedObjectArenaState)
+        (meta: RelayObjectMeta)
+        (src: ReadOnlyView<int>)
+        (srcOff: int)
+        (srcLen: int) : Result<SlabHandle * SharedObjectArenaState, RelayError> =
+        let stride = arena.Slabs.SlotStride
+        let srcTotal = View.length src
+        if arena.Meta.Length < ARENA_META_LEN then
+            Error ArenaExhausted
+        elif srcOff < 0 || srcLen < 0 || srcOff > srcTotal || srcLen > srcTotal - srcOff then
+            Error (RelayMoqError (MoqCursorFaulted FaultKind.FaultBoundsExceeded))
+        elif srcLen > stride then
+            Error PayloadTooLarge
+        else
+            let slabFreeTop = arena.Meta.[META_SLAB_FREE_TOP]
+            let liveSlabs = arena.Meta.[META_LIVE_SLABS]
+            let totalPub = arena.Meta.[META_TOTAL_PUBLISHED]
+            let gen = arena.Meta.[META_NEXT_GEN]
+            if slabFreeTop <= 0 || liveSlabs >= arena.SlabCap || totalPub >= RELAY_MAX_SEQ || gen >= RELAY_MAX_SEQ || gen < 1 then
+                Error ArenaExhausted
+            else
+                let nextFreeTop = slabFreeTop - 1
+                if nextFreeTop < 0 || nextFreeTop >= arena.Slabs.SlabFreeStack.Length then
+                    Error ArenaExhausted
+                else
+                    let slabIdx = arena.Slabs.SlabFreeStack.[nextFreeTop]
+                    if slabIdx < 0 || slabIdx >= arena.SlabCap
+                        || slabIdx >= arena.Slabs.SlabState.Length
+                        || slabIdx >= arena.Slabs.SlabGen.Length
+                        || slabIdx >= arena.Slabs.SlabOwnerRem.Length
+                        || slabIdx >= arena.Slabs.SlabShareSum.Length
+                        || slabIdx >= arena.Slabs.SlabShareCnt.Length
+                        || slabIdx >= arena.Slabs.SlabPubUnpinned.Length
+                        || slabIdx >= arena.Slabs.SlabPayloadLen.Length
+                        || slabIdx >= arena.Slabs.SlabTrackAlias.Length
+                        || slabIdx >= arena.Slabs.SlabGroupId.Length
+                        || slabIdx >= arena.Slabs.SlabSubgroupId.Length
+                        || slabIdx >= arena.Slabs.SlabObjectId.Length
+                        || slabIdx >= arena.Slabs.SlabPubPriority.Length then
+                        Error ArenaExhausted
+                    elif arena.Slabs.SlabState.[slabIdx] <> SLAB_FREE then
+                        Error ArenaExhausted
+                    else
+                        let baseOff = slabIdx * stride
+                        if baseOff < 0 || baseOff > arena.Slabs.PayloadPool.Length || srcLen > arena.Slabs.PayloadPool.Length - baseOff then
+                            Error PayloadTooLarge
+                        else
+                            let mutable bi = 0
+                            while bi < srcLen do
+                                invariant (0 <= bi && bi <= srcLen)
+                                decreases (srcLen - bi)
+                                arena.Slabs.PayloadPool.[baseOff + bi] <- src.[srcOff + bi] &&& 0xFF
+                                bi <- bi + 1
+                            arena.Slabs.SlabState.[slabIdx] <- SLAB_LIVE
+                            arena.Slabs.SlabGen.[slabIdx] <- gen
+                            arena.Slabs.SlabOwnerRem.[slabIdx] <- FRAC_FULL
+                            arena.Slabs.SlabShareSum.[slabIdx] <- 0
+                            arena.Slabs.SlabShareCnt.[slabIdx] <- 0
+                            arena.Slabs.SlabPubUnpinned.[slabIdx] <- 0
+                            arena.Slabs.SlabPayloadLen.[slabIdx] <- srcLen
+                            arena.Slabs.SlabTrackAlias.[slabIdx] <- meta.TrackAlias
+                            arena.Slabs.SlabGroupId.[slabIdx] <- meta.GroupId
+                            arena.Slabs.SlabSubgroupId.[slabIdx] <- meta.SubgroupId
+                            arena.Slabs.SlabObjectId.[slabIdx] <- meta.ObjectId
+                            arena.Slabs.SlabPubPriority.[slabIdx] <- meta.PublisherPriority
+                            let nextLive = liveSlabs + 1
+                            let curPeak = arena.Meta.[META_PEAK_LIVE_SLABS]
+                            let nextPeak = if nextLive > curPeak then nextLive else curPeak
+                            arena.Meta.[META_SLAB_FREE_TOP] <- nextFreeTop
+                            arena.Meta.[META_LIVE_SLABS] <- nextLive
+                            arena.Meta.[META_PEAK_LIVE_SLABS] <- nextPeak
+                            arena.Meta.[META_INGRESS_WRITES] <- arena.Meta.[META_INGRESS_WRITES] + 1
+                            arena.Meta.[META_TOTAL_BYTES_COPIED] <- arena.Meta.[META_TOTAL_BYTES_COPIED] + bi
+                            arena.Meta.[META_TOTAL_PUBLISHED] <- totalPub + 1
+                            arena.Meta.[META_NEXT_GEN] <- gen + 1
+                            let handle : SlabHandle = {
+                                ArenaId = arena.ArenaId
+                                SlabIdx = slabIdx
+                                Generation = gen
+                                PayloadOffset = baseOff
+                                PayloadLen = srcLen
+                            }
+                            Ok (handle, arena)
+
+    /// Zero-alloc in-place Boyland fractional share split from sealed HandleSlotTable -> ShareSlotTable.
+    /// Runs the exact same direct array-bound ProofKernel helpers (B3) with zero heap allocation.
+    let splitHandleSlotToShareSlot
+        (arena: SharedObjectArenaState)
+        (handles: HandleSlotTable)
+        (hIdx: int)
+        (frac: int)
+        (dstShares: ShareSlotTable)
+        (dstIdx: int) : int =
+        if arena.Meta.Length < ARENA_META_LEN then
+            RC_ERR_SHARE_CONSERVATION
+        elif hIdx < 0 || hIdx >= handles.Cap
+            || hIdx >= handles.HArenaId.Length || hIdx >= handles.HSlabIdx.Length || hIdx >= handles.HGen.Length then
+            RC_ERR_INVALID_SLAB_HANDLE
+        elif dstIdx < 0 || dstIdx >= dstShares.Cap
+            || dstIdx >= dstShares.SArenaId.Length || dstIdx >= dstShares.SShareSlot.Length
+            || dstIdx >= dstShares.STokenGen.Length || dstIdx >= dstShares.SSlabIdx.Length
+            || dstIdx >= dstShares.SSlabGen.Length || dstIdx >= dstShares.SShareFrac.Length then
+            RC_ERR_INVALID_SHARE_TOKEN
+        else
+            let hAid = handles.HArenaId.[hIdx]
+            let s = handles.HSlabIdx.[hIdx]
+            let hGen = handles.HGen.[hIdx]
+            let shareFreeTop = arena.Meta.[META_SHARE_FREE_TOP]
+            let liveShares = arena.Meta.[META_LIVE_SHARES]
+            if hGen <= 0 || hAid <= 0 then
+                RC_ERR_INVALID_SLAB_HANDLE
+            elif hAid <> arena.ArenaId then
+                RC_ERR_STALE_ARENA
+            elif s < 0 || s >= arena.SlabCap
+                || s >= arena.Slabs.SlabState.Length
+                || s >= arena.Slabs.SlabGen.Length
+                || s >= arena.Slabs.SlabOwnerRem.Length
+                || s >= arena.Slabs.SlabShareSum.Length
+                || s >= arena.Slabs.SlabShareCnt.Length
+                || s >= arena.Slabs.SlabPubUnpinned.Length then
+                RC_ERR_INVALID_SLAB_HANDLE
+            elif arena.Slabs.SlabState.[s] <> SLAB_LIVE || arena.Slabs.SlabGen.[s] <> hGen then
+                RC_ERR_STALE_GENERATION
+            elif arena.Slabs.SlabPubUnpinned.[s] = 1 then
+                RC_ERR_PUBLISHER_UNPINNED
+            elif frac <= 0 || frac >= FRAC_FULL then
+                RC_ERR_INVALID_SHARE_TOKEN
+            elif shareFreeTop <= 0 || liveShares >= arena.ShareCap then
+                RC_ERR_SHARE_TABLE_EXHAUSTED
+            else
+                let ownerRem = arena.Slabs.SlabOwnerRem.[s]
+                let activeSum = arena.Slabs.SlabShareSum.[s]
+                let activeCnt = arena.Slabs.SlabShareCnt.[s]
+                if ownerRem < 1 || activeSum < 0 || activeSum >= FRAC_FULL || ownerRem + activeSum <> FRAC_FULL then
+                    RC_ERR_SHARE_CONSERVATION
+                elif (activeCnt = 0 && activeSum <> 0) || (activeCnt > 0 && activeSum < activeCnt) then
+                    RC_ERR_SHARE_CONSERVATION
+                elif frac >= ownerRem || activeCnt < 0 || activeCnt >= RELAY_MAX_SHARES_PER_SLAB then
+                    RC_ERR_SHARE_CONSERVATION
+                else
+                    let nextShareFreeTop = shareFreeTop - 1
+                    if nextShareFreeTop < 0 || nextShareFreeTop >= arena.Shares.ShareFreeStack.Length then
+                        RC_ERR_SHARE_TABLE_EXHAUSTED
+                    else
+                        let slot = arena.Shares.ShareFreeStack.[nextShareFreeTop]
+                        if slot < 0 || slot >= arena.ShareCap
+                            || slot >= arena.Shares.ShareActive.Length
+                            || slot >= arena.Shares.ShareTokenGen.Length
+                            || slot >= arena.Shares.ShareSlabIdx.Length
+                            || slot >= arena.Shares.ShareSlabGen.Length
+                            || slot >= arena.Shares.ShareFracCol.Length then
+                            RC_ERR_SHARE_TABLE_EXHAUSTED
+                        else
+                            let nextTokGen = arena.Shares.ShareTokenGen.[slot] + 1
+                            let nOwn = ownerRem - frac
+                            let nSum = activeSum + frac
+                            if nextTokGen <= 0 then
+                                RC_ERR_SHARE_TABLE_EXHAUSTED
+                            elif nOwn < 1 || nOwn >= 1048576 || nSum < 1 || nSum >= 1048576 || nOwn + nSum <> 1048576 then
+                                RC_ERR_SHARE_CONSERVATION
+                            elif liveShares < 0 || liveShares >= RELAY_MAX_TOTAL_SHARES || shareFreeTop + liveShares <> arena.ShareCap then
+                                RC_ERR_SHARE_CONSERVATION
+                            else
+                                let _ = writeSlabCol arena.Slabs.SlabOwnerRem s nOwn
+                                let _ = writeSlabCol arena.Slabs.SlabShareSum s nSum
+                                let _ = writeSlabCol arena.Slabs.SlabShareCnt s (activeCnt + 1)
+                                let _ = writeShareSlotActive arena.Shares.ShareActive slot SHARE_ACTIVE
+                                let _ = writeShareSlotFrac arena.Shares.ShareFracCol slot frac
+                                arena.Shares.ShareTokenGen.[slot] <- nextTokGen
+                                arena.Shares.ShareSlabIdx.[slot] <- s
+                                arena.Shares.ShareSlabGen.[slot] <- hGen
+                                arena.Meta.[META_SHARE_FREE_TOP] <- nextShareFreeTop
+                                arena.Meta.[META_LIVE_SHARES] <- liveShares + 1
+                                dstShares.SArenaId.[dstIdx] <- arena.ArenaId
+                                dstShares.SShareSlot.[dstIdx] <- slot
+                                dstShares.STokenGen.[dstIdx] <- nextTokGen
+                                dstShares.SSlabIdx.[dstIdx] <- s
+                                dstShares.SSlabGen.[dstIdx] <- hGen
+                                dstShares.SShareFrac.[dstIdx] <- frac
+                                slot
+
+    /// Splits a sealed read-only BoylandShare from a live slab in O(1) with ZERO payload copies.
+    /// Validates arena incarnation before any mutation, forbids FRAC_FULL read shares (0 < frac < FRAC_FULL),
+    /// strictly preserves OwnerRemaining >= 1, and commits via ProofKernel-verified commitSplitShare.
+    let splitReadShare
+        (arena: SharedObjectArenaState)
+        (handle: SlabHandle)
+        (frac: int) : Result<BoylandShare * SharedObjectArenaState, RelayError> =
+        let s = handle.SlabIdx
+        if arena.Meta.Length < ARENA_META_LEN then
+            Error ShareConservationViolation
+        elif handle.Generation <= 0 || handle.ArenaId <= 0 then
+            Error InvalidSlabHandle
+        elif handle.ArenaId <> arena.ArenaId then
+            Error StaleArena
+        elif s < 0 || s >= arena.SlabCap
+            || s >= arena.Slabs.SlabState.Length
+            || s >= arena.Slabs.SlabGen.Length
+            || s >= arena.Slabs.SlabOwnerRem.Length
+            || s >= arena.Slabs.SlabShareSum.Length
+            || s >= arena.Slabs.SlabShareCnt.Length
+            || s >= arena.Slabs.SlabPubUnpinned.Length then
+            Error InvalidSlabHandle
+        elif arena.Slabs.SlabState.[s] <> SLAB_LIVE || arena.Slabs.SlabGen.[s] <> handle.Generation then
+            Error StaleGeneration
+        elif arena.Slabs.SlabPubUnpinned.[s] = 1 then
+            Error PublisherAlreadyUnpinned
+        elif frac <= 0 || frac >= FRAC_FULL then
+            Error InvalidShareToken
+        else
+            let shareFreeTop = arena.Meta.[META_SHARE_FREE_TOP]
+            let liveShares = arena.Meta.[META_LIVE_SHARES]
+            if shareFreeTop <= 0 || liveShares >= arena.ShareCap then
+                Error ShareTableExhausted
+            else
+                let ownerRem = arena.Slabs.SlabOwnerRem.[s]
+                let activeSum = arena.Slabs.SlabShareSum.[s]
+                let activeCnt = arena.Slabs.SlabShareCnt.[s]
+                if ownerRem < 1 || activeSum < 0 || activeSum >= FRAC_FULL || ownerRem <> FRAC_FULL - activeSum || ownerRem + activeSum <> FRAC_FULL then
+                    Error ShareConservationViolation
+                elif (activeCnt = 0 && activeSum <> 0) || (activeCnt > 0 && activeSum < activeCnt) then
+                    Error ShareConservationViolation
+                elif frac >= ownerRem || activeCnt < 0 || activeCnt >= RELAY_MAX_SHARES_PER_SLAB then
+                    Error ShareConservationViolation
+                else
+                    let nextShareFreeTop = shareFreeTop - 1
+                    if nextShareFreeTop < 0 || nextShareFreeTop >= arena.Shares.ShareFreeStack.Length then
+                        Error ShareTableExhausted
+                    else
+                        let slot = arena.Shares.ShareFreeStack.[nextShareFreeTop]
+                        if slot < 0 || slot >= arena.ShareCap
+                            || slot >= arena.Shares.ShareActive.Length
+                            || slot >= arena.Shares.ShareTokenGen.Length
+                            || slot >= arena.Shares.ShareSlabIdx.Length
+                            || slot >= arena.Shares.ShareSlabGen.Length
+                            || slot >= arena.Shares.ShareFracCol.Length then
+                            Error ShareTableExhausted
+                        else
+                            let nextTokGen = arena.Shares.ShareTokenGen.[slot] + 1
+                            let nOwn = ownerRem - frac
+                            let nSum = activeSum + frac
+                            if nextTokGen <= 0 then
+                                Error ShareTableExhausted
+                            elif nOwn < 1 || nOwn >= 1048576 then
+                                Error ShareConservationViolation
+                            elif nSum < 1 || nSum >= 1048576 then
+                                Error ShareConservationViolation
+                            elif nOwn + nSum <> 1048576 then
+                                Error ShareConservationViolation
+                            elif frac < 1 || frac >= 1048576 then
+                                Error ShareConservationViolation
+                            elif activeCnt < 0 || activeCnt >= RELAY_MAX_SHARES_PER_SLAB then
+                                Error ShareConservationViolation
+                            elif liveShares < 0 || liveShares >= RELAY_MAX_TOTAL_SHARES || shareFreeTop < 1 then
+                                Error ShareConservationViolation
+                            elif shareFreeTop + liveShares <> arena.ShareCap then
+                                Error ShareConservationViolation
+                            else
+                                let rcpt =
+                                    commitSplitShare
+                                        arena.Slabs.SlabOwnerRem arena.Slabs.SlabShareSum arena.Slabs.SlabShareCnt
+                                        arena.Shares.ShareActive arena.Shares.ShareFracCol
+                                        s slot
+                                        activeCnt frac nOwn nSum
+                                        liveShares shareFreeTop arena.ShareCap
+                                arena.Shares.ShareTokenGen.[slot] <- nextTokGen
+                                arena.Shares.ShareSlabIdx.[slot] <- s
+                                arena.Shares.ShareSlabGen.[slot] <- handle.Generation
+                                arena.Meta.[META_SHARE_FREE_TOP] <- rcpt.NextShareFreeTop
+                                arena.Meta.[META_LIVE_SHARES] <- rcpt.NextLiveShares
+                                let share : BoylandShare = {
+                                    ArenaId = arena.ArenaId
+                                    ShareSlot = slot
+                                    TokenGen = nextTokGen
+                                    SlabIdx = s
+                                    SlabGen = handle.Generation
+                                    ShareFrac = frac
+                                }
+                                Ok (share, arena)
+
+    /// Zero-copy read validated against arena incarnation, (SlabIdx, Generation), and active BoylandShare slot.
+    /// Returns ONLY on Ok a bounded ReadOnlyView<int> strictly sliced to [slabOff .. slabOff + len - 1]
+    /// (length = len; callers can NEVER access bytes outside their own validated slab or on Error).
+    let readSharedPayload
+        (arena: SharedObjectArenaState)
+        (share: BoylandShare) : Result<SharedPayloadSpan * ReadOnlyView<int>, RelayError> =
+        let s = share.SlabIdx
+        let slot = share.ShareSlot
+        if share.TokenGen <= 0 || share.SlabGen <= 0 || share.ShareFrac <= 0 || share.ShareFrac >= FRAC_FULL || share.ArenaId <= 0 then
+            Error InvalidShareToken
+        elif share.ArenaId <> arena.ArenaId then
+            Error StaleArena
+        elif s < 0 || s >= arena.SlabCap || s >= RELAY_MAX_SLABS
+            || s >= arena.Slabs.SlabState.Length
+            || s >= arena.Slabs.SlabGen.Length
+            || s >= arena.Slabs.SlabPayloadLen.Length
+            || s >= arena.Slabs.SlabTrackAlias.Length
+            || s >= arena.Slabs.SlabGroupId.Length
+            || s >= arena.Slabs.SlabSubgroupId.Length
+            || s >= arena.Slabs.SlabObjectId.Length
+            || s >= arena.Slabs.SlabPubPriority.Length then
+            Error InvalidShareToken
+        elif arena.Slabs.SlabState.[s] <> SLAB_LIVE || arena.Slabs.SlabGen.[s] <> share.SlabGen then
+            Error StaleGeneration
+        elif slot < 0 || slot >= arena.ShareCap
+            || slot >= arena.Shares.ShareActive.Length
+            || slot >= arena.Shares.ShareTokenGen.Length
+            || slot >= arena.Shares.ShareSlabIdx.Length
+            || slot >= arena.Shares.ShareSlabGen.Length
+            || slot >= arena.Shares.ShareFracCol.Length then
+            Error InvalidShareToken
+        elif arena.Shares.ShareActive.[slot] <> SHARE_ACTIVE
+            || arena.Shares.ShareTokenGen.[slot] <> share.TokenGen
+            || arena.Shares.ShareSlabIdx.[slot] <> s
+            || arena.Shares.ShareSlabGen.[slot] <> share.SlabGen
+            || arena.Shares.ShareFracCol.[slot] <> share.ShareFrac then
+            Error StaleGeneration
+        else
+            let stride = arena.Slabs.SlotStride
+            let off = s * stride
+            let len = arena.Slabs.SlabPayloadLen.[s]
+            let alias = arena.Slabs.SlabTrackAlias.[s]
+            let gid = arena.Slabs.SlabGroupId.[s]
+            let sgid = arena.Slabs.SlabSubgroupId.[s]
+            let oid = arena.Slabs.SlabObjectId.[s]
+            let prio = arena.Slabs.SlabPubPriority.[s]
+            let poolView = View.ofArray arena.Slabs.PayloadPool
+            let poolLen = View.length poolView
+            if off < 0 || len < 0 || poolLen < 1 || off > poolLen || len > poolLen - off
+                || alias < 0 || gid < 0 || sgid < 0 || oid < 0 || prio < 0 || prio > 255 then
+                Error InvalidShareToken
+            else
+                let boundedRo =
+                    if len = 0 then
+                        View.asReadOnly (View.slice 0 (-1) poolView)
+                    else
+                        View.asReadOnly (View.slice off (off + len - 1) poolView)
+                let span : SharedPayloadSpan = {
+                    SlabOffset = off
+                    Len = len
+                    SlabIdx = s
+                    Generation = share.SlabGen
+                    ArenaId = arena.ArenaId
+                    TrackAlias = alias
+                    GroupId = gid
+                    SubgroupId = sgid
+                    ObjectId = oid
+                    PublisherPriority = prio
+                }
+                Ok (span, boundedRo)
+
+    /// Read-only backing byte offset of a live SlabHandle inside the single preallocated pool (B10).
+    let slabBackingOffset (arena: SharedObjectArenaState) (handle: SlabHandle) : Result<int, RelayError> =
+        let s = handle.SlabIdx
+        if handle.Generation <= 0 || handle.ArenaId <= 0 then
+            Error InvalidSlabHandle
+        elif handle.ArenaId <> arena.ArenaId then
+            Error StaleArena
+        elif s < 0 || s >= arena.SlabCap || s >= arena.Slabs.SlabState.Length || s >= arena.Slabs.SlabGen.Length then
+            Error InvalidSlabHandle
+        elif arena.Slabs.SlabState.[s] <> SLAB_LIVE || arena.Slabs.SlabGen.[s] <> handle.Generation then
+            Error StaleGeneration
+        else
+            Ok (s * arena.Slabs.SlotStride)
+
+    /// Read-only backing byte offset of a live BoylandShare inside the single preallocated pool (B10).
+    let shareBackingOffset (arena: SharedObjectArenaState) (share: BoylandShare) : Result<int, RelayError> =
+        let s = share.SlabIdx
+        let slot = share.ShareSlot
+        if share.TokenGen <= 0 || share.SlabGen <= 0 || share.ShareFrac <= 0 || share.ShareFrac >= FRAC_FULL || share.ArenaId <= 0 then
+            Error InvalidShareToken
+        elif share.ArenaId <> arena.ArenaId then
+            Error StaleArena
+        elif s < 0 || s >= arena.SlabCap || s >= arena.Slabs.SlabState.Length || s >= arena.Slabs.SlabGen.Length then
+            Error InvalidShareToken
+        elif arena.Slabs.SlabState.[s] <> SLAB_LIVE || arena.Slabs.SlabGen.[s] <> share.SlabGen then
+            Error StaleGeneration
+        elif slot < 0 || slot >= arena.ShareCap
+            || slot >= arena.Shares.ShareActive.Length
+            || slot >= arena.Shares.ShareTokenGen.Length
+            || slot >= arena.Shares.ShareSlabIdx.Length
+            || slot >= arena.Shares.ShareSlabGen.Length
+            || slot >= arena.Shares.ShareFracCol.Length then
+            Error InvalidShareToken
+        elif arena.Shares.ShareActive.[slot] <> SHARE_ACTIVE
+            || arena.Shares.ShareTokenGen.[slot] <> share.TokenGen
+            || arena.Shares.ShareSlabIdx.[slot] <> s
+            || arena.Shares.ShareSlabGen.[slot] <> share.SlabGen
+            || arena.Shares.ShareFracCol.[slot] <> share.ShareFrac then
+            Error StaleGeneration
+        else
+            Ok (s * arena.Slabs.SlotStride)
+
+    /// Zero-alloc in-place payload verification of a sealed ShareSlotTable entry against `expected`:
+    /// validates ArenaId, SlabState/SlabGen, active share slot, exact payload length, and byte-for-byte
+    /// equality directly against `PayloadPool`, returning `backingOffset >= 0` on match or `< 0` on error.
+    let verifyShareSlotPayloadExact
+        (arena: SharedObjectArenaState)
+        (shares: ShareSlotTable)
+        (idx: int)
+        (expected: ReadOnlyView<int>)
+        (expectedLen: int) : int =
+        if idx < 0 || idx >= shares.Cap
+            || idx >= shares.SArenaId.Length || idx >= shares.SShareSlot.Length || idx >= shares.STokenGen.Length
+            || idx >= shares.SSlabIdx.Length || idx >= shares.SSlabGen.Length || idx >= shares.SShareFrac.Length then
+            RC_ERR_INVALID_SHARE_TOKEN
+        else
+            let aid = shares.SArenaId.[idx]
+            let slot = shares.SShareSlot.[idx]
+            let tgen = shares.STokenGen.[idx]
+            let s = shares.SSlabIdx.[idx]
+            let sgen = shares.SSlabGen.[idx]
+            let sf = shares.SShareFrac.[idx]
+            if tgen <= 0 || sgen <= 0 || sf <= 0 || sf >= FRAC_FULL || aid <= 0 then
+                RC_ERR_INVALID_SHARE_TOKEN
+            elif aid <> arena.ArenaId then
+                RC_ERR_STALE_ARENA
+            elif s < 0 || s >= arena.SlabCap
+                || s >= arena.Slabs.SlabState.Length
+                || s >= arena.Slabs.SlabGen.Length
+                || s >= arena.Slabs.SlabPayloadLen.Length then
+                RC_ERR_INVALID_SHARE_TOKEN
+            elif arena.Slabs.SlabState.[s] <> SLAB_LIVE || arena.Slabs.SlabGen.[s] <> sgen then
+                RC_ERR_STALE_GENERATION
+            elif slot < 0 || slot >= arena.ShareCap
+                || slot >= arena.Shares.ShareActive.Length
+                || slot >= arena.Shares.ShareTokenGen.Length
+                || slot >= arena.Shares.ShareSlabIdx.Length
+                || slot >= arena.Shares.ShareSlabGen.Length
+                || slot >= arena.Shares.ShareFracCol.Length then
+                RC_ERR_INVALID_SHARE_TOKEN
+            elif arena.Shares.ShareActive.[slot] <> SHARE_ACTIVE
+                || arena.Shares.ShareTokenGen.[slot] <> tgen
+                || arena.Shares.ShareSlabIdx.[slot] <> s
+                || arena.Shares.ShareSlabGen.[slot] <> sgen
+                || arena.Shares.ShareFracCol.[slot] <> sf then
+                RC_ERR_STALE_GENERATION
+            else
+                let len = arena.Slabs.SlabPayloadLen.[s]
+                let off = s * arena.Slabs.SlotStride
+                let expTotal = View.length expected
+                if expectedLen < 0 || len <> expectedLen || expectedLen > expTotal
+                    || off < 0 || off > arena.Slabs.PayloadPool.Length || len > arena.Slabs.PayloadPool.Length - off then
+                    RC_ERR_INVALID_SHARE_TOKEN
+                else
+                    let mutable eq = true
+                    let mutable i = 0
+                    while i < len && eq do
+                        invariant (0 <= i && i <= len)
+                        decreases (len - i)
+                        if arena.Slabs.PayloadPool.[off + i] <> expected.[i] then eq <- false
+                        i <- i + 1
+                    if eq then off else RC_ERR_INVALID_SHARE_TOKEN
+
+    /// Zero-alloc O(1) slab reclamation via direct array-bound ProofKernel helpers (B3).
+    let reclaimSlabInPlace
+        (arena: SharedObjectArenaState)
+        (s: int)
+        (pubUnpinnedFlag: int)
+        (ownerRem: int)
+        (activeSum: int)
+        (activeCnt: int)
+        (nextShareFreeTop: int)
+        (nextLiveShares: int) : int =
+        if arena.Meta.Length < ARENA_META_LEN then
+            RC_ERR_SHARE_CONSERVATION
+        else
+            let liveSlabs = arena.Meta.[META_LIVE_SLABS]
+            let slabFreeTop = arena.Meta.[META_SLAB_FREE_TOP]
+            let totalReclaimed = arena.Meta.[META_TOTAL_RECLAIMED]
+            if s < 0 || s >= arena.SlabCap
+                || s >= arena.Slabs.SlabState.Length
+                || s >= arena.Slabs.SlabOwnerRem.Length
+                || s >= arena.Slabs.SlabShareSum.Length
+                || s >= arena.Slabs.SlabShareCnt.Length
+                || s >= arena.Slabs.SlabPubUnpinned.Length
+                || s >= arena.Slabs.SlabPayloadLen.Length
+                || pubUnpinnedFlag <> 1 || ownerRem <> FRAC_FULL || activeSum <> 0 || activeCnt <> 0
+                || liveSlabs <= 0 || liveSlabs > arena.SlabCap
+                || slabFreeTop < 0 || slabFreeTop >= arena.SlabCap || slabFreeTop >= arena.Slabs.SlabFreeStack.Length
+                || slabFreeTop + liveSlabs <> arena.SlabCap
+                || totalReclaimed < 0
+                || nextShareFreeTop < 0 || nextShareFreeTop > arena.ShareCap
+                || nextLiveShares < 0 || nextLiveShares > arena.ShareCap
+                || nextShareFreeTop + nextLiveShares <> arena.ShareCap then
+                RC_ERR_SHARE_CONSERVATION
+            else
+                let _ = writeSlabCol arena.Slabs.SlabState s SLAB_FREE
+                let _ = writeSlabCol arena.Slabs.SlabOwnerRem s 0
+                let _ = writeSlabCol arena.Slabs.SlabShareSum s 0
+                let _ = writeSlabCol arena.Slabs.SlabShareCnt s 0
+                let _ = writeSlabCol arena.Slabs.SlabPubUnpinned s 0
+                let _ = writeSlabCol arena.Slabs.SlabPayloadLen s 0
+                let _ = pushFreeSlabStack arena.Slabs.SlabFreeStack slabFreeTop s
+                arena.Meta.[META_SLAB_FREE_TOP] <- slabFreeTop + 1
+                arena.Meta.[META_SHARE_FREE_TOP] <- nextShareFreeTop
+                arena.Meta.[META_LIVE_SLABS] <- liveSlabs - 1
+                arena.Meta.[META_LIVE_SHARES] <- nextLiveShares
+                arena.Meta.[META_TOTAL_RECLAIMED] <- totalReclaimed + 1
+                1
+
+    /// Zero-alloc O(1) release of a sealed ShareSlotTable entry via direct array-bound ProofKernel helpers (B3).
+    /// Returns 1 if slab reclaimed, 0 if not reclaimed, or < 0 error code.
+    let releaseShareSlot
+        (arena: SharedObjectArenaState)
+        (shares: ShareSlotTable)
+        (idx: int) : int =
+        if arena.Meta.Length < ARENA_META_LEN then
+            RC_ERR_SHARE_CONSERVATION
+        elif idx < 0 || idx >= shares.Cap
+            || idx >= shares.SArenaId.Length || idx >= shares.SShareSlot.Length || idx >= shares.STokenGen.Length
+            || idx >= shares.SSlabIdx.Length || idx >= shares.SSlabGen.Length || idx >= shares.SShareFrac.Length then
+            RC_ERR_INVALID_SHARE_TOKEN
+        else
+            let aid = shares.SArenaId.[idx]
+            let slot = shares.SShareSlot.[idx]
+            let tgen = shares.STokenGen.[idx]
+            let s = shares.SSlabIdx.[idx]
+            let sgen = shares.SSlabGen.[idx]
+            let sf = shares.SShareFrac.[idx]
+            if tgen <= 0 || sgen <= 0 || sf <= 0 || sf >= FRAC_FULL || aid <= 0 then
+                RC_ERR_INVALID_SHARE_TOKEN
+            elif aid <> arena.ArenaId then
+                RC_ERR_STALE_ARENA
+            elif slot < 0 || slot >= arena.ShareCap
+                || slot >= arena.Shares.ShareActive.Length
+                || slot >= arena.Shares.ShareTokenGen.Length
+                || slot >= arena.Shares.ShareSlabIdx.Length
+                || slot >= arena.Shares.ShareSlabGen.Length
+                || slot >= arena.Shares.ShareFracCol.Length then
+                RC_ERR_INVALID_SHARE_TOKEN
+            else
+                let curTokGen = arena.Shares.ShareTokenGen.[slot]
+                let curActive = arena.Shares.ShareActive.[slot]
+                let liveShares = arena.Meta.[META_LIVE_SHARES]
+                let shareFreeTop = arena.Meta.[META_SHARE_FREE_TOP]
+                if curTokGen = tgen && curActive = SHARE_INACTIVE then
+                    RC_ERR_DOUBLE_RELEASE
+                elif tgen < curTokGen then
+                    RC_ERR_DOUBLE_RELEASE
+                elif curTokGen <> tgen || curActive <> SHARE_ACTIVE then
+                    RC_ERR_INVALID_SHARE_TOKEN
+                elif arena.Shares.ShareSlabIdx.[slot] <> s
+                    || arena.Shares.ShareSlabGen.[slot] <> sgen
+                    || arena.Shares.ShareFracCol.[slot] <> sf then
+                    RC_ERR_INVALID_SHARE_TOKEN
+                elif s < 0 || s >= arena.SlabCap
+                    || s >= arena.Slabs.SlabState.Length
+                    || s >= arena.Slabs.SlabGen.Length
+                    || s >= arena.Slabs.SlabOwnerRem.Length
+                    || s >= arena.Slabs.SlabShareSum.Length
+                    || s >= arena.Slabs.SlabShareCnt.Length
+                    || s >= arena.Slabs.SlabPubUnpinned.Length then
+                    RC_ERR_INVALID_SHARE_TOKEN
+                elif arena.Slabs.SlabState.[s] <> SLAB_LIVE || arena.Slabs.SlabGen.[s] <> sgen then
+                    RC_ERR_STALE_GENERATION
+                elif liveShares <= 0 || shareFreeTop < 0 || shareFreeTop >= arena.ShareCap || shareFreeTop >= arena.Shares.ShareFreeStack.Length then
+                    RC_ERR_SHARE_CONSERVATION
+                else
+                    let ownerRem = arena.Slabs.SlabOwnerRem.[s]
+                    let activeSum = arena.Slabs.SlabShareSum.[s]
+                    let activeCnt = arena.Slabs.SlabShareCnt.[s]
+                    let pubUnp = arena.Slabs.SlabPubUnpinned.[s]
+                    let nOwn = ownerRem + sf
+                    let nSum = activeSum - sf
+                    if (pubUnp <> 0 && pubUnp <> 1)
+                        || ownerRem < 1 || activeSum < 1 || ownerRem + activeSum <> 1048576
+                        || sf < 1 || sf > activeSum
+                        || nOwn < 1 || nOwn > 1048576 || nSum < 0 || nSum >= 1048576 || nOwn + nSum <> 1048576
+                        || activeCnt < 1
+                        || (activeCnt = 1 && activeSum <> sf)
+                        || (activeCnt > 1 && activeSum - sf < activeCnt - 1)
+                        || shareFreeTop + liveShares <> arena.ShareCap then
+                        RC_ERR_SHARE_CONSERVATION
+                    else
+                        let pubFlag = if pubUnp = 1 then 1 else 0
+                        let nextCnt = activeCnt - 1
+                        let nextLiveShares = liveShares - 1
+                        let nextShareFreeTop = shareFreeTop + 1
+                        let _ = writeSlabCol arena.Slabs.SlabOwnerRem s nOwn
+                        let _ = writeSlabCol arena.Slabs.SlabShareSum s nSum
+                        let _ = writeSlabCol arena.Slabs.SlabShareCnt s nextCnt
+                        let _ = writeShareSlotActive arena.Shares.ShareActive slot SHARE_INACTIVE
+                        let _ = writeShareSlotFrac arena.Shares.ShareFracCol slot 0
+                        let _ = pushFreeShareStack arena.Shares.ShareFreeStack shareFreeTop slot
+                        if shouldReclaimSlabFlag pubFlag nOwn nSum nextCnt then
+                            reclaimSlabInPlace arena s pubFlag nOwn nSum nextCnt nextShareFreeTop nextLiveShares
+                        else
+                            arena.Meta.[META_SHARE_FREE_TOP] <- nextShareFreeTop
+                            arena.Meta.[META_LIVE_SHARES] <- nextLiveShares
+                            0
+
+    /// Zero-alloc O(1) publisher unpin on a sealed HandleSlotTable entry.
+    /// Returns 1 if reclaimed, 0 if deferred, or < 0 error code.
+    let unpinHandleSlot
+        (arena: SharedObjectArenaState)
+        (handles: HandleSlotTable)
+        (hIdx: int) : int =
+        if arena.Meta.Length < ARENA_META_LEN then
+            RC_ERR_SHARE_CONSERVATION
+        elif hIdx < 0 || hIdx >= handles.Cap
+            || hIdx >= handles.HArenaId.Length || hIdx >= handles.HSlabIdx.Length || hIdx >= handles.HGen.Length then
+            RC_ERR_INVALID_SLAB_HANDLE
+        else
+            let hAid = handles.HArenaId.[hIdx]
+            let s = handles.HSlabIdx.[hIdx]
+            let hGen = handles.HGen.[hIdx]
+            if hGen <= 0 || hAid <= 0 then
+                RC_ERR_INVALID_SLAB_HANDLE
+            elif hAid <> arena.ArenaId then
+                RC_ERR_STALE_ARENA
+            elif s < 0 || s >= arena.SlabCap
+                || s >= arena.Slabs.SlabState.Length
+                || s >= arena.Slabs.SlabGen.Length
+                || s >= arena.Slabs.SlabOwnerRem.Length
+                || s >= arena.Slabs.SlabShareSum.Length
+                || s >= arena.Slabs.SlabShareCnt.Length
+                || s >= arena.Slabs.SlabPubUnpinned.Length then
+                RC_ERR_INVALID_SLAB_HANDLE
+            elif arena.Slabs.SlabState.[s] <> SLAB_LIVE || arena.Slabs.SlabGen.[s] <> hGen then
+                RC_ERR_STALE_GENERATION
+            elif arena.Slabs.SlabPubUnpinned.[s] = 1 then
+                RC_ERR_PUBLISHER_UNPINNED
+            else
+                let ownerRem = arena.Slabs.SlabOwnerRem.[s]
+                let activeSum = arena.Slabs.SlabShareSum.[s]
+                let activeCnt = arena.Slabs.SlabShareCnt.[s]
+                if ownerRem < 1 || activeSum < 0 || activeCnt < 0 || ownerRem + activeSum <> FRAC_FULL then
+                    RC_ERR_SHARE_CONSERVATION
+                else
+                    arena.Slabs.SlabPubUnpinned.[s] <- 1
+                    if shouldReclaimSlabFlag 1 ownerRem activeSum activeCnt then
+                        reclaimSlabInPlace arena s 1 ownerRem activeSum activeCnt arena.Meta.[META_SHARE_FREE_TOP] arena.Meta.[META_LIVE_SHARES]
+                    else
+                        0
+
+    /// Reclaims slab `s` in O(1) via ProofKernel-verified commitSlabReclaim (zero SharedObjectArenaState alloc).
+    let reclaimSlabO1
+        (arena: SharedObjectArenaState)
+        (s: int)
+        (pubUnpinnedFlag: int)
+        (ownerRem: int)
+        (activeSum: int)
+        (activeCnt: int)
+        (nextShareFreeTop: int)
+        (nextLiveShares: int) : Result<bool * SharedObjectArenaState, RelayError> =
+        if arena.Meta.Length < ARENA_META_LEN then
+            Error ShareConservationViolation
+        else
+            let liveSlabs = arena.Meta.[META_LIVE_SLABS]
+            let slabFreeTop = arena.Meta.[META_SLAB_FREE_TOP]
+            let totalReclaimed = arena.Meta.[META_TOTAL_RECLAIMED]
+            if s < 0 || s >= arena.SlabCap
+                || s >= arena.Slabs.SlabState.Length
+                || s >= arena.Slabs.SlabOwnerRem.Length
+                || s >= arena.Slabs.SlabShareSum.Length
+                || s >= arena.Slabs.SlabShareCnt.Length
+                || s >= arena.Slabs.SlabPubUnpinned.Length
+                || s >= arena.Slabs.SlabPayloadLen.Length
+                || pubUnpinnedFlag <> 1 || ownerRem <> FRAC_FULL || activeSum <> 0 || activeCnt <> 0
+                || liveSlabs <= 0 || liveSlabs > arena.SlabCap
+                || slabFreeTop < 0 || slabFreeTop >= arena.SlabCap || slabFreeTop >= arena.Slabs.SlabFreeStack.Length
+                || slabFreeTop + liveSlabs <> arena.SlabCap
+                || totalReclaimed < 0
+                || nextShareFreeTop < 0 || nextShareFreeTop > arena.ShareCap
+                || nextLiveShares < 0 || nextLiveShares > arena.ShareCap
+                || nextShareFreeTop + nextLiveShares <> arena.ShareCap then
+                Error ShareConservationViolation
+            else
+                let _ = writeSlabCol arena.Slabs.SlabPubUnpinned s 0
+                let _ = writeSlabCol arena.Slabs.SlabPayloadLen s 0
+                let rcpt =
+                    commitSlabReclaim
+                        arena.Slabs.SlabState arena.Slabs.SlabOwnerRem arena.Slabs.SlabShareSum
+                        arena.Slabs.SlabShareCnt arena.Slabs.SlabFreeStack
+                        s pubUnpinnedFlag ownerRem activeSum activeCnt
+                        liveSlabs slabFreeTop arena.SlabCap totalReclaimed
+                arena.Meta.[META_SLAB_FREE_TOP] <- rcpt.NextSlabFreeTop
+                arena.Meta.[META_SHARE_FREE_TOP] <- nextShareFreeTop
+                arena.Meta.[META_LIVE_SLABS] <- rcpt.NextLiveSlabs
+                arena.Meta.[META_LIVE_SHARES] <- nextLiveShares
+                arena.Meta.[META_TOTAL_RECLAIMED] <- rcpt.NextTotalReclaimed
+                Ok (true, arena)
+
+    /// Returns a subscriber's BoylandShare in O(1), validating arena incarnation before mutation,
+    /// preventing double-release, committing via ProofKernel-verified commitReleaseShare, and
+    /// reclaiming the slab in O(1) iff publisher is unpinned AND full 1.0 ownership reconverges.
+    let releaseReadShare
+        (arena: SharedObjectArenaState)
+        (share: BoylandShare) : Result<bool * SharedObjectArenaState, RelayError> =
+        let slot = share.ShareSlot
+        let s = share.SlabIdx
+        if arena.Meta.Length < ARENA_META_LEN then
+            Error ShareConservationViolation
+        elif share.TokenGen <= 0 || share.SlabGen <= 0 || share.ShareFrac <= 0 || share.ShareFrac >= FRAC_FULL || share.ArenaId <= 0 then
+            Error InvalidShareToken
+        elif share.ArenaId <> arena.ArenaId then
+            Error StaleArena
+        elif slot < 0 || slot >= arena.ShareCap
+            || slot >= arena.Shares.ShareActive.Length
+            || slot >= arena.Shares.ShareTokenGen.Length
+            || slot >= arena.Shares.ShareSlabIdx.Length
+            || slot >= arena.Shares.ShareSlabGen.Length
+            || slot >= arena.Shares.ShareFracCol.Length then
+            Error InvalidShareToken
+        else
+            let curTokGen = arena.Shares.ShareTokenGen.[slot]
+            let curActive = arena.Shares.ShareActive.[slot]
+            let liveShares = arena.Meta.[META_LIVE_SHARES]
+            let shareFreeTop = arena.Meta.[META_SHARE_FREE_TOP]
+            if curTokGen = share.TokenGen && curActive = SHARE_INACTIVE then
+                Error DoubleRelease
+            elif share.TokenGen < curTokGen then
+                Error DoubleRelease
+            elif curTokGen <> share.TokenGen || curActive <> SHARE_ACTIVE then
+                Error InvalidShareToken
+            elif arena.Shares.ShareSlabIdx.[slot] <> s
+                || arena.Shares.ShareSlabGen.[slot] <> share.SlabGen
+                || arena.Shares.ShareFracCol.[slot] <> share.ShareFrac then
+                Error InvalidShareToken
+            elif s < 0 || s >= arena.SlabCap
+                || s >= arena.Slabs.SlabState.Length
+                || s >= arena.Slabs.SlabGen.Length
+                || s >= arena.Slabs.SlabOwnerRem.Length
+                || s >= arena.Slabs.SlabShareSum.Length
+                || s >= arena.Slabs.SlabShareCnt.Length
+                || s >= arena.Slabs.SlabPubUnpinned.Length then
+                Error InvalidShareToken
+            elif arena.Slabs.SlabState.[s] <> SLAB_LIVE || arena.Slabs.SlabGen.[s] <> share.SlabGen then
+                Error StaleGeneration
+            elif liveShares <= 0 || shareFreeTop < 0 || shareFreeTop >= arena.ShareCap || shareFreeTop >= arena.Shares.ShareFreeStack.Length then
+                Error ShareConservationViolation
+            else
+                let ownerRem = arena.Slabs.SlabOwnerRem.[s]
+                let activeSum = arena.Slabs.SlabShareSum.[s]
+                let activeCnt = arena.Slabs.SlabShareCnt.[s]
+                let pubUnp = arena.Slabs.SlabPubUnpinned.[s]
+                let sf = share.ShareFrac
+                let nOwn = ownerRem + sf
+                let nSum = activeSum - sf
+                if pubUnp <> 0 && pubUnp <> 1 then
+                    Error ShareConservationViolation
+                elif ownerRem < 1 || activeSum < 1 then
+                    Error ShareConservationViolation
+                elif ownerRem + activeSum <> 1048576 then
+                    Error ShareConservationViolation
+                elif sf < 1 || sf > activeSum then
+                    Error ShareConservationViolation
+                elif nOwn < 1 || nOwn > 1048576 then
+                    Error ShareConservationViolation
+                elif nSum < 0 || nSum >= 1048576 then
+                    Error ShareConservationViolation
+                elif nOwn + nSum <> 1048576 then
+                    Error ShareConservationViolation
+                elif activeCnt < 1 then
+                    Error ShareConservationViolation
+                elif activeCnt = 1 && activeSum <> sf then
+                    Error ShareConservationViolation
+                elif activeCnt > 1 && activeSum - sf < activeCnt - 1 then
+                    Error ShareConservationViolation
+                elif liveShares < 1 || shareFreeTop < 0 then
+                    Error ShareConservationViolation
+                elif shareFreeTop >= arena.Shares.ShareFreeStack.Length then
+                    Error ShareConservationViolation
+                elif shareFreeTop + liveShares <> arena.ShareCap then
+                    Error ShareConservationViolation
+                else
+                    let pubFlag = if pubUnp = 1 then 1 else 0
+                    let rcpt =
+                        commitReleaseShare
+                            arena.Slabs.SlabOwnerRem arena.Slabs.SlabShareSum arena.Slabs.SlabShareCnt
+                            arena.Shares.ShareActive arena.Shares.ShareFracCol arena.Shares.ShareFreeStack
+                            s slot pubFlag
+                            activeCnt nOwn nSum
+                            liveShares shareFreeTop arena.ShareCap
+                    if rcpt.ShouldReclaim then
+                        reclaimSlabO1 arena s pubFlag rcpt.NextOwner rcpt.NextActiveSum rcpt.NextActiveCount rcpt.NextShareFreeTop rcpt.NextLiveShares
+                    else
+                        arena.Meta.[META_SHARE_FREE_TOP] <- rcpt.NextShareFreeTop
+                        arena.Meta.[META_LIVE_SHARES] <- rcpt.NextLiveShares
+                        Ok (false, arena)
+
+    /// Releases the publisher's ingress pin on a slab, validating arena incarnation before mutation.
+    /// If ActiveShareCount = 0 and full 1.0 ownership holds, reclaims the slab immediately in O(1);
+    /// otherwise marks PublisherUnpinned so the final releaseReadShare reclaims it in O(1).
+    let unpinPublisher
+        (arena: SharedObjectArenaState)
+        (handle: SlabHandle) : Result<bool * SharedObjectArenaState, RelayError> =
+        let s = handle.SlabIdx
+        if arena.Meta.Length < ARENA_META_LEN then
+            Error ShareConservationViolation
+        elif handle.Generation <= 0 || handle.ArenaId <= 0 then
+            Error InvalidSlabHandle
+        elif handle.ArenaId <> arena.ArenaId then
+            Error StaleArena
+        elif s < 0 || s >= arena.SlabCap
+            || s >= arena.Slabs.SlabState.Length
+            || s >= arena.Slabs.SlabGen.Length
+            || s >= arena.Slabs.SlabOwnerRem.Length
+            || s >= arena.Slabs.SlabShareSum.Length
+            || s >= arena.Slabs.SlabShareCnt.Length
+            || s >= arena.Slabs.SlabPubUnpinned.Length then
+            Error InvalidSlabHandle
+        elif arena.Slabs.SlabState.[s] <> SLAB_LIVE || arena.Slabs.SlabGen.[s] <> handle.Generation then
+            Error StaleGeneration
+        elif arena.Slabs.SlabPubUnpinned.[s] = 1 then
+            Error PublisherAlreadyUnpinned
+        else
+            let ownerRem = arena.Slabs.SlabOwnerRem.[s]
+            let activeSum = arena.Slabs.SlabShareSum.[s]
+            let activeCnt = arena.Slabs.SlabShareCnt.[s]
+            if ownerRem < 1 || activeSum < 0 || activeCnt < 0 || ownerRem + activeSum <> FRAC_FULL then
+                Error ShareConservationViolation
+            else
+                arena.Slabs.SlabPubUnpinned.[s] <- 1
+                if shouldReclaimSlabFlag 1 ownerRem activeSum activeCnt then
+                    reclaimSlabO1 arena s 1 ownerRem activeSum activeCnt arena.Meta.[META_SHARE_FREE_TOP] arena.Meta.[META_LIVE_SHARES]
+                else
+                    Ok (false, arena)
+
+    let mkTelemetry
+        (aid: int) (ingW: int) (totCopied: int) (poolElems: int)
+        (totPub: int) (totRec: int) (liveSlabs: int) (liveSh: int) (peakSl: int) : ArenaTelemetry =
+        require (
+            1 <= aid && aid <= 4611686018427387903
+            && 0 <= ingW && 0 <= totCopied && 1 <= poolElems
+            && 0 <= totPub && 0 <= totRec && totRec <= totPub
+            && 0 <= liveSlabs && liveSlabs = totPub - totRec
+            && 0 <= liveSh && 0 <= peakSl)
+        ensure (fun t -> t.LiveSlabs = t.TotalPublished - t.TotalReclaimed && t.ArenaId = aid)
+        let t : ArenaTelemetry = {
+            ArenaId = aid
+            IngressWrites = ingW
+            TotalPayloadBytesCopied = totCopied
+            BackingPoolElements = poolElems
+            TotalPublished = totPub
+            TotalReclaimed = totRec
+            LiveSlabs = liveSlabs
+            LiveShares = liveSh
+            PeakLiveSlabs = peakSl
+        }
+        t
+
+    let telemetry (arena: SharedObjectArenaState) : ArenaTelemetry =
+        ensure (fun t -> t.LiveSlabs = t.TotalPublished - t.TotalReclaimed && t.ArenaId = arena.ArenaId)
+        let poolElems = if arena.Slabs.PayloadPool.Length >= 1 then arena.Slabs.PayloadPool.Length else 1
+        let rawPub = readMeta arena META_TOTAL_PUBLISHED
+        let rawRec = readMeta arena META_TOTAL_RECLAIMED
+        let safeRec = if rawRec > rawPub then rawPub else rawRec
+        let liveSlabs = rawPub - safeRec
+        let ingW = readMeta arena META_INGRESS_WRITES
+        let totCopied = readMeta arena META_TOTAL_BYTES_COPIED
+        let liveSh = readMeta arena META_LIVE_SHARES
+        let peakSl = readMeta arena META_PEAK_LIVE_SLABS
+        if rawPub >= 0 && safeRec >= 0 && safeRec <= rawPub && liveSlabs >= 0 && liveSlabs = rawPub - safeRec && ingW >= 0 && totCopied >= 0 && liveSh >= 0 && peakSl >= 0 then
+            mkTelemetry arena.ArenaId ingW totCopied poolElems rawPub safeRec liveSlabs liveSh peakSl
+        else
+            mkTelemetry arena.ArenaId 0 0 poolElems 0 0 0 0 0
+
+    let slabOwnerRemaining (arena: SharedObjectArenaState) (handle: SlabHandle) : Result<int, RelayError> =
+        let s = handle.SlabIdx
+        if handle.Generation <= 0 || handle.ArenaId <= 0 then
+            Error InvalidSlabHandle
+        elif handle.ArenaId <> arena.ArenaId then
+            Error StaleArena
+        elif s < 0 || s >= arena.SlabCap || s >= arena.Slabs.SlabState.Length || s >= arena.Slabs.SlabGen.Length || s >= arena.Slabs.SlabOwnerRem.Length then
+            Error InvalidSlabHandle
+        elif arena.Slabs.SlabState.[s] <> SLAB_LIVE || arena.Slabs.SlabGen.[s] <> handle.Generation then
+            Error StaleGeneration
+        else
+            Ok arena.Slabs.SlabOwnerRem.[s]
+
+    let slabActiveShareSum (arena: SharedObjectArenaState) (handle: SlabHandle) : Result<int, RelayError> =
+        let s = handle.SlabIdx
+        if handle.Generation <= 0 || handle.ArenaId <= 0 then
+            Error InvalidSlabHandle
+        elif handle.ArenaId <> arena.ArenaId then
+            Error StaleArena
+        elif s < 0 || s >= arena.SlabCap || s >= arena.Slabs.SlabState.Length || s >= arena.Slabs.SlabGen.Length || s >= arena.Slabs.SlabShareSum.Length then
+            Error InvalidSlabHandle
+        elif arena.Slabs.SlabState.[s] <> SLAB_LIVE || arena.Slabs.SlabGen.[s] <> handle.Generation then
+            Error StaleGeneration
+        else
+            Ok arena.Slabs.SlabShareSum.[s]
+
+    let slabActiveShareCount (arena: SharedObjectArenaState) (handle: SlabHandle) : Result<int, RelayError> =
+        let s = handle.SlabIdx
+        if handle.Generation <= 0 || handle.ArenaId <= 0 then
+            Error InvalidSlabHandle
+        elif handle.ArenaId <> arena.ArenaId then
+            Error StaleArena
+        elif s < 0 || s >= arena.SlabCap || s >= arena.Slabs.SlabState.Length || s >= arena.Slabs.SlabGen.Length || s >= arena.Slabs.SlabShareCnt.Length then
+            Error InvalidSlabHandle
+        elif arena.Slabs.SlabState.[s] <> SLAB_LIVE || arena.Slabs.SlabGen.[s] <> handle.Generation then
+            Error StaleGeneration
+        else
+            Ok arena.Slabs.SlabShareCnt.[s]
+
+    let isSlabLive (arena: SharedObjectArenaState) (handle: SlabHandle) : bool =
+        let s = handle.SlabIdx
+        if handle.Generation <= 0 || handle.ArenaId <> arena.ArenaId || s < 0 || s >= arena.SlabCap || s >= arena.Slabs.SlabState.Length || s >= arena.Slabs.SlabGen.Length then
+            false
+        else
+            arena.Slabs.SlabState.[s] = SLAB_LIVE && arena.Slabs.SlabGen.[s] = handle.Generation
+
+    let isPublisherUnpinned (arena: SharedObjectArenaState) (handle: SlabHandle) : bool =
+        let s = handle.SlabIdx
+        if handle.Generation <= 0 || handle.ArenaId <> arena.ArenaId || s < 0 || s >= arena.SlabCap || s >= arena.Slabs.SlabState.Length || s >= arena.Slabs.SlabGen.Length || s >= arena.Slabs.SlabPubUnpinned.Length then
+            false
+        else
+            arena.Slabs.SlabState.[s] = SLAB_LIVE
+            && arena.Slabs.SlabGen.[s] = handle.Generation
+            && arena.Slabs.SlabPubUnpinned.[s] = 1
+
+    /// Pure read-only check confirming `share` is currently active on a live slab in `arena` (B5).
+    let isShareLiveForSlab (arena: SharedObjectArenaState) (share: BoylandShare) : bool =
+        let s = share.SlabIdx
+        let slot = share.ShareSlot
+        if share.TokenGen <= 0 || share.SlabGen <= 0 || share.ShareFrac <= 0 || share.ShareFrac >= FRAC_FULL || share.ArenaId <> arena.ArenaId then
+            false
+        elif s < 0 || s >= arena.SlabCap || s >= arena.Slabs.SlabState.Length || s >= arena.Slabs.SlabGen.Length then
+            false
+        elif arena.Slabs.SlabState.[s] <> SLAB_LIVE || arena.Slabs.SlabGen.[s] <> share.SlabGen then
+            false
+        elif slot < 0 || slot >= arena.ShareCap
+            || slot >= arena.Shares.ShareActive.Length
+            || slot >= arena.Shares.ShareTokenGen.Length
+            || slot >= arena.Shares.ShareSlabIdx.Length
+            || slot >= arena.Shares.ShareSlabGen.Length
+            || slot >= arena.Shares.ShareFracCol.Length then
+            false
+        else
+            arena.Shares.ShareActive.[slot] = SHARE_ACTIVE
+            && arena.Shares.ShareTokenGen.[slot] = share.TokenGen
+            && arena.Shares.ShareSlabIdx.[slot] = s
+            && arena.Shares.ShareSlabGen.[slot] = share.SlabGen
+            && arena.Shares.ShareFracCol.[slot] = share.ShareFrac
+
+    /// Pure read-only check confirming whether slab `slabIdx` is currently live, publisher-unpinned,
+    /// and will reach ActiveShareCount = 0 once `reclaimableCount` shares on it are released (B5).
+    let isSlabUnpinnedReclaimable (arena: SharedObjectArenaState) (slabIdx: int) (reclaimableCount: int) : bool =
+        if slabIdx < 0 || slabIdx >= arena.SlabCap || reclaimableCount < 0
+            || slabIdx >= arena.Slabs.SlabState.Length
+            || slabIdx >= arena.Slabs.SlabPubUnpinned.Length
+            || slabIdx >= arena.Slabs.SlabShareCnt.Length then
+            false
+        else
+            arena.Slabs.SlabState.[slabIdx] = SLAB_LIVE
+            && arena.Slabs.SlabPubUnpinned.[slabIdx] = 1
+            && arena.Slabs.SlabShareCnt.[slabIdx] <= reclaimableCount
+
+    /// Pure zero-alloc check confirming a ShareSlotTable entry is currently active on a live slab in `arena` (B5).
+    let isShareSlotLiveForSlab (arena: SharedObjectArenaState) (shares: ShareSlotTable) (idx: int) : bool =
+        if idx < 0 || idx >= shares.Cap
+            || idx >= shares.SArenaId.Length || idx >= shares.SShareSlot.Length || idx >= shares.STokenGen.Length
+            || idx >= shares.SSlabIdx.Length || idx >= shares.SSlabGen.Length || idx >= shares.SShareFrac.Length then
+            false
+        else
+            let aid = shares.SArenaId.[idx]
+            let slot = shares.SShareSlot.[idx]
+            let tgen = shares.STokenGen.[idx]
+            let s = shares.SSlabIdx.[idx]
+            let sgen = shares.SSlabGen.[idx]
+            let sf = shares.SShareFrac.[idx]
+            if tgen <= 0 || sgen <= 0 || sf <= 0 || sf >= FRAC_FULL || aid <> arena.ArenaId then
+                false
+            elif s < 0 || s >= arena.SlabCap || s >= arena.Slabs.SlabState.Length || s >= arena.Slabs.SlabGen.Length then
+                false
+            elif arena.Slabs.SlabState.[s] <> SLAB_LIVE || arena.Slabs.SlabGen.[s] <> sgen then
+                false
+            elif slot < 0 || slot >= arena.ShareCap
+                || slot >= arena.Shares.ShareActive.Length
+                || slot >= arena.Shares.ShareTokenGen.Length
+                || slot >= arena.Shares.ShareSlabIdx.Length
+                || slot >= arena.Shares.ShareSlabGen.Length
+                || slot >= arena.Shares.ShareFracCol.Length then
+                false
+            else
+                arena.Shares.ShareActive.[slot] = SHARE_ACTIVE
+                && arena.Shares.ShareTokenGen.[slot] = tgen
+                && arena.Shares.ShareSlabIdx.[slot] = s
+                && arena.Shares.ShareSlabGen.[slot] = sgen
+                && arena.Shares.ShareFracCol.[slot] = sf
+
+    /// Pure zero-alloc query returning ActiveShareCount (>= 0) for a live HandleSlotTable entry, or < 0 on error.
+    let handleSlotActiveShareCount (arena: SharedObjectArenaState) (handles: HandleSlotTable) (hIdx: int) : int =
+        if hIdx < 0 || hIdx >= handles.Cap
+            || hIdx >= handles.HArenaId.Length || hIdx >= handles.HSlabIdx.Length || hIdx >= handles.HGen.Length then
+            RC_ERR_INVALID_SLAB_HANDLE
+        else
+            let hAid = handles.HArenaId.[hIdx]
+            let s = handles.HSlabIdx.[hIdx]
+            let hGen = handles.HGen.[hIdx]
+            if hGen <= 0 || hAid <= 0 then RC_ERR_INVALID_SLAB_HANDLE
+            elif hAid <> arena.ArenaId then RC_ERR_STALE_ARENA
+            elif s < 0 || s >= arena.SlabCap || s >= arena.Slabs.SlabState.Length || s >= arena.Slabs.SlabGen.Length || s >= arena.Slabs.SlabShareCnt.Length then
+                RC_ERR_INVALID_SLAB_HANDLE
+            elif arena.Slabs.SlabState.[s] <> SLAB_LIVE || arena.Slabs.SlabGen.[s] <> hGen then
+                RC_ERR_STALE_GENERATION
+            else
+                arena.Slabs.SlabShareCnt.[s]
+
+    /// Pure zero-alloc preflight check confirming whether a share of size `frac` can be split from HandleSlotTable.[hIdx].
+    let canSplitFromHandleSlot (arena: SharedObjectArenaState) (handles: HandleSlotTable) (hIdx: int) (frac: int) : bool =
+        if hIdx < 0 || hIdx >= handles.Cap
+            || hIdx >= handles.HArenaId.Length || hIdx >= handles.HSlabIdx.Length || hIdx >= handles.HGen.Length
+            || frac <= 0 || frac >= FRAC_FULL then
+            false
+        else
+            let hAid = handles.HArenaId.[hIdx]
+            let s = handles.HSlabIdx.[hIdx]
+            let hGen = handles.HGen.[hIdx]
+            if hGen <= 0 || hAid <> arena.ArenaId
+                || s < 0 || s >= arena.SlabCap
+                || s >= arena.Slabs.SlabState.Length
+                || s >= arena.Slabs.SlabGen.Length
+                || s >= arena.Slabs.SlabOwnerRem.Length
+                || s >= arena.Slabs.SlabShareSum.Length
+                || s >= arena.Slabs.SlabShareCnt.Length
+                || s >= arena.Slabs.SlabPubUnpinned.Length then
+                false
+            elif arena.Slabs.SlabState.[s] <> SLAB_LIVE || arena.Slabs.SlabGen.[s] <> hGen || arena.Slabs.SlabPubUnpinned.[s] = 1 then
+                false
+            else
+                let ownerRem = arena.Slabs.SlabOwnerRem.[s]
+                let activeSum = arena.Slabs.SlabShareSum.[s]
+                let activeCnt = arena.Slabs.SlabShareCnt.[s]
+                ownerRem >= 1 && activeSum >= 0 && ownerRem + activeSum = FRAC_FULL && frac < ownerRem && activeCnt >= 0 && activeCnt < RELAY_MAX_SHARES_PER_SLAB
+
+    /// Pure preflight check (zero mutation) confirming whether a share of size `frac` can be split from `handle`.
+    let canSplitFromHandle (arena: SharedObjectArenaState) (handle: SlabHandle) (frac: int) : bool =
+        let s = handle.SlabIdx
+        if handle.Generation <= 0 || handle.ArenaId <> arena.ArenaId || frac <= 0 || frac >= FRAC_FULL then
+            false
+        elif s < 0 || s >= arena.SlabCap
+            || s >= arena.Slabs.SlabState.Length
+            || s >= arena.Slabs.SlabGen.Length
+            || s >= arena.Slabs.SlabOwnerRem.Length
+            || s >= arena.Slabs.SlabShareSum.Length
+            || s >= arena.Slabs.SlabShareCnt.Length
+            || s >= arena.Slabs.SlabPubUnpinned.Length then
+            false
+        elif arena.Slabs.SlabState.[s] <> SLAB_LIVE
+            || arena.Slabs.SlabGen.[s] <> handle.Generation
+            || arena.Slabs.SlabPubUnpinned.[s] = 1 then
+            false
+        else
+            let ownerRem = arena.Slabs.SlabOwnerRem.[s]
+            let activeSum = arena.Slabs.SlabShareSum.[s]
+            let activeCnt = arena.Slabs.SlabShareCnt.[s]
+            ownerRem >= 1
+            && activeSum >= 0
+            && ownerRem + activeSum = FRAC_FULL
+            && frac < ownerRem
+            && activeCnt >= 0
+            && activeCnt < RELAY_MAX_SHARES_PER_SLAB
