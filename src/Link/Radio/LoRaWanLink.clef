@@ -1,0 +1,1746 @@
+///{ Stratum 2B (Link/Radio): Explicit split (TR-010) between LoRa PHY bounded packet envelopes
+     with exact integer Semtech airtime calculation, and opt-in LoRaWAN 1.0.4 and 1.1 MAC state
+     machine featuring:
+     - Standard AES-128 Join-Accept wire encryption/decryption (17B and 33B with 16B CFList),
+       including v1.1 OptNeg bit and JSIntKey MIC verification (LoRaWAN 1.0.4 §6.2.6 / 1.1 §6.2.5).
+     - Explicit LoRaWAN 1.0.4 and 1.1 session model with distinct FNwkSIntKey/SNwkSIntKey/
+       NwkSEncKey/AppSKey, separate NFCntDown and AFCntDown counters, v1.1 B0/B1 split uplink MIC
+       and ConfFCnt handling, and monotonic JoinNonce non-replay.
+     - Standard AES-128-CTR FRMPayload encryption/decryption (AppSKey for FPort>0, NwkSEncKey for
+       FPort=0) and strict FOptsLen>0 && FPort=0 rejection (LoRaWAN §4.3.1.6 & §4.3.3).
+     - Symmetric FCntUp/NFCntDown/AFCntDown transmit validation & advancement and version-specific
+       MAX_FCNT_GAP policy.
+     - Explicit persistent DevNonce/JoinNonce contract across power cycles and session replacement.
+     - RP002 regional (Region, Dir, DataRate) payload maximums, US915 400 ms dwell-time restricted
+       strictly to 125 kHz uplinks, Join-Request retransmission duty-cycle backoff (<1% / <0.1% /
+       <0.01%), and unified nanosecond units in RadioErrDutyCycleExceeded.
+     (Fidelity.Transport #9, TR-002, TR-003, TR-004, TR-006, TR-010).
+     Signature-sealed, gradeZero, zero hardware transceiver registers or SPI drivers.
+}///
+module Fidelity.Transport.Link.Radio.LoRaWanLink
+
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Contracts.Lifecycle
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Symmetric.AesCore
+open Fidelity.Transport.Link.Radio.RadioTypes
+
+/// Regional ISM band plan governing frequency limits, DR payload caps, and duty-cycle / dwell-time.
+type LoRaRegion =
+    | RegionEu868 = 0       // 863..870 MHz, 1% duty cycle (100x airtime period)
+    | RegionEu868Sub01 = 1  // 863..870 MHz, 0.1% sub-band duty cycle (1000x airtime period)
+    | RegionUs915 = 2       // 902..928 MHz, FCC 400 ms max dwell on 125 kHz uplinks only
+
+/// Standard LoRa modulation channel bandwidth in kHz.
+type LoRaBandwidth =
+    | Bw125kHz = 125
+    | Bw250kHz = 250
+    | Bw500kHz = 500
+
+/// Forward error correction coding rate denominator offset (4/5 -> 1 .. 4/8 -> 4).
+type LoRaCodingRate =
+    | Cr4_5 = 1
+    | Cr4_6 = 2
+    | Cr4_7 = 3
+    | Cr4_8 = 4
+
+/// Explicit LoRaWAN transmission direction for regional DR/dwell/MIC/CTR rules.
+type LoRaDirection =
+    | DirUplink = 0
+    | DirDownlink = 1
+
+/// Explicit LoRaWAN MAC protocol version.
+type LoRaWanVersion =
+    | LoRaWan104 = 1
+    | LoRaWan11 = 2
+
+/// Pure LoRa PHY modulation configuration (explicitly decoupled from LoRaWAN MAC per TR-010).
+type LoRaPhyParams : struct = {
+    SpreadingFactor: int
+    Bandwidth: LoRaBandwidth
+    CodingRate: LoRaCodingRate
+    Region: LoRaRegion
+    FrequencyHz: int
+    PreambleSymbols: int
+    ExplicitHeader: bool
+    CrcEnabled: bool
+    LowDataRateOptimize: bool
+}
+    invariant (7 <= SpreadingFactor && SpreadingFactor <= 12 && 6 <= PreambleSymbols && PreambleSymbols <= 65535 && FrequencyHz > 0)
+
+/// Validated LoRa PHY packet envelope with conservative integer airtime in milliseconds.
+type LoRaPhyEnvelope : struct = {
+    Params: LoRaPhyParams
+    PayloadLen: int
+    AirtimeMs: int
+}
+    invariant (0 <= PayloadLen && PayloadLen <= 255 && AirtimeMs > 0)
+
+/// LoRaWAN 1.0.4/1.1 MAC Header MType (MHDR bits 7..5).
+type LoRaWanMType =
+    | MTypeJoinRequest = 0
+    | MTypeJoinAccept = 1
+    | MTypeUnconfirmedDataUp = 2
+    | MTypeUnconfirmedDataDown = 3
+    | MTypeConfirmedDataUp = 4
+    | MTypeConfirmedDataDown = 5
+
+/// LoRaWAN OTAA Join lifecycle phase.
+type LoRaWanJoinPhase =
+    | JoinIdle = 0
+    | JoinRequested = 1
+    | Joined = 2
+
+/// Persistent OTAA join counters that an adapter must persist across power cycles
+/// and session replacements (LoRaWAN 1.0.4 §6.2.5 / 1.1 §6.2.4).
+type LoRaPersistentJoinCounters : struct = {
+    LastDevNonce: int
+    HasDevNonce: bool
+    LastJoinNonce: int
+    HasJoinNonce: bool
+    EpochValid: bool
+}
+    invariant (0 <= LastDevNonce && LastDevNonce <= 65535 && 0 <= LastJoinNonce && LastJoinNonce <= 16777215)
+
+/// Decoded Join-Accept metadata returned alongside the transitioned session state.
+type LoRaWanJoinAcceptInfo : struct = {
+    NegotiatedVersion: LoRaWanVersion
+    JoinNonce: int
+    NetId: int
+    DevAddr: int
+    DlSettings: int
+    RxDelay: int
+    HasCfList: bool
+}
+    invariant (0 <= JoinNonce && JoinNonce <= 16777215 && 0 <= NetId && NetId <= 16777215 && 0 <= DevAddr && DevAddr <= 4294967295 && 0 <= DlSettings && DlSettings <= 255 && 0 <= RxDelay && RxDelay <= 255)
+
+/// Additional LoRaWAN 1.1 uplink metadata required for B1 MIC computation (TxDr, TxCh, ConfFCnt).
+type LoRaWanFrameMeta : struct = {
+    TxDr: int
+    TxCh: int
+    ConfFCnt: int
+}
+    invariant (0 <= TxDr && TxDr <= 15 && 0 <= TxCh && TxCh <= 255 && 0 <= ConfFCnt && ConfFCnt <= 65535)
+
+/// Decoded LoRaWAN data frame metadata; decrypted FRMPayload plaintext is written to caller's outPlaintext buffer.
+type LoRaWanDataFrame : struct = {
+    MType: LoRaWanMType
+    DevAddr: int
+    FCtrl: int
+    FCntFull: int
+    FOptsOffset: int
+    FOptsLen: int
+    HasFPort: bool
+    FPort: int
+    FrmPayloadLen: int
+}
+    invariant (0 <= DevAddr && DevAddr <= 4294967295 && 0 <= FCtrl && FCtrl <= 255 && 0 <= FCntFull && FCntFull <= 4294967295 && 0 <= FOptsOffset && 0 <= FOptsLen && FOptsLen <= 15 && 0 <= FPort && FPort <= 255 && 0 <= FrmPayloadLen && FrmPayloadLen <= 255)
+
+/// Pure sans-IO LoRaWAN 1.0.4/1.1 MAC session state with versioned counters,
+/// persistent DevNonce/JoinNonce tracking, NFCntDown/AFCntDown split, ConfFCnt tracking,
+/// Join-Request backoff accounting, and regional duty-cycle deadline via Contracts/Lifecycle.
+type LoRaWanSessionState : struct = {
+    Version: LoRaWanVersion
+    JoinPhase: LoRaWanJoinPhase
+    DevAddr: int
+    LastDevNonce: int
+    HasDevNonce: bool
+    LastJoinNonce: int
+    HasJoinNonce: bool
+    FCntUp: int
+    HasFCntUp: bool
+    NFCntDown: int
+    HasNFCntDown: bool
+    AFCntDown: int
+    HasAFCntDown: bool
+    LastConfFCntUp: int
+    HasConfFCntUp: bool
+    LastConfFCntDown: int
+    HasConfFCntDown: bool
+    JoinTxCount: int
+    JoinStartNs: int
+    JoinAirtimeAccNs: int
+    NextAllowedTx: DeadlineNs
+    LastTxAirtimeMs: int
+    Fault: FaultKind
+}
+    invariant (0 <= DevAddr && DevAddr <= 4294967295 && 0 <= LastDevNonce && LastDevNonce <= 65535 && 0 <= LastJoinNonce && LastJoinNonce <= 16777215 && 0 <= FCntUp && FCntUp <= 4294967295 && 0 <= NFCntDown && NFCntDown <= 4294967295 && 0 <= AFCntDown && AFCntDown <= 4294967295 && 0 <= LastConfFCntUp && LastConfFCntUp <= 65535 && 0 <= LastConfFCntDown && LastConfFCntDown <= 65535 && 0 <= JoinTxCount && 0 <= JoinStartNs && 0 <= JoinAirtimeAccNs && 0 <= LastTxAirtimeMs)
+
+signature
+    val maxPhyPayloadBytes () : int
+    val maxFCntGapForVersion (v: LoRaWanVersion) : int
+    val us915MaxDwellMs () : int
+    val joinRequestBytes () : int
+    val defaultFrameMeta () : LoRaWanFrameMeta
+    val createFrameMeta (txDr: int) (txCh: int) (confFCnt: int) : Result<LoRaWanFrameMeta, RadioError>
+    val createPhyParams
+        (sf: int)
+        (bw: LoRaBandwidth)
+        (cr: LoRaCodingRate)
+        (region: LoRaRegion)
+        (freqHz: int)
+        (preambleSymbols: int)
+        (explicitHeader: bool)
+        (crcEnabled: bool) : Result<LoRaPhyParams, RadioError>
+    val dataRateForPhy (phy: LoRaPhyParams) (dir: LoRaDirection) : Result<int, RadioError>
+    val maxFrmPayloadForRegionDr (region: LoRaRegion) (dir: LoRaDirection) (dr: int) : Result<int, RadioError>
+    val computeAirtimeMs (p: LoRaPhyParams) (payloadLen: int) : Result<int, RadioError>
+    val validatePhyEnvelope (p: LoRaPhyParams) (payloadLen: int) : Result<LoRaPhyEnvelope, RadioError>
+    val aes128CmacInto (key16: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (outTag16: View<int>) : Result<unit, RadioError>
+    val deriveJsIntKeyInto (nwkKey16: ReadOnlyView<int>) (devEui8: ReadOnlyView<int>) (outJsIntKey16: View<int>) : Result<unit, RadioError>
+    val createInitialPersistentCounters () : LoRaPersistentJoinCounters
+    val extractPersistentCounters (st: LoRaWanSessionState) : LoRaPersistentJoinCounters
+    val restorePersistentCounters (version: LoRaWanVersion) (persisted: LoRaPersistentJoinCounters) : Result<LoRaWanSessionState, RadioError>
+    val commitJoinRequestNonce (persisted: LoRaPersistentJoinCounters) (devNonce: int) : Result<LoRaPersistentJoinCounters, RadioError>
+    val commitJoinAcceptNonce (persisted: LoRaPersistentJoinCounters) (joinNonce24: int) : Result<LoRaPersistentJoinCounters, RadioError>
+    val createSessionState (version: LoRaWanVersion) : LoRaWanSessionState
+    val expandAndCheckFCntForVersion (v: LoRaWanVersion) (hasLast: bool) (lastFull: int) (wire16: int) : Result<int, RadioError>
+    val checkDutyCycle (st: LoRaWanSessionState) (phy: LoRaPhyParams) (dir: LoRaDirection) (phyPayloadLen: int) (nowNs: int) : Result<int * DeadlineNs, RadioError>
+    val encodeJoinRequestInto
+        (st: LoRaWanSessionState)
+        (phy: LoRaPhyParams)
+        (nowNs: int)
+        (rootKey16: ReadOnlyView<int>)
+        (joinEui8: ReadOnlyView<int>)
+        (devEui8: ReadOnlyView<int>)
+        (devNonce: int)
+        (dst: View<int>)
+        (cur: Cursor) : Result<LoRaWanSessionState * int, RadioError> * Cursor
+    val encodeJoinAcceptInto
+        (version: LoRaWanVersion)
+        (encKey16: ReadOnlyView<int>)
+        (jsIntKey16: ReadOnlyView<int>)
+        (joinEui8: ReadOnlyView<int>)
+        (devNonce16: int)
+        (joinNonce24: int)
+        (netId24: int)
+        (devAddr32: int)
+        (dlSettings: int)
+        (rxDelay: int)
+        (hasCfList: bool)
+        (cfList16: ReadOnlyView<int>)
+        (dst: View<int>)
+        (cur: Cursor) : Result<int, RadioError> * Cursor
+    val processJoinAccept
+        (st: LoRaWanSessionState)
+        (encKey16: ReadOnlyView<int>)
+        (jsIntKey16: ReadOnlyView<int>)
+        (joinEui8: ReadOnlyView<int>)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor)
+        (outCfList16: View<int>) : Result<LoRaWanSessionState * LoRaWanJoinAcceptInfo, RadioError> * Cursor
+    val encodeDataFrameInto
+        (st: LoRaWanSessionState)
+        (phy: LoRaPhyParams)
+        (nowNs: int)
+        (mtype: LoRaWanMType)
+        (meta: LoRaWanFrameMeta)
+        (fNwkSIntKey16: ReadOnlyView<int>)
+        (sNwkSIntKey16: ReadOnlyView<int>)
+        (nwkSEncKey16: ReadOnlyView<int>)
+        (appSKey16: ReadOnlyView<int>)
+        (fCtrl: int)
+        (fOpts: ReadOnlyView<int>)
+        (fOptsOff: int)
+        (fOptsLen: int)
+        (fCnt32: int)
+        (hasFPort: bool)
+        (fPort: int)
+        (frmPlaintext: ReadOnlyView<int>)
+        (payloadOff: int)
+        (payloadLen: int)
+        (dst: View<int>)
+        (cur: Cursor) : Result<LoRaWanSessionState * int, RadioError> * Cursor
+    val decodeAndVerifyDataFrame
+        (st: LoRaWanSessionState)
+        (meta: LoRaWanFrameMeta)
+        (fNwkSIntKey16: ReadOnlyView<int>)
+        (sNwkSIntKey16: ReadOnlyView<int>)
+        (nwkSEncKey16: ReadOnlyView<int>)
+        (appSKey16: ReadOnlyView<int>)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor)
+        (outPlaintext: View<int>) : Result<LoRaWanSessionState * LoRaWanDataFrame, RadioError> * Cursor
+end
+module LoRaWanLink : gradeZero =
+    let literal MAX_PHY_PAYLOAD = 255
+    // Version-specific receive gap policy (strictly < 65536 so 16-bit wrap is unambiguous):
+    // LoRaWAN 1.0.4 preserves the 16384 legacy gap window; LoRaWAN 1.1 uses 32768.
+    let literal MAX_FCNT_GAP_104 = 16384
+    let literal MAX_FCNT_GAP_11 = 32768
+    let literal MAX_U32 = 4294967295
+    let literal MAX_U24 = 16777215
+    let literal US915_MAX_DWELL_MS = 400
+    let literal JOIN_REQ_BODY_BYTES = 19
+    let literal JOIN_REQ_TOTAL_BYTES = 23
+    let literal JOIN_ACCEPT_SHORT_BYTES = 17
+    let literal JOIN_ACCEPT_CFLIST_BYTES = 33
+    let literal JOIN_ACCEPT_OPTNEG_BIT = 0x80
+    let literal FCTRL_ACK_BIT = 0x20
+    let literal MIC_BYTES = 4
+    let literal BLOCK_LEN = 16
+    let literal NS_PER_MS = 1000000
+    let literal HOUR_1_NS = 3600000000000
+    let literal HOUR_11_NS = 39600000000000
+    let literal JOIN_CAP_1H_NS = 36000000000     // 36 s (< 1% of 1 h)
+    let literal JOIN_CAP_11H_NS = 72000000000    // +36 s (< 0.1% of next 10 h)
+    let literal CMAC_BUF_CAP = 272               // Fixed capacity >= 16 (B0/B1) + 255 (MAX_PHY_PAYLOAD)
+
+    let maxPhyPayloadBytes () : int = MAX_PHY_PAYLOAD
+    let us915MaxDwellMs () : int = US915_MAX_DWELL_MS
+    let joinRequestBytes () : int = JOIN_REQ_TOTAL_BYTES
+
+    let maxFCntGapForVersion (v: LoRaWanVersion) : int =
+        ensure (fun g -> g = 16384 || g = 32768)
+        if v = LoRaWanVersion.LoRaWan104 then MAX_FCNT_GAP_104
+        else MAX_FCNT_GAP_11
+
+    let defaultFrameMeta () : LoRaWanFrameMeta =
+        { TxDr = 0; TxCh = 0; ConfFCnt = 0 }
+
+    let createFrameMeta (txDr: int) (txCh: int) (confFCnt: int) : Result<LoRaWanFrameMeta, RadioError> =
+        if txDr < 0 || txDr > 15 || txCh < 0 || txCh > 255 || confFCnt < 0 || confFCnt > 65535 then
+            Error RadioErrInvalidLength
+        else
+            Ok { TxDr = txDr; TxCh = txCh; ConfFCnt = confFCnt }
+
+    /// Validate frequency against regional ISM band limits.
+    let isValidRegionFreq (region: LoRaRegion) (freqHz: int) : bool =
+        if region = LoRaRegion.RegionEu868 || region = LoRaRegion.RegionEu868Sub01 then
+            freqHz >= 863000000 && freqHz <= 870000000
+        elif region = LoRaRegion.RegionUs915 then
+            freqHz >= 902000000 && freqHz <= 928000000
+        else
+            false
+
+    let dutyCycleMultiplier (region: LoRaRegion) : int =
+        ensure (fun m -> m = 1 || m = 100 || m = 1000)
+        if region = LoRaRegion.RegionEu868 then 100
+        elif region = LoRaRegion.RegionEu868Sub01 then 1000
+        else 1
+
+    /// LoRaWAN 1.0.4 section 7 Join-Request duty-cycle backoff multiplier:
+    /// < 1% in first hour (100x), < 0.1% in next 10 hours (1000x), < 0.01% thereafter (10000x).
+    let joinBackoffMultiplier (elapsedNs: int) : int =
+        ensure (fun m -> m = 100 || m = 1000 || m = 10000)
+        if elapsedNs < HOUR_1_NS then 100
+        elif elapsedNs < HOUR_11_NS then 1000
+        else 10000
+
+    let isFCntDeltaAccepted (maxGap: int) (delta: int) : bool =
+        require (maxGap = 16384 || maxGap = 32768)
+        ensure (fun ok -> ok = (1 <= delta && delta <= maxGap))
+        1 <= delta && delta <= maxGap
+
+    let symbolDurationUs (sf: int) (bw: LoRaBandwidth) : int =
+        require (7 <= sf && sf <= 12)
+        ensure (fun us -> us >= 256 && us <= 32768)
+        let pow2 = 1 <<< sf
+        if bw = LoRaBandwidth.Bw125kHz then pow2 * 8
+        elif bw = LoRaBandwidth.Bw250kHz then pow2 * 4
+        else pow2 * 2
+
+    /// Map (LoRaPhyParams, LoRaDirection) to RP002 regional DataRate index.
+    let dataRateForPhy (phy: LoRaPhyParams) (dir: LoRaDirection) : Result<int, RadioError> =
+        if phy.Region = LoRaRegion.RegionEu868 || phy.Region = LoRaRegion.RegionEu868Sub01 then
+            if phy.Bandwidth = LoRaBandwidth.Bw125kHz then
+                // EU868 DR0=SF12 .. DR5=SF7 (BW125)
+                Ok (12 - phy.SpreadingFactor)
+            elif phy.Bandwidth = LoRaBandwidth.Bw250kHz && phy.SpreadingFactor = 7 then
+                Ok 6
+            else
+                Error RadioErrLoRaWanInvalidDataRate
+        elif phy.Region = LoRaRegion.RegionUs915 then
+            if dir = LoRaDirection.DirUplink then
+                if phy.Bandwidth = LoRaBandwidth.Bw125kHz then
+                    if phy.SpreadingFactor = 10 then Ok 0
+                    elif phy.SpreadingFactor = 9 then Ok 1
+                    elif phy.SpreadingFactor = 8 then Ok 2
+                    elif phy.SpreadingFactor = 7 then Ok 3
+                    else Error RadioErrLoRaWanInvalidDataRate
+                elif phy.Bandwidth = LoRaBandwidth.Bw500kHz && phy.SpreadingFactor = 8 then
+                    Ok 4
+                else
+                    Error RadioErrLoRaWanInvalidDataRate
+            else
+                // US915 Downlink DR8=SF12/BW500 .. DR13=SF7/BW500
+                if phy.Bandwidth = LoRaBandwidth.Bw500kHz then
+                    Ok (8 + (12 - phy.SpreadingFactor))
+                else
+                    Error RadioErrLoRaWanInvalidDataRate
+        else
+            Error RadioErrLoRaWanInvalidDataRate
+
+    /// RP002 maximum FRMPayload (N, repeater-compatible) per (Region, Direction, DataRate).
+    /// Maximum PHYPayload is N + 13 (1 MHDR + 7 FHDR + 1 FPort + 4 MIC).
+    let maxFrmPayloadForRegionDr (region: LoRaRegion) (dir: LoRaDirection) (dr: int) : Result<int, RadioError> =
+        if region = LoRaRegion.RegionEu868 || region = LoRaRegion.RegionEu868Sub01 then
+            if dr = 0 || dr = 1 || dr = 2 then Ok 51
+            elif dr = 3 then Ok 115
+            elif dr = 4 || dr = 5 || dr = 6 then Ok 222
+            else Error RadioErrLoRaWanInvalidDataRate
+        elif region = LoRaRegion.RegionUs915 then
+            if dir = LoRaDirection.DirUplink then
+                if dr = 0 then Ok 11
+                elif dr = 1 then Ok 53
+                elif dr = 2 then Ok 125
+                elif dr = 3 || dr = 4 then Ok 242
+                else Error RadioErrLoRaWanInvalidDataRate
+            else
+                if dr = 8 then Ok 53
+                elif dr = 9 then Ok 129
+                elif dr >= 10 && dr <= 13 then Ok 242
+                else Error RadioErrLoRaWanInvalidDataRate
+        else
+            Error RadioErrLoRaWanInvalidDataRate
+
+    /// Construct validated LoRa PHY parameters. Automatically enables LowDataRateOptimize when T_sym >= 16 ms.
+    let createPhyParams
+        (sf: int)
+        (bw: LoRaBandwidth)
+        (cr: LoRaCodingRate)
+        (region: LoRaRegion)
+        (freqHz: int)
+        (preambleSymbols: int)
+        (explicitHeader: bool)
+        (crcEnabled: bool) : Result<LoRaPhyParams, RadioError> =
+        if sf < 7 || sf > 12 then
+            Error RadioErrLoRaInvalidSpreadingFactor
+        elif bw <> LoRaBandwidth.Bw125kHz && bw <> LoRaBandwidth.Bw250kHz && bw <> LoRaBandwidth.Bw500kHz then
+            Error RadioErrLoRaInvalidBandwidth
+        elif cr <> LoRaCodingRate.Cr4_5 && cr <> LoRaCodingRate.Cr4_6 && cr <> LoRaCodingRate.Cr4_7 && cr <> LoRaCodingRate.Cr4_8 then
+            Error RadioErrLoRaInvalidCodingRate
+        elif preambleSymbols < 6 || preambleSymbols > 65535 then
+            Error RadioErrInvalidLength
+        elif freqHz <= 0 || not (isValidRegionFreq region freqHz) then
+            Error RadioErrLoRaInvalidFrequency
+        else
+            let tSymUs = symbolDurationUs sf bw
+            let ldro = tSymUs >= 16000
+            Ok {
+                SpreadingFactor = sf
+                Bandwidth = bw
+                CodingRate = cr
+                Region = region
+                FrequencyHz = freqHz
+                PreambleSymbols = preambleSymbols
+                ExplicitHeader = explicitHeader
+                CrcEnabled = crcEnabled
+                LowDataRateOptimize = ldro
+            }
+
+    /// Exact integer Semtech AN1200.13 / SX1276 LoRa packet airtime in milliseconds (ceiling).
+    let computeAirtimeMs (p: LoRaPhyParams) (payloadLen: int) : Result<int, RadioError> =
+        if payloadLen < 0 || payloadLen > MAX_PHY_PAYLOAD then
+            Error (RadioErrLoRaPayloadTooLarge payloadLen)
+        else
+            let sf = p.SpreadingFactor
+            let tSymUs = symbolDurationUs sf p.Bandwidth
+            let tSymQuarter = tSymUs / 4
+            let tPreambleUs = (4 * p.PreambleSymbols + 17) * tSymQuarter
+            let h = if p.ExplicitHeader then 0 else 1
+            let de = if p.LowDataRateOptimize then 1 else 0
+            let crcBits = if p.CrcEnabled then 16 else 0
+            let crVal = int p.CodingRate
+            let num = 8 * payloadLen - 4 * sf + 28 + crcBits - 20 * h
+            let den = 4 * (sf - 2 * de)
+            let blocks =
+                if num <= 0 || den <= 0 then 0
+                else (num + den - 1) / den
+            let nPayloadSym = 8 + blocks * (crVal + 4)
+            let totalUs = tPreambleUs + nPayloadSym * tSymUs
+            let ms = (totalUs + 999) / 1000
+            if ms <= 0 then Error RadioErrInvalidLength
+            else Ok ms
+
+    /// Validate a pure LoRa PHY packet envelope (independent of LoRaWAN MAC per TR-010).
+    let validatePhyEnvelope (p: LoRaPhyParams) (payloadLen: int) : Result<LoRaPhyEnvelope, RadioError> =
+        match computeAirtimeMs p payloadLen with
+        | Error e -> Error e
+        | Ok ms ->
+            if payloadLen < 0 || payloadLen > MAX_PHY_PAYLOAD || ms <= 0 then
+                Error (RadioErrLoRaPayloadTooLarge payloadLen)
+            else
+                Ok { Params = p; PayloadLen = payloadLen; AirtimeMs = ms }
+
+    // Constant-time GF(2^128) doubling by x mod (x^128 + x^7 + x^2 + x + 1) (RFC 4493 section 2.3 Rb = 0x87).
+    let doubleRb16 (src: int array) (dst: int array) : unit =
+        let msb = (src.[0] >>> 7) &&& 1
+        let rbMask = 0 - msb
+        let mutable i = 0
+        while i < 15 do
+            dst.[i] <- ((src.[i] <<< 1) ||| (src.[i + 1] >>> 7)) &&& 255
+            i <- i + 1
+        dst.[15] <- (((src.[15] <<< 1) &&& 255) ^^^ (0x87 &&& rbMask)) &&& 255
+
+    /// Real RFC 4493 AES-128-CMAC built directly over constant-time bitsliced Fidelity.Cryptography.Symmetric.AesCore.
+    /// Deterministically zeroizes all key schedule and intermediate block buffers before returning.
+    let aes128CmacInto (key16: ReadOnlyView<int>) (msg: ReadOnlyView<int>) (outTag16: View<int>) : Result<unit, RadioError> =
+        if View.length key16 <> 16 || View.length outTag16 <> 16 then
+            Octets.zeroize outTag16
+            Error RadioErrInvalidLength
+        elif Octets.findInvalidOctet key16 <> -1 || Octets.findInvalidOctet msg <> -1 then
+            Octets.zeroize outTag16
+            Error RadioErrLoRaWanCryptoFault
+        else
+            let sc = AesCore.createScratch ()
+            match AesCore.expandKeyWithScratch sc key16 with
+            | Error _ ->
+                AesCore.zeroizeScratch sc
+                Octets.zeroize outTag16
+                Error RadioErrLoRaWanCryptoFault
+            | Ok () ->
+                let zero16 : int array = Array.zeroCreate BLOCK_LEN
+                let l16 : int array = Array.zeroCreate BLOCK_LEN
+                let k1 : int array = Array.zeroCreate BLOCK_LEN
+                let k2 : int array = Array.zeroCreate BLOCK_LEN
+                let xBlk : int array = Array.zeroCreate BLOCK_LEN
+                let yBlk : int array = Array.zeroCreate BLOCK_LEN
+                let mLast : int array = Array.zeroCreate BLOCK_LEN
+
+                AesCore.encryptBlockWithScratch sc zero16 l16
+                doubleRb16 l16 k1
+                doubleRb16 k1 k2
+
+                let msgLen = View.length msg
+                let nBlocks =
+                    if msgLen = 0 then 1
+                    else (msgLen + BLOCK_LEN - 1) / BLOCK_LEN
+                let completeLast = (msgLen > 0) && ((msgLen % BLOCK_LEN) = 0)
+
+                let mutable blkIdx = 0
+                while blkIdx < nBlocks - 1 do
+                    let off = blkIdx * BLOCK_LEN
+                    let mutable i = 0
+                    while i < BLOCK_LEN do
+                        yBlk.[i] <- xBlk.[i] ^^^ msg.[off + i]
+                        i <- i + 1
+                    AesCore.encryptBlockWithScratch sc yBlk xBlk
+                    blkIdx <- blkIdx + 1
+
+                let lastOff = (nBlocks - 1) * BLOCK_LEN
+                let lastRem = msgLen - lastOff
+                if completeLast then
+                    let mutable i = 0
+                    while i < BLOCK_LEN do
+                        mLast.[i] <- msg.[lastOff + i] ^^^ k1.[i]
+                        i <- i + 1
+                else
+                    let mutable i = 0
+                    while i < lastRem do
+                        mLast.[i] <- msg.[lastOff + i]
+                        i <- i + 1
+                    mLast.[lastRem] <- 0x80
+                    i <- lastRem + 1
+                    while i < BLOCK_LEN do
+                        mLast.[i] <- 0
+                        i <- i + 1
+                    i <- 0
+                    while i < BLOCK_LEN do
+                        mLast.[i] <- mLast.[i] ^^^ k2.[i]
+                        i <- i + 1
+
+                let mutable j = 0
+                while j < BLOCK_LEN do
+                    yBlk.[j] <- xBlk.[j] ^^^ mLast.[j]
+                    j <- j + 1
+                AesCore.encryptBlockWithScratch sc yBlk xBlk
+
+                j <- 0
+                while j < BLOCK_LEN do
+                    outTag16.[j] <- xBlk.[j]
+                    j <- j + 1
+
+                AesCore.zeroizeScratch sc
+                Octets.zeroize (View.ofArray l16)
+                Octets.zeroize (View.ofArray k1)
+                Octets.zeroize (View.ofArray k2)
+                Octets.zeroize (View.ofArray xBlk)
+                Octets.zeroize (View.ofArray yBlk)
+                Octets.zeroize (View.ofArray mLast)
+                Ok ()
+
+    /// Derive LoRaWAN 1.1 JSIntKey = AES-128-Encrypt(NwkKey, 0x06 | DevEUI(8B) | pad16).
+    let deriveJsIntKeyInto (nwkKey16: ReadOnlyView<int>) (devEui8: ReadOnlyView<int>) (outJsIntKey16: View<int>) : Result<unit, RadioError> =
+        if View.length nwkKey16 <> 16 || View.length devEui8 <> 8 || View.length outJsIntKey16 <> 16 then
+            Octets.zeroize outJsIntKey16
+            Error RadioErrInvalidLength
+        elif Octets.findInvalidOctet nwkKey16 <> -1 || Octets.findInvalidOctet devEui8 <> -1 then
+            Octets.zeroize outJsIntKey16
+            Error RadioErrLoRaWanCryptoFault
+        else
+            let sc = AesCore.createScratch ()
+            match AesCore.expandKeyWithScratch sc nwkKey16 with
+            | Error _ ->
+                AesCore.zeroizeScratch sc
+                Octets.zeroize outJsIntKey16
+                Error RadioErrLoRaWanCryptoFault
+            | Ok () ->
+                let blkIn : int array = Array.zeroCreate BLOCK_LEN
+                let blkOut : int array = Array.zeroCreate BLOCK_LEN
+                blkIn.[0] <- 0x06
+                let mutable i = 0
+                while i < 8 do
+                    blkIn.[1 + i] <- devEui8.[i]
+                    i <- i + 1
+                AesCore.encryptBlockWithScratch sc blkIn blkOut
+                i <- 0
+                while i < BLOCK_LEN do
+                    outJsIntKey16.[i] <- blkOut.[i]
+                    i <- i + 1
+                AesCore.zeroizeScratch sc
+                Octets.zeroize (View.ofArray blkIn)
+                Octets.zeroize (View.ofArray blkOut)
+                Ok ()
+
+    // Standard LoRaWAN section 4.3.3 AES-128-CTR FRMPayload encryption/decryption (symmetric XOR).
+    // Uses AppSKey when FPort > 0 and NwkSEncKey when FPort = 0.
+    let cryptFrmPayloadInto
+        (key16: ReadOnlyView<int>)
+        (dir: int)
+        (devAddr32: int)
+        (fCnt32: int)
+        (src: ReadOnlyView<int>)
+        (srcOff: int)
+        (len: int)
+        (dst: View<int>)
+        (dstOff: int) : Result<unit, RadioError> =
+        if len = 0 then
+            Ok ()
+        elif View.length key16 <> 16 || srcOff < 0 || len < 0 || len > MAX_PHY_PAYLOAD || srcOff > View.length src || len > View.length src - srcOff || dstOff < 0 || dstOff > View.length dst || len > View.length dst - dstOff then
+            Error RadioErrInvalidLength
+        elif Octets.findInvalidOctet key16 <> -1 then
+            Error RadioErrLoRaWanCryptoFault
+        else
+            let sc = AesCore.createScratch ()
+            match AesCore.expandKeyWithScratch sc key16 with
+            | Error _ ->
+                AesCore.zeroizeScratch sc
+                Error RadioErrLoRaWanCryptoFault
+            | Ok () ->
+                let aBlk : int array = Array.zeroCreate BLOCK_LEN
+                let sBlk : int array = Array.zeroCreate BLOCK_LEN
+                aBlk.[0] <- 0x01
+                aBlk.[5] <- dir &&& 1
+                aBlk.[6] <- devAddr32 &&& 255
+                aBlk.[7] <- (devAddr32 >>> 8) &&& 255
+                aBlk.[8] <- (devAddr32 >>> 16) &&& 255
+                aBlk.[9] <- (devAddr32 >>> 24) &&& 255
+                aBlk.[10] <- fCnt32 &&& 255
+                aBlk.[11] <- (fCnt32 >>> 8) &&& 255
+                aBlk.[12] <- (fCnt32 >>> 16) &&& 255
+                aBlk.[13] <- (fCnt32 >>> 24) &&& 255
+                aBlk.[14] <- 0
+
+                let nBlocks = (len + BLOCK_LEN - 1) / BLOCK_LEN
+                let mutable bIdx = 1
+                while bIdx <= nBlocks do
+                    aBlk.[15] <- bIdx &&& 255
+                    AesCore.encryptBlockWithScratch sc aBlk sBlk
+                    let baseOff = (bIdx - 1) * BLOCK_LEN
+                    let rem = len - baseOff
+                    let chunk = if rem < BLOCK_LEN then rem else BLOCK_LEN
+                    let mutable j = 0
+                    while j < chunk do
+                        dst.[dstOff + baseOff + j] <- (src.[srcOff + baseOff + j] ^^^ sBlk.[j]) &&& 255
+                        j <- j + 1
+                    bIdx <- bIdx + 1
+
+                AesCore.zeroizeScratch sc
+                Octets.zeroize (View.ofArray aBlk)
+                Octets.zeroize (View.ofArray sBlk)
+                Ok ()
+
+    // Compute a single AES-128-CMAC over a 16-byte B-block (B0 or B1) concatenated with msg.
+    // Uses a fixed-size 272-byte scratch buffer (zero runtime-sized allocation) and zeroizes on return.
+    let computeBBlockCmacInto
+        (key16: ReadOnlyView<int>)
+        (b1: int)
+        (b2: int)
+        (b3: int)
+        (b4: int)
+        (dir: int)
+        (devAddr32: int)
+        (fCnt32: int)
+        (msg: ReadOnlyView<int>)
+        (msgOff: int)
+        (msgLen: int)
+        (outTag16: View<int>) : Result<unit, RadioError> =
+        if msgOff < 0 || msgLen < 0 || msgLen > MAX_PHY_PAYLOAD || msgOff > View.length msg || msgLen > View.length msg - msgOff || View.length outTag16 <> BLOCK_LEN then
+            Error RadioErrInvalidLength
+        else
+            let cmacBuf : int array = Array.zeroCreate CMAC_BUF_CAP
+            cmacBuf.[0] <- 0x49
+            cmacBuf.[1] <- b1 &&& 255
+            cmacBuf.[2] <- b2 &&& 255
+            cmacBuf.[3] <- b3 &&& 255
+            cmacBuf.[4] <- b4 &&& 255
+            cmacBuf.[5] <- dir &&& 1
+            cmacBuf.[6] <- devAddr32 &&& 255
+            cmacBuf.[7] <- (devAddr32 >>> 8) &&& 255
+            cmacBuf.[8] <- (devAddr32 >>> 16) &&& 255
+            cmacBuf.[9] <- (devAddr32 >>> 24) &&& 255
+            cmacBuf.[10] <- fCnt32 &&& 255
+            cmacBuf.[11] <- (fCnt32 >>> 8) &&& 255
+            cmacBuf.[12] <- (fCnt32 >>> 16) &&& 255
+            cmacBuf.[13] <- (fCnt32 >>> 24) &&& 255
+            cmacBuf.[14] <- 0
+            cmacBuf.[15] <- msgLen &&& 255
+            let mutable i = 0
+            while i < msgLen do
+                cmacBuf.[BLOCK_LEN + i] <- msg.[msgOff + i]
+                i <- i + 1
+            let totalLen = BLOCK_LEN + msgLen
+            let inSlice = View.slice 0 (totalLen - 1) (View.asReadOnly (View.ofArray cmacBuf))
+            let res = aes128CmacInto key16 inSlice outTag16
+            Octets.zeroize (View.ofArray cmacBuf)
+            res
+
+    // Compute LoRaWAN 1.0.4 or 1.1 Data MIC (4 bytes):
+    // - 1.0.4 Uplink:   cmac(FNwkSIntKey, B0 | msg)[0..3]
+    // - 1.1   Uplink:   cmacS(SNwkSIntKey, B1 | msg)[0..1] || cmacF(FNwkSIntKey, B0 | msg)[0..1]
+    // - 1.0.4 Downlink: cmac(SNwkSIntKey, B0(ConfFCnt=0) | msg)[0..3]
+    // - 1.1   Downlink: cmac(SNwkSIntKey, B0(ConfFCnt if ACK else 0) | msg)[0..3]
+    let computeDataMic4Into
+        (version: LoRaWanVersion)
+        (isUp: bool)
+        (fCtrl: int)
+        (meta: LoRaWanFrameMeta)
+        (fNwkSIntKey16: ReadOnlyView<int>)
+        (sNwkSIntKey16: ReadOnlyView<int>)
+        (devAddr32: int)
+        (fCnt32: int)
+        (msg: ReadOnlyView<int>)
+        (msgOff: int)
+        (msgLen: int)
+        (outMic4: View<int>) : Result<unit, RadioError> =
+        if View.length outMic4 <> MIC_BYTES then
+            Error RadioErrInvalidLength
+        else
+            let ackSet = (fCtrl &&& FCTRL_ACK_BIT) <> 0
+            let confLo = if ackSet then meta.ConfFCnt &&& 255 else 0
+            let confHi = if ackSet then (meta.ConfFCnt >>> 8) &&& 255 else 0
+            let tagF : int array = Array.zeroCreate BLOCK_LEN
+            let tagS : int array = Array.zeroCreate BLOCK_LEN
+            if isUp then
+                if version = LoRaWanVersion.LoRaWan104 then
+                    match computeBBlockCmacInto fNwkSIntKey16 0 0 0 0 0 devAddr32 fCnt32 msg msgOff msgLen (View.ofArray tagF) with
+                    | Error e ->
+                        Octets.zeroize (View.ofArray tagF)
+                        Error e
+                    | Ok () ->
+                        outMic4.[0] <- tagF.[0]
+                        outMic4.[1] <- tagF.[1]
+                        outMic4.[2] <- tagF.[2]
+                        outMic4.[3] <- tagF.[3]
+                        Octets.zeroize (View.ofArray tagF)
+                        Ok ()
+                else
+                    // LoRaWAN 1.1 section 4.4 split uplink MIC = cmacS[0..1] || cmacF[0..1]
+                    let resS = computeBBlockCmacInto sNwkSIntKey16 confLo confHi meta.TxDr meta.TxCh 0 devAddr32 fCnt32 msg msgOff msgLen (View.ofArray tagS)
+                    let resF = computeBBlockCmacInto fNwkSIntKey16 0 0 0 0 0 devAddr32 fCnt32 msg msgOff msgLen (View.ofArray tagF)
+                    match resS, resF with
+                    | Ok (), Ok () ->
+                        outMic4.[0] <- tagS.[0]
+                        outMic4.[1] <- tagS.[1]
+                        outMic4.[2] <- tagF.[0]
+                        outMic4.[3] <- tagF.[1]
+                        Octets.zeroize (View.ofArray tagS)
+                        Octets.zeroize (View.ofArray tagF)
+                        Ok ()
+                    | Error e, _ ->
+                        Octets.zeroize (View.ofArray tagS)
+                        Octets.zeroize (View.ofArray tagF)
+                        Error e
+                    | _, Error e ->
+                        Octets.zeroize (View.ofArray tagS)
+                        Octets.zeroize (View.ofArray tagF)
+                        Error e
+            else
+                let b1 = if version = LoRaWanVersion.LoRaWan11 then confLo else 0
+                let b2 = if version = LoRaWanVersion.LoRaWan11 then confHi else 0
+                match computeBBlockCmacInto sNwkSIntKey16 b1 b2 0 0 1 devAddr32 fCnt32 msg msgOff msgLen (View.ofArray tagS) with
+                | Error e ->
+                    Octets.zeroize (View.ofArray tagS)
+                    Error e
+                | Ok () ->
+                    outMic4.[0] <- tagS.[0]
+                    outMic4.[1] <- tagS.[1]
+                    outMic4.[2] <- tagS.[2]
+                    outMic4.[3] <- tagS.[3]
+                    Octets.zeroize (View.ofArray tagS)
+                    Ok ()
+
+    let createInitialPersistentCounters () : LoRaPersistentJoinCounters =
+        {
+            LastDevNonce = 0
+            HasDevNonce = false
+            LastJoinNonce = 0
+            HasJoinNonce = false
+            EpochValid = true
+        }
+
+    let extractPersistentCounters (st: LoRaWanSessionState) : LoRaPersistentJoinCounters =
+        {
+            LastDevNonce = st.LastDevNonce
+            HasDevNonce = st.HasDevNonce
+            LastJoinNonce = st.LastJoinNonce
+            HasJoinNonce = st.HasJoinNonce
+            EpochValid = st.Fault = FaultKind.FaultNone
+        }
+
+    /// Restore a fresh JoinIdle session from non-volatile persistent DevNonce/JoinNonce counters
+    /// after a power cycle or session replacement (prevents nonce reuse across reboots).
+    let restorePersistentCounters (version: LoRaWanVersion) (persisted: LoRaPersistentJoinCounters) : Result<LoRaWanSessionState, RadioError> =
+        if not persisted.EpochValid then
+            Error RadioErrLoRaWanInvalidJoinState
+        else
+            Ok {
+                Version = version
+                JoinPhase = LoRaWanJoinPhase.JoinIdle
+                DevAddr = 0
+                LastDevNonce = persisted.LastDevNonce
+                HasDevNonce = persisted.HasDevNonce
+                LastJoinNonce = persisted.LastJoinNonce
+                HasJoinNonce = persisted.HasJoinNonce
+                FCntUp = 0
+                HasFCntUp = false
+                NFCntDown = 0
+                HasNFCntDown = false
+                AFCntDown = 0
+                HasAFCntDown = false
+                LastConfFCntUp = 0
+                HasConfFCntUp = false
+                LastConfFCntDown = 0
+                HasConfFCntDown = false
+                JoinTxCount = 0
+                JoinStartNs = 0
+                JoinAirtimeAccNs = 0
+                NextAllowedTx = Lifecycle.unarmedDeadline ()
+                LastTxAirtimeMs = 0
+                Fault = FaultKind.FaultNone
+            }
+
+    /// Monotonically commit a Join-Request DevNonce into persistent counter storage;
+    /// strictly rejects invalid epoch, reuse/rollback, and 16-bit counter wrap/exhaustion.
+    let commitJoinRequestNonce (persisted: LoRaPersistentJoinCounters) (devNonce: int) : Result<LoRaPersistentJoinCounters, RadioError> =
+        if not persisted.EpochValid then
+            Error RadioErrLoRaWanInvalidJoinState
+        elif devNonce < 0 || devNonce > 65535 then
+            Error RadioErrInvalidLength
+        elif persisted.HasDevNonce && (persisted.LastDevNonce >= 65535 || devNonce <= persisted.LastDevNonce) then
+            Error RadioErrReplayDetected
+        else
+            Ok {
+                LastDevNonce = devNonce
+                HasDevNonce = true
+                LastJoinNonce = persisted.LastJoinNonce
+                HasJoinNonce = persisted.HasJoinNonce
+                EpochValid = true
+            }
+
+    /// Monotonically commit a Join-Accept JoinNonce into persistent counter storage;
+    /// strictly rejects invalid epoch, reuse/rollback, and 24-bit counter wrap/exhaustion.
+    let commitJoinAcceptNonce (persisted: LoRaPersistentJoinCounters) (joinNonce24: int) : Result<LoRaPersistentJoinCounters, RadioError> =
+        if not persisted.EpochValid then
+            Error RadioErrLoRaWanInvalidJoinState
+        elif joinNonce24 < 0 || joinNonce24 > MAX_U24 then
+            Error RadioErrInvalidLength
+        elif persisted.HasJoinNonce && (persisted.LastJoinNonce >= MAX_U24 || joinNonce24 <= persisted.LastJoinNonce) then
+            Error RadioErrReplayDetected
+        else
+            Ok {
+                LastDevNonce = persisted.LastDevNonce
+                HasDevNonce = persisted.HasDevNonce
+                LastJoinNonce = joinNonce24
+                HasJoinNonce = true
+                EpochValid = true
+            }
+
+    let createSessionState (version: LoRaWanVersion) : LoRaWanSessionState =
+        {
+            Version = version
+            JoinPhase = LoRaWanJoinPhase.JoinIdle
+            DevAddr = 0
+            LastDevNonce = 0
+            HasDevNonce = false
+            LastJoinNonce = 0
+            HasJoinNonce = false
+            FCntUp = 0
+            HasFCntUp = false
+            NFCntDown = 0
+            HasNFCntDown = false
+            AFCntDown = 0
+            HasAFCntDown = false
+            LastConfFCntUp = 0
+            HasConfFCntUp = false
+            LastConfFCntDown = 0
+            HasConfFCntDown = false
+            JoinTxCount = 0
+            JoinStartNs = 0
+            JoinAirtimeAccNs = 0
+            NextAllowedTx = Lifecycle.unarmedDeadline ()
+            LastTxAirtimeMs = 0
+            Fault = FaultKind.FaultNone
+        }
+
+    /// Expand a 16-bit wire FCnt against the last accepted 32-bit FCnt within the version-specific
+    /// gap window (16384 for LoRaWAN 1.0.4, 32768 for LoRaWAN 1.1).
+    /// Rejects duplicate (delta = 0), backward/replayed (delta > maxGap), and 32-bit rollover.
+    let expandAndCheckFCntForVersion (v: LoRaWanVersion) (hasLast: bool) (lastFull: int) (wire16: int) : Result<int, RadioError> =
+        if wire16 < 0 || wire16 > 65535 || lastFull < 0 || lastFull > MAX_U32 then
+            Error RadioErrInvalidLength
+        elif not hasLast then
+            Ok wire16
+        else
+            let maxGap = maxFCntGapForVersion v
+            let lastLo = lastFull &&& 65535
+            let delta = (wire16 - lastLo) &&& 65535
+            if not (isFCntDeltaAccepted maxGap delta) then
+                Error RadioErrReplayDetected
+            elif delta > MAX_U32 - lastFull then
+                Error RadioErrReplayDetected
+            else
+                Ok (lastFull + delta)
+
+    /// Enforce regional RP002 DR payload maximum, EU868 1% / 0.1% duty-cycle, and US915 FCC 400 ms
+    /// dwell time STRICTLY on 125 kHz uplinks (accepting valid US915 DR8 BW500 53B downlinks at ~535 ms).
+    /// RadioErrDutyCycleExceeded ALWAYS reports nanoseconds (> 0).
+    let checkDutyCycle (st: LoRaWanSessionState) (phy: LoRaPhyParams) (dir: LoRaDirection) (phyPayloadLen: int) (nowNs: int) : Result<int * DeadlineNs, RadioError> =
+        if nowNs < 0 then
+            Error RadioErrInvalidLength
+        else
+            match dataRateForPhy phy dir with
+            | Error e -> Error e
+            | Ok dr ->
+                match maxFrmPayloadForRegionDr phy.Region dir dr with
+                | Error e -> Error e
+                | Ok maxFrm ->
+                    let maxPhyForDr = maxFrm + 13
+                    if phyPayloadLen > maxPhyForDr then
+                        Error (RadioErrLoRaPayloadTooLarge phyPayloadLen)
+                    else
+                        match computeAirtimeMs phy phyPayloadLen with
+                        | Error e -> Error e
+                        | Ok airtimeMs ->
+                            // FCC 15.247 400 ms dwell applies strictly to US915 125 kHz FHSS uplinks.
+                            if phy.Region = LoRaRegion.RegionUs915 && dir = LoRaDirection.DirUplink && phy.Bandwidth = LoRaBandwidth.Bw125kHz && airtimeMs > US915_MAX_DWELL_MS then
+                                let excessNs = (airtimeMs - US915_MAX_DWELL_MS) * NS_PER_MS
+                                Error (RadioErrDutyCycleExceeded excessNs)
+                            elif st.NextAllowedTx.Armed && not (Lifecycle.isExpired nowNs st.NextAllowedTx) then
+                                let remNs = Lifecycle.remainingNs nowNs st.NextAllowedTx
+                                Error (RadioErrDutyCycleExceeded remNs)
+                            else
+                                let mult = dutyCycleMultiplier phy.Region
+                                let cooldownNs = airtimeMs * mult * NS_PER_MS
+                                match Lifecycle.deadlineAfter nowNs cooldownNs with
+                                | Error _ -> Error RadioErrInvalidLength
+                                | Ok nextDl -> Ok (airtimeMs, nextDl)
+
+    /// Encode a 23-byte LoRaWAN OTAA JoinRequest with real AES-128-CMAC MIC, DevNonce anti-replay,
+    /// regional DR/duty-cycle gating, and LoRaWAN section 7 Join-Request retransmission backoff
+    /// (< 1% first hour / < 0.1% next 10 hours / < 0.01% thereafter).
+    let encodeJoinRequestInto
+        (st: LoRaWanSessionState)
+        (phy: LoRaPhyParams)
+        (nowNs: int)
+        (rootKey16: ReadOnlyView<int>)
+        (joinEui8: ReadOnlyView<int>)
+        (devEui8: ReadOnlyView<int>)
+        (devNonce: int)
+        (dst: View<int>)
+        (cur: Cursor) : Result<LoRaWanSessionState * int, RadioError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error (RadioErrCursorFault cur.Fault), cur)
+        elif st.Fault <> FaultKind.FaultNone then
+            let cf = RadioTypes.faultCursor cur (RadioErrCursorFault st.Fault)
+            (Error (RadioErrCursorFault cf.Fault), cf)
+        elif st.JoinPhase = LoRaWanJoinPhase.Joined then
+            let cf = RadioTypes.faultCursor cur RadioErrLoRaWanInvalidJoinState
+            (Error RadioErrLoRaWanInvalidJoinState, cf)
+        elif devNonce < 0 || devNonce > 65535 then
+            let cf = RadioTypes.faultCursor cur RadioErrInvalidLength
+            (Error RadioErrInvalidLength, cf)
+        elif st.HasDevNonce && (st.LastDevNonce >= 65535 || devNonce <= st.LastDevNonce) then
+            let cf = RadioTypes.faultCursor cur RadioErrReplayDetected
+            (Error RadioErrReplayDetected, cf)
+        elif View.length rootKey16 <> 16 || View.length joinEui8 <> 8 || View.length devEui8 <> 8 then
+            let cf = RadioTypes.faultCursor cur RadioErrInvalidLength
+            (Error RadioErrInvalidLength, cf)
+        elif Faults.remaining cur < JOIN_REQ_TOTAL_BYTES then
+            let cf = RadioTypes.faultCursor cur RadioErrBufferTooSmall
+            (Error RadioErrBufferTooSmall, cf)
+        else
+            match checkDutyCycle st phy LoRaDirection.DirUplink JOIN_REQ_TOTAL_BYTES nowNs with
+            | Error e ->
+                let cf = RadioTypes.faultCursor cur e
+                (Error e, cf)
+            | Ok (airtimeMs, regDl) ->
+                let joinStart = if st.JoinTxCount = 0 then nowNs else st.JoinStartNs
+                if nowNs < 0 || joinStart < 0 || nowNs < joinStart || st.JoinTxCount >= 1000000000 then
+                    let cf = RadioTypes.faultCursor cur RadioErrInvalidLength
+                    (Error RadioErrInvalidLength, cf)
+                else
+                    let elapsedNs = nowNs - joinStart
+                    let airtimeNs = airtimeMs * NS_PER_MS
+                    let newAccNs = st.JoinAirtimeAccNs + airtimeNs
+                    let capExceeded =
+                        if elapsedNs < HOUR_1_NS then newAccNs > JOIN_CAP_1H_NS
+                        elif elapsedNs < HOUR_11_NS then newAccNs > JOIN_CAP_11H_NS
+                        else false
+                    if capExceeded then
+                        let waitNs =
+                            if elapsedNs < HOUR_1_NS then HOUR_1_NS - elapsedNs
+                            else HOUR_11_NS - elapsedNs
+                        let err = RadioErrDutyCycleExceeded waitNs
+                        let cf = RadioTypes.faultCursor cur err
+                        (Error err, cf)
+                    else
+                        let joinMult = joinBackoffMultiplier elapsedNs
+                        let joinCooldownNs = airtimeNs * joinMult
+                        match Lifecycle.deadlineAfter nowNs joinCooldownNs with
+                        | Error _ ->
+                            let cf = RadioTypes.faultCursor cur RadioErrInvalidLength
+                            (Error RadioErrInvalidLength, cf)
+                        | Ok joinDl ->
+                            let effDl =
+                                if joinDl.TargetNs > regDl.TargetNs then joinDl
+                                else regDl
+                            let startOff = cur.Offset
+                            let mhdr = (int LoRaWanMType.MTypeJoinRequest) <<< 5
+                            let c1 = Faults.writeOctet dst cur mhdr
+                            let c2 = Faults.writeFrom dst c1 joinEui8 0 8
+                            let c3 = Faults.writeFrom dst c2 devEui8 0 8
+                            let c4 = RadioTypes.writeU16Le dst c3 devNonce
+                            if Faults.isFaulted c4 then
+                                (Error (RadioErrCursorFault c4.Fault), c4)
+                            else
+                                let bodySlice = View.slice startOff (startOff + JOIN_REQ_BODY_BYTES - 1) (View.asReadOnly dst)
+                                let tag16 : int array = Array.zeroCreate BLOCK_LEN
+                                match aes128CmacInto rootKey16 bodySlice (View.ofArray tag16) with
+                                | Error e ->
+                                    Octets.zeroize (View.ofArray tag16)
+                                    let cf = RadioTypes.faultCursor c4 e
+                                    (Error e, cf)
+                                | Ok () ->
+                                    let c5 = Faults.writeFrom dst c4 (View.asReadOnly (View.ofArray tag16)) 0 MIC_BYTES
+                                    Octets.zeroize (View.ofArray tag16)
+                                    if Faults.isFaulted c5 || airtimeMs < 0 || newAccNs < 0 then
+                                        let cf = Faults.fail c5 FaultKind.FaultBoundsExceeded
+                                        (Error (RadioErrCursorFault cf.Fault), cf)
+                                    else
+                                        let nextSt : LoRaWanSessionState = {
+                                            Version = st.Version
+                                            JoinPhase = LoRaWanJoinPhase.JoinRequested
+                                            DevAddr = 0
+                                            LastDevNonce = devNonce
+                                            HasDevNonce = true
+                                            LastJoinNonce = st.LastJoinNonce
+                                            HasJoinNonce = st.HasJoinNonce
+                                            FCntUp = 0
+                                            HasFCntUp = false
+                                            NFCntDown = 0
+                                            HasNFCntDown = false
+                                            AFCntDown = 0
+                                            HasAFCntDown = false
+                                            LastConfFCntUp = 0
+                                            HasConfFCntUp = false
+                                            LastConfFCntDown = 0
+                                            HasConfFCntDown = false
+                                            JoinTxCount = st.JoinTxCount + 1
+                                            JoinStartNs = joinStart
+                                            JoinAirtimeAccNs = newAccNs
+                                            NextAllowedTx = effDl
+                                            LastTxAirtimeMs = airtimeMs
+                                            Fault = FaultKind.FaultNone
+                                        }
+                                        (Ok (nextSt, JOIN_REQ_TOTAL_BYTES), c5)
+
+    /// Encode a standard wire-encrypted LoRaWAN 1.0.4 or 1.1 Join-Accept (17B without CFList or
+    /// 33B with 16B CFList). Computes version-specific MIC (AppKey over MHDR..[CFList] for 1.0.4;
+    /// JSIntKey over 0xFF|JoinEUI|DevNonce|MHDR..[CFList] for 1.1 with OptNeg=1), then encrypts the
+    /// 16- or 32-byte payload+MIC body with AES-128-Decrypt(encKey16, block) per spec §6.2.6.
+    let encodeJoinAcceptInto
+        (version: LoRaWanVersion)
+        (encKey16: ReadOnlyView<int>)
+        (jsIntKey16: ReadOnlyView<int>)
+        (joinEui8: ReadOnlyView<int>)
+        (devNonce16: int)
+        (joinNonce24: int)
+        (netId24: int)
+        (devAddr32: int)
+        (dlSettings: int)
+        (rxDelay: int)
+        (hasCfList: bool)
+        (cfList16: ReadOnlyView<int>)
+        (dst: View<int>)
+        (cur: Cursor) : Result<int, RadioError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error (RadioErrCursorFault cur.Fault), cur)
+        elif View.length encKey16 <> 16 || joinNonce24 < 0 || joinNonce24 > MAX_U24 || netId24 < 0 || netId24 > MAX_U24 || devAddr32 < 0 || devAddr32 > MAX_U32 || dlSettings < 0 || dlSettings > 255 || rxDelay < 0 || rxDelay > 255 || devNonce16 < 0 || devNonce16 > 65535 then
+            let cf = RadioTypes.faultCursor cur RadioErrInvalidLength
+            (Error RadioErrInvalidLength, cf)
+        elif hasCfList && View.length cfList16 <> BLOCK_LEN then
+            let cf = RadioTypes.faultCursor cur RadioErrInvalidLength
+            (Error RadioErrInvalidLength, cf)
+        elif version = LoRaWanVersion.LoRaWan11 && (View.length jsIntKey16 <> 16 || View.length joinEui8 <> 8) then
+            let cf = RadioTypes.faultCursor cur RadioErrInvalidLength
+            (Error RadioErrInvalidLength, cf)
+        else
+            let totalLen = if hasCfList then JOIN_ACCEPT_CFLIST_BYTES else JOIN_ACCEPT_SHORT_BYTES
+            let optNegSet = (dlSettings &&& JOIN_ACCEPT_OPTNEG_BIT) <> 0
+            if version = LoRaWanVersion.LoRaWan11 && not optNegSet then
+                let cf = RadioTypes.faultCursor cur RadioErrLoRaWanInvalidJoinState
+                (Error RadioErrLoRaWanInvalidJoinState, cf)
+            elif version = LoRaWanVersion.LoRaWan104 && optNegSet then
+                let cf = RadioTypes.faultCursor cur RadioErrLoRaWanInvalidJoinState
+                (Error RadioErrLoRaWanInvalidJoinState, cf)
+            elif Faults.remaining cur < totalLen then
+                let cf = RadioTypes.faultCursor cur RadioErrBufferTooSmall
+                (Error RadioErrBufferTooSmall, cf)
+            elif hasCfList && Octets.findInvalidOctet cfList16 <> -1 then
+                let cf = Faults.fail cur FaultKind.FaultInvalidOctet
+                (Error (RadioErrCursorFault cf.Fault), cf)
+            else
+                // Build plaintext frame in fixed 33-byte buffer: MHDR(1) | body(12 or 28) | MIC(4)
+                let plain : int array = Array.zeroCreate JOIN_ACCEPT_CFLIST_BYTES
+                let mhdr = (int LoRaWanMType.MTypeJoinAccept) <<< 5
+                plain.[0] <- mhdr
+                plain.[1] <- joinNonce24 &&& 255
+                plain.[2] <- (joinNonce24 >>> 8) &&& 255
+                plain.[3] <- (joinNonce24 >>> 16) &&& 255
+                plain.[4] <- netId24 &&& 255
+                plain.[5] <- (netId24 >>> 8) &&& 255
+                plain.[6] <- (netId24 >>> 16) &&& 255
+                plain.[7] <- devAddr32 &&& 255
+                plain.[8] <- (devAddr32 >>> 8) &&& 255
+                plain.[9] <- (devAddr32 >>> 16) &&& 255
+                plain.[10] <- (devAddr32 >>> 24) &&& 255
+                plain.[11] <- dlSettings
+                plain.[12] <- rxDelay
+                let bodyPlainLen = if hasCfList then 29 else 13
+                if hasCfList then
+                    let mutable i = 0
+                    while i < BLOCK_LEN do
+                        plain.[13 + i] <- cfList16.[i]
+                        i <- i + 1
+
+                let tag16 : int array = Array.zeroCreate BLOCK_LEN
+                let micRes =
+                    if version = LoRaWanVersion.LoRaWan104 then
+                        let slice104 = View.slice 0 (bodyPlainLen - 1) (View.asReadOnly (View.ofArray plain))
+                        aes128CmacInto encKey16 slice104 (View.ofArray tag16)
+                    else
+                        // LoRaWAN 1.1 §6.2.5: 0xFF | JoinEUI(8) | DevNonce(2 LE) | MHDR | JoinNonce..[CFList]
+                        let micBuf : int array = Array.zeroCreate 48
+                        micBuf.[0] <- 0xFF
+                        let mutable i = 0
+                        while i < 8 do
+                            micBuf.[1 + i] <- joinEui8.[i]
+                            i <- i + 1
+                        micBuf.[9] <- devNonce16 &&& 255
+                        micBuf.[10] <- (devNonce16 >>> 8) &&& 255
+                        i <- 0
+                        while i < bodyPlainLen do
+                            micBuf.[11 + i] <- plain.[i]
+                            i <- i + 1
+                        let micInLen = 11 + bodyPlainLen
+                        let slice11 = View.slice 0 (micInLen - 1) (View.asReadOnly (View.ofArray micBuf))
+                        let r = aes128CmacInto jsIntKey16 slice11 (View.ofArray tag16)
+                        Octets.zeroize (View.ofArray micBuf)
+                        r
+
+                match micRes with
+                | Error e ->
+                    Octets.zeroize (View.ofArray plain)
+                    Octets.zeroize (View.ofArray tag16)
+                    let cf = RadioTypes.faultCursor cur e
+                    (Error e, cf)
+                | Ok () ->
+                    plain.[bodyPlainLen] <- tag16.[0]
+                    plain.[bodyPlainLen + 1] <- tag16.[1]
+                    plain.[bodyPlainLen + 2] <- tag16.[2]
+                    plain.[bodyPlainLen + 3] <- tag16.[3]
+                    Octets.zeroize (View.ofArray tag16)
+
+                    // Standard LoRaWAN Join-Accept wire encryption uses AES-128-Decrypt in ECB over 1 or 2 blocks.
+                    let sc = AesCore.createScratch ()
+                    match AesCore.expandKeyWithScratch sc encKey16 with
+                    | Error _ ->
+                        AesCore.zeroizeScratch sc
+                        Octets.zeroize (View.ofArray plain)
+                        let cf = RadioTypes.faultCursor cur RadioErrLoRaWanCryptoFault
+                        (Error RadioErrLoRaWanCryptoFault, cf)
+                    | Ok () ->
+                        let blkIn : int array = Array.zeroCreate BLOCK_LEN
+                        let blkOut : int array = Array.zeroCreate BLOCK_LEN
+                        let c1 = Faults.writeOctet dst cur mhdr
+                        let mutable i = 0
+                        while i < BLOCK_LEN do
+                            blkIn.[i] <- plain.[1 + i]
+                            i <- i + 1
+                        AesCore.decryptBlockWithScratch sc blkIn blkOut
+                        let c2 = Faults.writeFrom dst c1 (View.asReadOnly (View.ofArray blkOut)) 0 BLOCK_LEN
+                        let c3 =
+                            if hasCfList then
+                                i <- 0
+                                while i < BLOCK_LEN do
+                                    blkIn.[i] <- plain.[17 + i]
+                                    i <- i + 1
+                                AesCore.decryptBlockWithScratch sc blkIn blkOut
+                                Faults.writeFrom dst c2 (View.asReadOnly (View.ofArray blkOut)) 0 BLOCK_LEN
+                            else
+                                c2
+                        AesCore.zeroizeScratch sc
+                        Octets.zeroize (View.ofArray plain)
+                        Octets.zeroize (View.ofArray blkIn)
+                        Octets.zeroize (View.ofArray blkOut)
+                        if Faults.isFaulted c3 then
+                            (Error (RadioErrCursorFault c3.Fault), c3)
+                        else
+                            (Ok totalLen, c3)
+
+    /// Decrypt (via AES-128-Encrypt per LoRaWAN §6.2.6), authenticate, and validate a 17- or 33-byte
+    /// LoRaWAN 1.0.4/1.1 Join-Accept frame. Handles OptNeg version negotiation, monotonic JoinNonce
+    /// anti-replay, optional 16-byte CFList output, and transitions JoinRequested -> Joined.
+    let processJoinAccept
+        (st: LoRaWanSessionState)
+        (encKey16: ReadOnlyView<int>)
+        (jsIntKey16: ReadOnlyView<int>)
+        (joinEui8: ReadOnlyView<int>)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor)
+        (outCfList16: View<int>) : Result<LoRaWanSessionState * LoRaWanJoinAcceptInfo, RadioError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error (RadioErrCursorFault cur.Fault), cur)
+        elif st.Fault <> FaultKind.FaultNone then
+            let cf = RadioTypes.faultCursor cur (RadioErrCursorFault st.Fault)
+            (Error (RadioErrCursorFault cf.Fault), cf)
+        elif st.JoinPhase <> LoRaWanJoinPhase.JoinRequested || not st.HasDevNonce then
+            let cf = RadioTypes.faultCursor cur RadioErrLoRaWanInvalidJoinState
+            (Error RadioErrLoRaWanInvalidJoinState, cf)
+        elif View.length encKey16 <> 16 then
+            let cf = RadioTypes.faultCursor cur RadioErrInvalidLength
+            (Error RadioErrInvalidLength, cf)
+        else
+            let frameLen = Faults.remaining cur
+            if frameLen <> JOIN_ACCEPT_SHORT_BYTES && frameLen <> JOIN_ACCEPT_CFLIST_BYTES then
+                let cf = RadioTypes.faultCursor cur RadioErrTruncated
+                (Error RadioErrTruncated, cf)
+            else
+                let hasCfList = frameLen = JOIN_ACCEPT_CFLIST_BYTES
+                if hasCfList && View.length outCfList16 < BLOCK_LEN then
+                    let cf = RadioTypes.faultCursor cur RadioErrBufferTooSmall
+                    (Error RadioErrBufferTooSmall, cf)
+                else
+                    let startOff = cur.Offset
+                    let (mhdr, c1) = Faults.tryReadOctet src cur
+                    if Faults.isFaulted c1 then
+                        (Error (RadioErrCursorFault c1.Fault), c1)
+                    elif mhdr <> ((int LoRaWanMType.MTypeJoinAccept) <<< 5) then
+                        let cf = RadioTypes.faultCursor c1 RadioErrLoRaWanInvalidMhdr
+                        (Error RadioErrLoRaWanInvalidMhdr, cf)
+                    elif Faults.findInvalidOctetInRange src startOff frameLen <> -1 then
+                        let cf = Faults.fail c1 FaultKind.FaultInvalidOctet
+                        (Error (RadioErrCursorFault cf.Fault), cf)
+                    else
+                        // End-device decrypts Join-Accept body+MIC using AES-128-Encrypt(encKey16, block).
+                        let sc = AesCore.createScratch ()
+                        match AesCore.expandKeyWithScratch sc encKey16 with
+                        | Error _ ->
+                            AesCore.zeroizeScratch sc
+                            let cf = RadioTypes.faultCursor c1 RadioErrLoRaWanCryptoFault
+                            (Error RadioErrLoRaWanCryptoFault, cf)
+                        | Ok () ->
+                            let plain : int array = Array.zeroCreate JOIN_ACCEPT_CFLIST_BYTES
+                            let blkIn : int array = Array.zeroCreate BLOCK_LEN
+                            let blkOut : int array = Array.zeroCreate BLOCK_LEN
+                            plain.[0] <- mhdr
+                            let mutable i = 0
+                            while i < BLOCK_LEN do
+                                blkIn.[i] <- src.[startOff + 1 + i]
+                                i <- i + 1
+                            AesCore.encryptBlockWithScratch sc blkIn blkOut
+                            i <- 0
+                            while i < BLOCK_LEN do
+                                plain.[1 + i] <- blkOut.[i]
+                                i <- i + 1
+                            if hasCfList then
+                                i <- 0
+                                while i < BLOCK_LEN do
+                                    blkIn.[i] <- src.[startOff + 17 + i]
+                                    i <- i + 1
+                                AesCore.encryptBlockWithScratch sc blkIn blkOut
+                                i <- 0
+                                while i < BLOCK_LEN do
+                                    plain.[17 + i] <- blkOut.[i]
+                                    i <- i + 1
+                            AesCore.zeroizeScratch sc
+                            Octets.zeroize (View.ofArray blkIn)
+                            Octets.zeroize (View.ofArray blkOut)
+
+                            let joinNonce = plain.[1] ||| (plain.[2] <<< 8) ||| (plain.[3] <<< 16)
+                            let netId = plain.[4] ||| (plain.[5] <<< 8) ||| (plain.[6] <<< 16)
+                            let devAddr = plain.[7] ||| (plain.[8] <<< 8) ||| (plain.[9] <<< 16) ||| (plain.[10] <<< 24)
+                            let dlSettings = plain.[11]
+                            let rxDelay = plain.[12]
+                            let optNeg = (dlSettings &&& JOIN_ACCEPT_OPTNEG_BIT) <> 0
+                            let bodyPlainLen = frameLen - MIC_BYTES
+
+                            if optNeg && (View.length jsIntKey16 <> 16 || View.length joinEui8 <> 8) then
+                                Octets.zeroize (View.ofArray plain)
+                                let cf = RadioTypes.faultCursor c1 RadioErrInvalidLength
+                                (Error RadioErrInvalidLength, cf)
+                            elif optNeg && st.Version = LoRaWanVersion.LoRaWan104 then
+                                // A 1.0.4-only device cannot accept a 1.1 OptNeg=1 JoinAccept
+                                Octets.zeroize (View.ofArray plain)
+                                let cf = RadioTypes.faultCursor c1 RadioErrLoRaWanInvalidJoinState
+                                (Error RadioErrLoRaWanInvalidJoinState, cf)
+                            else
+                                let tag16 : int array = Array.zeroCreate BLOCK_LEN
+                                let micRes =
+                                    if not optNeg then
+                                        let slice104 = View.slice 0 (bodyPlainLen - 1) (View.asReadOnly (View.ofArray plain))
+                                        aes128CmacInto encKey16 slice104 (View.ofArray tag16)
+                                    else
+                                        let micBuf : int array = Array.zeroCreate 48
+                                        micBuf.[0] <- 0xFF
+                                        i <- 0
+                                        while i < 8 do
+                                            micBuf.[1 + i] <- joinEui8.[i]
+                                            i <- i + 1
+                                        micBuf.[9] <- st.LastDevNonce &&& 255
+                                        micBuf.[10] <- (st.LastDevNonce >>> 8) &&& 255
+                                        i <- 0
+                                        while i < bodyPlainLen do
+                                            micBuf.[11 + i] <- plain.[i]
+                                            i <- i + 1
+                                        let micInLen = 11 + bodyPlainLen
+                                        let slice11 = View.slice 0 (micInLen - 1) (View.asReadOnly (View.ofArray micBuf))
+                                        let r = aes128CmacInto jsIntKey16 slice11 (View.ofArray tag16)
+                                        Octets.zeroize (View.ofArray micBuf)
+                                        r
+
+                                match micRes with
+                                | Error e ->
+                                    Octets.zeroize (View.ofArray plain)
+                                    Octets.zeroize (View.ofArray tag16)
+                                    let cf = RadioTypes.faultCursor c1 e
+                                    (Error e, cf)
+                                | Ok () ->
+                                    let compMic4 = View.slice 0 3 (View.asReadOnly (View.ofArray tag16))
+                                    let plainMic4 = View.slice bodyPlainLen (frameLen - 1) (View.asReadOnly (View.ofArray plain))
+                                    let micOk = Octets.constantTimeEqual compMic4 plainMic4
+                                    Octets.zeroize (View.ofArray tag16)
+                                    if not micOk then
+                                        Octets.zeroize (View.ofArray plain)
+                                        let cf = RadioTypes.faultCursor c1 RadioErrLoRaWanMicMismatch
+                                        (Error RadioErrLoRaWanMicMismatch, cf)
+                                    elif joinNonce < 0 || joinNonce > MAX_U24 || netId < 0 || netId > MAX_U24 || devAddr < 0 || devAddr > MAX_U32 || dlSettings < 0 || dlSettings > 255 || rxDelay < 0 || rxDelay > 255 then
+                                        Octets.zeroize (View.ofArray plain)
+                                        let cf = RadioTypes.faultCursor c1 RadioErrInvalidLength
+                                        (Error RadioErrInvalidLength, cf)
+                                    elif st.HasJoinNonce && (st.LastJoinNonce >= MAX_U24 || joinNonce <= st.LastJoinNonce) then
+                                        Octets.zeroize (View.ofArray plain)
+                                        let cf = RadioTypes.faultCursor c1 RadioErrReplayDetected
+                                        (Error RadioErrReplayDetected, cf)
+                                    else
+                                        if hasCfList then
+                                            i <- 0
+                                            while i < BLOCK_LEN do
+                                                outCfList16.[i] <- plain.[13 + i]
+                                                i <- i + 1
+                                        Octets.zeroize (View.ofArray plain)
+                                        let negotiated =
+                                            if optNeg then LoRaWanVersion.LoRaWan11
+                                            else LoRaWanVersion.LoRaWan104
+                                        let cEnd = Faults.advance cur frameLen
+                                        let nextSt : LoRaWanSessionState = {
+                                            Version = negotiated
+                                            JoinPhase = LoRaWanJoinPhase.Joined
+                                            DevAddr = devAddr
+                                            LastDevNonce = st.LastDevNonce
+                                            HasDevNonce = st.HasDevNonce
+                                            LastJoinNonce = joinNonce
+                                            HasJoinNonce = true
+                                            FCntUp = 0
+                                            HasFCntUp = false
+                                            NFCntDown = 0
+                                            HasNFCntDown = false
+                                            AFCntDown = 0
+                                            HasAFCntDown = false
+                                            LastConfFCntUp = 0
+                                            HasConfFCntUp = false
+                                            LastConfFCntDown = 0
+                                            HasConfFCntDown = false
+                                            JoinTxCount = 0
+                                            JoinStartNs = 0
+                                            JoinAirtimeAccNs = 0
+                                            NextAllowedTx = Lifecycle.unarmedDeadline ()
+                                            LastTxAirtimeMs = st.LastTxAirtimeMs
+                                            Fault = FaultKind.FaultNone
+                                        }
+                                        let info : LoRaWanJoinAcceptInfo = {
+                                            NegotiatedVersion = negotiated
+                                            JoinNonce = joinNonce
+                                            NetId = netId
+                                            DevAddr = devAddr
+                                            DlSettings = dlSettings
+                                            RxDelay = rxDelay
+                                            HasCfList = hasCfList
+                                        }
+                                        (Ok (nextSt, info), cEnd)
+
+    let isUplinkData (mtype: LoRaWanMType) : bool =
+        mtype = LoRaWanMType.MTypeUnconfirmedDataUp || mtype = LoRaWanMType.MTypeConfirmedDataUp
+
+    let isDownlinkData (mtype: LoRaWanMType) : bool =
+        mtype = LoRaWanMType.MTypeUnconfirmedDataDown || mtype = LoRaWanMType.MTypeConfirmedDataDown
+
+    let usesAppDownCounter (version: LoRaWanVersion) (hasFPort: bool) (fPort: int) : bool =
+        version = LoRaWanVersion.LoRaWan11 && hasFPort && fPort > 0
+
+    /// Encode an authenticated, AES-128-CTR encrypted LoRaWAN 1.0.4/1.1 DataUp or DataDown frame.
+    /// - Enforces Joined state, FOptsLen>0 && FPort=0 rejection (§4.3.1.6), RP002 regional DR payload
+    ///   limits, US915 125 kHz uplink dwell / EU868 duty-cycle, and symmetric FCnt monotonicity on
+    ///   BOTH uplink (FCntUp) and downlink (NFCntDown / AFCntDown) transmission.
+    /// - Encrypts FRMPayload via standard AES-128-CTR into `dst` (wire contains ciphertext, never plaintext),
+    ///   then computes version-specific AES-128-CMAC MIC over the wire bytes.
+    let encodeDataFrameInto
+        (st: LoRaWanSessionState)
+        (phy: LoRaPhyParams)
+        (nowNs: int)
+        (mtype: LoRaWanMType)
+        (meta: LoRaWanFrameMeta)
+        (fNwkSIntKey16: ReadOnlyView<int>)
+        (sNwkSIntKey16: ReadOnlyView<int>)
+        (nwkSEncKey16: ReadOnlyView<int>)
+        (appSKey16: ReadOnlyView<int>)
+        (fCtrl: int)
+        (fOpts: ReadOnlyView<int>)
+        (fOptsOff: int)
+        (fOptsLen: int)
+        (fCnt32: int)
+        (hasFPort: bool)
+        (fPort: int)
+        (frmPlaintext: ReadOnlyView<int>)
+        (payloadOff: int)
+        (payloadLen: int)
+        (dst: View<int>)
+        (cur: Cursor) : Result<LoRaWanSessionState * int, RadioError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error (RadioErrCursorFault cur.Fault), cur)
+        elif st.Fault <> FaultKind.FaultNone then
+            let cf = RadioTypes.faultCursor cur (RadioErrCursorFault st.Fault)
+            (Error (RadioErrCursorFault cf.Fault), cf)
+        elif st.JoinPhase <> LoRaWanJoinPhase.Joined then
+            let cf = RadioTypes.faultCursor cur RadioErrLoRaWanNotJoined
+            (Error RadioErrLoRaWanNotJoined, cf)
+        elif not (isUplinkData mtype) && not (isDownlinkData mtype) then
+            let cf = RadioTypes.faultCursor cur RadioErrLoRaWanInvalidMhdr
+            (Error RadioErrLoRaWanInvalidMhdr, cf)
+        elif View.length fNwkSIntKey16 <> 16 || View.length sNwkSIntKey16 <> 16 || View.length nwkSEncKey16 <> 16 || View.length appSKey16 <> 16 then
+            let cf = RadioTypes.faultCursor cur RadioErrInvalidLength
+            (Error RadioErrInvalidLength, cf)
+        elif fCtrl < 0 || fCtrl > 255 || fOptsLen < 0 || fOptsLen > 15 || (fCtrl &&& 15) <> fOptsLen || fCnt32 < 0 || fCnt32 > MAX_U32 then
+            let cf = RadioTypes.faultCursor cur RadioErrInvalidLength
+            (Error RadioErrInvalidLength, cf)
+        elif fOptsOff < 0 || fOptsOff > View.length fOpts || fOptsLen > View.length fOpts - fOptsOff then
+            let cf = RadioTypes.faultCursor cur RadioErrInvalidLength
+            (Error RadioErrInvalidLength, cf)
+        elif hasFPort && (fPort < 0 || fPort > 255) then
+            let cf = RadioTypes.faultCursor cur RadioErrInvalidLength
+            (Error RadioErrInvalidLength, cf)
+        elif hasFPort && fPort = 0 && fOptsLen > 0 then
+            // LoRaWAN §4.3.1.6: MAC commands cannot appear simultaneously in FOpts and FRMPayload (FPort=0).
+            let cf = RadioTypes.faultCursor cur RadioErrLoRaWanFOptsFPortConflict
+            (Error RadioErrLoRaWanFOptsFPortConflict, cf)
+        elif not hasFPort && payloadLen > 0 then
+            let cf = RadioTypes.faultCursor cur RadioErrInvalidLength
+            (Error RadioErrInvalidLength, cf)
+        elif payloadOff < 0 || payloadLen < 0 || payloadOff > View.length frmPlaintext || payloadLen > View.length frmPlaintext - payloadOff then
+            let cf = RadioTypes.faultCursor cur RadioErrInvalidLength
+            (Error RadioErrInvalidLength, cf)
+        elif Faults.findInvalidOctetInRange frmPlaintext payloadOff payloadLen <> -1 then
+            let cf = Faults.fail cur FaultKind.FaultInvalidOctet
+            (Error (RadioErrCursorFault cf.Fault), cf)
+        else
+            let fPortBytes = if hasFPort then 1 else 0
+            let bodyLen = 1 + 7 + fOptsLen + fPortBytes + payloadLen
+            let totalLen = bodyLen + MIC_BYTES
+            if totalLen > MAX_PHY_PAYLOAD then
+                let cf = RadioTypes.faultCursor cur (RadioErrLoRaPayloadTooLarge totalLen)
+                (Error (RadioErrLoRaPayloadTooLarge totalLen), cf)
+            elif totalLen > Faults.remaining cur then
+                let cf = RadioTypes.faultCursor cur RadioErrBufferTooSmall
+                (Error RadioErrBufferTooSmall, cf)
+            else
+                let isUp = isUplinkData mtype
+                let dir = if isUp then LoRaDirection.DirUplink else LoRaDirection.DirDownlink
+                let isAppDown = not isUp && usesAppDownCounter st.Version hasFPort fPort
+                let maxGap = maxFCntGapForVersion st.Version
+                // Symmetric transmit-side FCnt monotonicity + gap bound across uplink AND downlink (NFCntDown / AFCntDown)
+                let txReplayViolation =
+                    if isUp then st.HasFCntUp && (fCnt32 <= st.FCntUp || fCnt32 - st.FCntUp > maxGap)
+                    elif isAppDown then st.HasAFCntDown && (fCnt32 <= st.AFCntDown || fCnt32 - st.AFCntDown > maxGap)
+                    else st.HasNFCntDown && (fCnt32 <= st.NFCntDown || fCnt32 - st.NFCntDown > maxGap)
+                let drMismatch =
+                    if st.Version = LoRaWanVersion.LoRaWan11 && isUp then
+                        match dataRateForPhy phy dir with
+                        | Ok phyDr -> meta.TxDr <> phyDr
+                        | Error _ -> false
+                    else false
+                if txReplayViolation then
+                    let cf = RadioTypes.faultCursor cur RadioErrReplayDetected
+                    (Error RadioErrReplayDetected, cf)
+                elif drMismatch then
+                    let cf = RadioTypes.faultCursor cur RadioErrLoRaWanInvalidDataRate
+                    (Error RadioErrLoRaWanInvalidDataRate, cf)
+                else
+                    // Enforce regional DR payload ceiling + duty-cycle / US915 125 kHz uplink dwell
+                    match checkDutyCycle st phy dir totalLen nowNs with
+                    | Error e ->
+                        let cf = RadioTypes.faultCursor cur e
+                        (Error e, cf)
+                    | Ok (airtimeMs, nextDl) ->
+                        let startOff = cur.Offset
+                        let mhdr = (int mtype) <<< 5
+                        let c1 = Faults.writeOctet dst cur mhdr
+                        let c2 = Faults.writeU32Le dst c1 st.DevAddr
+                        let c3 = Faults.writeOctet dst c2 fCtrl
+                        let c4 = RadioTypes.writeU16Le dst c3 (fCnt32 &&& 65535)
+                        let c5 =
+                            if fOptsLen > 0 then Faults.writeFrom dst c4 fOpts fOptsOff fOptsLen
+                            else c4
+                        let c6 =
+                            if hasFPort then Faults.writeOctet dst c5 fPort
+                            else c5
+                        if Faults.isFaulted c6 then
+                            (Error (RadioErrCursorFault c6.Fault), c6)
+                        else
+                            let encKey =
+                                if hasFPort && fPort > 0 then appSKey16
+                                else nwkSEncKey16
+                            let dirInt = if isUp then 0 else 1
+                            let payloadDstOff = c6.Offset
+                            match cryptFrmPayloadInto encKey dirInt st.DevAddr fCnt32 frmPlaintext payloadOff payloadLen dst payloadDstOff with
+                            | Error e ->
+                                let cf = RadioTypes.faultCursor c6 e
+                                (Error e, cf)
+                            | Ok () ->
+                                let c7 = Faults.advance c6 payloadLen
+                                if Faults.isFaulted c7 then
+                                    (Error (RadioErrCursorFault c7.Fault), c7)
+                                else
+                                    let mic4 : int array = Array.zeroCreate MIC_BYTES
+                                    match computeDataMic4Into st.Version isUp fCtrl meta fNwkSIntKey16 sNwkSIntKey16 st.DevAddr fCnt32 (View.asReadOnly dst) startOff bodyLen (View.ofArray mic4) with
+                                    | Error e ->
+                                        Octets.zeroize (View.ofArray mic4)
+                                        let cf = RadioTypes.faultCursor c7 e
+                                        (Error e, cf)
+                                    | Ok () ->
+                                        let c8 = Faults.writeFrom dst c7 (View.asReadOnly (View.ofArray mic4)) 0 MIC_BYTES
+                                        Octets.zeroize (View.ofArray mic4)
+                                        if Faults.isFaulted c8 || airtimeMs < 0 then
+                                            let cf = Faults.fail c8 FaultKind.FaultBoundsExceeded
+                                            (Error (RadioErrCursorFault cf.Fault), cf)
+                                        else
+                                            let isConfUp = mtype = LoRaWanMType.MTypeConfirmedDataUp
+                                            let isConfDown = mtype = LoRaWanMType.MTypeConfirmedDataDown
+                                            let fCntLo16 = fCnt32 &&& 65535
+                                            let nextSt : LoRaWanSessionState = {
+                                                Version = st.Version
+                                                JoinPhase = st.JoinPhase
+                                                DevAddr = st.DevAddr
+                                                LastDevNonce = st.LastDevNonce
+                                                HasDevNonce = st.HasDevNonce
+                                                LastJoinNonce = st.LastJoinNonce
+                                                HasJoinNonce = st.HasJoinNonce
+                                                FCntUp = if isUp then fCnt32 else st.FCntUp
+                                                HasFCntUp = if isUp then true else st.HasFCntUp
+                                                NFCntDown = if not isUp && not isAppDown then fCnt32 else st.NFCntDown
+                                                HasNFCntDown = if not isUp && not isAppDown then true else st.HasNFCntDown
+                                                AFCntDown = if isAppDown then fCnt32 else st.AFCntDown
+                                                HasAFCntDown = if isAppDown then true else st.HasAFCntDown
+                                                LastConfFCntUp = if isConfUp then fCntLo16 else st.LastConfFCntUp
+                                                HasConfFCntUp = if isConfUp then true else st.HasConfFCntUp
+                                                LastConfFCntDown = if isConfDown then fCntLo16 else st.LastConfFCntDown
+                                                HasConfFCntDown = if isConfDown then true else st.HasConfFCntDown
+                                                JoinTxCount = st.JoinTxCount
+                                                JoinStartNs = st.JoinStartNs
+                                                JoinAirtimeAccNs = st.JoinAirtimeAccNs
+                                                NextAllowedTx = nextDl
+                                                LastTxAirtimeMs = airtimeMs
+                                                Fault = FaultKind.FaultNone
+                                            }
+                                            (Ok (nextSt, totalLen), c8)
+
+    /// Decode, authenticate (constant-time AES-128-CMAC), and decrypt (AES-128-CTR into `outPlaintext`)
+    /// an incoming LoRaWAN 1.0.4 or 1.1 DataUp or DataDown frame.
+    /// Enforces Joined state, DevAddr match, FOptsLen>0 && FPort=0 rejection (§4.3.1.6),
+    /// version-specific FCnt expansion (FCntUp / NFCntDown / AFCntDown), and sticky Cursor.Fault.
+    let decodeAndVerifyDataFrame
+        (st: LoRaWanSessionState)
+        (meta: LoRaWanFrameMeta)
+        (fNwkSIntKey16: ReadOnlyView<int>)
+        (sNwkSIntKey16: ReadOnlyView<int>)
+        (nwkSEncKey16: ReadOnlyView<int>)
+        (appSKey16: ReadOnlyView<int>)
+        (src: ReadOnlyView<int>)
+        (cur: Cursor)
+        (outPlaintext: View<int>) : Result<LoRaWanSessionState * LoRaWanDataFrame, RadioError> * Cursor =
+        if Faults.isFaulted cur then
+            (Error (RadioErrCursorFault cur.Fault), cur)
+        elif st.Fault <> FaultKind.FaultNone then
+            let cf = RadioTypes.faultCursor cur (RadioErrCursorFault st.Fault)
+            (Error (RadioErrCursorFault cf.Fault), cf)
+        elif st.JoinPhase <> LoRaWanJoinPhase.Joined then
+            let cf = RadioTypes.faultCursor cur RadioErrLoRaWanNotJoined
+            (Error RadioErrLoRaWanNotJoined, cf)
+        elif View.length fNwkSIntKey16 <> 16 || View.length sNwkSIntKey16 <> 16 || View.length nwkSEncKey16 <> 16 || View.length appSKey16 <> 16 then
+            let cf = RadioTypes.faultCursor cur RadioErrInvalidLength
+            (Error RadioErrInvalidLength, cf)
+        else
+            let frameLen = Faults.remaining cur
+            if frameLen < 12 then
+                let cf = RadioTypes.faultCursor cur RadioErrTruncated
+                (Error RadioErrTruncated, cf)
+            elif frameLen > MAX_PHY_PAYLOAD then
+                let cf = RadioTypes.faultCursor cur (RadioErrLoRaPayloadTooLarge frameLen)
+                (Error (RadioErrLoRaPayloadTooLarge frameLen), cf)
+            else
+                let startOff = cur.Offset
+                let (mhdr, c1) = Faults.tryReadOctet src cur
+                let (devAddr, c2) = Faults.tryReadU32Le src c1
+                let (fCtrl, c3) = Faults.tryReadOctet src c2
+                let (fCntWire16, c4) = RadioTypes.tryReadU16Le src c3
+                if Faults.isFaulted c4 then
+                    (Error (RadioErrCursorFault c4.Fault), c4)
+                elif (mhdr &&& 0x1F) <> 0 then
+                    let cf = RadioTypes.faultCursor c4 RadioErrLoRaWanInvalidMhdr
+                    (Error RadioErrLoRaWanInvalidMhdr, cf)
+                else
+                    let rawMType = (mhdr >>> 5) &&& 7
+                    if rawMType < 2 || rawMType > 5 then
+                        let cf = RadioTypes.faultCursor c4 RadioErrLoRaWanInvalidMhdr
+                        (Error RadioErrLoRaWanInvalidMhdr, cf)
+                    elif devAddr <> st.DevAddr then
+                        let cf = RadioTypes.faultCursor c4 RadioErrLoRaWanInvalidMhdr
+                        (Error RadioErrLoRaWanInvalidMhdr, cf)
+                    else
+                        let mtype =
+                            if rawMType = 2 then LoRaWanMType.MTypeUnconfirmedDataUp
+                            elif rawMType = 3 then LoRaWanMType.MTypeUnconfirmedDataDown
+                            elif rawMType = 4 then LoRaWanMType.MTypeConfirmedDataUp
+                            else LoRaWanMType.MTypeConfirmedDataDown
+                        let fOptsLen = fCtrl &&& 15
+                        let bodyLen = frameLen - MIC_BYTES
+                        let minBodyWithOpts = 8 + fOptsLen
+                        if bodyLen < minBodyWithOpts then
+                            let cf = RadioTypes.faultCursor c4 RadioErrTruncated
+                            (Error RadioErrTruncated, cf)
+                        elif Faults.findInvalidOctetInRange src startOff frameLen <> -1 then
+                            let cf = Faults.fail c4 FaultKind.FaultInvalidOctet
+                            (Error (RadioErrCursorFault cf.Fault), cf)
+                        else
+                            let fOptsOff = startOff + 8
+                            let afterFOpts = startOff + minBodyWithOpts
+                            let remBody = bodyLen - minBodyWithOpts
+                            let hasFPort = remBody > 0
+                            let fPort =
+                                if hasFPort then src.[afterFOpts]
+                                else 0
+                            let frmOff =
+                                if hasFPort then afterFOpts + 1
+                                else afterFOpts
+                            let frmLen =
+                                if hasFPort then remBody - 1
+                                else 0
+                            if hasFPort && fPort = 0 && fOptsLen > 0 then
+                                // LoRaWAN §4.3.1.6: strictly reject FOptsLen > 0 && FPort = 0
+                                let cf = RadioTypes.faultCursor c4 RadioErrLoRaWanFOptsFPortConflict
+                                (Error RadioErrLoRaWanFOptsFPortConflict, cf)
+                            elif frmLen > View.length outPlaintext then
+                                let cf = RadioTypes.faultCursor c4 RadioErrBufferTooSmall
+                                (Error RadioErrBufferTooSmall, cf)
+                            else
+                                let isUp = isUplinkData mtype
+                                let isAppDown = not isUp && usesAppDownCounter st.Version hasFPort fPort
+                                let fCntRes =
+                                    if isUp then expandAndCheckFCntForVersion st.Version st.HasFCntUp st.FCntUp fCntWire16
+                                    elif isAppDown then expandAndCheckFCntForVersion st.Version st.HasAFCntDown st.AFCntDown fCntWire16
+                                    else expandAndCheckFCntForVersion st.Version st.HasNFCntDown st.NFCntDown fCntWire16
+                                match fCntRes with
+                                | Error e ->
+                                    let cf = RadioTypes.faultCursor c4 e
+                                    (Error e, cf)
+                                | Ok fCntFull ->
+                                    // Authenticate-then-decrypt: verify MIC before decrypting FRMPayload.
+                                    let compMic4 : int array = Array.zeroCreate MIC_BYTES
+                                    match computeDataMic4Into st.Version isUp fCtrl meta fNwkSIntKey16 sNwkSIntKey16 devAddr fCntFull src startOff bodyLen (View.ofArray compMic4) with
+                                    | Error e ->
+                                        Octets.zeroize (View.ofArray compMic4)
+                                        let cf = RadioTypes.faultCursor c4 e
+                                        (Error e, cf)
+                                    | Ok () ->
+                                        let wireMicSlice = View.slice (startOff + bodyLen) (startOff + frameLen - 1) src
+                                        let micOk = Octets.constantTimeEqual (View.asReadOnly (View.ofArray compMic4)) wireMicSlice
+                                        Octets.zeroize (View.ofArray compMic4)
+                                        if not micOk then
+                                            let cf = RadioTypes.faultCursor c4 RadioErrLoRaWanMicMismatch
+                                            (Error RadioErrLoRaWanMicMismatch, cf)
+                                        else
+                                            let decKey =
+                                                if hasFPort && fPort > 0 then appSKey16
+                                                else nwkSEncKey16
+                                            let dirInt = if isUp then 0 else 1
+                                            match cryptFrmPayloadInto decKey dirInt devAddr fCntFull src frmOff frmLen outPlaintext 0 with
+                                            | Error e ->
+                                                let cf = RadioTypes.faultCursor c4 e
+                                                (Error e, cf)
+                                            | Ok () ->
+                                                if fPort < 0 || fPort > 255 || fOptsOff < 0 || frmLen < 0 || frmLen > MAX_PHY_PAYLOAD || devAddr < 0 || devAddr > MAX_U32 || fCtrl < 0 || fCtrl > 255 || fOptsLen < 0 || fOptsLen > 15 || fCntFull < 0 || fCntFull > MAX_U32 then
+                                                    let cf = RadioTypes.faultCursor c4 RadioErrInvalidLength
+                                                    (Error RadioErrInvalidLength, cf)
+                                                else
+                                                    let isConfUp = mtype = LoRaWanMType.MTypeConfirmedDataUp
+                                                    let isConfDown = mtype = LoRaWanMType.MTypeConfirmedDataDown
+                                                    let fCntLo16 = fCntFull &&& 65535
+                                                    let cEnd = Faults.advance cur frameLen
+                                                    let nextSt : LoRaWanSessionState = {
+                                                        Version = st.Version
+                                                        JoinPhase = st.JoinPhase
+                                                        DevAddr = st.DevAddr
+                                                        LastDevNonce = st.LastDevNonce
+                                                        HasDevNonce = st.HasDevNonce
+                                                        LastJoinNonce = st.LastJoinNonce
+                                                        HasJoinNonce = st.HasJoinNonce
+                                                        FCntUp = if isUp then fCntFull else st.FCntUp
+                                                        HasFCntUp = if isUp then true else st.HasFCntUp
+                                                        NFCntDown = if not isUp && not isAppDown then fCntFull else st.NFCntDown
+                                                        HasNFCntDown = if not isUp && not isAppDown then true else st.HasNFCntDown
+                                                        AFCntDown = if isAppDown then fCntFull else st.AFCntDown
+                                                        HasAFCntDown = if isAppDown then true else st.HasAFCntDown
+                                                        LastConfFCntUp = if isConfUp then fCntLo16 else st.LastConfFCntUp
+                                                        HasConfFCntUp = if isConfUp then true else st.HasConfFCntUp
+                                                        LastConfFCntDown = if isConfDown then fCntLo16 else st.LastConfFCntDown
+                                                        HasConfFCntDown = if isConfDown then true else st.HasConfFCntDown
+                                                        JoinTxCount = st.JoinTxCount
+                                                        JoinStartNs = st.JoinStartNs
+                                                        JoinAirtimeAccNs = st.JoinAirtimeAccNs
+                                                        NextAllowedTx = st.NextAllowedTx
+                                                        LastTxAirtimeMs = st.LastTxAirtimeMs
+                                                        Fault = FaultKind.FaultNone
+                                                    }
+                                                    let frame : LoRaWanDataFrame = {
+                                                        MType = mtype
+                                                        DevAddr = devAddr
+                                                        FCtrl = fCtrl
+                                                        FCntFull = fCntFull
+                                                        FOptsOffset = fOptsOff
+                                                        FOptsLen = fOptsLen
+                                                        HasFPort = hasFPort
+                                                        FPort = fPort
+                                                        FrmPayloadLen = frmLen
+                                                    }
+                                                    (Ok (nextSt, frame), cEnd)

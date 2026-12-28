@@ -1,0 +1,1314 @@
+///{ Executable Pure-NTU test suite for Stratum 2B Link/Radio (Fidelity.Transport #9, TR-002..TR-010).
+     Covers:
+     - RadioTypes adapter boundaries, full 64-bit unsigned U64Counter (including MSB bit 63 set),
+       and sticky Cursor.Fault monotonicity.
+     - RFC 4493 official AES-128-CMAC golden test vectors (0B, 16B, 40B, 64B).
+     - Wi-Fi 802.11 complete variable MAC header sizing (QoS subtypes + HT Control + Mgmt DS rejection),
+       strict AP/STA association tracking, genuine inbound AP->STA data framing, full 64-bit EAPOL
+       replay counters, legitimate M1/M3 retransmissions, and explicit external MIC verification seam.
+     - LoRa PHY exact integer Semtech airtime + LoRaWAN 1.0.4 and 1.1 independent OpenSSL golden wire
+       vectors (encrypted 17B & 33B CFList Join-Accept, OptNeg=1 JSIntKey Join-Accept, AES-128-CTR
+       encrypted FRMPayload, v1.1 split B0/B1 MIC & ConfFCnt, independent NFCntDown/AFCntDown),
+       symmetric TX FCnt advancement, persistent DevNonce/JoinNonce across reboot, FOpts/FPort
+       conflict rejection, RP002 regional DR payload limits, US915 DR8 BW500 downlink acceptance vs
+       125 kHz uplink dwell rejection, Join-Request backoff, and unified nanosecond duty-cycle errors.
+     - BLE GAP distinct SCAN_REQ (ScanA, AdvA), strict GAP §11 AD LTV padding validation on encode/decode,
+       stateful L2CAP outbound segmentation + arbitrary 1-byte header fragmentation reassembly, sticky
+       L2CAP fault preservation on finalization, ATT 512-byte value ceiling + negotiated bearer MTU
+       enforcement, and modern BLE security baseline (SC=1, 16B key, zero BR/EDR Classic).
+}///
+module Fidelity.Transport.RadioTests
+
+open Fidelity.Transport.Contracts.Faults
+open Fidelity.Transport.Contracts.Lifecycle
+open Fidelity.Transport.Link.Radio.RadioTypes
+open Fidelity.Transport.Link.Radio.WifiLink
+open Fidelity.Transport.Link.Radio.LoRaWanLink
+open Fidelity.Transport.Link.Radio.BleLink
+
+let arrayMatches (actual: int array) (expected: int array) : bool =
+    if Array.length actual <> Array.length expected then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while i < Array.length actual && ok do
+            if actual.[i] <> expected.[i] then ok <- false
+            i <- i + 1
+        ok
+
+let prefixMatches (actual: int array) (expected: int array) : bool =
+    if Array.length actual < Array.length expected then false
+    else
+        let mutable ok = true
+        let mutable i = 0
+        while i < Array.length expected && ok do
+            if actual.[i] <> expected.[i] then ok <- false
+            i <- i + 1
+        ok
+
+let testRadioTypesAndStickyFault () : int =
+    let mutable fails = 0
+
+    // Positive adapter budget & frame metadata
+    match RadioTypes.createBudget RadioFamily.RadioWifi 2304 16 3 with
+    | Ok b -> if b.MaxFrameBytes <> 2304 || b.MaxPendingEvents <> 16 || b.MaxRetries <> 3 then fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    match RadioTypes.createFrameMeta RadioFamily.RadioLoRaPhy 0 23 (-85) 28 1000000 with
+    | Ok m -> if m.FrameLen <> 23 || m.RssiDbm <> (-85) || m.TimestampNs <> 1000000 then fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    // MAC6, LE helpers, and full 64-bit unsigned U64Counter (MSB bit 63 SET!) round-trip
+    match RadioTypes.makeMac6 0xAA 0xBB 0xCC 0x11 0x22 0x33, RadioTypes.makeU64Counter 2147483649 4294967295 with
+    | Ok mac, Ok bigCnt ->
+        let buf : int array = Array.zeroCreate 32
+        let dst = View.ofArray buf
+        let c0 = Faults.create 32
+        let c1 = RadioTypes.writeMac6 dst c0 mac
+        let c2 = RadioTypes.writeU16Le dst c1 0x1234
+        let c3 = RadioTypes.writeU24Le dst c2 0xABCDEF
+        let c4 = RadioTypes.writeU64Be dst c3 bigCnt
+        if not (Faults.isOk c4) || c4.Offset <> 19 then fails <- fails + 1
+        // Verify MSB byte has bit 7 (0x80) set on wire
+        if buf.[11] <> 0x80 || buf.[14] <> 0x01 || buf.[18] <> 0xFF then fails <- fails + 1
+
+        let src = View.asReadOnly dst
+        let r0 = Faults.create 19
+        let (macRes, r1) = RadioTypes.tryReadMac6 src r0
+        let (v16, r2) = RadioTypes.tryReadU16Le src r1
+        let (v24, r3) = RadioTypes.tryReadU24Le src r2
+        let (v64Res, r4) = RadioTypes.tryReadU64Be src r3
+        match macRes, v64Res with
+        | Ok m2, Ok v64 ->
+            if not (RadioTypes.mac6Equals mac m2) || not (RadioTypes.u64Equals bigCnt v64) then fails <- fails + 1
+            if v64.Hi <> 2147483649 || v64.Lo <> 4294967295 then fails <- fails + 1
+        | _, _ -> fails <- fails + 1
+        if not (Faults.isOk r4) || v16 <> 0x1234 || v24 <> 0xABCDEF then
+            fails <- fails + 1
+
+        // Sticky fault monotonicity: first fault survives subsequent faultCursor calls
+        let f1 = RadioTypes.faultCursor r4 RadioErrLoRaWanMicMismatch
+        let f2 = RadioTypes.faultCursor f1 RadioErrReplayDetected
+        if f1.Fault <> FaultKind.FaultChecksumMismatch || f2.Fault <> FaultKind.FaultChecksumMismatch || f2.Offset <> r4.Offset then
+            fails <- fails + 1
+    | _, _ -> fails <- fails + 1
+
+    // Exact-reason negative: invalid octet in makeMac6
+    match RadioTypes.makeMac6 1 2 300 4 5 6 with
+    | Error (RadioErrInvalidOctet idx) -> if idx <> 2 then fails <- fails + 1
+    | _ -> fails <- fails + 1
+
+    fails
+
+let testRfc4493Aes128CmacVectors () : int =
+    let mutable fails = 0
+    // RFC 4493 Section 4 official test key
+    let key : int array = [
+        0x2b; 0x7e; 0x15; 0x16; 0x28; 0xae; 0xd2; 0xa6;
+        0xab; 0xf7; 0x15; 0x88; 0x09; 0xcf; 0x4f; 0x3c
+    ]
+    let keyV = View.asReadOnly (View.ofArray key)
+    let out16 : int array = Array.zeroCreate 16
+
+    // Vector 1: Mlen = 0
+    let m0 : int array = Array.zeroCreate 0
+    let exp0 : int array = [
+        0xbb; 0x1d; 0x69; 0x29; 0xe9; 0x59; 0x37; 0x28;
+        0x7f; 0xa3; 0x7d; 0x12; 0x9b; 0x75; 0x67; 0x46
+    ]
+    match LoRaWanLink.aes128CmacInto keyV (View.asReadOnly (View.ofArray m0)) (View.ofArray out16) with
+    | Ok () -> if not (arrayMatches out16 exp0) then fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    // Vector 2: Mlen = 16
+    let m16 : int array = [
+        0x6b; 0xc1; 0xbe; 0xe2; 0x2e; 0x40; 0x9f; 0x96;
+        0xe9; 0x3d; 0x7e; 0x11; 0x73; 0x93; 0x17; 0x2a
+    ]
+    let exp16 : int array = [
+        0x07; 0x0a; 0x16; 0xb4; 0x6b; 0x4d; 0x41; 0x44;
+        0xf7; 0x9b; 0xdd; 0x9d; 0xd0; 0x4a; 0x28; 0x7c
+    ]
+    match LoRaWanLink.aes128CmacInto keyV (View.asReadOnly (View.ofArray m16)) (View.ofArray out16) with
+    | Ok () -> if not (arrayMatches out16 exp16) then fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    // Vector 3: Mlen = 40
+    let m40 : int array = [
+        0x6b; 0xc1; 0xbe; 0xe2; 0x2e; 0x40; 0x9f; 0x96;
+        0xe9; 0x3d; 0x7e; 0x11; 0x73; 0x93; 0x17; 0x2a;
+        0xae; 0x2d; 0x8a; 0x57; 0x1e; 0x03; 0xac; 0x9c;
+        0x9e; 0xb7; 0x6f; 0xac; 0x45; 0xaf; 0x8e; 0x51;
+        0x30; 0xc8; 0x1c; 0x46; 0xa3; 0x5c; 0xe4; 0x11
+    ]
+    let exp40 : int array = [
+        0xdf; 0xa6; 0x67; 0x47; 0xde; 0x9a; 0xe6; 0x30;
+        0x30; 0xca; 0x32; 0x61; 0x14; 0x97; 0xc8; 0x27
+    ]
+    match LoRaWanLink.aes128CmacInto keyV (View.asReadOnly (View.ofArray m40)) (View.ofArray out16) with
+    | Ok () -> if not (arrayMatches out16 exp40) then fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    // Vector 4: Mlen = 64
+    let m64 : int array = [
+        0x6b; 0xc1; 0xbe; 0xe2; 0x2e; 0x40; 0x9f; 0x96;
+        0xe9; 0x3d; 0x7e; 0x11; 0x73; 0x93; 0x17; 0x2a;
+        0xae; 0x2d; 0x8a; 0x57; 0x1e; 0x03; 0xac; 0x9c;
+        0x9e; 0xb7; 0x6f; 0xac; 0x45; 0xaf; 0x8e; 0x51;
+        0x30; 0xc8; 0x1c; 0x46; 0xa3; 0x5c; 0xe4; 0x11;
+        0xe5; 0xfb; 0xc1; 0x19; 0x1a; 0x0a; 0x52; 0xef;
+        0xf6; 0x9f; 0x24; 0x45; 0xdf; 0x4f; 0x9b; 0x17;
+        0xad; 0x2b; 0x41; 0x7b; 0xe6; 0x6c; 0x37; 0x10
+    ]
+    let exp64 : int array = [
+        0x51; 0xf0; 0xbe; 0xbf; 0x7e; 0x3b; 0x9d; 0x92;
+        0xfc; 0x49; 0x74; 0x17; 0x79; 0x36; 0x3c; 0xfe
+    ]
+    match LoRaWanLink.aes128CmacInto keyV (View.asReadOnly (View.ofArray m64)) (View.ofArray out16) with
+    | Ok () -> if not (arrayMatches out16 exp64) then fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    fails
+
+let testWifiLifecycleAndNegatives () : int =
+    let mutable fails = 0
+    // Explicit fixture MAC validation without silent zero-MAC substitution (M04)
+    match RadioTypes.makeMac6 0x02 0x11 0x22 0x33 0x44 0x55,
+          RadioTypes.makeMac6 0x02 0xAA 0xBB 0xCC 0xDD 0xEE,
+          RadioTypes.makeMac6 0x02 0x55 0x66 0x77 0x88 0x99,
+          RadioTypes.makeMac6 0x02 0xDE 0xAD 0xBE 0xEF 0x01 with
+    | Ok staMac, Ok apMac, Ok remoteMac, Ok rogueApMac ->
+        let bcast = RadioTypes.broadcastMac6 ()
+        let frameBuf : int array = Array.zeroCreate 256
+        let emptyV = View.asReadOnly (View.ofArray (Array.zeroCreate 0))
+        let dummyData : int array = [ 0xAA; 0xBB; 0xCC; 0xDD ]
+
+        // B07: Complete 802.11 variable MAC header sizing
+        // 1. QoS Data + CF-Ack (subtype 9, Order=false) -> 26B header
+        let (q9Res, cQ9) =
+            WifiLink.encodeFrameInto WifiFrameType.WifiData (WifiLink.subtypeQosDataCfAck ()) false true true false 0x0005 0 0 staMac apMac remoteMac 7 0 (View.asReadOnly (View.ofArray dummyData)) 0 4 (View.ofArray frameBuf) (Faults.create 256)
+        match q9Res with
+        | Ok w ->
+            if w <> 30 || not (Faults.isOk cQ9) then fails <- fails + 1
+            let (dRes, cDec) = WifiLink.decodeFrame (View.asReadOnly (View.ofArray frameBuf)) (Faults.create w)
+            match dRes with
+            | Ok hdr ->
+                if not (Faults.isOk cDec) || hdr.HeaderLen <> 26 || not hdr.HasQosControl || hdr.QosControl <> 0x0005 || hdr.HasHtControl || hdr.PayloadOffset <> 26 || hdr.PayloadLen <> 4 || frameBuf.[hdr.PayloadOffset] <> 0xAA then
+                    fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+
+        // 2. QoS Data + CF-Poll (subtype 10) with Order=true -> 30B header (+2B QoS +4B HT Control)
+        let (q10Res, cQ10) =
+            WifiLink.encodeFrameInto WifiFrameType.WifiData (WifiLink.subtypeQosDataCfPoll ()) false true true true 0x0007 0x12345678 0 staMac apMac remoteMac 8 0 (View.asReadOnly (View.ofArray dummyData)) 0 4 (View.ofArray frameBuf) (Faults.create 256)
+        match q10Res with
+        | Ok w ->
+            if w <> 34 || not (Faults.isOk cQ10) then fails <- fails + 1
+            let (dRes, cDec) = WifiLink.decodeFrame (View.asReadOnly (View.ofArray frameBuf)) (Faults.create w)
+            match dRes with
+            | Ok hdr ->
+                if not (Faults.isOk cDec) || hdr.HeaderLen <> 30 || not hdr.HasQosControl || hdr.QosControl <> 0x0007 || not hdr.HasHtControl || hdr.HtControl <> 0x12345678 || hdr.PayloadOffset <> 30 || hdr.PayloadLen <> 4 then
+                    fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+
+        // 3. Management frame with Order=true -> 28B header (+4B HT Control)
+        let (mHtRes, cMHt) =
+            WifiLink.encodeFrameInto WifiFrameType.WifiMgmt (WifiLink.subtypeBeacon ()) false false false true 0 0xAABBCCDD 0 bcast apMac apMac 9 0 (View.asReadOnly (View.ofArray dummyData)) 0 4 (View.ofArray frameBuf) (Faults.create 256)
+        match mHtRes with
+        | Ok w ->
+            if w <> 32 || not (Faults.isOk cMHt) then fails <- fails + 1
+            let (dRes, cDec) = WifiLink.decodeFrame (View.asReadOnly (View.ofArray frameBuf)) (Faults.create w)
+            match dRes with
+            | Ok hdr ->
+                if not (Faults.isOk cDec) || hdr.HeaderLen <> 28 || hdr.HasQosControl || not hdr.HasHtControl || hdr.HtControl <> 0xAABBCCDD || hdr.PayloadOffset <> 28 then
+                    fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+
+        // 4. Negative (B07): Management frame with ToDS=1 rejected on encode AND decode
+        let (badMgmtEnc, cBadMgmtEnc) =
+            WifiLink.encodeFrameInto WifiFrameType.WifiMgmt (WifiLink.subtypeAuth ()) true false false false 0 0 0 staMac apMac apMac 1 0 emptyV 0 0 (View.ofArray frameBuf) (Faults.create 256)
+        match badMgmtEnc with
+        | Error RadioErrWifiInvalidFrameControl ->
+            if cBadMgmtEnc.Fault <> FaultKind.FaultInvalidSyntax then fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        // Forge raw Mgmt frame with FromDS=1 bit set in fc1 -> decodeFrame rejects
+        let badMgmtRaw : int array = Array.zeroCreate 24
+        badMgmtRaw.[0] <- 0xB0 // Type=0 (Mgmt), Subtype=11 (Auth)
+        badMgmtRaw.[1] <- 0x02 // FromDS=1 (illegal on Mgmt!)
+        let (badMgmtDec, cBadMgmtDec) = WifiLink.decodeFrame (View.asReadOnly (View.ofArray badMgmtRaw)) (Faults.create 24)
+        match badMgmtDec with
+        | Error RadioErrWifiInvalidFrameControl ->
+            if cBadMgmtDec.Fault <> FaultKind.FaultInvalidSyntax then fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        // 5. Negative (B07): 4-address WDS (ToDS=1 && FromDS=1) rejected on encode AND decode
+        let (wdsEnc, cWdsEnc) =
+            WifiLink.encodeFrameInto WifiFrameType.WifiData (WifiLink.subtypeData ()) true true false false 0 0 0 staMac apMac remoteMac 1 0 emptyV 0 0 (View.ofArray frameBuf) (Faults.create 256)
+        match wdsEnc with
+        | Error RadioErrWifiInvalidFrameControl ->
+            if cWdsEnc.Fault <> FaultKind.FaultInvalidSyntax then fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        // Station lifecycle with explicit STA MAC and AP BSSID tracking (B08)
+        match WifiLink.createStaState staMac with
+        | Error _ -> fails <- fails + 1
+        | Ok initSt ->
+            let mutable st = initSt
+
+            // Negative: createStaState rejects zero MAC
+            match WifiLink.createStaState (RadioTypes.zeroMac6 ()) with
+            | Error RadioErrWifiInvalidAddress -> ()
+            | _ -> fails <- fails + 1
+
+            // Negative: data frame before association -> RadioErrWifiNotAssociated + sticky fault
+            let (_, cEncData) =
+                WifiLink.encodeFrameInto WifiFrameType.WifiData (WifiLink.subtypeData ()) false true true false 0 0 0 staMac apMac remoteMac 1 0 (View.asReadOnly (View.ofArray dummyData)) 0 4 (View.ofArray frameBuf) (Faults.create 256)
+            let (earlyDataRes, cEarlyData) = WifiLink.acceptDataFrame st (View.asReadOnly (View.ofArray frameBuf)) (Faults.create cEncData.Offset)
+            match earlyDataRes with
+            | Error RadioErrWifiNotAssociated ->
+                if cEarlyData.Fault <> FaultKind.FaultProtocolViolation then fails <- fails + 1
+            | _ -> fails <- fails + 1
+
+            // Negative: unexpected Deauth while StaDisconnected -> RadioErrWifiUnexpectedDeauth
+            let deauthBody : int array = [ 3; 0 ]
+            let (_, cDeauthEnc) =
+                WifiLink.encodeFrameInto WifiFrameType.WifiMgmt (WifiLink.subtypeDeauth ()) false false false false 0 0 0 staMac apMac apMac 2 0 (View.asReadOnly (View.ofArray deauthBody)) 0 2 (View.ofArray frameBuf) (Faults.create 256)
+            let (unexpDeauthRes, cUnexpDeauth) = WifiLink.stepMgmtRx st (View.asReadOnly (View.ofArray frameBuf)) (Faults.create cDeauthEnc.Offset)
+            match unexpDeauthRes with
+            | Error RadioErrWifiUnexpectedDeauth ->
+                if cUnexpDeauth.Fault <> FaultKind.FaultProtocolViolation then fails <- fails + 1
+            | _ -> fails <- fails + 1
+
+            // Step 1: StaDisconnected -> StaScanning
+            match WifiLink.beginScan st with
+            | Ok s1 -> st <- s1
+            | Error _ -> fails <- fails + 1
+            if st.Phase <> WifiStaPhase.StaScanning then fails <- fails + 1
+
+            // Positive: Beacon accepted in StaScanning
+            let beaconBody : int array = [ 0; 0; 0; 0; 0; 0; 0; 0; 0x64; 0; 0x01; 0 ]
+            let (_, cBeacon) =
+                WifiLink.encodeFrameInto WifiFrameType.WifiMgmt (WifiLink.subtypeBeacon ()) false false false false 0 0 0 bcast apMac apMac 10 0 (View.asReadOnly (View.ofArray beaconBody)) 0 12 (View.ofArray frameBuf) (Faults.create 256)
+            let (bRes, cBRx) = WifiLink.stepMgmtRx st (View.asReadOnly (View.ofArray frameBuf)) (Faults.create cBeacon.Offset)
+            match bRes with
+            | Ok (sNext, hdr) ->
+                st <- sNext
+                if not (Faults.isOk cBRx) || hdr.Subtype <> WifiLink.subtypeBeacon () then fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+
+            // Step 2: StaScanning -> StaAuthenticating bound to apMac + AuthSae
+            match WifiLink.beginAuth st apMac WifiAuthAlgorithm.AuthSae with
+            | Ok s2 -> st <- s2
+            | Error _ -> fails <- fails + 1
+
+            // Negative (B08): AuthResp with wrong AuthAlgorithm (Open=0 vs expected SAE=3) -> RadioErrWifiAuthFailed
+            let badAlgAuth : int array = [ 0x00; 0x00; 0x02; 0x00; 0x00; 0x00 ]
+            let (_, cBadAlg) =
+                WifiLink.encodeFrameInto WifiFrameType.WifiMgmt (WifiLink.subtypeAuth ()) false false false false 0 0 0 staMac apMac apMac 12 0 (View.asReadOnly (View.ofArray badAlgAuth)) 0 6 (View.ofArray frameBuf) (Faults.create 256)
+            let (badAlgRes, cBadAlgRx) = WifiLink.stepMgmtRx st (View.asReadOnly (View.ofArray frameBuf)) (Faults.create cBadAlg.Offset)
+            match badAlgRes with
+            | Error RadioErrWifiAuthFailed ->
+                if cBadAlgRx.Fault <> FaultKind.FaultProtocolViolation then fails <- fails + 1
+            | _ -> fails <- fails + 1
+
+            // Negative (B08): AuthResp with wrong sequence (Seq=3 != 2) -> RadioErrWifiAuthFailed
+            let badSeqAuth : int array = [ 0x03; 0x00; 0x03; 0x00; 0x00; 0x00 ]
+            let (_, cBadSeq) =
+                WifiLink.encodeFrameInto WifiFrameType.WifiMgmt (WifiLink.subtypeAuth ()) false false false false 0 0 0 staMac apMac apMac 12 0 (View.asReadOnly (View.ofArray badSeqAuth)) 0 6 (View.ofArray frameBuf) (Faults.create 256)
+            let (badSeqRes, cBadSeqRx) = WifiLink.stepMgmtRx st (View.asReadOnly (View.ofArray frameBuf)) (Faults.create cBadSeq.Offset)
+            match badSeqRes with
+            | Error RadioErrWifiAuthFailed ->
+                if cBadSeqRx.Fault <> FaultKind.FaultProtocolViolation then fails <- fails + 1
+            | _ -> fails <- fails + 1
+
+            // Negative (B08): AuthResp from rogue AP BSSID -> RadioErrWifiInvalidAddress
+            let authRespBody : int array = [ 0x03; 0x00; 0x02; 0x00; 0x00; 0x00 ]
+            let (_, cRogueAuth) =
+                WifiLink.encodeFrameInto WifiFrameType.WifiMgmt (WifiLink.subtypeAuth ()) false false false false 0 0 0 staMac rogueApMac rogueApMac 12 0 (View.asReadOnly (View.ofArray authRespBody)) 0 6 (View.ofArray frameBuf) (Faults.create 256)
+            let (rogueAuthRes, cRogueAuthRx) = WifiLink.stepMgmtRx st (View.asReadOnly (View.ofArray frameBuf)) (Faults.create cRogueAuth.Offset)
+            match rogueAuthRes with
+            | Error RadioErrWifiInvalidAddress ->
+                if cRogueAuthRx.Fault <> FaultKind.FaultInvalidSyntax then fails <- fails + 1
+            | _ -> fails <- fails + 1
+
+            // Positive: Valid SAE AuthResp (alg=3, seq=2, status=0, matching AP BSSID & STA MAC)
+            let (_, cAuthEnc) =
+                WifiLink.encodeFrameInto WifiFrameType.WifiMgmt (WifiLink.subtypeAuth ()) false false false false 0 0 0 staMac apMac apMac 12 0 (View.asReadOnly (View.ofArray authRespBody)) 0 6 (View.ofArray frameBuf) (Faults.create 256)
+            let (authRes, cAuthRx) = WifiLink.stepMgmtRx st (View.asReadOnly (View.ofArray frameBuf)) (Faults.create cAuthEnc.Offset)
+            match authRes with
+            | Ok (s3, _) ->
+                st <- s3
+                if not (Faults.isOk cAuthRx) || st.Phase <> WifiStaPhase.StaAssociating then fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+
+            // Negative (B08): AssocResp with AID missing 0xC000 top bits (0x002A) -> rejected!
+            let badAidBody : int array = [ 0x01; 0x00; 0x00; 0x00; 0x2A; 0x00 ]
+            let (_, cBadAid) =
+                WifiLink.encodeFrameInto WifiFrameType.WifiMgmt (WifiLink.subtypeAssocResp ()) false false false false 0 0 0 staMac apMac apMac 13 0 (View.asReadOnly (View.ofArray badAidBody)) 0 6 (View.ofArray frameBuf) (Faults.create 256)
+            let (badAidRes, cBadAidRx) = WifiLink.stepMgmtRx st (View.asReadOnly (View.ofArray frameBuf)) (Faults.create cBadAid.Offset)
+            match badAidRes with
+            | Error RadioErrWifiOutOfOrderFrame ->
+                if cBadAidRx.Fault <> FaultKind.FaultProtocolViolation then fails <- fails + 1
+            | _ -> fails <- fails + 1
+
+            // Positive: AssocResp with valid AID = 0xC02A (42 with top bits 0xC000 set)
+            let assocRespBody : int array = [ 0x01; 0x00; 0x00; 0x00; 0x2A; 0xC0 ]
+            let (_, cAssocEnc2) =
+                WifiLink.encodeFrameInto WifiFrameType.WifiMgmt (WifiLink.subtypeAssocResp ()) false false false false 0 0 0 staMac apMac apMac 13 0 (View.asReadOnly (View.ofArray assocRespBody)) 0 6 (View.ofArray frameBuf) (Faults.create 256)
+            let (assocRes, cAssocRx) = WifiLink.stepMgmtRx st (View.asReadOnly (View.ofArray frameBuf)) (Faults.create cAssocEnc2.Offset)
+            match assocRes with
+            | Ok (s4, _) ->
+                st <- s4
+                if not (Faults.isOk cAssocRx) || st.Phase <> WifiStaPhase.StaEapolHandshake || st.Aid <> 42 then fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+
+            // B09: Full 64-bit unsigned MSB-set EAPOL replay counters + M1/M3 retransmissions + external verification seam
+            match RadioTypes.makeU64Counter 2147483648 10,
+                  RadioTypes.makeU64Counter 2147483648 11,
+                  RadioTypes.makeU64Counter 2147483648 12,
+                  RadioTypes.makeU64Counter 2147483648 13,
+                  RadioTypes.makeU64Counter 2147483648 9 with
+            | Ok rc10, Ok rc11, Ok rc12, Ok rc13, Ok rc9 ->
+                let nonce32 : int array = Array.zeroCreate 32
+                let mic16 : int array = Array.zeroCreate 16
+                let eapolBuf : int array = Array.zeroCreate 256
+
+                // Negative: Out-of-order M3 before M1 -> RadioErrWifiEapolSequenceInvalid + sticky fault
+                let (_, cM3Early) =
+                    WifiLink.encodeEapolKeyInto 3 (WifiLink.eapolKeyInfoMsg3 ()) 16 rc10 (View.asReadOnly (View.ofArray nonce32)) (View.asReadOnly (View.ofArray mic16)) emptyV 0 0 (View.ofArray eapolBuf) (Faults.create 256)
+                let (m3EarlyRes, cM3EarlyRx) = WifiLink.stepEapolRx st (View.asReadOnly (View.ofArray eapolBuf)) (Faults.create cM3Early.Offset)
+                match m3EarlyRes with
+                | Error RadioErrWifiEapolSequenceInvalid ->
+                    if cM3EarlyRx.Fault <> FaultKind.FaultProtocolViolation then fails <- fails + 1
+                | _ -> fails <- fails + 1
+
+                // Positive: EAPOL M1 with MSB-set 64-bit replay counter rc10
+                let (_, cM1) =
+                    WifiLink.encodeEapolKeyInto 3 (WifiLink.eapolKeyInfoMsg1 ()) 16 rc10 (View.asReadOnly (View.ofArray nonce32)) (View.asReadOnly (View.ofArray mic16)) emptyV 0 0 (View.ofArray eapolBuf) (Faults.create 256)
+                let (m1Res, cM1Rx) = WifiLink.stepEapolRx st (View.asReadOnly (View.ofArray eapolBuf)) (Faults.create cM1.Offset)
+                match m1Res with
+                | Ok (s5, kh) ->
+                    st <- s5
+                    if not (Faults.isOk cM1Rx) || not (RadioTypes.u64Equals kh.ReplayCounter rc10) || st.EapolStep <> 1 || st.HasVerifiedEapol then fails <- fails + 1
+                | Error _ -> fails <- fails + 1
+
+                // Positive (B09): Legitimate AP M1 retransmission with strictly higher counter rc11
+                let (_, cM1Retx) =
+                    WifiLink.encodeEapolKeyInto 3 (WifiLink.eapolKeyInfoMsg1 ()) 16 rc11 (View.asReadOnly (View.ofArray nonce32)) (View.asReadOnly (View.ofArray mic16)) emptyV 0 0 (View.ofArray eapolBuf) (Faults.create 256)
+                let (m1RetxRes, cM1RetxRx) = WifiLink.stepEapolRx st (View.asReadOnly (View.ofArray eapolBuf)) (Faults.create cM1Retx.Offset)
+                match m1RetxRes with
+                | Ok (s5b, kh) ->
+                    st <- s5b
+                    if not (Faults.isOk cM1RetxRx) || not (RadioTypes.u64Equals kh.ReplayCounter rc11) || st.EapolStep <> 1 then fails <- fails + 1
+                | Error _ -> fails <- fails + 1
+
+                // Negative: Replayed M3 with same counter rc11 -> RadioErrWifiEapolReplayDetected + sticky FaultReplayRejected
+                let (_, cM3Rep) =
+                    WifiLink.encodeEapolKeyInto 3 (WifiLink.eapolKeyInfoMsg3 ()) 16 rc11 (View.asReadOnly (View.ofArray nonce32)) (View.asReadOnly (View.ofArray mic16)) emptyV 0 0 (View.ofArray eapolBuf) (Faults.create 256)
+                let (m3RepRes, cM3RepRx) = WifiLink.stepEapolRx st (View.asReadOnly (View.ofArray eapolBuf)) (Faults.create cM3Rep.Offset)
+                match m3RepRes with
+                | Error RadioErrWifiEapolReplayDetected ->
+                    if cM3RepRx.Fault <> FaultKind.FaultReplayRejected then fails <- fails + 1
+                | _ -> fails <- fails + 1
+
+                // Negative: Decreasing replay counter rc9 -> RadioErrWifiEapolReplayDetected + sticky FaultReplayRejected
+                let (_, cM3Dec) =
+                    WifiLink.encodeEapolKeyInto 3 (WifiLink.eapolKeyInfoMsg3 ()) 16 rc9 (View.asReadOnly (View.ofArray nonce32)) (View.asReadOnly (View.ofArray mic16)) emptyV 0 0 (View.ofArray eapolBuf) (Faults.create 256)
+                let (m3DecRes, cM3DecRx) = WifiLink.stepEapolRx st (View.asReadOnly (View.ofArray eapolBuf)) (Faults.create cM3Dec.Offset)
+                match m3DecRes with
+                | Error RadioErrWifiEapolReplayDetected ->
+                    if cM3DecRx.Fault <> FaultKind.FaultReplayRejected then fails <- fails + 1
+                | _ -> fails <- fails + 1
+
+                // Positive: M3 (rc12) followed by legitimate AP M3 retransmission (rc13)
+                let (_, cM3a) =
+                    WifiLink.encodeEapolKeyInto 3 (WifiLink.eapolKeyInfoMsg3 ()) 16 rc12 (View.asReadOnly (View.ofArray nonce32)) (View.asReadOnly (View.ofArray mic16)) emptyV 0 0 (View.ofArray eapolBuf) (Faults.create 256)
+                let (m3aRes, cM3aRx) = WifiLink.stepEapolRx st (View.asReadOnly (View.ofArray eapolBuf)) (Faults.create cM3a.Offset)
+                match m3aRes with
+                | Ok (s6a, _) ->
+                    st <- s6a
+                    if not (Faults.isOk cM3aRx) || st.Phase <> WifiStaPhase.StaEapolHandshake || st.EapolStep <> 2 then fails <- fails + 1
+                | Error _ -> fails <- fails + 1
+
+                let (_, cM3b) =
+                    WifiLink.encodeEapolKeyInto 3 (WifiLink.eapolKeyInfoMsg3 ()) 16 rc13 (View.asReadOnly (View.ofArray nonce32)) (View.asReadOnly (View.ofArray mic16)) emptyV 0 0 (View.ofArray eapolBuf) (Faults.create 256)
+                let (m3bRes, cM3bRx) = WifiLink.stepEapolRx st (View.asReadOnly (View.ofArray eapolBuf)) (Faults.create cM3b.Offset)
+                match m3bRes with
+                | Ok (s6b, _) ->
+                    st <- s6b
+                    // Still NOT StaAssociated until external MIC+PTK verification is confirmed!
+                    if not (Faults.isOk cM3bRx) || st.Phase <> WifiStaPhase.StaEapolHandshake || st.EapolStep <> 2 then fails <- fails + 1
+                | Error _ -> fails <- fails + 1
+
+                // Negative (B09): Data frame rejected while M3 is unverified -> RadioErrWifiNotAssociated + sticky fault
+                let (_, cPreVer) =
+                    WifiLink.encodeFrameInto WifiFrameType.WifiData (WifiLink.subtypeData ()) false true true false 0 0 0 staMac apMac remoteMac 14 0 (View.asReadOnly (View.ofArray dummyData)) 0 4 (View.ofArray frameBuf) (Faults.create 256)
+                let (preVerRes, cPreVerRx) = WifiLink.acceptDataFrame st (View.asReadOnly (View.ofArray frameBuf)) (Faults.create cPreVer.Offset)
+                match preVerRes with
+                | Error RadioErrWifiNotAssociated ->
+                    if cPreVerRx.Fault <> FaultKind.FaultProtocolViolation then fails <- fails + 1
+                | _ -> fails <- fails + 1
+
+                // Negative (B09): Unverified MIC rejected by confirmEapolM3Verification
+                let badMicEv : EapolVerificationEvidence = { ReplayCounter = rc13; MicVerified = false; PtkInstalled = true }
+                match WifiLink.confirmEapolM3Verification st badMicEv with
+                | Error RadioErrWifiEapolVerificationFailed -> ()
+                | _ -> fails <- fails + 1
+
+                // Negative (B09): Stale replay counter (rc12 != pending rc13) rejected by confirmEapolM3Verification
+                let staleEv : EapolVerificationEvidence = { ReplayCounter = rc12; MicVerified = true; PtkInstalled = true }
+                match WifiLink.confirmEapolM3Verification st staleEv with
+                | Error RadioErrWifiEapolReplayDetected -> ()
+                | _ -> fails <- fails + 1
+
+                // Positive (B09): Verified MIC + PTK for rc13 transitions to StaAssociated!
+                let okEv : EapolVerificationEvidence = { ReplayCounter = rc13; MicVerified = true; PtkInstalled = true }
+                match WifiLink.confirmEapolM3Verification st okEv with
+                | Ok sAssoc ->
+                    st <- sAssoc
+                    if st.Phase <> WifiStaPhase.StaAssociated || not st.HasVerifiedEapol || not (RadioTypes.u64Equals st.VerifiedEapolReplay rc13) then
+                        fails <- fails + 1
+                | Error _ -> fails <- fails + 1
+
+                // Positive: Build outbound STA->AP Data frame (ToDS=1, FromDS=0)
+                let payload : int array = [ 0x43; 0x4C; 0x45; 0x46; 0x38; 0x30; 0x32 ]
+                let (txRes, cTx) = WifiLink.buildDataFrameInto st remoteMac WifiDataProtection.WifiDataPreEncapsulatedProtected (View.asReadOnly (View.ofArray payload)) 0 7 (View.ofArray frameBuf) (Faults.create 256)
+                match txRes with
+                | Ok (s7, written) ->
+                    st <- s7
+                    if written <> 31 || st.TxSeq <> 1 || not (Faults.isOk cTx) then fails <- fails + 1
+                    // Negative (B08): Feeding outbound STA->AP frame (ToDS=1, FromDS=0) into acceptDataFrame MUST FAIL!
+                    let (echoRes, cEcho) = WifiLink.acceptDataFrame st (View.asReadOnly (View.ofArray frameBuf)) (Faults.create written)
+                    match echoRes with
+                    | Error RadioErrWifiInvalidFrameControl ->
+                        if cEcho.Fault <> FaultKind.FaultInvalidSyntax then fails <- fails + 1
+                    | _ -> fails <- fails + 1
+                | Error _ -> fails <- fails + 1
+
+                // Positive (B08): Genuine inbound AP->STA Data frame (FromDS=1, ToDS=0, Addr1=staMac, Addr2=apMac, Addr3=remoteMac)
+                let (inEncRes, cInEnc) =
+                    WifiLink.encodeFrameInto WifiFrameType.WifiData (WifiLink.subtypeQosData ()) false true true false 0x0001 0 0 staMac apMac remoteMac 42 0 (View.asReadOnly (View.ofArray payload)) 0 7 (View.ofArray frameBuf) (Faults.create 256)
+                match inEncRes with
+                | Ok inLen ->
+                    if not (Faults.isOk cInEnc) || inLen <> 33 then fails <- fails + 1
+                    let (rxRes, cRx) = WifiLink.acceptDataFrame st (View.asReadOnly (View.ofArray frameBuf)) (Faults.create inLen)
+                    match rxRes with
+                    | Ok hdr ->
+                        if not (Faults.isOk cRx) || hdr.HeaderLen <> 26 || hdr.PayloadOffset <> 26 || hdr.PayloadLen <> 7 || not hdr.FromDs || hdr.ToDs || frameBuf.[hdr.PayloadOffset] <> 0x43 || frameBuf.[hdr.PayloadOffset + 6] <> 0x32 then
+                            fails <- fails + 1
+                    | Error _ -> fails <- fails + 1
+                | Error _ -> fails <- fails + 1
+
+                // Negative (B08): Inbound Data frame from rogue AP (Addr2 != ApBssid) rejected with sticky fault!
+                let (rogueDataEnc, _) =
+                    WifiLink.encodeFrameInto WifiFrameType.WifiData (WifiLink.subtypeData ()) false true true false 0 0 0 staMac rogueApMac remoteMac 43 0 (View.asReadOnly (View.ofArray payload)) 0 7 (View.ofArray frameBuf) (Faults.create 256)
+                match rogueDataEnc with
+                | Ok rLen ->
+                    let (rogueRxRes, cRogueRx) = WifiLink.acceptDataFrame st (View.asReadOnly (View.ofArray frameBuf)) (Faults.create rLen)
+                    match rogueRxRes with
+                    | Error RadioErrWifiInvalidAddress ->
+                        if cRogueRx.Fault <> FaultKind.FaultInvalidSyntax then fails <- fails + 1
+                    | _ -> fails <- fails + 1
+                | Error _ -> fails <- fails + 1
+
+                // Positive: Deauth from AP cleanly resets StaAssociated -> StaDisconnected
+                let (_, cDeauthEnc2) =
+                    WifiLink.encodeFrameInto WifiFrameType.WifiMgmt (WifiLink.subtypeDeauth ()) false false false false 0 0 0 staMac apMac apMac 15 0 (View.asReadOnly (View.ofArray deauthBody)) 0 2 (View.ofArray frameBuf) (Faults.create 256)
+                let (deauthRes, cDeauthRx) = WifiLink.stepMgmtRx st (View.asReadOnly (View.ofArray frameBuf)) (Faults.create cDeauthEnc2.Offset)
+                match deauthRes with
+                | Ok (s8, _) ->
+                    st <- s8
+                    if not (Faults.isOk cDeauthRx) || st.Phase <> WifiStaPhase.StaDisconnected || st.LastReasonCode <> 3 || st.Aid <> 0 || st.HasApBssid then fails <- fails + 1
+                | Error _ -> fails <- fails + 1
+
+                // Negative: Truncated 802.11 frame (< 24 bytes) -> RadioErrTruncated + sticky FaultTruncated
+                let (truncRes, cTrunc) = WifiLink.decodeFrame (View.asReadOnly (View.ofArray frameBuf)) (Faults.create 12)
+                match truncRes with
+                | Error RadioErrTruncated ->
+                    if cTrunc.Fault <> FaultKind.FaultTruncated then fails <- fails + 1
+                | _ -> fails <- fails + 1
+            | _, _, _, _, _ -> fails <- fails + 1
+    | _, _, _, _ -> fails <- fails + 1
+
+    fails
+
+let testLoRaPhyAndLoRaWan () : int =
+    let mutable fails = 0
+    let emptyV = View.asReadOnly (View.ofArray (Array.zeroCreate 0))
+
+    // Positive LoRa PHY envelope & exact Semtech airtime (EU868 SF7 BW125 CR4/5 13B -> 47 ms)
+    match LoRaWanLink.createPhyParams 7 LoRaBandwidth.Bw125kHz LoRaCodingRate.Cr4_5 LoRaRegion.RegionEu868 868100000 8 true true with
+    | Error _ -> fails <- fails + 1
+    | Ok phyEu7 ->
+        match LoRaWanLink.validatePhyEnvelope phyEu7 13 with
+        | Ok env -> if env.AirtimeMs <> 47 || env.PayloadLen <> 13 then fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+
+        // Positive LoRa PHY EU868 SF12 BW125 CR4/5 13B -> auto LDRO=true, exact airtime 1156 ms
+        match LoRaWanLink.createPhyParams 12 LoRaBandwidth.Bw125kHz LoRaCodingRate.Cr4_5 LoRaRegion.RegionEu868 868300000 8 true true with
+        | Ok phyEu12 ->
+            if not phyEu12.LowDataRateOptimize then fails <- fails + 1
+            match LoRaWanLink.validatePhyEnvelope phyEu12 13 with
+            | Ok env -> if env.AirtimeMs <> 1156 then fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+            // B06: EU868 DR0 (SF12/BW125) max FRMPayload=51 -> max PHY=64; 65B rejected!
+            let stIdle = LoRaWanLink.createSessionState LoRaWanVersion.LoRaWan104
+            match LoRaWanLink.checkDutyCycle stIdle phyEu12 LoRaDirection.DirUplink 65 1000000 with
+            | Error (RadioErrLoRaPayloadTooLarge 65) -> ()
+            | _ -> fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+
+        // B06: Valid US915 DR8 downlink (SF12/BW500, CR4/5, explicit header, CRC off, 53B PHY -> ~535 ms) MUST BE ACCEPTED!
+        match LoRaWanLink.createPhyParams 12 LoRaBandwidth.Bw500kHz LoRaCodingRate.Cr4_5 LoRaRegion.RegionUs915 923300000 8 true false with
+        | Ok phyUsDr8 ->
+            let stIdle = LoRaWanLink.createSessionState LoRaWanVersion.LoRaWan104
+            match LoRaWanLink.checkDutyCycle stIdle phyUsDr8 LoRaDirection.DirDownlink 53 1000000 with
+            | Ok (airtimeMs, _) ->
+                if airtimeMs <> 535 then fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+
+        // B06 & M02: US915 DR0 125 kHz uplink (SF10/BW125 CR4/8, 24B PHY -> 494 ms > 400 ms dwell) MUST BE REJECTED with excess NANOSECONDS!
+        match LoRaWanLink.createPhyParams 10 LoRaBandwidth.Bw125kHz LoRaCodingRate.Cr4_8 LoRaRegion.RegionUs915 903900000 8 true true with
+        | Ok phyUsDr0Cr48 ->
+            let stIdle = LoRaWanLink.createSessionState LoRaWanVersion.LoRaWan104
+            match LoRaWanLink.checkDutyCycle stIdle phyUsDr0Cr48 LoRaDirection.DirUplink 24 1000000 with
+            | Error (RadioErrDutyCycleExceeded excessNs) ->
+                if excessNs <> 94000000 then fails <- fails + 1
+            | _ -> fails <- fails + 1
+            // US915 DR0 uplink max FRMPayload=11 -> max PHY=24; 25B rejected!
+            match LoRaWanLink.checkDutyCycle stIdle phyUsDr0Cr48 LoRaDirection.DirUplink 25 1000000 with
+            | Error (RadioErrLoRaPayloadTooLarge 25) -> ()
+            | _ -> fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+
+        // Exact-reason negatives for LoRa PHY parameters
+        match LoRaWanLink.createPhyParams 6 LoRaBandwidth.Bw125kHz LoRaCodingRate.Cr4_5 LoRaRegion.RegionEu868 868100000 8 true true with
+        | Error RadioErrLoRaInvalidSpreadingFactor -> ()
+        | _ -> fails <- fails + 1
+        match LoRaWanLink.createPhyParams 7 LoRaBandwidth.Bw125kHz LoRaCodingRate.Cr4_5 LoRaRegion.RegionEu868 915000000 8 true true with
+        | Error RadioErrLoRaInvalidFrequency -> ()
+        | _ -> fails <- fails + 1
+        match LoRaWanLink.validatePhyEnvelope phyEu7 256 with
+        | Error (RadioErrLoRaPayloadTooLarge 256) -> ()
+        | _ -> fails <- fails + 1
+
+        // ============================================================
+        // Part A: LoRaWAN 1.0.4 OTAA Join-Accept (17B & 33B CFList) +
+        //         AES-128-CTR DataUp/DataDown + Independent OpenSSL Golden Vectors
+        // ============================================================
+        let appKey : int array = [
+            0x2b; 0x7e; 0x15; 0x16; 0x28; 0xae; 0xd2; 0xa6;
+            0xab; 0xf7; 0x15; 0x88; 0x09; 0xcf; 0x4f; 0x3c
+        ]
+        let nwkSKey : int array = [
+            0x01; 0x02; 0x03; 0x04; 0x05; 0x06; 0x07; 0x08;
+            0x09; 0x0A; 0x0B; 0x0C; 0x0D; 0x0E; 0x0F; 0x10
+        ]
+        let appSKey : int array = [
+            0x10; 0x0F; 0x0E; 0x0D; 0x0C; 0x0B; 0x0A; 0x09;
+            0x08; 0x07; 0x06; 0x05; 0x04; 0x03; 0x02; 0x01
+        ]
+        let joinEui : int array = [ 0x01; 0x00; 0x00; 0x00; 0x00; 0x00; 0x00; 0x70 ]
+        let devEui : int array = [ 0xA1; 0xB2; 0xC3; 0xD4; 0xE5; 0xF6; 0x07; 0x08 ]
+        let appKeyV = View.asReadOnly (View.ofArray appKey)
+        let nwkSKeyV = View.asReadOnly (View.ofArray nwkSKey)
+        let appSKeyV = View.asReadOnly (View.ofArray appSKey)
+        let joinEuiV = View.asReadOnly (View.ofArray joinEui)
+        let devEuiV = View.asReadOnly (View.ofArray devEui)
+        let defMeta = LoRaWanLink.defaultFrameMeta ()
+
+        let mutable devSt = LoRaWanLink.createSessionState LoRaWanVersion.LoRaWan104
+        let wireBuf : int array = Array.zeroCreate 256
+        let plainOut : int array = Array.zeroCreate 256
+        let cfListOut : int array = Array.zeroCreate 16
+        let mutable nowNs = 1000000000 // 1.0 s
+
+        // Negative: DataUp before Joined -> RadioErrLoRaWanNotJoined + sticky fault
+        let hello : int array = [ 0x48; 0x45; 0x4C; 0x4C; 0x4F ]
+        let (preJoinRes, cPreJoin) =
+            LoRaWanLink.encodeDataFrameInto devSt phyEu7 nowNs LoRaWanMType.MTypeConfirmedDataUp defMeta nwkSKeyV nwkSKeyV nwkSKeyV appSKeyV 0 emptyV 0 0 1 true 10 (View.asReadOnly (View.ofArray hello)) 0 5 (View.ofArray wireBuf) (Faults.create 256)
+        match preJoinRes with
+        | Error RadioErrLoRaWanNotJoined ->
+            if cPreJoin.Fault <> FaultKind.FaultProtocolViolation then fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        // Positive: OTAA JoinRequest (23B, DevNonce=1)
+        let (jrRes, cJr) =
+            LoRaWanLink.encodeJoinRequestInto devSt phyEu7 nowNs appKeyV joinEuiV devEuiV 1 (View.ofArray wireBuf) (Faults.create 256)
+        match jrRes with
+        | Ok (s1, written) ->
+            devSt <- s1
+            if written <> 23 || not (Faults.isOk cJr) || devSt.JoinPhase <> LoRaWanJoinPhase.JoinRequested || not devSt.NextAllowedTx.Armed then
+                fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+
+        // Negative: Replayed DevNonce (1 <= 1) -> RadioErrReplayDetected + sticky FaultReplayRejected
+        let (jrRepRes, cJrRep) =
+            LoRaWanLink.encodeJoinRequestInto devSt phyEu7 (nowNs + 60000000000) appKeyV joinEuiV devEuiV 1 (View.ofArray wireBuf) (Faults.create 256)
+        match jrRepRes with
+        | Error RadioErrReplayDetected ->
+            if cJrRep.Fault <> FaultKind.FaultReplayRejected then fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        // Negative (M02): Regional EU868 1% duty-cycle violation -> RadioErrDutyCycleExceeded in nanoseconds
+        let (dcRes, cDc) =
+            LoRaWanLink.encodeJoinRequestInto devSt phyEu7 (nowNs + 10000000) appKeyV joinEuiV devEuiV 2 (View.ofArray wireBuf) (Faults.create 256)
+        match dcRes with
+        | Error (RadioErrDutyCycleExceeded remNs) ->
+            if remNs <= 0 || cDc.Fault <> FaultKind.FaultProtocolViolation then fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        // B06: Join-Request retransmission backoff after 1 hour tightens to 1000x (< 0.1%)
+        let after1h = nowNs + 3600000000000 + 1000000000
+        let (jr2Res, cJr2) =
+            LoRaWanLink.encodeJoinRequestInto devSt phyEu7 after1h appKeyV joinEuiV devEuiV 2 (View.ofArray wireBuf) (Faults.create 256)
+        match jr2Res with
+        | Ok (sBackoff, _) ->
+            if not (Faults.isOk cJr2) then fails <- fails + 1
+            // Attempt retry 10 s later: EU868 1% would allow after ~6.2s, but Join 0.1% backoff requires ~62s!
+            let (jr3Res, cJr3) =
+                LoRaWanLink.encodeJoinRequestInto sBackoff phyEu7 (after1h + 10000000000) appKeyV joinEuiV devEuiV 3 (View.ofArray wireBuf) (Faults.create 256)
+            match jr3Res with
+            | Error (RadioErrDutyCycleExceeded remNs) ->
+                if remNs <= 0 || cJr3.Fault <> FaultKind.FaultProtocolViolation then fails <- fails + 1
+            | _ -> fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+
+        // B01: Independent OpenSSL Golden Vector 1 - LoRaWAN 1.0.4 17-byte Wire-Encrypted Join-Accept
+        let expJa104Wire : int array = [
+            0x20; 0x63; 0xfa; 0x5b; 0x38; 0xa6; 0x76; 0x5c;
+            0xba; 0x9a; 0x16; 0x37; 0x8d; 0x43; 0x27; 0x0e; 0x0e
+        ]
+        let jaBuf : int array = Array.zeroCreate 64
+        let (jaEncRes, cJaEnc) =
+            LoRaWanLink.encodeJoinAcceptInto LoRaWanVersion.LoRaWan104 appKeyV appKeyV joinEuiV 1 0x112233 0x000013 0x26011234 0x03 1 false emptyV (View.ofArray jaBuf) (Faults.create 64)
+        match jaEncRes with
+        | Ok jaLen ->
+            if jaLen <> 17 || not (Faults.isOk cJaEnc) || not (prefixMatches jaBuf expJa104Wire) then fails <- fails + 1
+            // Confirm ciphertext on wire is NOT plaintext JoinNonce (0x33, 0x22, 0x11)
+            if jaBuf.[1] = 0x33 && jaBuf.[2] = 0x22 && jaBuf.[3] = 0x11 then fails <- fails + 1
+            // Fault-injection: flip 1 bit in wire ciphertext -> RadioErrLoRaWanMicMismatch + sticky FaultChecksumMismatch
+            jaBuf.[7] <- jaBuf.[7] ^^^ 1
+            let (badJaRes, cBadJa) = LoRaWanLink.processJoinAccept devSt appKeyV appKeyV joinEuiV (View.asReadOnly (View.ofArray jaBuf)) (Faults.create jaLen) (View.ofArray cfListOut)
+            match badJaRes with
+            | Error RadioErrLoRaWanMicMismatch ->
+                if cBadJa.Fault <> FaultKind.FaultChecksumMismatch then fails <- fails + 1
+            | _ -> fails <- fails + 1
+            jaBuf.[7] <- jaBuf.[7] ^^^ 1
+        | Error _ -> fails <- fails + 1
+
+        // B01: Independent OpenSSL Golden Vector 2 - LoRaWAN 1.0.4 33-byte Wire-Encrypted Join-Accept WITH 16B CFList
+        let cfListIn : int array = [
+            0x18; 0x4f; 0x84; 0xe8; 0x56; 0x84; 0xb8; 0x5e;
+            0x84; 0x88; 0x66; 0x84; 0x58; 0x6e; 0x84; 0x00
+        ]
+        let expJa104CfWire : int array = [
+            0x20; 0x1b; 0xfa; 0xd2; 0xcf; 0x16; 0x0c; 0x25;
+            0xba; 0x74; 0xe1; 0x47; 0xfe; 0x00; 0x2e; 0x2a;
+            0x93; 0x36; 0xdb; 0x5f; 0x2f; 0x39; 0x5c; 0x8d;
+            0x46; 0x91; 0xd5; 0xc4; 0xad; 0xbe; 0x10; 0xe8; 0x14
+        ]
+        let (jaCfEncRes, cJaCfEnc) =
+            LoRaWanLink.encodeJoinAcceptInto LoRaWanVersion.LoRaWan104 appKeyV appKeyV joinEuiV 1 0x112233 0x000013 0x26011234 0x03 1 true (View.asReadOnly (View.ofArray cfListIn)) (View.ofArray jaBuf) (Faults.create 64)
+        match jaCfEncRes with
+        | Ok jaCfLen ->
+            if jaCfLen <> 33 || not (Faults.isOk cJaCfEnc) || not (prefixMatches jaBuf expJa104CfWire) then fails <- fails + 1
+            let (okJaRes, cOkJa) = LoRaWanLink.processJoinAccept devSt appKeyV appKeyV joinEuiV (View.asReadOnly (View.ofArray expJa104CfWire)) (Faults.create 33) (View.ofArray cfListOut)
+            match okJaRes with
+            | Ok (sJoined, info) ->
+                devSt <- sJoined
+                if not (Faults.isOk cOkJa) || devSt.JoinPhase <> LoRaWanJoinPhase.Joined || devSt.DevAddr <> 0x26011234 || info.NegotiatedVersion <> LoRaWanVersion.LoRaWan104 || not info.HasCfList || not (arrayMatches cfListOut cfListIn) then
+                    fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+
+        // Mirror network server session state in Joined phase
+        let mutable nsSt = devSt
+
+        // B03: Independent OpenSSL Golden Vector 3 - LoRaWAN 1.0.4 ConfirmedDataUp (CTR-encrypted FRMPayload + B0 MIC)
+        let expUp104Wire : int array = [
+            0x80; 0x34; 0x12; 0x01; 0x26; 0x00; 0x01; 0x00;
+            0x0a; 0x2e; 0xcd; 0x53; 0x47; 0x3f; 0xa3; 0x6d; 0x03; 0xb5
+        ]
+        nowNs <- nowNs + 10000000000
+        let (upRes, cUp) =
+            LoRaWanLink.encodeDataFrameInto devSt phyEu7 nowNs LoRaWanMType.MTypeConfirmedDataUp defMeta nwkSKeyV nwkSKeyV nwkSKeyV appSKeyV 0 emptyV 0 0 1 true 10 (View.asReadOnly (View.ofArray hello)) 0 5 (View.ofArray wireBuf) (Faults.create 256)
+        match upRes with
+        | Ok (sAfterUp, upLen) ->
+            devSt <- sAfterUp
+            if upLen <> 18 || not (Faults.isOk cUp) || devSt.FCntUp <> 1 || not (prefixMatches wireBuf expUp104Wire) then fails <- fails + 1
+            // Confirm wire payload is ciphertext (0x2e..0x3f), NOT plaintext "HELLO" (0x48..0x4f)
+            if wireBuf.[9] = 0x48 then fails <- fails + 1
+
+            // Fault-injection: flip 1 bit in wire ciphertext -> RadioErrLoRaWanMicMismatch + sticky FaultChecksumMismatch
+            wireBuf.[10] <- wireBuf.[10] ^^^ 1
+            let (flipRes, cFlip) = LoRaWanLink.decodeAndVerifyDataFrame nsSt defMeta nwkSKeyV nwkSKeyV nwkSKeyV appSKeyV (View.asReadOnly (View.ofArray wireBuf)) (Faults.create upLen) (View.ofArray plainOut)
+            match flipRes with
+            | Error RadioErrLoRaWanMicMismatch ->
+                if cFlip.Fault <> FaultKind.FaultChecksumMismatch then fails <- fails + 1
+            | _ -> fails <- fails + 1
+            wireBuf.[10] <- wireBuf.[10] ^^^ 1
+
+            // Positive: Decode authentic DataUp -> verifies MIC AND decrypts exact plaintext "HELLO"!
+            let (rxUpRes, cRxUp) = LoRaWanLink.decodeAndVerifyDataFrame nsSt defMeta nwkSKeyV nwkSKeyV nwkSKeyV appSKeyV (View.asReadOnly (View.ofArray wireBuf)) (Faults.create upLen) (View.ofArray plainOut)
+            match rxUpRes with
+            | Ok (nsAfter1, frame) ->
+                nsSt <- nsAfter1
+                if not (Faults.isOk cRxUp) || frame.FCntFull <> 1 || frame.FPort <> 10 || frame.FrmPayloadLen <> 5 || not (prefixMatches plainOut hello) then
+                    fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+
+            // Replay exact same FCntUp = 1 -> RadioErrReplayDetected + sticky FaultReplayRejected
+            let (repUpRes, cRepUp) = LoRaWanLink.decodeAndVerifyDataFrame nsSt defMeta nwkSKeyV nwkSKeyV nwkSKeyV appSKeyV (View.asReadOnly (View.ofArray wireBuf)) (Faults.create upLen) (View.ofArray plainOut)
+            match repUpRes with
+            | Error RadioErrReplayDetected ->
+                if cRepUp.Fault <> FaultKind.FaultReplayRejected then fails <- fails + 1
+            | _ -> fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+
+        // B03: Strict FOptsLen > 0 && FPort = 0 rejection on BOTH encode AND decode!
+        let fOptsSample : int array = [ 0x02; 0x00 ]
+        let (foptsConflictEnc, cFoptsEnc) =
+            LoRaWanLink.encodeDataFrameInto devSt phyEu7 (nowNs + 20000000000) LoRaWanMType.MTypeUnconfirmedDataUp defMeta nwkSKeyV nwkSKeyV nwkSKeyV appSKeyV 0x02 (View.asReadOnly (View.ofArray fOptsSample)) 0 2 2 true 0 (View.asReadOnly (View.ofArray hello)) 0 5 (View.ofArray wireBuf) (Faults.create 256)
+        match foptsConflictEnc with
+        | Error RadioErrLoRaWanFOptsFPortConflict ->
+            if cFoptsEnc.Fault <> FaultKind.FaultProtocolViolation then fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        // Forge raw wire frame with FOptsLen=2 (FCtrl=0x02) and FPort=0 -> decode rejects with RadioErrLoRaWanFOptsFPortConflict!
+        let badFoptsWire : int array = [
+            0x40; 0x34; 0x12; 0x01; 0x26; 0x02; 0x02; 0x00;
+            0x02; 0x00; 0x00; 0xAA; 0x01; 0x02; 0x03; 0x04
+        ]
+        let (foptsConflictDec, cFoptsDec) =
+            LoRaWanLink.decodeAndVerifyDataFrame nsSt defMeta nwkSKeyV nwkSKeyV nwkSKeyV appSKeyV (View.asReadOnly (View.ofArray badFoptsWire)) (Faults.create 16) (View.ofArray plainOut)
+        match foptsConflictDec with
+        | Error RadioErrLoRaWanFOptsFPortConflict ->
+            if cFoptsDec.Fault <> FaultKind.FaultProtocolViolation then fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        // B04: Symmetric TX downlink counter advancement + TX replay rejection!
+        nowNs <- nowNs + 20000000000
+        let (dnEncRes, cDnEnc) =
+            LoRaWanLink.encodeDataFrameInto nsSt phyEu7 nowNs LoRaWanMType.MTypeUnconfirmedDataDown defMeta nwkSKeyV nwkSKeyV nwkSKeyV appSKeyV 0 emptyV 0 0 5 true 2 (View.asReadOnly (View.ofArray hello)) 0 5 (View.ofArray wireBuf) (Faults.create 256)
+        match dnEncRes with
+        | Ok (nsAfterDn, dnLen) ->
+            nsSt <- nsAfterDn
+            // Assert transmitter NFCntDown ACTUALLY ADVANCED to 5!
+            if not (Faults.isOk cDnEnc) || not nsSt.HasNFCntDown || nsSt.NFCntDown <> 5 then fails <- fails + 1
+            let (dnRxRes, cDnRx) = LoRaWanLink.decodeAndVerifyDataFrame devSt defMeta nwkSKeyV nwkSKeyV nwkSKeyV appSKeyV (View.asReadOnly (View.ofArray wireBuf)) (Faults.create dnLen) (View.ofArray plainOut)
+            match dnRxRes with
+            | Ok (devAfterDn, frame) ->
+                devSt <- devAfterDn
+                if not (Faults.isOk cDnRx) || devSt.NFCntDown <> 5 || frame.FCntFull <> 5 || not (prefixMatches plainOut hello) then fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+
+        // B04: Transmitter rejects backward/duplicate downlink FCntDown=5 (<= 5) with sticky FaultReplayRejected!
+        let (dnTxRepRes, cDnTxRep) =
+            LoRaWanLink.encodeDataFrameInto nsSt phyEu7 (nowNs + 20000000000) LoRaWanMType.MTypeUnconfirmedDataDown defMeta nwkSKeyV nwkSKeyV nwkSKeyV appSKeyV 0 emptyV 0 0 5 true 2 (View.asReadOnly (View.ofArray hello)) 0 5 (View.ofArray wireBuf) (Faults.create 256)
+        match dnTxRepRes with
+        | Error RadioErrReplayDetected ->
+            if cDnTxRep.Fault <> FaultKind.FaultReplayRejected then fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        // B04: Version-specific MAX_FCNT_GAP enforcement (1.0.4 = 16384, 1.1 = 32768)
+        match LoRaWanLink.expandAndCheckFCntForVersion LoRaWanVersion.LoRaWan104 true 65530 5 with
+        | Ok full -> if full <> 65541 then fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+        match LoRaWanLink.expandAndCheckFCntForVersion LoRaWanVersion.LoRaWan104 true 10 (10 + 16385) with
+        | Error RadioErrReplayDetected -> ()
+        | _ -> fails <- fails + 1
+        match LoRaWanLink.expandAndCheckFCntForVersion LoRaWanVersion.LoRaWan11 true 10 (10 + 20000) with
+        | Ok full -> if full <> 20010 then fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+        match LoRaWanLink.expandAndCheckFCntForVersion LoRaWanVersion.LoRaWan11 true 10 (10 + 32769) with
+        | Error RadioErrReplayDetected -> ()
+        | _ -> fails <- fails + 1
+
+        // ============================================================
+        // Part B: LoRaWAN 1.1 Session Model (B02) + Persistent Counters (B05)
+        // ============================================================
+        let nwkKey11 : int array = [
+            0x00; 0x11; 0x22; 0x33; 0x44; 0x55; 0x66; 0x77;
+            0x88; 0x99; 0xaa; 0xbb; 0xcc; 0xdd; 0xee; 0xff
+        ]
+        let fNwkSInt11 : int array = [
+            0x01; 0x02; 0x03; 0x04; 0x05; 0x06; 0x07; 0x08;
+            0x09; 0x0a; 0x0b; 0x0c; 0x0d; 0x0e; 0x0f; 0x10
+        ]
+        let sNwkSInt11 : int array = [
+            0x21; 0x22; 0x23; 0x24; 0x25; 0x26; 0x27; 0x28;
+            0x29; 0x2a; 0x2b; 0x2c; 0x2d; 0x2e; 0x2f; 0x30
+        ]
+        let nwkSEnc11 : int array = [
+            0x31; 0x32; 0x33; 0x34; 0x35; 0x36; 0x37; 0x38;
+            0x39; 0x3a; 0x3b; 0x3c; 0x3d; 0x3e; 0x3f; 0x40
+        ]
+        let nwkKey11V = View.asReadOnly (View.ofArray nwkKey11)
+        let fNwkSInt11V = View.asReadOnly (View.ofArray fNwkSInt11)
+        let sNwkSInt11V = View.asReadOnly (View.ofArray sNwkSInt11)
+        let nwkSEnc11V = View.asReadOnly (View.ofArray nwkSEnc11)
+
+        // Verify JSIntKey derivation against independent OpenSSL golden value
+        let jsIntKey : int array = Array.zeroCreate 16
+        let expJsIntKey : int array = [
+            0x43; 0x79; 0x86; 0x4d; 0x11; 0x77; 0x3d; 0x5f;
+            0xe0; 0xf9; 0x2b; 0xfe; 0x60; 0x20; 0xba; 0x0d
+        ]
+        match LoRaWanLink.deriveJsIntKeyInto nwkKey11V devEuiV (View.ofArray jsIntKey) with
+        | Ok () -> if not (arrayMatches jsIntKey expJsIntKey) then fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+        let jsIntKeyV = View.asReadOnly (View.ofArray jsIntKey)
+
+        // Independent OpenSSL Golden Vector 4: LoRaWAN 1.1 OptNeg=1 Join-Accept (17B)
+        let expJa11Wire : int array = [
+            0x20; 0xb6; 0xd6; 0x33; 0xce; 0x52; 0xf0; 0x03;
+            0xb8; 0xca; 0x69; 0xcd; 0x92; 0x63; 0x9a; 0x5a; 0x54
+        ]
+        let mutable st11 = LoRaWanLink.createSessionState LoRaWanVersion.LoRaWan11
+        let (jr11Res, cJr11) =
+            LoRaWanLink.encodeJoinRequestInto st11 phyEu7 1000000000 nwkKey11V joinEuiV devEuiV 1 (View.ofArray wireBuf) (Faults.create 256)
+        match jr11Res with
+        | Ok (s11Req, _) ->
+            st11 <- s11Req
+            if not (Faults.isOk cJr11) then fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+
+        let (ja11EncRes, cJa11Enc) =
+            LoRaWanLink.encodeJoinAcceptInto LoRaWanVersion.LoRaWan11 nwkKey11V jsIntKeyV joinEuiV 1 0x223344 0x000013 0x12345678 0x83 1 false emptyV (View.ofArray jaBuf) (Faults.create 64)
+        match ja11EncRes with
+        | Ok ja11Len ->
+            if ja11Len <> 17 || not (Faults.isOk cJa11Enc) || not (prefixMatches jaBuf expJa11Wire) then fails <- fails + 1
+            let (ja11DecRes, cJa11Dec) = LoRaWanLink.processJoinAccept st11 nwkKey11V jsIntKeyV joinEuiV (View.asReadOnly (View.ofArray expJa11Wire)) (Faults.create 17) (View.ofArray cfListOut)
+            match ja11DecRes with
+            | Ok (s11Joined, info11) ->
+                st11 <- s11Joined
+                if not (Faults.isOk cJa11Dec) || st11.Version <> LoRaWanVersion.LoRaWan11 || st11.DevAddr <> 0x12345678 || info11.JoinNonce <> 0x223344 then
+                    fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+
+        // Independent OpenSSL Golden Vector 5: LoRaWAN 1.1 ConfirmedDataUp with ACK (B1: ConfFCnt=7, TxDr=5 matching DR5 SF7/BW125, TxCh=2)
+        // OpenSSL verified: cmacS(B1)[0..1] = 8c aa, cmacF(B0)[0..1] = 7b c7 -> MIC = 8c aa 7b c7
+        let expUp11Wire : int array = [
+            0x80; 0x78; 0x56; 0x34; 0x12; 0x20; 0x01; 0x00;
+            0x0a; 0x2e; 0x22; 0x45; 0xa9; 0x0f; 0x8c; 0xaa; 0x7b; 0xc7
+        ]
+        // Negative (B02): mismatched TxDr=3 with DR5 PHY phyEu7 MUST fail closed!
+        match LoRaWanLink.createFrameMeta 3 2 7 with
+        | Ok badDrMeta ->
+            let (badDrRes, cBadDr) =
+                LoRaWanLink.encodeDataFrameInto st11 phyEu7 20000000000 LoRaWanMType.MTypeConfirmedDataUp badDrMeta fNwkSInt11V sNwkSInt11V nwkSEnc11V appSKeyV 0x20 emptyV 0 0 1 true 10 (View.asReadOnly (View.ofArray hello)) 0 5 (View.ofArray wireBuf) (Faults.create 256)
+            match badDrRes with
+            | Error RadioErrLoRaWanInvalidDataRate -> if not (Faults.isFaulted cBadDr) then fails <- fails + 1
+            | _ -> fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+
+        match LoRaWanLink.createFrameMeta 5 2 7 with
+        | Error _ -> fails <- fails + 1
+        | Ok up11Meta ->
+            let mutable ns11 = st11
+            // B06: Immediately after successful Join-Accept, data TX is NOT blocked by Join-Request backoff!
+            let (up11Res, cUp11) =
+                LoRaWanLink.encodeDataFrameInto st11 phyEu7 20000000000 LoRaWanMType.MTypeConfirmedDataUp up11Meta fNwkSInt11V sNwkSInt11V nwkSEnc11V appSKeyV 0x20 emptyV 0 0 1 true 10 (View.asReadOnly (View.ofArray hello)) 0 5 (View.ofArray wireBuf) (Faults.create 256)
+            match up11Res with
+            | Ok (s11Up, len11) ->
+                st11 <- s11Up
+                if not (Faults.isOk cUp11) || len11 <> 18 || not (prefixMatches wireBuf expUp11Wire) then fails <- fails + 1
+                // B04 negative: TX FCnt jump exceeding maxFCntGap (32768 for v1.1: 1 + 65536 = 65537) MUST fail closed!
+                let (jumpRes, cJump) =
+                    LoRaWanLink.encodeDataFrameInto st11 phyEu7 30000000000 LoRaWanMType.MTypeConfirmedDataUp up11Meta fNwkSInt11V sNwkSInt11V nwkSEnc11V appSKeyV 0x20 emptyV 0 0 65537 true 10 (View.asReadOnly (View.ofArray hello)) 0 5 (View.ofArray wireBuf) (Faults.create 256)
+                match jumpRes with
+                | Error RadioErrReplayDetected -> if not (Faults.isFaulted cJump) then fails <- fails + 1
+                | _ -> fails <- fails + 1
+                let (rx11Res, cRx11) =
+                    LoRaWanLink.decodeAndVerifyDataFrame ns11 up11Meta fNwkSInt11V sNwkSInt11V nwkSEnc11V appSKeyV (View.asReadOnly (View.ofArray expUp11Wire)) (Faults.create 18) (View.ofArray plainOut)
+                match rx11Res with
+                | Ok (ns11AfterUp, fr11) ->
+                    ns11 <- ns11AfterUp
+                    if not (Faults.isOk cRx11) || fr11.FCntFull <> 1 || not (prefixMatches plainOut hello) then fails <- fails + 1
+                | Error _ -> fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+
+            // Independent OpenSSL Golden Vector 6: LoRaWAN 1.1 ConfirmedDataDown with ACK, ConfFCntUp=1, FPort=0 (NwkSEncKey + NFCntDown=3)
+            let expDn11NWire : int array = [
+                0xa0; 0x78; 0x56; 0x34; 0x12; 0x20; 0x03; 0x00;
+                0x00; 0xab; 0x18; 0x1a; 0xc9; 0xd3; 0x52
+            ]
+            let macCmd : int array = [ 0x02; 0x00 ]
+            match LoRaWanLink.createFrameMeta 0 0 1 with
+            | Error _ -> fails <- fails + 1
+            | Ok dn11NMeta ->
+                let (dn11NRes, cDn11N) =
+                    LoRaWanLink.encodeDataFrameInto ns11 phyEu7 40000000000 LoRaWanMType.MTypeConfirmedDataDown dn11NMeta fNwkSInt11V sNwkSInt11V nwkSEnc11V appSKeyV 0x20 emptyV 0 0 3 true 0 (View.asReadOnly (View.ofArray macCmd)) 0 2 (View.ofArray wireBuf) (Faults.create 256)
+                match dn11NRes with
+                | Ok (ns11AfterN, lenN) ->
+                    ns11 <- ns11AfterN
+                    if not (Faults.isOk cDn11N) || lenN <> 15 || not (prefixMatches wireBuf expDn11NWire) || ns11.NFCntDown <> 3 || ns11.HasAFCntDown then fails <- fails + 1
+                    let (rxNRes, cRxN) =
+                        LoRaWanLink.decodeAndVerifyDataFrame st11 dn11NMeta fNwkSInt11V sNwkSInt11V nwkSEnc11V appSKeyV (View.asReadOnly (View.ofArray expDn11NWire)) (Faults.create 15) (View.ofArray plainOut)
+                    match rxNRes with
+                    | Ok (st11AfterN, frN) ->
+                        st11 <- st11AfterN
+                        if not (Faults.isOk cRxN) || st11.NFCntDown <> 3 || st11.HasAFCntDown || frN.FPort <> 0 || not (prefixMatches plainOut macCmd) then fails <- fails + 1
+                    | Error _ -> fails <- fails + 1
+                | Error _ -> fails <- fails + 1
+
+            // Independent OpenSSL Golden Vector 7: LoRaWAN 1.1 UnconfirmedDataDown FPort=5 (AppSKey + AFCntDown=2, independent of NFCntDown=3!)
+            let expDn11AWire : int array = [
+                0x60; 0x78; 0x56; 0x34; 0x12; 0x00; 0x02; 0x00;
+                0x05; 0x3f; 0xbc; 0x9a; 0x4f; 0xa9; 0x9f; 0x88; 0x9b; 0x0a
+            ]
+            let (dn11ARes, cDn11A) =
+                LoRaWanLink.encodeDataFrameInto ns11 phyEu7 60000000000 LoRaWanMType.MTypeUnconfirmedDataDown defMeta fNwkSInt11V sNwkSInt11V nwkSEnc11V appSKeyV 0 emptyV 0 0 2 true 5 (View.asReadOnly (View.ofArray hello)) 0 5 (View.ofArray wireBuf) (Faults.create 256)
+            match dn11ARes with
+            | Ok (ns11AfterA, lenA) ->
+                ns11 <- ns11AfterA
+                if not (Faults.isOk cDn11A) || lenA <> 18 || not (prefixMatches wireBuf expDn11AWire) || ns11.NFCntDown <> 3 || ns11.AFCntDown <> 2 then fails <- fails + 1
+                let (rxARes, cRxA) =
+                    LoRaWanLink.decodeAndVerifyDataFrame st11 defMeta fNwkSInt11V sNwkSInt11V nwkSEnc11V appSKeyV (View.asReadOnly (View.ofArray expDn11AWire)) (Faults.create 18) (View.ofArray plainOut)
+                match rxARes with
+                | Ok (st11AfterA, frA) ->
+                    st11 <- st11AfterA
+                    if not (Faults.isOk cRxA) || st11.NFCntDown <> 3 || st11.AFCntDown <> 2 || frA.FPort <> 5 || not (prefixMatches plainOut hello) then fails <- fails + 1
+                | Error _ -> fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+
+        // B05: Persistent DevNonce / JoinNonce lifecycle across power cycle & session replacement
+        let p0 = LoRaWanLink.extractPersistentCounters st11
+        match LoRaWanLink.restorePersistentCounters LoRaWanVersion.LoRaWan11 p0 with
+        | Error _ -> fails <- fails + 1
+        | Ok rebootSt ->
+            // After reboot, DevNonce=1 (previously used) MUST be rejected with RadioErrReplayDetected + sticky FaultReplayRejected!
+            let (reuseRes, cReuse) =
+                LoRaWanLink.encodeJoinRequestInto rebootSt phyEu7 1000000000 nwkKey11V joinEuiV devEuiV 1 (View.ofArray wireBuf) (Faults.create 256)
+            match reuseRes with
+            | Error RadioErrReplayDetected ->
+                if cReuse.Fault <> FaultKind.FaultReplayRejected then fails <- fails + 1
+            | _ -> fails <- fails + 1
+
+            // Fresh DevNonce=2 succeeds, then replayed JoinNonce=0x223344 (same as pre-reboot) MUST be rejected!
+            let (jrRebootOk, cJrReb) =
+                LoRaWanLink.encodeJoinRequestInto rebootSt phyEu7 1000000000 nwkKey11V joinEuiV devEuiV 2 (View.ofArray wireBuf) (Faults.create 256)
+            match jrRebootOk with
+            | Ok (stRebReq, _) ->
+                if not (Faults.isOk cJrReb) then fails <- fails + 1
+                let (jaRepEnc, _) =
+                    LoRaWanLink.encodeJoinAcceptInto LoRaWanVersion.LoRaWan11 nwkKey11V jsIntKeyV joinEuiV 2 0x223344 0x000013 0x12345679 0x83 1 false emptyV (View.ofArray jaBuf) (Faults.create 64)
+                match jaRepEnc with
+                | Ok jaRepLen ->
+                    let (jaRepRx, cJaRepRx) =
+                        LoRaWanLink.processJoinAccept stRebReq nwkKey11V jsIntKeyV joinEuiV (View.asReadOnly (View.ofArray jaBuf)) (Faults.create jaRepLen) (View.ofArray cfListOut)
+                    match jaRepRx with
+                    | Error RadioErrReplayDetected ->
+                        if cJaRepRx.Fault <> FaultKind.FaultReplayRejected then fails <- fails + 1
+                    | _ -> fails <- fails + 1
+                | Error _ -> fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+
+        // B05: Direct persistent counter commit & 16-bit wrap exhaustion rejection
+        let initPersist = LoRaWanLink.createInitialPersistentCounters ()
+        match LoRaWanLink.commitJoinRequestNonce initPersist 65535 with
+        | Ok atMax ->
+            match LoRaWanLink.commitJoinRequestNonce atMax 0 with
+            | Error RadioErrReplayDetected -> ()
+            | _ -> fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+        let invalidEpoch : LoRaPersistentJoinCounters = { LastDevNonce = 0; HasDevNonce = false; LastJoinNonce = 0; HasJoinNonce = false; EpochValid = false }
+        match LoRaWanLink.restorePersistentCounters LoRaWanVersion.LoRaWan104 invalidEpoch with
+        | Error RadioErrLoRaWanInvalidJoinState -> ()
+        | _ -> fails <- fails + 1
+
+    fails
+
+let testBleGapL2capAttAndSecurity () : int =
+    let mutable fails = 0
+
+    // Positive: Modern BLE security baseline (LE-only, SC=1, 16-octet key)
+    let goodSec : BleSecurityParams = {
+        Transport = BleTransportMode.BleLeOnly
+        SecureConnections = true
+        EncryptionKeySizeOctets = 16
+        MitmProtection = true
+    }
+    match BleLink.validateSecurityBaseline goodSec with
+    | Ok () -> ()
+    | Error _ -> fails <- fails + 1
+
+    // Exact-reason negatives: BR/EDR Classic, legacy pairing SC=0, and <16-octet key
+    let classicSec : BleSecurityParams = { Transport = BleTransportMode.BleBrEdrClassic; SecureConnections = true; EncryptionKeySizeOctets = 16; MitmProtection = true }
+    match BleLink.validateSecurityBaseline classicSec with
+    | Error RadioErrBleClassicForbidden -> ()
+    | _ -> fails <- fails + 1
+
+    let legacySec : BleSecurityParams = { Transport = BleTransportMode.BleLeOnly; SecureConnections = false; EncryptionKeySizeOctets = 16; MitmProtection = false }
+    match BleLink.validateSecurityBaseline legacySec with
+    | Error RadioErrBleLegacyPairingForbidden -> ()
+    | _ -> fails <- fails + 1
+
+    let shortKeySec : BleSecurityParams = { Transport = BleTransportMode.BleLeOnly; SecureConnections = true; EncryptionKeySizeOctets = 7; MitmProtection = true }
+    match BleLink.validateSecurityBaseline shortKeySec with
+    | Error (RadioErrBleInsufficientKeySize 7) -> ()
+    | _ -> fails <- fails + 1
+
+    // SMP Pairing Request PDU positive & negatives (SC=0 rejected, keySize=12 rejected)
+    let smpGood : int array = [ 0x01; 0x04; 0x00; 0x0D; 16; 0x01; 0x01 ]
+    let (smpOkRes, cSmpOk) = BleLink.validateSmpPairingPdu (View.asReadOnly (View.ofArray smpGood)) (Faults.create 7)
+    match smpOkRes with
+    | Ok sp -> if not (Faults.isOk cSmpOk) || not sp.SecureConnections || sp.EncryptionKeySizeOctets <> 16 then fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    let smpLegacy : int array = [ 0x01; 0x04; 0x00; 0x05; 16; 0x01; 0x01 ]
+    let (smpLegRes, cSmpLeg) = BleLink.validateSmpPairingPdu (View.asReadOnly (View.ofArray smpLegacy)) (Faults.create 7)
+    match smpLegRes with
+    | Error RadioErrBleLegacyPairingForbidden ->
+        if cSmpLeg.Fault <> FaultKind.FaultProtocolViolation then fails <- fails + 1
+    | _ -> fails <- fails + 1
+
+    let smpShort : int array = [ 0x01; 0x04; 0x00; 0x0D; 12; 0x01; 0x01 ]
+    let (smpShortRes, cSmpShort) = BleLink.validateSmpPairingPdu (View.asReadOnly (View.ofArray smpShort)) (Faults.create 7)
+    match smpShortRes with
+    | Error (RadioErrBleInsufficientKeySize 12) ->
+        if cSmpShort.Fault <> FaultKind.FaultProtocolViolation then fails <- fails + 1
+    | _ -> fails <- fails + 1
+
+    // B12: Distinct SCAN_REQ (ScanA, AdvA) + strict GAP §11 AD LTV validation (encode & decode)
+    match RadioTypes.makeMac6 0xD1 0xD2 0xD3 0xD4 0xD5 0xD6,
+          RadioTypes.makeMac6 0xE1 0xE2 0xE3 0xE4 0xE5 0xE6 with
+    | Ok bdAddr, Ok scanAddr ->
+        let advBuf : int array = Array.zeroCreate 64
+
+        // Positive: SCAN_REQ with explicit ScanAddr + AdvAddr, zero AD payload
+        let (srEncRes, cSrEnc) = BleLink.encodeScanReqInto true false scanAddr bdAddr (View.ofArray advBuf) (Faults.create 64)
+        match srEncRes with
+        | Ok srLen ->
+            if srLen <> 14 || not (Faults.isOk cSrEnc) then fails <- fails + 1
+            let (srDecRes, cSrDec) = BleLink.decodeScanReq (View.asReadOnly (View.ofArray advBuf)) (Faults.create srLen)
+            match srDecRes with
+            | Ok sr ->
+                if not (Faults.isOk cSrDec) || not sr.TxRandomAddr || sr.RxRandomAddr || not (RadioTypes.mac6Equals sr.ScanAddr scanAddr) || not (RadioTypes.mac6Equals sr.AdvAddr bdAddr) then
+                    fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+            // Also verify generic decodeAdvPdu maps ScanReq cleanly with AdDataLen = 0!
+            let (srGenRes, cSrGen) = BleLink.decodeAdvPdu (View.asReadOnly (View.ofArray advBuf)) (Faults.create srLen)
+            match srGenRes with
+            | Ok pdu ->
+                if not (Faults.isOk cSrGen) || pdu.PduType <> BleAdvPduType.ScanReq || not pdu.HasSecondAddr || pdu.AdDataLen <> 0 || not (RadioTypes.mac6Equals pdu.ScanOrTargetAddr scanAddr) || not (RadioTypes.mac6Equals pdu.AdvAddr bdAddr) then
+                    fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+
+        // Negative (B12): encodeAdvPduInto rejects ScanReq so AdvA cannot be abused as AD data
+        let dummyAd6 : int array = [ 1; 2; 3; 4; 5; 6 ]
+        let (badSrEnc, cBadSrEnc) = BleLink.encodeAdvPduInto BleAdvPduType.ScanReq true false scanAddr (View.asReadOnly (View.ofArray dummyAd6)) 0 6 (View.ofArray advBuf) (Faults.create 64)
+        match badSrEnc with
+        | Error RadioErrBleInvalidAdvPdu ->
+            if cBadSrEnc.Fault <> FaultKind.FaultInvalidSyntax then fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        // Positive (B12): ADV_IND with valid AD LTV + valid trailing all-zero padding
+        let adPadded : int array = [ 2; 0x01; 0x06; 5; 0x09; 0x43; 0x4C; 0x45; 0x46; 0; 0; 0 ]
+        let (advEncRes, cAdvEnc) = BleLink.encodeAdvPduInto BleAdvPduType.AdvInd true false bdAddr (View.asReadOnly (View.ofArray adPadded)) 0 12 (View.ofArray advBuf) (Faults.create 64)
+        match advEncRes with
+        | Ok advLen ->
+            if advLen <> 20 || not (Faults.isOk cAdvEnc) then fails <- fails + 1
+            let (advDecRes, cAdvDec) = BleLink.decodeAdvPdu (View.asReadOnly (View.ofArray advBuf)) (Faults.create advLen)
+            match advDecRes with
+            | Ok pdu ->
+                if not (Faults.isOk cAdvDec) || pdu.PduType <> BleAdvPduType.AdvInd || pdu.AdDataLen <> 12 || pdu.HasSecondAddr || not (RadioTypes.mac6Equals pdu.AdvAddr bdAddr) then
+                    fails <- fails + 1
+            | Error _ -> fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+
+        // Negative (B12): Non-zero octet AFTER 0x00 padding rejected on BOTH encode AND decode!
+        let adBadPad : int array = [ 2; 0x01; 0x06; 0; 2; 0x01; 0x06 ]
+        let (badPadEnc, cBadPadEnc) = BleLink.encodeAdvPduInto BleAdvPduType.AdvInd true false bdAddr (View.asReadOnly (View.ofArray adBadPad)) 0 7 (View.ofArray advBuf) (Faults.create 64)
+        match badPadEnc with
+        | Error RadioErrBleInvalidAdvPdu ->
+            if cBadPadEnc.Fault <> FaultKind.FaultInvalidSyntax then fails <- fails + 1
+        | _ -> fails <- fails + 1
+
+        // Forge raw ADV_IND with non-zero byte after 0x00 padding -> decodeAdvPdu rejects!
+        let rawBadPad : int array = [
+            0x40; 13; 0xD1; 0xD2; 0xD3; 0xD4; 0xD5; 0xD6;
+            2; 0x01; 0x06; 0; 2; 0x01; 0x06
+        ]
+        let (badPadDec, cBadPadDec) = BleLink.decodeAdvPdu (View.asReadOnly (View.ofArray rawBadPad)) (Faults.create 15)
+        match badPadDec with
+        | Error RadioErrBleInvalidAdvPdu ->
+            if cBadPadDec.Fault <> FaultKind.FaultInvalidSyntax then fails <- fails + 1
+        | _ -> fails <- fails + 1
+    | _, _ -> fails <- fails + 1
+
+    // B11: True stateful outbound L2CAP segmentation + arbitrary 1-byte header fragmentation reassembly!
+    let attVal : int array = [ 0x10; 0x20; 0x30; 0x40; 0x50; 0x60; 0x70; 0x80 ]
+    let attBuf : int array = Array.zeroCreate 64
+    let (attEncRes, cAttEnc) =
+        BleLink.encodeAttPduInto 23 (BleLink.attOpWriteReq ()) 0x0015 0 0 (View.asReadOnly (View.ofArray attVal)) 0 8 (View.ofArray attBuf) (Faults.create 64)
+    match attEncRes with
+    | Ok attLen ->
+        if attLen <> 11 || not (Faults.isOk cAttEnc) then fails <- fails + 1
+        // Segment 15-byte L2CAP B-frame (4B header + 11B ATT SDU) into 1-BYTE fragments via stepSegmentL2cap!
+        match BleLink.beginL2capSegmentation (BleLink.l2capCidAtt ()) attLen with
+        | Error _ -> fails <- fails + 1
+        | Ok segInit ->
+            let mutable segSt = segInit
+            let mutable rxSt = BleLink.createL2capState ()
+            let fragBuf : int array = Array.zeroCreate 8
+            let sduOut : int array = Array.zeroCreate 64
+            let mutable completed = false
+            let mutable fragCount = 0
+            while segSt.Active && fragCount < 32 do
+                let (segOut, nextSeg, cSeg) =
+                    BleLink.stepSegmentL2cap segSt (View.asReadOnly (View.ofArray attBuf)) 0 1 (View.ofArray fragBuf) (Faults.create 8)
+                segSt <- nextSeg
+                fragCount <- fragCount + 1
+                match segOut with
+                | L2capSegChunk (pb, written, isFinal) ->
+                    if not (Faults.isOk cSeg) || written <> 1 then fails <- fails + 1
+                    // B11: Verify Host-to-Controller first fragment emits PbFirstNonAutoFlush (0x00),
+                    // and simulate air/controller translation to Controller-to-Host PbFirstAutoFlush (0x02) on receive.
+                    if fragCount = 1 && pb <> BlePbFlag.PbFirstNonAutoFlush then fails <- fails + 1
+                    if fragCount > 1 && pb <> BlePbFlag.PbContinuing then fails <- fails + 1
+                    let rxPb = if pb = BlePbFlag.PbFirstNonAutoFlush then BlePbFlag.PbFirstAutoFlush else pb
+                    let (rxOut, nextRx, cRx) =
+                        BleLink.feedL2capFragment rxSt rxPb (View.asReadOnly (View.ofArray fragBuf)) (Faults.create written) (View.ofArray sduOut)
+                    rxSt <- nextRx
+                    match rxOut with
+                    | L2capNeedMore ->
+                        if not (Faults.isOk cRx) || isFinal then fails <- fails + 1
+                    | L2capComplete (cid, sduLen) ->
+                        if not (Faults.isOk cRx) || not isFinal || cid <> BleLink.l2capCidAtt () || sduLen <> 11 || rxSt.Active then fails <- fails + 1
+                        completed <- true
+                        let (attDecRes, cAttDec) = BleLink.decodeAttPdu 23 (View.asReadOnly (View.ofArray sduOut)) (Faults.create sduLen)
+                        match attDecRes with
+                        | Ok pdu ->
+                            if not (Faults.isOk cAttDec) || pdu.Opcode <> BleLink.attOpWriteReq () || pdu.Handle <> 0x0015 || pdu.ValueLen <> 8 || sduOut.[pdu.ValueOffset] <> 0x10 || sduOut.[pdu.ValueOffset + 7] <> 0x80 then
+                                fails <- fails + 1
+                        | Error _ -> fails <- fails + 1
+                    | L2capRejected _ -> fails <- fails + 1
+                | L2capSegFault _ -> fails <- fails + 1
+            if not completed || fragCount <> 15 then fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    // B11: Zero-length L2CAP payload consistently rejected on BOTH encoder and segmenter
+    let emptyL2 : int array = Array.zeroCreate 0
+    let dummyL2Dst : int array = Array.zeroCreate 16
+    let (zeroL2Res, cZeroL2) = BleLink.encodeL2capFrameInto (BleLink.l2capCidAtt ()) (View.asReadOnly (View.ofArray emptyL2)) 0 0 (View.ofArray dummyL2Dst) (Faults.create 16)
+    match zeroL2Res with
+    | Error RadioErrInvalidLength ->
+        if cZeroL2.Fault <> FaultKind.FaultLengthOverflow then fails <- fails + 1
+    | _ -> fails <- fails + 1
+    match BleLink.beginL2capSegmentation (BleLink.l2capCidAtt ()) 0 with
+    | Error RadioErrInvalidLength -> ()
+    | _ -> fails <- fails + 1
+
+    // B10: Sticky reassembly fault MUST be preserved on finishL2capOrTruncated even with a fresh healthy cursor!
+    let badCidFrame : int array = [ 3; 0; 0x40; 0x00; 1; 2; 3 ]
+    let dummySdu : int array = Array.zeroCreate 32
+    let (badCidOut, stBadCid, cBadCid) = BleLink.feedL2capFragment (BleLink.createL2capState ()) BlePbFlag.PbFirstAutoFlush (View.asReadOnly (View.ofArray badCidFrame)) (Faults.create 7) (View.ofArray dummySdu)
+    match badCidOut with
+    | L2capRejected (RadioErrBleL2capInvalidChannel 64) ->
+        if cBadCid.Fault <> FaultKind.FaultProtocolViolation || stBadCid.Fault <> FaultKind.FaultProtocolViolation then fails <- fails + 1
+    | _ -> fails <- fails + 1
+
+    // Finalizing the already-rejected state with a FRESH healthy cursor MUST STILL FAIL with FaultProtocolViolation!
+    let (finBadRes, cFinBad) = BleLink.finishL2capOrTruncated stBadCid (Faults.create 16)
+    match finBadRes with
+    | Error (RadioErrCursorFault fk) ->
+        if fk <> FaultKind.FaultProtocolViolation || cFinBad.Fault <> FaultKind.FaultProtocolViolation then fails <- fails + 1
+    | _ -> fails <- fails + 1
+
+    // Truncated mid-header L2CAP PDU (2 bytes of 4B header) detected on finishL2capOrTruncated!
+    let partialHdr : int array = [ 11; 0 ]
+    let (pHdrOut, stPartialHdr, cPHdr) = BleLink.feedL2capFragment (BleLink.createL2capState ()) BlePbFlag.PbFirstAutoFlush (View.asReadOnly (View.ofArray partialHdr)) (Faults.create 2) (View.ofArray dummySdu)
+    match pHdrOut with
+    | L2capNeedMore ->
+        if not (Faults.isOk cPHdr) || not stPartialHdr.Active || stPartialHdr.HeaderBytes <> 2 then fails <- fails + 1
+        let (finTruncRes, cFinTrunc) = BleLink.finishL2capOrTruncated stPartialHdr (Faults.create 16)
+        match finTruncRes with
+        | Error RadioErrBleL2capTruncated ->
+            if cFinTrunc.Fault <> FaultKind.FaultTruncated then fails <- fails + 1
+        | _ -> fails <- fails + 1
+    | _ -> fails <- fails + 1
+
+    // B13: ATT 512-byte attribute value ceiling AND negotiated bearer MTU enforcement
+    let val513 : int array = Array.zeroCreate 513
+    let attBigBuf : int array = Array.zeroCreate 520
+
+    // Positive: 512-byte ReadRsp at MTU=517 SUCCEEDS (encode + decode)
+    let (ok512Enc, cOk512Enc) =
+        BleLink.encodeAttPduInto 517 (BleLink.attOpReadRsp ()) 0 0 0 (View.asReadOnly (View.ofArray val513)) 0 512 (View.ofArray attBigBuf) (Faults.create 520)
+    match ok512Enc with
+    | Ok w ->
+        if w <> 513 || not (Faults.isOk cOk512Enc) then fails <- fails + 1
+        let (ok512Dec, cOk512Dec) = BleLink.decodeAttPdu 517 (View.asReadOnly (View.ofArray attBigBuf)) (Faults.create w)
+        match ok512Dec with
+        | Ok pdu -> if not (Faults.isOk cOk512Dec) || pdu.ValueLen <> 512 then fails <- fails + 1
+        | Error _ -> fails <- fails + 1
+    | Error _ -> fails <- fails + 1
+
+    // Exact-reason negative (B13): 513-byte ReadRsp REJECTED even when MTU=517 (1+513=514 <= 517)!
+    let (bad513Enc, cBad513Enc) =
+        BleLink.encodeAttPduInto 517 (BleLink.attOpReadRsp ()) 0 0 0 (View.asReadOnly (View.ofArray val513)) 0 513 (View.ofArray attBigBuf) (Faults.create 520)
+    match bad513Enc with
+    | Error (RadioErrBleAttValueTooLarge 513) ->
+        if cBad513Enc.Fault <> FaultKind.FaultLengthOverflow then fails <- fails + 1
+    | _ -> fails <- fails + 1
+
+    // Forge raw 514-byte ReadRsp (opcode 0x0B + 513B value) at MTU=517 -> decodeAttPdu REJECTS with RadioErrBleAttValueTooLarge 513!
+    attBigBuf.[0] <- BleLink.attOpReadRsp ()
+    let (bad513Dec, cBad513Dec) = BleLink.decodeAttPdu 517 (View.asReadOnly (View.ofArray attBigBuf)) (Faults.create 514)
+    match bad513Dec with
+    | Error (RadioErrBleAttValueTooLarge 513) ->
+        if cBad513Dec.Fault <> FaultKind.FaultLengthOverflow then fails <- fails + 1
+    | _ -> fails <- fails + 1
+
+    // Exact-reason negative (B13): WriteReq with 21B value (total 24B) rejected when negotiated bearer MTU=23!
+    let (mtuExcEnc, cMtuExcEnc) =
+        BleLink.encodeAttPduInto 23 (BleLink.attOpWriteReq ()) 0x0015 0 0 (View.asReadOnly (View.ofArray val513)) 0 21 (View.ofArray attBigBuf) (Faults.create 520)
+    match mtuExcEnc with
+    | Error (RadioErrBleAttMtuExceeded 24) ->
+        if cMtuExcEnc.Fault <> FaultKind.FaultLengthOverflow then fails <- fails + 1
+    | _ -> fails <- fails + 1
+
+    let (mtuExcDec, cMtuExcDec) = BleLink.decodeAttPdu 23 (View.asReadOnly (View.ofArray attBigBuf)) (Faults.create 24)
+    match mtuExcDec with
+    | Error (RadioErrBleAttMtuExceeded 24) ->
+        if cMtuExcDec.Fault <> FaultKind.FaultLengthOverflow then fails <- fails + 1
+    | _ -> fails <- fails + 1
+
+    // Exact-reason negative: ATT ExchangeMtuReq with MTU < 23 -> RadioErrBleAttMalformedPdu + sticky FaultInvalidSyntax
+    let badMtuPdu : int array = [ 0x02; 22; 0 ]
+    let (badMtuRes, cBadMtu) = BleLink.decodeAttPdu 23 (View.asReadOnly (View.ofArray badMtuPdu)) (Faults.create 3)
+    match badMtuRes with
+    | Error RadioErrBleAttMalformedPdu ->
+        if cBadMtu.Fault <> FaultKind.FaultInvalidSyntax then fails <- fails + 1
+    | _ -> fails <- fails + 1
+
+    fails
+
+[<EntryPoint>]
+let main () : int =
+    let f1 = testRadioTypesAndStickyFault ()
+    let f2 = testRfc4493Aes128CmacVectors ()
+    let f3 = testWifiLifecycleAndNegatives ()
+    let f4 = testLoRaPhyAndLoRaWan ()
+    let f5 = testBleGapL2capAttAndSecurity ()
+    let totalFails = f1 + f2 + f3 + f4 + f5
+    if totalFails = 0 then
+        Console.writeln "PASS: RadioTests (RadioTypes, RFC4493 AES-128-CMAC, WifiLink, LoRaWanLink 1.0.4/1.1, BleLink) 0 failures"
+        0
+    else
+        if f1 > 0 then Console.writeln "FAIL section 1 (RadioTypes)"
+        if f2 > 0 then Console.writeln "FAIL section 2 (RFC4493)"
+        if f3 > 0 then Console.writeln "FAIL section 3 (WifiLink)"
+        if f4 > 0 then Console.writeln "FAIL section 4 (LoRaWanLink)"
+        if f5 > 0 then Console.writeln "FAIL section 5 (BleLink)"
+        Console.writeln "FAIL: RadioTests encountered failures"
+        totalFails
