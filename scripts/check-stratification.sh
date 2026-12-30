@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Mechanical stratification, ClefPak DAG, standalone SafeSSL, zero-Python, and TR-003 zero-Farscape guardrail
-# for FidelityFramework/Fidelity.Transport (#1, TR-002, TR-003, TR-005, TR-013).
+# for FidelityFramework/Transport (#1, TR-002, TR-003, TR-005, TR-013).
 set -euo pipefail
 
 REPO_ROOT="$(cd "${1:-$(dirname "$0")/..}" && pwd)"
@@ -20,18 +20,18 @@ fi
 # 0. Zero Python files anywhere in the repository (including build/ and .clef/)
 while IFS= read -r -d '' pyf; do
     rel="${pyf#$REPO_ROOT/}"
-    fail "POLICY-NO-PYTHON" "Forbidden Python script inside Fidelity.Transport: $rel"
+    fail "POLICY-NO-PYTHON" "Forbidden Python script inside Transport: $rel"
 done < <(find "$REPO_ROOT" -path "$REPO_ROOT/.git" -prune -o -type f -name '*.py' -print0)
 
 # 1. TR-003: Zero *.farscape.toml and zero Generated/*.clef anywhere in repo
 while IFS= read -r -d '' f; do
     rel="${f#$REPO_ROOT/}"
-    fail "TR-003" "Forbidden Farscape manifest inside Fidelity.Transport: $rel"
+    fail "TR-003" "Forbidden Farscape manifest inside Transport: $rel"
 done < <(find "$REPO_ROOT" -path "$REPO_ROOT/.git" -prune -o -type f -name '*.farscape.toml' -print0)
 
 while IFS= read -r -d '' f; do
     rel="${f#$REPO_ROOT/}"
-    fail "TR-003" "Forbidden Generated/*.clef binding inside Fidelity.Transport: $rel"
+    fail "TR-003" "Forbidden Generated/*.clef binding inside Transport: $rel"
 done < <(find "$REPO_ROOT" -path "$REPO_ROOT/.git" -prune -o -type f -path '*/Generated/*.clef' -print0)
 
 # 2. Scan ALL .clef files across entire repo (src/, tests/, build/, .clef/) for TR-003, TR-005, and CLEF2009
@@ -293,5 +293,5 @@ if [[ $VIOLATIONS -gt 0 ]]; then
     exit 1
 fi
 
-echo "PASS: Fidelity.Transport stratification check clean ($FIDPROJ_COUNT .fidproj manifests, $CLEF_COUNT .clef files, 0 violations)."
+echo "PASS: Transport stratification check clean ($FIDPROJ_COUNT .fidproj manifests, $CLEF_COUNT .clef files, 0 violations)."
 exit 0

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Reusable ClefPak transitive-closure and native ELF symbol-table auditor
-# for FidelityFramework/Fidelity.Transport profiles (#10, TR-002, TR-008, TR-025, TR-026).
+# for FidelityFramework/Transport profiles (#10, TR-002, TR-008, TR-025, TR-026).
 set -euo pipefail
 
 usage() {
@@ -474,7 +474,7 @@ extract_dep_paths() {
                 # Inside [dependencies]
                 if (substr(rhs, 1, 1) == "{") {
                     # Inline table for bare, quoted, or dotted dep name:
-                    # e.g. foo = { path = "..." }, "foo" = { "path" = "..." }, Fidelity.Transport.Contracts = { path = "..." }
+                    # e.g. foo = { path = "..." }, "foo" = { "path" = "..." }, Transport.Contracts = { path = "..." }
                     if (!parse_inline_dep_table(rhs)) {
                         print "ERR:" NR ":" line
                     }

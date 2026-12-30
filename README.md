@@ -1,20 +1,20 @@
-# Fidelity.Transport
+# Transport
 
 Unified, **100% Pure-NTU Clef**, **100% Apache-2.0**, ClefPak-sliceable master transport pillar for the **Fidelity Framework** and **Clef**, consolidating and superseding `Fidelity.IO` and `Fidelity.Http`.
 
-`Fidelity.Transport` spans eight strict strata from zero-copy byte/stream contracts and sans-IO framing through zero-network local IPC, bare-metal MCU serial and wireless radio links, multi-ring Linux `io_uring` and portable sockets, Firecracker `virtio-net` unikernel IP, strict post-quantum and PQ-hybrid TLS 1.3, two-phase sans-IO QUIC, non-HTTP wire protocols (`Protobuf`, `Moq`), and HTTP/1.1/2/3, WebSocket, WebTransport, gRPC/ConnectRPC, and lean `Server`/`Client` runtimes.
+`Transport` spans eight strict strata from zero-copy byte/stream contracts and sans-IO framing through zero-network local IPC, bare-metal MCU serial and wireless radio links, multi-ring Linux `io_uring` and portable sockets, Firecracker `virtio-net` unikernel IP, strict post-quantum and PQ-hybrid TLS 1.3, two-phase sans-IO QUIC, non-HTTP wire protocols (`Protobuf`, `Moq`), and HTTP/1.1/2/3, WebSocket, WebTransport, gRPC/ConnectRPC, and lean `Server`/`Client` runtimes.
 
 ---
 
 ## Core Architectural Pillars
 
-* **Unified Master Pillar & ClefPak Source-Level Slicing (`TR-001`, `TR-002`):** Mirrors **[Fidelity.Platform](https://forge.brdpt.dev/FidelityFramework/Fidelity.Platform)** and **[Fidelity.Cryptography](https://forge.brdpt.dev/FidelityFramework/Fidelity.Cryptography)** as one of the six Apache-2.0 Fidelity Framework master pillars (`Fidelity.Platform`, `BAREWire`, `Fidelity.Data`, `Fidelity.Cryptography`, `Fidelity.Transport`, `Fidelity.UI`). Because **ClefPak** slices strictly the source-level `.fidproj` sub-trees referenced by an application with zero assembly or DLL bloat, one stratified repository provides one-stop governance, atomic single-repo cross-stratum tranches, and crisp conceptual discovery while guaranteeing identical compile-time pay-only-for-what-you-import isolation.
-* **100% Pure-NTU Clef & Zero-Farscape Binding Boundary (`TR-003`):** `Fidelity.Transport` contains **zero** `.farscape.toml` manifests, **zero** `Generated/*.clef` files, **zero** hand-written `[<FidelityExtern>]` declarations, and **zero** C `[link] libraries` blocks. All OS and kernel Farscape bindings (`PosixNet`, `PosixIpc`, `PosixSys`, Linux `IoUring`/`liburing-ffi`, `Termios`, `Win32`, and host OS Option A2 non-variadic `Libssl`) consolidate upstream in `Fidelity.Platform/Environments/<OS>/<Arch>/Bindings/`, retiring 6 duplicate POSIX binding copies across `Fidelity.Platform`, `twelve-dollar-server-challenge`, `HelloFHE`, `Fidelity.CloudEdge`, `ClefCloudCLI`, and `SafeSSL`. External third-party C library bindings (`Fidelity.libftdi`, `Fidelity.WebKit`, and temporary Phase 1 C QUIC bindings such as `Fidelity.ngtcp2`/`Fidelity.picoquic`) live in dedicated thin Farscape binding repositories strictly outside `Fidelity.Transport`.
-* **Strict PQ & PQ-Hybrid TLS 1.3 Everywhere (`TR-013`, `CRYPTO-ADL-S02`, `CRYPTO-ADL-17`):** Key exchange uses **`X25519MLKEM768` (RFC 10024 PQ hybrid)** and **pure `ML-KEM-768` / `ML-KEM-1024`** exclusively (`X25519` strictly inside the PQ-hybrid combiner). Peer authentication is post-quantum exclusively (`ML-DSA`, `SLH-DSA`, `FN-DSA`, `PLANTS` MTC, and `FN-DSA` edge anchors such as `CloudEdgeFnDsaAnchor.clef` / `FnDsaVerifyMcu`). Zero classical-only key exchange, zero classical RSA/ECDSA/Ed25519 WebPKI verification, and zero classical fallback exist anywhere in `Fidelity.Transport`. Standalone `SafeSSL` is never a software dependency of `Fidelity.Transport`; under the owner's 2026-12-27 license grant, `Net/Tls/Native/` copies and adapts proven Pure-NTU TLS 1.3 handshake, record-layer, key-schedule, and RFC 9001 QUIC crypto-frame mechanics from `SafeSSL/src/Tls13/*` under Apache-2.0 directly over `Fidelity.Cryptography`. Optional `Net/Tls/HostTls/` imports `Fidelity.Platform/.../Bindings/Libssl/` solely for delegating to an externally deployed PQ-enforcing host OS `libssl` and PQ trust store.
+* **Unified Master Pillar & ClefPak Source-Level Slicing (`TR-001`, `TR-002`):** Mirrors **[Platform](https://forge.brdpt.dev/FidelityFramework/Platform)** and **[Cryptography](https://forge.brdpt.dev/FidelityFramework/Cryptography)** as one of the six Apache-2.0 Fidelity Framework master pillars (`Platform`, `BAREWire`, `Data`, `Cryptography`, `Transport`, `UI`). Because **ClefPak** slices strictly the source-level `.fidproj` sub-trees referenced by an application with zero assembly or DLL bloat, one stratified repository provides one-stop governance, atomic single-repo cross-stratum tranches, and crisp conceptual discovery while guaranteeing identical compile-time pay-only-for-what-you-import isolation.
+* **100% Pure-NTU Clef & Zero-Farscape Binding Boundary (`TR-003`):** `Transport` contains **zero** `.farscape.toml` manifests, **zero** `Generated/*.clef` files, **zero** hand-written `[<FidelityExtern>]` declarations, and **zero** C `[link] libraries` blocks. All OS and kernel Farscape bindings (`PosixNet`, `PosixIpc`, `PosixSys`, Linux `IoUring`/`liburing-ffi`, `Termios`, `Win32`, and host OS Option A2 non-variadic `Libssl`) consolidate upstream in `Platform/Environments/<OS>/<Arch>/Bindings/`, retiring 6 duplicate POSIX binding copies across `Platform`, `twelve-dollar-server-challenge`, `HelloFHE`, `CloudEdge`, `ClefCloudCLI`, and `SafeSSL`. External third-party C library bindings (`libftdi`, `Fidelity.WebKit`, and temporary Phase 1 C QUIC bindings such as `Fidelity.ngtcp2`/`Fidelity.picoquic`) live in dedicated thin Farscape binding repositories strictly outside `Transport`.
+* **Strict PQ & PQ-Hybrid TLS 1.3 Everywhere (`TR-013`, `CRYPTO-ADL-S02`, `CRYPTO-ADL-17`):** Key exchange uses **`X25519MLKEM768` (RFC 10024 PQ hybrid)** and **pure `ML-KEM-768` / `ML-KEM-1024`** exclusively (`X25519` strictly inside the PQ-hybrid combiner). Peer authentication is post-quantum exclusively (`ML-DSA`, `SLH-DSA`, `FN-DSA`, `PLANTS` MTC, and `FN-DSA` edge anchors such as `CloudEdgeFnDsaAnchor.clef` / `FnDsaVerifyMcu`). Zero classical-only key exchange, zero classical RSA/ECDSA/Ed25519 WebPKI verification, and zero classical fallback exist anywhere in `Transport`. Standalone `SafeSSL` is never a software dependency of `Transport`; under the owner's 2026-12-27 license grant, `Net/Tls/Native/` copies and adapts proven Pure-NTU TLS 1.3 handshake, record-layer, key-schedule, and RFC 9001 QUIC crypto-frame mechanics from `SafeSSL/src/Tls13/*` under Apache-2.0 directly over `Cryptography`. Optional `Net/Tls/HostTls/` imports `Platform/.../Bindings/Libssl/` solely for delegating to an externally deployed PQ-enforcing host OS `libssl` and PQ trust store.
 * **Primary Immediate Workload (`Profiles/CloudflareContainer/`, `TR-024`):** Clef-built `linux/amd64` containers deployed in **Cloudflare Containers** communicating bidirectionally with Workers, Durable Objects, R2, D1, KV, Queues, and Calls:
   * **Inbound (`container.tcpPort`):** `Http/Server/` runs the cherry-picked `twelve-dollar-server-challenge` multi-ring `io_uring` + single-pass SIMD HTTP/1.1 + `txArena` coalescing + `[<BitPacked>]` SoA engine alongside rewritten Pure-NTU `Http/WebSocket/` binary `BAREWire` framing, `/health` readiness, and control-plane-immune `signalfd` `SIGTERM` graceful drain.
-  * **Outbound:** `Http/Client/` (promoted Option A2 `HttpTransport.clef` + injected `HttpSendFn`) + `Http/WebSocket/` (DO Hibernating WebSockets with strict wire-delivery vs. durable-admission receipt separation) + `Http/Grpc/` (`ConnectRPC` / `gRPC-Web` / `gRPC`) + `Quic/` dial Cloudflare resources over strict PQ-only Apache-2.0 `Net/Tls/Native/`, consolidating all five production Cloudflare IO patterns from `Fidelity.CloudEdge`, `Fidelity.CloudEdge.Actor`, and `Conclave`.
-* **`Fidelity.Platform/Protocols/` Promotion vs. Retention (`TR-006`):** `Protocols/{Http,WebSocket,Radio}` promote cleanly into `Fidelity.Transport` (`Http/{Core,Http1,WebSocket}` and `Link/Radio`), while `Protocols/Virtio` (MMIO/PCI virtqueue bus contract) and `Hardware/Silicon/Radio` (silicon/transceiver/antenna hardware inventory) remain in `Fidelity.Platform`.
+  * **Outbound:** `Http/Client/` (promoted Option A2 `HttpTransport.clef` + injected `HttpSendFn`) + `Http/WebSocket/` (DO Hibernating WebSockets with strict wire-delivery vs. durable-admission receipt separation) + `Http/Grpc/` (`ConnectRPC` / `gRPC-Web` / `gRPC`) + `Quic/` dial Cloudflare resources over strict PQ-only Apache-2.0 `Net/Tls/Native/`, consolidating all five production Cloudflare IO patterns from `CloudEdge`, `CloudEdge.Actor`, and `Conclave`.
+* **`Platform/Protocols/` Promotion vs. Retention (`TR-006`):** `Protocols/{Http,WebSocket,Radio}` promote cleanly into `Transport` (`Http/{Core,Http1,WebSocket}` and `Link/Radio`), while `Protocols/Virtio` (MMIO/PCI virtqueue bus contract) and `Hardware/Silicon/Radio` (silicon/transceiver/antenna hardware inventory) remain in `Platform`.
 * **Lean Standard Library, Sans-IO Codecs, Zero Runtime `ITransport`, Zero C Callbacks (`TR-004`, `TR-005`, `TR-018`):** Follows Go `net/http` and Rust `hyper` discipline over bounded `CRYPTO-ADL-12` views and sticky `Cursor.Fault`, excluding callback-driven C libraries (`libnghttp2`), runtime `ITransport` polymorphism, and MVC/ORM framework sprawl.
 
 ---
@@ -26,14 +26,14 @@ flowchart TB
     subgraph Upstream["Upstream Apache-2.0 Master Pillars & External Binding Repos"]
         direction LR
         BW["BAREWire<br/>Envelope, Region, View,<br/>BufferSchema, .opcat, Cursor.Fault"]
-        FP["Fidelity.Platform<br/>Hardware, Silicon/Radio, Virtio,<br/>Environments/.../Bindings/<br/>(PosixNet, PosixIpc, IoUring, Termios, Win32, Libssl)"]
-        FD["Fidelity.Data<br/>SpanScanner (fdFindByte1)<br/>& JSON/TOML/CSV/YAML/XML/MD"]
-        FC["Fidelity.Cryptography<br/>(CRYPTO-ADL-S02/17 PQ-Only)<br/>Tls13Hkdf, MlKem, X25519 (hybrid),<br/>AEAD, MlDsa, SlhDsa, FnDsa, MTC, Blake3, Md5"]
-        EXT["External Thin Binding Repos<br/>(Outside Fidelity.Transport, TR-003)<br/>Fidelity.libftdi, Fidelity.WebKit,<br/>Phase 1 Fidelity.ngtcp2 / picoquic"]
+        FP["Platform<br/>Hardware, Silicon/Radio, Virtio,<br/>Environments/.../Bindings/<br/>(PosixNet, PosixIpc, IoUring, Termios, Win32, Libssl)"]
+        FD["Data<br/>SpanScanner (fdFindByte1)<br/>& JSON/TOML/CSV/YAML/XML/MD"]
+        FC["Cryptography<br/>(CRYPTO-ADL-S02/17 PQ-Only)<br/>Tls13Hkdf, MlKem, X25519 (hybrid),<br/>AEAD, MlDsa, SlhDsa, FnDsa, MTC, Blake3, Md5"]
+        EXT["External Thin Binding Repos<br/>(Outside Transport, TR-003)<br/>libftdi, Fidelity.WebKit,<br/>Phase 1 Fidelity.ngtcp2 / picoquic"]
         BW ~~~ FP ~~~ FD ~~~ FC ~~~ EXT
     end
 
-    subgraph Transport["Fidelity.Transport (100% Pure-NTU Clef, 100% Apache-2.0, Zero Farscape Inside Repo)"]
+    subgraph Transport["Transport (100% Pure-NTU Clef, 100% Apache-2.0, Zero Farscape Inside Repo)"]
         direction TB
         S01["Strata 0 and 1: Contracts/ -> Framing/<br/>Zero-Copy Views, Drain, Timer, Cursor.Fault, BAREWire (+ PQ Auth), COBS+CRC"]
         subgraph S2["Strata 2A & 2B (Zero Net / Quic / Protocols / Http Closure)"]
@@ -83,12 +83,12 @@ Applications import strictly the `.fidproj` sub-tree required for their target (
 
 ```toml
 [dependencies]
-platform = { path = "../Fidelity.Platform/Profiles/Linux_x86_64_Default/Fidelity.Platform.fidproj" }
-transport = { path = "../Fidelity.Transport/Profiles/CloudflareContainer/Fidelity.Transport.Profile.fidproj" }
+platform = { path = "../Platform/Profiles/Linux_x86_64_Default/Platform.fidproj" }
+transport = { path = "../Transport/Profiles/CloudflareContainer/Transport.Profile.fidproj" }
 ```
 
 ```text
-Fidelity.Transport/            # 100% Pure-NTU Clef: ZERO .farscape.toml, ZERO [<FidelityExtern>], ZERO [link] blocks
+Transport/            # 100% Pure-NTU Clef: ZERO .farscape.toml, ZERO [<FidelityExtern>], ZERO [link] blocks
   Contracts/                   # Stratum 0: View<byte>/ReadOnlyView<byte> streams, datagrams, timers, drain, Cursor.Fault, DCont
   Framing/                     # Stratum 1: Sans-IO BAREWire Envelope (+ HelloFHE PQ auth), COBS+CRC32C/16, delimited
   Local/                       # Stratum 2A (Zero Link / Net / Quic / Protocols / Http):
@@ -96,15 +96,15 @@ Fidelity.Transport/            # 100% Pure-NTU Clef: ZERO .farscape.toml, ZERO [
     Vsock/                     #   Firecracker virtio-vsock host <-> unikernel channel
     Ring/                      #   Zero-copy SPSC/MPSC shared-memory rings (BufferSchema + Atomic / Split32Seqlock)
   Link/                        # Stratum 2B (Zero Local / Net / Quic / Protocols / Http):
-    Serial/                    #   MCU UART MMIO, USB-CDC, host termios/Win32 COM, Fidelity.libftdi adapter
-    Radio/                     #   Pure wireless state machines (BLE, Wi-Fi, LoRa/LoRaWAN; RF silicon stays in Fidelity.Platform)
+    Serial/                    #   MCU UART MMIO, USB-CDC, host termios/Win32 COM, libftdi adapter
+    Radio/                     #   Pure wireless state machines (BLE, Wi-Fi, LoRa/LoRaWAN; RF silicon stays in Platform)
   Net/                         # Stratum 3 (Zero Local / Link / Quic / Protocols / Http):
     Sockets/                   #   Multi-ring io_uring (PBUF_RING, 16x512 KiB TX slabs, 393k slots) + Option A2 poll + signalfd
     UnikernelIp/               #   Minimal sans-IO IPv4/IPv6 + UDP + ARP/NDP + DHCP + DNS + optional TCP over virtio-net
     Tls/
       Contracts/               #   Callback-free PQ-only sans-IO TLS 1.3 + RFC 9001 QUIC crypto-hook contract
-      Native/                  #   Primary Apache-2.0 Pure-NTU PQ TLS 1.3 over Fidelity.Cryptography (X25519MLKEM768/ML-KEM + PQ auth)
-      HostTls/                 #   Optional PQ-enforcing host adapter via Fidelity.Platform Bindings/Libssl (zero classical fallback)
+      Native/                  #   Primary Apache-2.0 Pure-NTU PQ TLS 1.3 over Cryptography (X25519MLKEM768/ML-KEM + PQ auth)
+      HostTls/                 #   Optional PQ-enforcing host adapter via Platform Bindings/Libssl (zero classical fallback)
   Quic/                        # Stratum 4 (Zero Local / Link / Protocols / Http):
     Contracts/                 #   Pure sans-IO RFC 9000/9001/9002/9221 facade (+ Phase 1 external thin binding repo adapter)
     Native/                    #   Phase 2 native Apache-2.0 Pure-NTU PQ QUIC over Net/Tls/Native
@@ -175,15 +175,15 @@ flowchart LR
 
 ## Cross-Repo Cherry-Pick Provenance (`TR-003`, `TR-006`)
 
-| Source Repository & Proven Artifacts | Pure-NTU Clef Logic -> `Fidelity.Transport` | OS / C Farscape Bindings -> Outside `Fidelity.Transport` |
+| Source Repository & Proven Artifacts | Pure-NTU Clef Logic -> `Transport` | OS / C Farscape Bindings -> Outside `Transport` |
 | --- | --- | --- |
-| **`twelve-dollar-server-challenge/submissions/clef-ubuntu-braidpoint`** (`IoUring.clef`, `Http.clef`, `UtcClock.clef`, `Domain.clef`, `Main.clef`, `PosixHost.clef`) | Multi-ring `io_uring` reactor (`393,216` direct slots, `PBUF_RING`, `16 x 512 KiB` TX slabs) -> `Net/Sockets/`; SIMD `fdFindByte1` HTTP/1.1 -> `Http/Http1/`; `UtcClock` & `[<BitPacked>]` `RespSpan` -> `Http/Core/`; `txArena` coalescing & SoA server (`160,631 req/s` on 1 core at `--lto-O0`, `428/428` proved contracts) -> `Http/Server/` | `liburing-ffi` & `PosixHost` bindings -> `Fidelity.Platform/Environments/Linux/<Arch>/Bindings/{IoUring,PosixSys}` |
-| **`Fidelity.Platform`** (`Protocols/{Http,WebSocket,Radio}`, `Environments/Linux/x86_64/Http/{HttpTransport,TlsTransport}.clef`) | `HttpTypes` & `GzipInflate` -> `Http/Core/`; `HttpCodec` -> `Http/Http1/`; `HttpTransport` Option A2 client -> `Http/Client/`; `TlsTransport` pure seam -> `Net/Tls/{Contracts,HostTls}/`; rewritten Pure-NTU `WebSocket` -> `Http/WebSocket/`; `Radio` wireless state machines -> `Link/Radio/` (`Virtio` & `Hardware/Silicon/Radio` remain in `Fidelity.Platform`) | Option A2 `PosixNet` & non-variadic `Libssl` bindings consolidated in `Fidelity.Platform/Environments/<OS>/<Arch>/Bindings/{PosixNet,Libssl}` |
-| **`HelloFHE`** (`BareWireEnvelope.clef`, `PosixIpc.clef`) | Length-prefixed PQ-authenticated `BAREWire` framing (`ML-DSA-65`/`FN-DSA-512` + anti-replay ledger) -> `Framing/`; pure `AF_UNIX` flow -> `Local/Pipes/` | Duplicate POSIX IPC bindings retired into `Fidelity.Platform/Environments/<OS>/<Arch>/Bindings/PosixIpc` |
-| **`ClefCloudCLI`** (`CliHostOs.clef`) | Checked partial-write `writeFdAll`, `EINTR`-safe loops, and `signalfd` (`SIGINT`/`SIGTERM`) drain -> `Contracts/`, `Local/Pipes/`, `Net/Sockets/` | Duplicate POSIX sys bindings retired into `Fidelity.Platform/Environments/<OS>/<Arch>/Bindings/PosixSys` |
-| **`WrenHello`**, **`Fidelity.CloudEdge`**, **`Fidelity.CloudEdge.Actor`**, **`Conclave`** | Localhost binary `BAREWire` WebSocket bridge -> `Http/WebSocket/`; injected `HttpSendFn`, `.opcat`/SigV4/BLAKE3/retry contracts, DO Hibernating WebSockets (wire delivery vs. durable admission receipts), `FN-DSA` anchors -> `Http/{Client,WebSocket,Grpc}` & `Profiles/CloudflareContainer/` | Duplicate POSIX `pread`/socket bindings retired into `Fidelity.Platform/Environments/<OS>/<Arch>/Bindings/` |
-| **`SafeSSL`** (`SafeSSL/src/Tls13/*`, owner-authorized Apache-2.0 reuse, **zero package dependency**) | Proven Pure-NTU TLS 1.3 handshake, record-layer, key-schedule, and RFC 9001 QUIC crypto-frame mechanics copied and adapted under the owner's 2026-12-27 license grant -> `Net/Tls/Native/` over `Fidelity.Cryptography` | Duplicate POSIX bindings in `SafeSSL` retired into `Fidelity.Platform`; zero `SafeSSL` software dependency in `Fidelity.Transport` |
-| **External Third-Party C Libs** (`Fidelity.libftdi`, temporary Phase 1 C QUIC) | Pure-NTU serial & Phase 1 QUIC adapters -> `Link/Serial/`, `Quic/Contracts/` | Dedicated thin binding repos outside `Fidelity.Transport` (`Fidelity.libftdi`, disposable Phase 1 `Fidelity.ngtcp2`/`Fidelity.picoquic`) |
+| **`twelve-dollar-server-challenge/submissions/clef-ubuntu-braidpoint`** (`IoUring.clef`, `Http.clef`, `UtcClock.clef`, `Domain.clef`, `Main.clef`, `PosixHost.clef`) | Multi-ring `io_uring` reactor (`393,216` direct slots, `PBUF_RING`, `16 x 512 KiB` TX slabs) -> `Net/Sockets/`; SIMD `fdFindByte1` HTTP/1.1 -> `Http/Http1/`; `UtcClock` & `[<BitPacked>]` `RespSpan` -> `Http/Core/`; `txArena` coalescing & SoA server (`160,631 req/s` on 1 core at `--lto-O0`, `428/428` proved contracts) -> `Http/Server/` | `liburing-ffi` & `PosixHost` bindings -> `Platform/Environments/Linux/<Arch>/Bindings/{IoUring,PosixSys}` |
+| **`Platform`** (`Protocols/{Http,WebSocket,Radio}`, `Environments/Linux/x86_64/Http/{HttpTransport,TlsTransport}.clef`) | `HttpTypes` & `GzipInflate` -> `Http/Core/`; `HttpCodec` -> `Http/Http1/`; `HttpTransport` Option A2 client -> `Http/Client/`; `TlsTransport` pure seam -> `Net/Tls/{Contracts,HostTls}/`; rewritten Pure-NTU `WebSocket` -> `Http/WebSocket/`; `Radio` wireless state machines -> `Link/Radio/` (`Virtio` & `Hardware/Silicon/Radio` remain in `Platform`) | Option A2 `PosixNet` & non-variadic `Libssl` bindings consolidated in `Platform/Environments/<OS>/<Arch>/Bindings/{PosixNet,Libssl}` |
+| **`HelloFHE`** (`BareWireEnvelope.clef`, `PosixIpc.clef`) | Length-prefixed PQ-authenticated `BAREWire` framing (`ML-DSA-65`/`FN-DSA-512` + anti-replay ledger) -> `Framing/`; pure `AF_UNIX` flow -> `Local/Pipes/` | Duplicate POSIX IPC bindings retired into `Platform/Environments/<OS>/<Arch>/Bindings/PosixIpc` |
+| **`ClefCloudCLI`** (`CliHostOs.clef`) | Checked partial-write `writeFdAll`, `EINTR`-safe loops, and `signalfd` (`SIGINT`/`SIGTERM`) drain -> `Contracts/`, `Local/Pipes/`, `Net/Sockets/` | Duplicate POSIX sys bindings retired into `Platform/Environments/<OS>/<Arch>/Bindings/PosixSys` |
+| **`WrenHello`**, **`CloudEdge`**, **`CloudEdge.Actor`**, **`Conclave`** | Localhost binary `BAREWire` WebSocket bridge -> `Http/WebSocket/`; injected `HttpSendFn`, `.opcat`/SigV4/BLAKE3/retry contracts, DO Hibernating WebSockets (wire delivery vs. durable admission receipts), `FN-DSA` anchors -> `Http/{Client,WebSocket,Grpc}` & `Profiles/CloudflareContainer/` | Duplicate POSIX `pread`/socket bindings retired into `Platform/Environments/<OS>/<Arch>/Bindings/` |
+| **`SafeSSL`** (`SafeSSL/src/Tls13/*`, owner-authorized Apache-2.0 reuse, **zero package dependency**) | Proven Pure-NTU TLS 1.3 handshake, record-layer, key-schedule, and RFC 9001 QUIC crypto-frame mechanics copied and adapted under the owner's 2026-12-27 license grant -> `Net/Tls/Native/` over `Cryptography` | Duplicate POSIX bindings in `SafeSSL` retired into `Platform`; zero `SafeSSL` software dependency in `Transport` |
+| **External Third-Party C Libs** (`libftdi`, temporary Phase 1 C QUIC) | Pure-NTU serial & Phase 1 QUIC adapters -> `Link/Serial/`, `Quic/Contracts/` | Dedicated thin binding repos outside `Transport` (`libftdi`, disposable Phase 1 `Fidelity.ngtcp2`/`Fidelity.picoquic`) |
 
 ---
 
@@ -196,7 +196,7 @@ flowchart LR
 | **`Profiles/Unikernel_Edge`** | Firecracker microVM (`RestrictedGuest64`, `virtio-vsock`, `virtio-net`) | `Contracts`, `Framing`, `Local/Vsock`, `Net/{UnikernelIp,Tls/{Contracts,Native}}`, `Quic`, opt. `Protocols/Protobuf` + `Http/{Core,Http1,WebSocket,Grpc,Server,Client}` | `Maestro` Firecracker runner + `Conductor` packet-loss/reorder campaigns; zero host POSIX/USB/`HostTls` symbols linked |
 | **`Profiles/Host_Moq_Relay`** | Multi-core Linux `io_uring` live media and WebTransport relay | `Contracts`, `Framing`, `Net/{Sockets,Tls/{Contracts,Native}}`, `Quic`, `Protocols/Moq`, `Http/{Core,Http3,WebTransport,Server}` | `Olivier` + shared `Arena` + Boyland fractional-share (`CCS8470`/`CCS8471`) fan-out stress and tail-drop receipts |
 | **`Profiles/Host_Ipc_Default`** | Local multi-process daemons (`HelloFHE`, `Atelier`, `Bozzetto`, `Conductor`, `maestrod`) | `Contracts`, `Framing`, `Local/{Pipes,Ring}`, opt. `Protocols/Protobuf` | PQ-authenticated `AF_UNIX` `BAREWire` throughput, `Split32Seqlock` stress, zero network/HTTP symbols linked |
-| **`Profiles/MCU_Serial_Radio`** | Bare-metal MCU/FPGA (`HelloBlinky` `EK-RA6M5`, `HelloArty` `Arty A7-100T`, `Maestro` FT232H, BLE/Wi-Fi/LoRa nodes) | `Contracts`, `Framing`, `Link/{Serial,Radio}` | `Maestro` Mode 1 Renode, Mode 2 PIL (`Fidelity.libftdi`), Mode 3 HIL bit-flip/power-cut COBS+CRC resync; zero network/HTTP symbols linked |
+| **`Profiles/MCU_Serial_Radio`** | Bare-metal MCU/FPGA (`HelloBlinky` `EK-RA6M5`, `HelloArty` `Arty A7-100T`, `Maestro` FT232H, BLE/Wi-Fi/LoRa nodes) | `Contracts`, `Framing`, `Link/{Serial,Radio}` | `Maestro` Mode 1 Renode, Mode 2 PIL (`libftdi`), Mode 3 HIL bit-flip/power-cut COBS+CRC resync; zero network/HTTP symbols linked |
 
 ---
 
@@ -246,17 +246,17 @@ flowchart TB
 
 All architectural decisions (`TR-001` to `TR-026`), stratification matrices, protocol contracts, and delivery exit gates live on this repository's Forgejo wiki:
 
-* [Home](https://forge.brdpt.dev/FidelityFramework/Fidelity.Transport/wiki/Home)
-* [Architectural Decision Ledger](https://forge.brdpt.dev/FidelityFramework/Fidelity.Transport/wiki/Architectural-Decision-Ledger) (`TR-001` through `TR-026`)
-* [System Architecture and Stratification](https://forge.brdpt.dev/FidelityFramework/Fidelity.Transport/wiki/System-Architecture-and-Stratification)
-* [Local IPC Serial and Radio Links](https://forge.brdpt.dev/FidelityFramework/Fidelity.Transport/wiki/Local-IPC-Serial-and-Radio-Links)
-* [Network Sockets Unikernel IP PQ TLS 1.3 and QUIC](https://forge.brdpt.dev/FidelityFramework/Fidelity.Transport/wiki/Network-Sockets-Unikernel-IP-PQ-TLS-1.3-and-QUIC)
-* [Wire Protocols Protobuf and MoQ](https://forge.brdpt.dev/FidelityFramework/Fidelity.Transport/wiki/Wire-Protocols-Protobuf-and-MoQ)
-* [HTTP Codecs WebSocket HTTP2 HTTP3 and WebTransport](https://forge.brdpt.dev/FidelityFramework/Fidelity.Transport/wiki/HTTP-Codecs-WebSocket-HTTP2-HTTP3-and-WebTransport)
-* [Server Client Arena Execution and Cloudflare Containers](https://forge.brdpt.dev/FidelityFramework/Fidelity.Transport/wiki/Server-Client-Arena-Execution-and-Cloudflare-Containers)
-* [Delivery Roadmap](https://forge.brdpt.dev/FidelityFramework/Fidelity.Transport/wiki/Delivery-Roadmap) (`M0` through `M7`, Issues `#1` through `#42`)
+* [Home](https://forge.brdpt.dev/FidelityFramework/Transport/wiki/Home)
+* [Architectural Decision Ledger](https://forge.brdpt.dev/FidelityFramework/Transport/wiki/Architectural-Decision-Ledger) (`TR-001` through `TR-026`)
+* [System Architecture and Stratification](https://forge.brdpt.dev/FidelityFramework/Transport/wiki/System-Architecture-and-Stratification)
+* [Local IPC Serial and Radio Links](https://forge.brdpt.dev/FidelityFramework/Transport/wiki/Local-IPC-Serial-and-Radio-Links)
+* [Network Sockets Unikernel IP PQ TLS 1.3 and QUIC](https://forge.brdpt.dev/FidelityFramework/Transport/wiki/Network-Sockets-Unikernel-IP-PQ-TLS-1.3-and-QUIC)
+* [Wire Protocols Protobuf and MoQ](https://forge.brdpt.dev/FidelityFramework/Transport/wiki/Wire-Protocols-Protobuf-and-MoQ)
+* [HTTP Codecs WebSocket HTTP2 HTTP3 and WebTransport](https://forge.brdpt.dev/FidelityFramework/Transport/wiki/HTTP-Codecs-WebSocket-HTTP2-HTTP3-and-WebTransport)
+* [Server Client Arena Execution and Cloudflare Containers](https://forge.brdpt.dev/FidelityFramework/Transport/wiki/Server-Client-Arena-Execution-and-Cloudflare-Containers)
+* [Delivery Roadmap](https://forge.brdpt.dev/FidelityFramework/Transport/wiki/Delivery-Roadmap) (`M0` through `M7`, Issues `#1` through `#42`)
 
-Work breakdown is tracked through [Milestones](https://forge.brdpt.dev/FidelityFramework/Fidelity.Transport/milestones) (`M0` to `M7`) and [Issues](https://forge.brdpt.dev/FidelityFramework/Fidelity.Transport/issues) (`#1` to `#42`).
+Work breakdown is tracked through [Milestones](https://forge.brdpt.dev/FidelityFramework/Transport/milestones) (`M0` to `M7`) and [Issues](https://forge.brdpt.dev/FidelityFramework/Transport/issues) (`#1` to `#42`).
 
 ---
 

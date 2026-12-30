@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Cross-profile PQ TLS 1.3 + HTTP/2 + gRPC interop harness (Fidelity.Transport #30, #39 slice 5/6).
+# Cross-profile PQ TLS 1.3 + HTTP/2 + gRPC interop harness (Transport #30, #39 slice 5/6).
 # Drives compiled Profiles/Unikernel_Edge guest peer against compiled Profiles/CloudflareContainer gateway peer
 # exchanging real hex-encoded PQ TLS 1.3 + HTTP/2 + gRPC/Protobuf wire flights over argv/stdout, plus
 # bounded truncated-TLS-flight negative controls against both peers.
@@ -8,7 +8,7 @@
 # Verified platform boundary (#51, #52, TR-003):
 #   - Single-binary dual-profile execution is blocked on #52 (Clef CCS8514 2,048 sig-element cap:
 #     Profiles/Unikernel_Edge = 2,044 + Profiles/CloudflareContainer = 2,015).
-#   - Continuous two-process FIFO/socket IPC is blocked on #51 (Fidelity.Platform OS bindings) plus
+#   - Continuous two-process FIFO/socket IPC is blocked on #51 (Platform OS bindings) plus
 #     Clef.Core 0.5.0-selfhost exposing argv input only (zero stdin/fd read intrinsics without
 #     violating TR-003's repo-wide zero-[<FidelityExtern>] stratification gate).
 set -euo pipefail

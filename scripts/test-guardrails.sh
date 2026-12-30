@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Discriminating positive, exact-reason negative, and fault-injection tests for
-# scripts/check-stratification.sh (Fidelity.Transport #1, zero Python).
+# scripts/check-stratification.sh (Transport #1, zero Python).
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -13,9 +13,9 @@ make_clean_fixture() {
     mkdir -p "$base/src/Contracts" "$base/src/Link/Serial" "$base/src/Net/Sockets" \
              "$base/src/Net/Tls/Contracts" "$base/src/Net/Tls/HostTls"
 
-    cat > "$base/src/Contracts/Fidelity.Transport.Contracts.fidproj" <<'EOF'
+    cat > "$base/src/Contracts/Transport.Contracts.fidproj" <<'EOF'
 [package]
-name = "Fidelity.Transport.Contracts"
+name = "Transport.Contracts"
 version = "0.1.0"
 [build]
 output_kind = "library"
@@ -23,48 +23,48 @@ sources = ["Stub.clef"]
 EOF
     printf 'module Stub\nlet x = 1\n' > "$base/src/Contracts/Stub.clef"
 
-    cat > "$base/src/Link/Serial/Fidelity.Transport.Link.Serial.fidproj" <<'EOF'
+    cat > "$base/src/Link/Serial/Transport.Link.Serial.fidproj" <<'EOF'
 [package]
-name = "Fidelity.Transport.Link.Serial"
+name = "Transport.Link.Serial"
 version = "0.1.0"
 [dependencies]
-"Fidelity.Transport.Contracts" = { path = "../../Contracts/Fidelity.Transport.Contracts.fidproj" }
+"Transport.Contracts" = { path = "../../Contracts/Transport.Contracts.fidproj" }
 [build]
 output_kind = "library"
 sources = ["Serial.clef"]
 EOF
     printf 'module Serial\nlet s = 1\n' > "$base/src/Link/Serial/Serial.clef"
 
-    cat > "$base/src/Net/Sockets/Fidelity.Transport.Net.Sockets.fidproj" <<'EOF'
+    cat > "$base/src/Net/Sockets/Transport.Net.Sockets.fidproj" <<'EOF'
 [package]
-name = "Fidelity.Transport.Net.Sockets"
+name = "Transport.Net.Sockets"
 version = "0.1.0"
 [dependencies]
-"Fidelity.Transport.Contracts" = { path = "../../Contracts/Fidelity.Transport.Contracts.fidproj" }
+"Transport.Contracts" = { path = "../../Contracts/Transport.Contracts.fidproj" }
 [build]
 output_kind = "library"
 sources = ["Sockets.clef"]
 EOF
     printf 'module Sockets\nlet n = 1\n' > "$base/src/Net/Sockets/Sockets.clef"
 
-    cat > "$base/src/Net/Tls/Contracts/Fidelity.Transport.Net.Tls.Contracts.fidproj" <<'EOF'
+    cat > "$base/src/Net/Tls/Contracts/Transport.Net.Tls.Contracts.fidproj" <<'EOF'
 [package]
-name = "Fidelity.Transport.Net.Tls.Contracts"
+name = "Transport.Net.Tls.Contracts"
 version = "0.1.0"
 [dependencies]
-"Fidelity.Transport.Contracts" = { path = "../../../Contracts/Fidelity.Transport.Contracts.fidproj" }
+"Transport.Contracts" = { path = "../../../Contracts/Transport.Contracts.fidproj" }
 [build]
 output_kind = "library"
 sources = ["TlsContracts.clef"]
 EOF
     printf 'module TlsContracts\nlet t = 1\n' > "$base/src/Net/Tls/Contracts/TlsContracts.clef"
 
-    cat > "$base/src/Net/Tls/HostTls/Fidelity.Transport.Net.Tls.HostTls.fidproj" <<'EOF'
+    cat > "$base/src/Net/Tls/HostTls/Transport.Net.Tls.HostTls.fidproj" <<'EOF'
 [package]
-name = "Fidelity.Transport.Net.Tls.HostTls"
+name = "Transport.Net.Tls.HostTls"
 version = "0.1.0"
 [dependencies]
-"Fidelity.Transport.Net.Tls.Contracts" = { path = "../Contracts/Fidelity.Transport.Net.Tls.Contracts.fidproj" }
+"Transport.Net.Tls.Contracts" = { path = "../Contracts/Transport.Net.Tls.Contracts.fidproj" }
 [build]
 output_kind = "library"
 sources = ["HostTls.clef"]
@@ -96,14 +96,14 @@ assert_case "clean-fixture-positive" 0 "PASS:" "$TMPDIR/clean"
 
 # 3. Exact-reason negative: Link/Serial -> Net/Sockets upward DAG (TR-002)
 make_clean_fixture "$TMPDIR/neg_dag"
-sed -i 's|\[build\]|"Fidelity.Transport.Net.Sockets" = { path = "../../Net/Sockets/Fidelity.Transport.Net.Sockets.fidproj" }\n[build]|' \
-    "$TMPDIR/neg_dag/src/Link/Serial/Fidelity.Transport.Link.Serial.fidproj"
+sed -i 's|\[build\]|"Transport.Net.Sockets" = { path = "../../Net/Sockets/Transport.Net.Sockets.fidproj" }\n[build]|' \
+    "$TMPDIR/neg_dag/src/Link/Serial/Transport.Link.Serial.fidproj"
 assert_case "neg-dag-TR-002" 1 "FAIL [TR-002]:" "$TMPDIR/neg_dag"
 
 # 4. Exact-reason negative: SafeSSL package dependency (TR-013)
 make_clean_fixture "$TMPDIR/neg_safessl"
 sed -i 's|\[build\]|"SafeSSL.Tls13" = { path = "../../../../SafeSSL/src/Tls13/SafeSSL.Tls13.fidproj" }\n[build]|' \
-    "$TMPDIR/neg_safessl/src/Net/Tls/HostTls/Fidelity.Transport.Net.Tls.HostTls.fidproj"
+    "$TMPDIR/neg_safessl/src/Net/Tls/HostTls/Transport.Net.Tls.HostTls.fidproj"
 assert_case "neg-safessl-TR-013" 1 "FAIL [TR-013]:" "$TMPDIR/neg_safessl"
 
 # 5a. Exact-reason negative: *.farscape.toml alone (TR-003)
@@ -119,7 +119,7 @@ assert_case "neg-extern-TR-003" 1 "FAIL [TR-003]:" "$TMPDIR/neg_extern"
 # 5c. Exact-reason negative: cross-stratum [build].sources smuggling (TR-002)
 make_clean_fixture "$TMPDIR/neg_smuggle"
 sed -i 's|\["Stub.clef"\]|["Stub.clef", "../Net/Sockets/Sockets.clef"]|' \
-    "$TMPDIR/neg_smuggle/src/Contracts/Fidelity.Transport.Contracts.fidproj"
+    "$TMPDIR/neg_smuggle/src/Contracts/Transport.Contracts.fidproj"
 assert_case "neg-src-smuggle-TR-002" 1 "FAIL [TR-002]:" "$TMPDIR/neg_smuggle"
 
 # 5d. Exact-reason negative: [<FidelityExtern>] inside tests/ (TR-003)
@@ -136,7 +136,7 @@ assert_case "neg-tests-safessl-TR-013" 1 "FAIL [TR-013]:" "$TMPDIR/neg_tests_ss"
 
 # 6. Fault-injection negative: C [link] block in HostTls .fidproj (TR-003)
 make_clean_fixture "$TMPDIR/fault_link"
-printf '\n[link]\nlibraries = ["ssl", "crypto"]\n' >> "$TMPDIR/fault_link/src/Net/Tls/HostTls/Fidelity.Transport.Net.Tls.HostTls.fidproj"
+printf '\n[link]\nlibraries = ["ssl", "crypto"]\n' >> "$TMPDIR/fault_link/src/Net/Tls/HostTls/Transport.Net.Tls.HostTls.fidproj"
 assert_case "fault-link-TR-003" 1 "FAIL [TR-003]:" "$TMPDIR/fault_link"
 
 # 7. Fault-injection negative: runtime ITransport interface in Contracts (TR-005)
@@ -152,12 +152,12 @@ assert_case "neg-no-python-in-build" 1 "FAIL [POLICY-NO-PYTHON]:" "$TMPDIR/neg_p
 
 # 9. Spaced TOML headers & single-quoted dependency path & string-literal "///{" evasion tests
 make_clean_fixture "$TMPDIR/neg_spaced_toml"
-printf '\n[ link ]\nlibraries = ["ssl"]\n' >> "$TMPDIR/neg_spaced_toml/src/Net/Tls/HostTls/Fidelity.Transport.Net.Tls.HostTls.fidproj"
+printf '\n[ link ]\nlibraries = ["ssl"]\n' >> "$TMPDIR/neg_spaced_toml/src/Net/Tls/HostTls/Transport.Net.Tls.HostTls.fidproj"
 assert_case "neg-spaced-link-TR-003" 1 "FAIL [TR-003]:" "$TMPDIR/neg_spaced_toml"
 
 make_clean_fixture "$TMPDIR/neg_single_quote"
-sed -i "s|\[build\]|\"Fidelity.Transport.Net.Sockets\" = { path = '../../Net/Sockets/Fidelity.Transport.Net.Sockets.fidproj' }\n[build]|" \
-    "$TMPDIR/neg_single_quote/src/Link/Serial/Fidelity.Transport.Link.Serial.fidproj"
+sed -i "s|\[build\]|\"Transport.Net.Sockets\" = { path = '../../Net/Sockets/Transport.Net.Sockets.fidproj' }\n[build]|" \
+    "$TMPDIR/neg_single_quote/src/Link/Serial/Transport.Link.Serial.fidproj"
 assert_case "neg-single-quote-dag-TR-002" 1 "FAIL [TR-002]:" "$TMPDIR/neg_single_quote"
 
 make_clean_fixture "$TMPDIR/neg_str_comment_evasion"
