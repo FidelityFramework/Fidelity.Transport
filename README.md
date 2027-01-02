@@ -2,6 +2,8 @@
 
 Unified, **100% Pure-NTU Clef**, **100% Apache-2.0**, ClefPak-sliceable master transport pillar for the **Fidelity Framework** and **Clef**, consolidating and superseding `Fidelity.IO` and `Fidelity.Http`.
 
+[Wiki](https://forge.brdpt.dev/FidelityFramework/Transport/wiki/Home) | [Decision Ledger](https://forge.brdpt.dev/FidelityFramework/Transport/wiki/Architectural-Decision-Ledger) | [Architecture & Stratification](https://forge.brdpt.dev/FidelityFramework/Transport/wiki/System-Architecture-and-Stratification) | [Roadmap](https://forge.brdpt.dev/FidelityFramework/Transport/wiki/Delivery-Roadmap) | [Issues](https://forge.brdpt.dev/FidelityFramework/Transport/issues) | [Milestones](https://forge.brdpt.dev/FidelityFramework/Transport/milestones)
+
 `Transport` spans eight strict strata from zero-copy byte/stream contracts and sans-IO framing through zero-network local IPC, bare-metal MCU serial and wireless radio links, multi-ring Linux `io_uring` and portable sockets, Firecracker `virtio-net` unikernel IP, strict post-quantum and PQ-hybrid TLS 1.3, two-phase sans-IO QUIC, non-HTTP wire protocols (`Protobuf`, `Moq`), and HTTP/1.1/2/3, WebSocket, WebTransport, gRPC/ConnectRPC, and lean `Server`/`Client` runtimes.
 
 ---
